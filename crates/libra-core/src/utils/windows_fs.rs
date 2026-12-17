@@ -46,11 +46,12 @@ use windows_sys::{
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-            GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-            LockFileEx, OPEN_EXISTING, SYNCHRONIZE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            GetFileAttributesW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+            INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            LockFileEx, OPEN_EXISTING, SYNCHRONIZE, SetFileAttributesW,
         },
         System::{
             IO::{IO_STATUS_BLOCK, OVERLAPPED},
@@ -103,6 +104,28 @@ pub fn validate_component(name: &OsStr) -> io::Result<()> {
         && stem.as_bytes()[3].is_ascii_digit())
     {
         return Err(invalid("Windows device names cannot be capture sources"));
+    }
+    Ok(())
+}
+
+/// Mark a directory hidden using the native Win32 attribute APIs.
+///
+/// Unlike spawning `attrib.exe`, this avoids a console window and never emits
+/// helper-process diagnostics for extended-length paths.
+pub fn set_dir_hidden(dir: &Path) -> io::Result<()> {
+    let path = wide(dir.as_os_str())?;
+    // SAFETY: `path` is NUL-terminated and stays live for both Win32 calls.
+    let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
+        return Ok(());
+    }
+    // SAFETY: `path` is the same live NUL-terminated buffer and `attributes`
+    // came from a successful GetFileAttributesW call for this path.
+    if unsafe { SetFileAttributesW(path.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1453,6 +1476,26 @@ pub fn directory_entries_private(directory: &File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_dir_hidden_marks_directory_hidden() {
+        use std::os::windows::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("hidden-dir");
+        std::fs::create_dir(&dir).expect("create directory");
+
+        set_dir_hidden(&dir).expect("hide directory");
+
+        let attributes = std::fs::metadata(&dir)
+            .expect("stat directory")
+            .file_attributes();
+        assert_ne!(
+            attributes & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "SetFileAttributesW must set FILE_ATTRIBUTE_HIDDEN"
+        );
+    }
 
     #[test]
     fn acl_iteration_rejects_missing_and_truncated_entries() {

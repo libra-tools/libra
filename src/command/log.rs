@@ -5504,45 +5504,120 @@ async fn execute_safe_with_diff_formats(
     Ok(())
 }
 
-/// Physical identity of an open file or a stat result: `(device, inode)` on
-/// Unix, `(volume serial, file index)` on Windows.
-fn file_identity(metadata: &std::fs::Metadata) -> (u64, u128) {
+/// Physical identity of an open file: `(device, inode)` on Unix,
+/// `(volume serial, file index)` on Windows.
+///
+/// The Windows values come from `GetFileInformationByHandle` rather than the
+/// unstable `std::os::windows::fs::MetadataExt` methods so release builds stay
+/// on stable Rust without dropping the hard-link metadata guard.
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino() as u128)
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino() as u128))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        (
-            metadata.volume_serial_number().unwrap_or(0) as u64,
-            metadata.file_index().unwrap_or(0) as u128,
-        )
+        let (volume, index) = crate::utils::windows_fs::identity(file)?;
+        Ok((volume, u128::from(index)))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = metadata;
-        (0, 0)
+        let _ = file;
+        Ok((0, 0))
     }
 }
 
-/// Hard link count of an open file descriptor when the platform exposes it.
-fn file_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
+/// Physical identity of a path, optionally following symlinks/reparse points.
+fn path_file_identity(
+    path: &std::path::Path,
+    follow_symlinks: bool,
+) -> std::io::Result<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(metadata.nlink())
+        let metadata = if follow_symlinks {
+            std::fs::metadata(path)?
+        } else {
+            std::fs::symlink_metadata(path)?
+        };
+        Ok((metadata.dev(), metadata.ino() as u128))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        metadata.number_of_links().map(u64::from)
+        let file = open_windows_identity_handle(path, follow_symlinks)?;
+        let (volume, index) = crate::utils::windows_fs::identity(&file)?;
+        Ok((volume, u128::from(index)))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = metadata;
-        None
+        let _ = (path, follow_symlinks);
+        Ok((0, 0))
+    }
+}
+
+/// Open a path for identity inspection. `follow_symlinks = false` keeps the
+/// reparse-point flag so `symlink_metadata` has equivalent lstat semantics.
+#[cfg(windows)]
+fn open_windows_identity_handle(
+    path: &std::path::Path,
+    follow_symlinks: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        },
+    };
+
+    let wide = crate::utils::windows_fs::wide(path.as_os_str())?;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow_symlinks {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+    // SAFETY: `wide` is NUL-terminated and lives through the call; a successful
+    // call returns a new owned handle whose ownership transfers to `File` once.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` returned a valid handle that is not used elsewhere.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Hard link count of an open file descriptor when the platform exposes it.
+fn file_link_count(file: &std::fs::File) -> std::io::Result<Option<u64>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(file.metadata()?.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        let info = crate::utils::windows_fs::information(file)?;
+        Ok(Some(u64::from(info.nNumberOfLinks)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(None)
     }
 }
 
@@ -5551,21 +5626,20 @@ fn file_link_count(metadata: &std::fs::Metadata) -> Option<u64> {
 /// overwriting a hard link can never hang on an unbounded tree.
 const MAX_METADATA_INODE_SCAN_ENTRIES: usize = 65_536;
 
-/// Whether any file inside `root` shares the identity of `metadata`.
+/// Whether any file inside `root` shares the identity of `target`.
 ///
 /// Follows symlinked directories with `(dev, ino)` cycle tracking, enforces
-/// `max_entries`, and fails closed on any directory traversal or metadata error
+/// `max_entries`, and fails closed on any directory traversal or identity error
 /// so an incomplete scan can never silently allow truncating a protected
 /// repository metadata file.
 fn inode_reachable_from(
     root: &std::path::Path,
-    metadata: &std::fs::Metadata,
+    target: &std::fs::File,
     max_entries: usize,
 ) -> std::io::Result<bool> {
-    let identity = file_identity(metadata);
-    let root_meta = std::fs::metadata(root)?;
+    let identity = file_identity(target)?;
     let mut visited_dirs = std::collections::HashSet::new();
-    visited_dirs.insert(file_identity(&root_meta));
+    visited_dirs.insert(path_file_identity(root, true)?);
     let mut visited_entries = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -5580,21 +5654,22 @@ fn inode_reachable_from(
             let entry = entry_res?;
             let path = entry.path();
             let lmeta = std::fs::symlink_metadata(&path)?;
-            if file_identity(&lmeta) == identity {
+            let lidentity = path_file_identity(&path, false)?;
+            if lidentity == identity {
                 return Ok(true);
             }
             if lmeta.file_type().is_dir() {
-                if visited_dirs.insert(file_identity(&lmeta)) {
+                if visited_dirs.insert(lidentity) {
                     stack.push(path);
                 }
             } else if lmeta.file_type().is_symlink() {
                 match std::fs::metadata(&path) {
                     Ok(target_meta) => {
-                        if file_identity(&target_meta) == identity {
+                        let target_identity = path_file_identity(&path, true)?;
+                        if target_identity == identity {
                             return Ok(true);
                         }
-                        if target_meta.is_dir() && visited_dirs.insert(file_identity(&target_meta))
-                        {
+                        if target_meta.is_dir() && visited_dirs.insert(target_identity) {
                             stack.push(path);
                         }
                     }
@@ -5754,7 +5829,7 @@ impl LogSink {
                 ))
                 .with_stable_code(StableErrorCode::IoWriteFailed));
             }
-            Ok(metadata) => {
+            Ok(_) => {
                 // The path-level guard must also catch a target that is itself
                 // inside `.libra/` (its parent may be the storage root).
                 let normalized_target = if final_target.is_absolute() {
@@ -5771,6 +5846,14 @@ impl LogSink {
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed));
                 }
+                let metadata_identity =
+                    path_file_identity(&open_target, true).map_err(|error| {
+                        CliError::fatal(format!(
+                            "failed to inspect the opened --output target {}: {error}",
+                            final_target.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })?;
                 // Open without creating or truncating so the descriptor can be
                 // verified before any byte is destroyed.
                 let file = std::fs::OpenOptions::new()
@@ -5783,14 +5866,14 @@ impl LogSink {
                         ))
                         .with_stable_code(StableErrorCode::IoWriteFailed)
                     })?;
-                let opened = file.metadata().map_err(|error| {
+                let opened_identity = file_identity(&file).map_err(|error| {
                     CliError::fatal(format!(
                         "failed to inspect the opened --output target {}: {error}",
                         final_target.display()
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed)
                 })?;
-                if file_identity(&opened) != file_identity(&metadata) {
+                if opened_identity != metadata_identity {
                     return Err(CliError::fatal(format!(
                         "--output target {} changed while it was being opened",
                         final_target.display()
@@ -5814,15 +5897,15 @@ impl LogSink {
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed));
                 }
-                let canonical_opened_meta =
-                    std::fs::metadata(&canonical_opened).map_err(|error| {
+                let canonical_opened_identity = path_file_identity(&canonical_opened, true)
+                    .map_err(|error| {
                         CliError::fatal(format!(
                             "failed to re-inspect --output target {}: {error}",
                             final_target.display()
                         ))
                         .with_stable_code(StableErrorCode::IoWriteFailed)
                     })?;
-                if file_identity(&canonical_opened_meta) != file_identity(&opened) {
+                if canonical_opened_identity != opened_identity {
                     return Err(CliError::fatal(format!(
                         "--output target {} changed while it was being opened",
                         final_target.display()
@@ -5832,10 +5915,17 @@ impl LogSink {
                 // Only hard-linked targets (`nlink > 1`, or platforms without a
                 // link count) can alias another path inside `.libra/`; scan
                 // `.libra/` with a hard entry cap and fail closed on error.
-                if file_link_count(&opened).is_none_or(|nlink| nlink > 1) {
+                let link_count = file_link_count(&file).map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to inspect the opened --output target {}: {error}",
+                        final_target.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+                if link_count.is_none_or(|nlink| nlink > 1) {
                     match inode_reachable_from(
                         &canonical_storage,
-                        &opened,
+                        &file,
                         MAX_METADATA_INODE_SCAN_ENTRIES,
                     ) {
                         Ok(true) => {

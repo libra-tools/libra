@@ -1020,8 +1020,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn lexical_rel_to_workdir(cwd: &Path, workdir: &Path) -> Option<String> {
-    let norm_cwd = lexical_normalize(cwd);
-    let norm_work = lexical_normalize(workdir);
+    let norm_cwd = util::normalize_path_for_comparison(&lexical_normalize(cwd));
+    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
     let rel = norm_cwd.strip_prefix(&norm_work).ok()?;
     let key = index_path::key_from_path(rel)?;
     if key.is_empty() || key == "." {
@@ -1035,12 +1035,12 @@ fn resolve_user_path_to_index_key(raw: &str, cwd: &Path, workdir: &Path) -> Opti
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    let norm_work = lexical_normalize(workdir);
+    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
     let candidate = Path::new(raw);
     let abs = if candidate.is_absolute() {
-        lexical_normalize(candidate)
+        util::normalize_path_for_comparison(&lexical_normalize(candidate))
     } else {
-        lexical_normalize(&cwd.join(candidate))
+        util::normalize_path_for_comparison(&lexical_normalize(&cwd.join(candidate)))
     };
     let rel = abs.strip_prefix(&norm_work).ok()?;
     let key = index_path::key_from_path(rel)?;
@@ -1303,22 +1303,27 @@ fn finalize_absolute_prefix_anchor(
         }
     }
 
-    let canon_existing = fs::canonicalize(&existing).map_err(|err| {
-        CliError::fatal(format!(
-            "failed to resolve --prefix anchor '{}': {err}",
-            existing.display()
-        ))
-        .with_stable_code(StableErrorCode::IoWriteFailed)
-        .with_exit_code(128)
-    })?;
-    let canon_work = fs::canonicalize(workdir).unwrap_or(norm_work);
-    let canon_storage =
-        fs::canonicalize(storage_dir).unwrap_or_else(|_| lexical_normalize(storage_dir));
+    let canon_existing =
+        util::normalize_canonical_path(fs::canonicalize(&existing).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to resolve --prefix anchor '{}': {err}",
+                existing.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_exit_code(128)
+        })?);
+    let canon_work = util::normalize_canonical_path(fs::canonicalize(workdir).unwrap_or(norm_work));
+    let canon_storage = util::normalize_canonical_path(
+        fs::canonicalize(storage_dir).unwrap_or_else(|_| lexical_normalize(storage_dir)),
+    );
+    let cmp_existing = util::normalize_path_for_comparison(&canon_existing);
+    let cmp_work = util::normalize_path_for_comparison(&canon_work);
+    let cmp_storage = util::normalize_path_for_comparison(&canon_storage);
 
-    if canon_existing == canon_storage
-        || canon_existing.starts_with(&canon_storage)
-        || canon_existing.starts_with(canon_work.join(".libra"))
-        || canon_existing.starts_with(canon_work.join(".git"))
+    if cmp_existing == cmp_storage
+        || cmp_existing.starts_with(&cmp_storage)
+        || cmp_existing.starts_with(cmp_work.join(".libra"))
+        || cmp_existing.starts_with(cmp_work.join(".git"))
     {
         return Err(CliError::fatal(format!(
             "refusing repository metadata target '{}' in --prefix",
@@ -1328,8 +1333,8 @@ fn finalize_absolute_prefix_anchor(
         .with_exit_code(128));
     }
 
-    let cw_comps: Vec<Component<'_>> = canon_work.components().collect();
-    let ce_comps: Vec<Component<'_>> = canon_existing.components().collect();
+    let cw_comps: Vec<Component<'_>> = cmp_work.components().collect();
+    let ce_comps: Vec<Component<'_>> = cmp_existing.components().collect();
     let common_canon = common_component_prefix_len(&cw_comps, &ce_comps);
     if ce_comps[common_canon..].iter().any(
         |comp| matches!(comp, Component::Normal(name) if is_protected_metadata_component(name)),

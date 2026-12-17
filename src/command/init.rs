@@ -1728,11 +1728,11 @@ async fn run_init_internal(
             })?,
         );
 
-        let path = root_dir
-            .canonicalize()
-            .unwrap_or_else(|_| root_dir.clone())
-            .to_string_lossy()
-            .to_string();
+        let path = crate::utils::util::normalize_canonical_path(
+            root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone()),
+        )
+        .to_string_lossy()
+        .into_owned();
         Ok(InitOutput {
             path,
             storage_path: root_dir.clone(),
@@ -2183,11 +2183,13 @@ async fn reinitialize_existing(
         warnings.push(format!("re-init: ignored --initial-branch={requested}"));
     }
 
-    let path = root_dir
-        .canonicalize()
-        .unwrap_or_else(|_| root_dir.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    let path = crate::utils::util::normalize_canonical_path(
+        root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| root_dir.to_path_buf()),
+    )
+    .to_string_lossy()
+    .into_owned();
     Ok(InitOutput {
         path,
         storage_path: root_dir.to_path_buf(),
@@ -3666,16 +3668,7 @@ async fn init_config(
 
 #[cfg(target_os = "windows")]
 fn set_dir_hidden(dir: &Path) -> io::Result<()> {
-    use std::process::Command;
-
-    let dir = dir.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("path '{}' is not valid UTF-8", dir.display()),
-        )
-    })?;
-    Command::new("attrib").arg("+H").arg(dir).spawn()?.wait()?;
-    Ok(())
+    crate::utils::windows_fs::set_dir_hidden(dir)
 }
 
 #[cfg(not(target_os = "windows"))]

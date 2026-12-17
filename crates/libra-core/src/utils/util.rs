@@ -264,6 +264,21 @@ const CORE_EXCLUDES_FILE_KEY: &str = "core.excludesFile";
 pub const DATABASE: &str = "libra.db";
 pub const ATTRIBUTES: &str = ".libra_attributes";
 
+/// Strip a single UTF-8 byte-order mark from the start of a file payload.
+///
+/// Only an offset-zero BOM is removed; a U+FEFF code point inside the content
+/// is preserved. This makes PowerShell 5.1 `Out-File`/`Set-Content -Encoding
+/// UTF8` ignore files parse their first rule identically to LF/UTF-8 files.
+pub fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
+/// Strip one leading U+FEFF from text already decoded from file contents.
+pub fn strip_utf8_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 static OBJECTS_STORAGE_CACHE: Lazy<Mutex<HashMap<PathBuf, ClientStorage>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static LIBRAIGNORE_CACHE: Lazy<Mutex<HashMap<IgnoreCacheKey, CachedGitignore>>> =
@@ -497,7 +512,9 @@ pub fn resolve_dot_libra_pointer(worktree: &Path) -> Option<PathBuf> {
 }
 
 fn canonicalize_or_normalize_gitdir(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
+    normalize_canonical_path(
+        fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path)),
+    )
 }
 
 /// Resolve any repository reference path to its canonical storage (gitdir)
@@ -744,7 +761,9 @@ fn worktree_root_for_dot_git_storage(candidate: &Path) -> Option<PathBuf> {
         return None;
     }
     let parent = candidate.parent()?;
-    Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+    Some(normalize_canonical_path(
+        fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
+    ))
 }
 
 pub fn find_git_repository(path: Option<&Path>) -> Option<GitRepositoryLocation> {
@@ -758,7 +777,9 @@ pub fn find_git_repository(path: Option<&Path>) -> Option<GitRepositoryLocation>
             && is_valid_git_storage_dir(&git_dir)
         {
             return Some(GitRepositoryLocation {
-                root: fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+                root: normalize_canonical_path(
+                    fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+                ),
                 is_bare: false,
             });
         }
@@ -772,7 +793,9 @@ pub fn find_git_repository(path: Option<&Path>) -> Option<GitRepositoryLocation>
 
         if is_valid_git_storage_dir(&candidate) {
             return Some(GitRepositoryLocation {
-                root: fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+                root: normalize_canonical_path(
+                    fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+                ),
                 is_bare: true,
             });
         }
@@ -910,7 +933,7 @@ pub fn worktree_common_storage(gitdir: &Path) -> io::Result<PathBuf> {
                     ),
                 ));
             }
-            return Ok(gitdir.to_path_buf());
+            return Ok(normalize_canonical_path(gitdir.to_path_buf()));
         }
         Err(err) => {
             return Err(io::Error::new(
@@ -970,18 +993,20 @@ pub fn worktree_common_storage(gitdir: &Path) -> io::Result<PathBuf> {
             // returning the dangling path routes every downstream lookup
             // (db, objects, sandbox policy, publish manifest) at a location
             // where "file not found" masquerades as "no configuration".
-            let canonical = fs::canonicalize(&resolved).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "worktree commondir pointer at '{}' targets '{}', which cannot be \
+            let canonical = fs::canonicalize(&resolved)
+                .map(normalize_canonical_path)
+                .map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "worktree commondir pointer at '{}' targets '{}', which cannot be \
                          resolved: {err}; the linked worktree is corrupt — run `libra worktree \
                          repair --confirm --path <worktree-path>` from the main worktree",
-                        commondir_file.display(),
-                        resolved.display()
-                    ),
-                )
-            })?;
+                            commondir_file.display(),
+                            resolved.display()
+                        ),
+                    )
+                })?;
             if !is_terminal_common_storage(&canonical) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1154,24 +1179,25 @@ fn try_get_paths_full_with_storage_lookup(
     explicit_storage_lookup: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
     if let Some(git_dir) = GLOBAL_GIT_DIR_OVERRIDE.get() {
-        if !is_valid_storage_dir(git_dir) {
+        let gitdir = normalize_canonical_path(git_dir.clone());
+        if !is_valid_storage_dir(&gitdir) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "not a libra repository",
             ));
         }
-        let common = worktree_common_storage(git_dir)?;
+        let common = worktree_common_storage(&gitdir)?;
         let work_tree = explicit_work_tree_override_path()
             .or_else(|| {
                 if global_bare_context_active() {
                     None
                 } else {
-                    resolve_configured_worktree(git_dir)
-                        .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
+                    resolve_configured_worktree(&gitdir)
+                        .or_else(|| gitdir.parent().map(std::path::Path::to_path_buf))
                 }
             })
-            .unwrap_or_else(|| git_dir.clone());
-        return Ok((common, work_tree, git_dir.clone()));
+            .unwrap_or_else(|| gitdir.clone());
+        return Ok((common, work_tree, gitdir));
     }
     if global_bare_context_active() {
         // Git's global `--bare` treats the current directory as `GIT_DIR`
@@ -1187,7 +1213,7 @@ fn try_get_paths_full_with_storage_lookup(
                 format!("{bare_dir:?} is not a libra repository"),
             ));
         }
-        let gitdir = fs::canonicalize(&bare_dir).unwrap_or(bare_dir);
+        let gitdir = normalize_canonical_path(fs::canonicalize(&bare_dir).unwrap_or(bare_dir));
         let common = worktree_common_storage(&gitdir)?;
         let workdir = explicit_work_tree_override_path().unwrap_or_else(|| gitdir.clone());
         return Ok((common, workdir, gitdir));
@@ -1196,6 +1222,7 @@ fn try_get_paths_full_with_storage_lookup(
     if !path.is_absolute() {
         path = env::current_dir()?.join(path);
     }
+    path = normalize_canonical_path(path);
     // Preserve ordinary workdir spellings, but inspect metadata aliases by
     // their physical path. Otherwise `main/alias -> .libra/worktree/linked`
     // would let a damaged alias/topic climb to main instead of meeting the
@@ -1246,7 +1273,7 @@ fn try_get_paths_full_with_storage_lookup(
                 && path.file_name() == Some(OsStr::new(ROOT_DIR))
                 && is_valid_storage_dir(&path)
             {
-                let gitdir = fs::canonicalize(&path)?;
+                let gitdir = normalize_canonical_path(fs::canonicalize(&path)?);
                 let common = worktree_common_storage(&gitdir)?;
                 if let Some(workdir) = path.parent() {
                     let common = resolve_managed_workspace_common(workdir, &gitdir, &common)?;
@@ -1260,7 +1287,7 @@ fn try_get_paths_full_with_storage_lookup(
                 && path == orig
                 && is_valid_storage_dir(&path)
             {
-                let gitdir = fs::canonicalize(&path)?;
+                let gitdir = normalize_canonical_path(fs::canonicalize(&path)?);
                 let common = worktree_common_storage(&gitdir)?;
                 let common = if let Some(workdir) = path.parent() {
                     resolve_managed_workspace_common(workdir, &gitdir, &common)?
@@ -1293,7 +1320,8 @@ fn try_get_paths_full_with_storage_lookup(
         }
         if standard_repo.is_dir() && is_valid_storage_dir(&standard_repo) {
             // unwrap_or is safe here: if canonicalize fails, we use the original path
-            let gitdir = fs::canonicalize(&standard_repo).unwrap_or(standard_repo);
+            let gitdir =
+                normalize_canonical_path(fs::canonicalize(&standard_repo).unwrap_or(standard_repo));
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
             let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
@@ -1305,7 +1333,9 @@ fn try_get_paths_full_with_storage_lookup(
         if let Some(pointer_gitdir) = resolve_dot_libra_pointer(&path)
             && is_valid_storage_dir(&pointer_gitdir)
         {
-            let gitdir = fs::canonicalize(&pointer_gitdir).unwrap_or(pointer_gitdir);
+            let gitdir = normalize_canonical_path(
+                fs::canonicalize(&pointer_gitdir).unwrap_or(pointer_gitdir),
+            );
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
             let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
@@ -1363,7 +1393,7 @@ fn resolve_managed_workspace_common(
     resolved_common: &Path,
 ) -> io::Result<PathBuf> {
     if let Some(enclosing) = managed_common_ancestor(workdir) {
-        let expected_common = fs::canonicalize(enclosing)?;
+        let expected_common = normalize_canonical_path(fs::canonicalize(enclosing)?);
         super::worktree_layout::validate_managed_path(enclosing, workdir)?;
         if resolved_common == gitdir
             && is_nested_repository_in_managed_workspace(enclosing, workdir)
@@ -1497,7 +1527,9 @@ fn verify_registered_fuse_source(
     let source = &binding.lower_dirs[0];
     let source_gitdir = source.join(ROOT_DIR);
     let source_common = worktree_common_storage(&source_gitdir)?;
-    if fs::canonicalize(&source_common)? != common || !is_terminal_common_storage(common) {
+    if normalize_canonical_path(fs::canonicalize(&source_common)?) != common
+        || !is_terminal_common_storage(common)
+    {
         return Err(invalid(
             "its original source belongs to a different or invalid common storage",
         ));
@@ -1514,7 +1546,7 @@ fn verify_registered_fuse_source(
             Err(error) => Err(error),
         }
     };
-    let source_gitdir = fs::canonicalize(source_gitdir)?;
+    let source_gitdir = normalize_canonical_path(fs::canonicalize(source_gitdir)?);
     let source_identity = read_identity(&source_gitdir)?;
     if source_common != source_gitdir && source_identity.is_none() {
         return Err(invalid(
@@ -1576,7 +1608,7 @@ pub(crate) fn verified_fuse_source(common: &Path, workdir: &Path) -> io::Result<
             Some(_) => {}
         }
     }
-    let gitdir = fs::canonicalize(workdir.join(ROOT_DIR))?;
+    let gitdir = normalize_canonical_path(fs::canonicalize(workdir.join(ROOT_DIR))?);
     verify_registered_fuse_source(workdir, &gitdir, common).map(Some)
 }
 
@@ -1744,7 +1776,9 @@ pub fn worktree_id_for_gitdir(gitdir: &Path) -> Option<String> {
     // worktree stays isolated from main and keeps its rows.
     if gitdir.join("commondir").exists() {
         let workdir = gitdir.parent().unwrap_or(gitdir);
-        let canonical = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        let canonical = normalize_canonical_path(
+            fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf()),
+        );
         return Some(worktree_instance_id(&canonical));
     }
     None
@@ -2145,6 +2179,120 @@ pub fn normalize_abs_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Remove a Windows verbatim (extended-length) path prefix.
+///
+/// On Windows, `std::fs::canonicalize` returns paths spelled either
+/// `\\?\X:\...` or `\\?\UNC\server\share\...`. Stripping the prefix yields the
+/// ordinary Win32 spelling used by user input and path comparisons.
+///
+/// This helper strips unconditionally so callers comparing two paths never
+/// hit a `Prefix::Disk` vs `Prefix::VerbatimDisk` mismatch, including for long
+/// paths. Callers that hand the result to filesystem APIs should prefer
+/// [`normalize_canonical_path`], which preserves `\\?\` for long paths.
+///
+/// On non-Windows platforms this returns `path` unchanged.
+#[cfg(windows)]
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let prefix = [
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ];
+    if !units.starts_with(&prefix) {
+        return path.to_path_buf();
+    }
+    let rest = &units[prefix.len()..];
+    let is_unc = rest.len() >= 4
+        && matches!(rest[0], 0x55 | 0x75)
+        && matches!(rest[1], 0x4E | 0x6E)
+        && matches!(rest[2], 0x43 | 0x63)
+        && rest[3] == u16::from(b'\\');
+    if is_unc {
+        let mut ordinary = Vec::with_capacity(rest.len());
+        ordinary.extend_from_slice(&[u16::from(b'\\'), u16::from(b'\\')]);
+        ordinary.extend_from_slice(&rest[4..]);
+        return PathBuf::from(OsString::from_wide(&ordinary));
+    }
+    let is_drive = rest.len() >= 2
+        && matches!(rest[0], 0x41..=0x5A | 0x61..=0x7A)
+        && rest[1] == u16::from(b':');
+    if is_drive && (rest.len() == 2 || rest[2] == u16::from(b'\\')) {
+        return PathBuf::from(OsString::from_wide(rest));
+    }
+    path.to_path_buf()
+}
+
+/// Non-Windows passthrough for [`strip_verbatim_prefix`].
+#[cfg(not(windows))]
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Normalize a canonical path while retaining `\\?\` when removing it would
+/// push a Windows path past the standard Win32 path budget.
+///
+/// A stripped path shorter than 248 UTF-16 code units is safe to pass to
+/// ordinary Win32 APIs, so the verbatim prefix is removed (matching user-facing
+/// display and non-verbatim input). Longer paths keep their verbatim prefix so
+/// filesystem operations continue to work beyond `MAX_PATH`.
+#[cfg(windows)]
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    const STANDARD_PATH_BUDGET: usize = 248;
+    let stripped = strip_verbatim_prefix(&path);
+    if stripped == path {
+        return path;
+    }
+    if stripped.as_os_str().encode_wide().count() < STANDARD_PATH_BUDGET {
+        stripped
+    } else {
+        path
+    }
+}
+
+/// Non-Windows passthrough for [`normalize_canonical_path`].
+#[cfg(not(windows))]
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Normalize a path for lexical comparison and relativization.
+///
+/// Unlike [`strip_verbatim_prefix`], this also canonicalizes the ASCII case of
+/// a Windows drive letter so `d:\repo` and `D:\repo` compare as the same
+/// directory. It is intended for in-memory comparisons only, never as an
+/// argument to filesystem APIs.
+#[cfg(windows)]
+pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+
+    let stripped = strip_verbatim_prefix(path);
+    let mut units: Vec<u16> = stripped.as_os_str().encode_wide().collect();
+    if units.len() >= 2 && units[1] == u16::from(b':') && matches!(units[0], 0x61..=0x7A) {
+        units[0] -= u16::from(b'a' - b'A');
+        PathBuf::from(OsString::from_wide(&units))
+    } else {
+        stripped
+    }
+}
+
+/// Non-Windows passthrough for [`normalize_path_for_comparison`].
+#[cfg(not(windows))]
+pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Canonical, absolute spelling of `path` for the worktree registry
 /// (plan-20260714 Part C §C.7). Path aliases (`a/../b`, a symlinked parent, a
 /// trailing slash) must collapse onto one string, or the registry would treat
@@ -2183,7 +2331,7 @@ pub fn canonicalize_deepest_existing(path: impl AsRef<Path>) -> io::Result<PathB
             if !remainder.as_os_str().is_empty() {
                 resolved.push(&remainder);
             }
-            return Ok(resolved);
+            return Ok(normalize_canonical_path(resolved));
         }
 
         // `file_name()` is None for a component that is `..` or a bare root:
@@ -2202,7 +2350,7 @@ pub fn canonicalize_deepest_existing(path: impl AsRef<Path>) -> io::Result<PathB
     // Nothing along the path resolves (a fully missing tree, or a `..` at the
     // boundary). Fall back to the lexical reading — the best available answer
     // when the filesystem has no opinion.
-    Ok(normalize_abs_path(&joined))
+    Ok(normalize_canonical_path(normalize_abs_path(&joined)))
 }
 
 /// Judge if the path is a sub path of the parent path
@@ -2232,7 +2380,7 @@ where
         }
     };
 
-    path_abs.starts_with(parent_abs)
+    normalize_path_for_comparison(&path_abs).starts_with(normalize_path_for_comparison(&parent_abs))
 }
 
 /// Judge if the `path` is sub-path of `paths`(include sub-dirs)
@@ -2289,7 +2437,9 @@ where
         Err(_) => cwd.join(base.as_ref()),
     };
 
-    if let Some(rel_path) = pathdiff::diff_paths(path_abs, base_abs) {
+    let path_abs = normalize_path_for_comparison(&path_abs);
+    let base_abs = normalize_path_for_comparison(&base_abs);
+    if let Some(rel_path) = pathdiff::diff_paths(&path_abs, &base_abs) {
         if rel_path.to_string_lossy() == "" {
             PathBuf::from(".")
         } else {
@@ -3389,7 +3539,7 @@ pub fn is_cur_dir(dir: &Path) -> bool {
     let Ok(current) = current_dir.absolutize() else {
         return false;
     };
-    dir == current
+    normalize_path_for_comparison(&dir) == normalize_path_for_comparison(&current)
 }
 
 /// Transform a path to a string.
@@ -6738,7 +6888,11 @@ pub fn default_progress_bar(len: u64) -> ProgressBar {
 /// below `work_dir` is inspected, so a repository that merely lives under an
 /// ancestor path containing `.git` is unaffected.
 fn path_has_git_dir_component(work_dir: &Path, target_file: &Path) -> bool {
-    let relative = target_file.strip_prefix(work_dir).unwrap_or(target_file);
+    let work_dir = normalize_path_for_comparison(work_dir);
+    let target_file = normalize_path_for_comparison(target_file);
+    let Ok(relative) = target_file.strip_prefix(&work_dir) else {
+        return false;
+    };
     relative
         .components()
         .any(|component| component.as_os_str() == OsStr::new(GIT_DIR))
@@ -6832,20 +6986,20 @@ impl DirectoryIgnoreContext {
     /// Match an absolute, lexically contained path against the captured rules.
     /// Callers must not substitute a relative path or a path outside `workdir`.
     pub fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
-        debug_assert!(path.is_absolute() && path.starts_with(&self.workdir));
-        if path_has_git_dir_component(&self.workdir, path) {
+        let Some((workdir, path, _)) = normalized_ignore_paths(&self.workdir, path) else {
+            return false;
+        };
+        if path_has_git_dir_component(&workdir, &path) {
             return true;
         }
         if !self.layers.is_empty()
-            && let Ok(relative) = path.strip_prefix(&self.workdir)
+            && let Ok(relative) = path.strip_prefix(&workdir)
             && let Some(key) = crate::internal::layer::normalize_key(relative)
             && self.layers.is_owned(&key)
         {
             return true;
         }
-        self.matchers
-            .iter()
-            .find_map(|matcher| ignore_verdict_as_dir(matcher, &self.workdir, path, is_dir))
+        ignore_verdict_across_matchers_as_dir(&self.matchers, &workdir, &path, is_dir)
             .unwrap_or(false)
     }
 }
@@ -6953,13 +7107,16 @@ pub fn check_gitignore_with_layers_as_dir(
     layers: &crate::internal::layer::ExclusionSnapshot,
     is_dir: bool,
 ) -> bool {
-    assert!(target_file.starts_with(work_dir));
+    let Some((workdir_cmp, target_cmp, ancestors)) = normalized_ignore_paths(work_dir, target_file)
+    else {
+        return false;
+    };
 
     // Git hardcodes ignoring `.git`. Mirror that here, before consulting any
     // `.libraignore` file, so a nested Git repository's metadata is always
     // treated as ignored and can never be un-ignored by a `.libraignore`
     // whitelist rule (e.g. `!.git`).
-    if path_has_git_dir_component(work_dir, target_file) {
+    if path_has_git_dir_component(&workdir_cmp, &target_cmp) {
         return true;
     }
 
@@ -6974,23 +7131,40 @@ pub fn check_gitignore_with_layers_as_dir(
     // the walk is applying halfway through. `check_gitignore` captures for
     // callers that have no walk.
     if !layers.is_empty()
-        && let Ok(relative) = target_file.strip_prefix(work_dir)
+        && let Ok(relative) = target_cmp.strip_prefix(&workdir_cmp)
         && let Some(key) = crate::internal::layer::normalize_key(relative)
         && layers.is_owned(&key)
     {
         return true;
     }
 
-    for source in ignore_sources_for_target(work_dir, target_file) {
-        let ignore = match &source.preloaded {
-            Some(matcher) => Arc::clone(matcher),
-            None => cached_ignore_file(&source.path, &source.base),
-        };
-        if let Some(verdict) = ignore_verdict_as_dir(&ignore, work_dir, target_file, is_dir) {
-            return verdict;
+    // Resolve sources lazily in precedence order so a high-precedence match
+    // never opens lower-precedence ignore files (which may block or fail).
+    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    // Git cannot re-include a path beneath an excluded parent directory, so
+    // strict ancestors are judged top-down before the leaf. A source rooted at
+    // or below an ancestor cannot decide that ancestor or any parent of it.
+    for ancestor in &ancestors {
+        for source in &mut sources {
+            if !source.base_is_strict_ancestor_of(ancestor) {
+                continue;
+            }
+            match source.matcher().matched(ancestor, true) {
+                Match::Ignore(_) => return true,
+                // The highest-precedence source that matches this ancestor
+                // decides it; a whitelist clears this level.
+                Match::Whitelist(_) => break,
+                Match::None => {}
+            }
         }
     }
-
+    for source in &mut sources {
+        match source.matcher().matched(&target_cmp, is_dir) {
+            Match::Ignore(_) => return true,
+            Match::Whitelist(_) => return false,
+            Match::None => {}
+        }
+    }
     false
 }
 
@@ -7020,9 +7194,9 @@ pub struct IgnoreMatchInfo {
 /// [`check_gitignore`] exactly (nearest per-directory ignore source first, last
 /// matching pattern within a file wins), so the two never disagree on the verdict.
 pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<IgnoreMatchInfo> {
-    assert!(target_file.starts_with(work_dir));
+    let (workdir_cmp, target_cmp, ancestors) = normalized_ignore_paths(work_dir, target_file)?;
 
-    if path_has_git_dir_component(work_dir, target_file) {
+    if path_has_git_dir_component(&workdir_cmp, &target_cmp) {
         return Some(IgnoreMatchInfo {
             source: None,
             line: None,
@@ -7031,41 +7205,92 @@ pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<Igno
         });
     }
 
-    for source in ignore_sources_for_target(work_dir, target_file) {
-        let ignore = match &source.preloaded {
-            Some(matcher) => Arc::clone(matcher),
-            None => cached_ignore_file(&source.path, &source.base),
-        };
-        if let Some(info) = ignore_match_info(&ignore, work_dir, target_file) {
+    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    for ancestor in &ancestors {
+        for source in &mut sources {
+            if !source.base_is_strict_ancestor_of(ancestor) {
+                continue;
+            }
+            match source.matcher().matched(ancestor, true) {
+                matched @ Match::Ignore(_) => return glob_match_info(matched),
+                // The highest-precedence source that matches this ancestor
+                // decides it; a whitelist clears this level.
+                Match::Whitelist(_) => break,
+                Match::None => {}
+            }
+        }
+    }
+    let is_dir = target_file.is_dir();
+    for source in &mut sources {
+        if let Some(info) = glob_match_info(source.matcher().matched(&target_cmp, is_dir)) {
             return Some(info);
         }
     }
-
     None
 }
 
 struct IgnoreSource {
     path: PathBuf,
     base: PathBuf,
+    /// Comparison-normalized `base`, computed once per source. A source can
+    /// only decide strict descendants of its base.
+    normalized_base: PathBuf,
     /// When set, the matcher was loaded via fd/beneath and must not be
     /// re-read through a pathname (which could follow a swap).
     preloaded: Option<Arc<Gitignore>>,
 }
 
+impl IgnoreSource {
+    fn new(path: PathBuf, base: PathBuf, preloaded: Option<Arc<Gitignore>>) -> Self {
+        let normalized_base = normalize_path_for_comparison(&base);
+        Self {
+            path,
+            base,
+            normalized_base,
+            preloaded,
+        }
+    }
+
+    /// Load this source's matcher on first use. Preloaded matchers came from
+    /// fd/beneath and must never be re-read through a pathname.
+    fn matcher(&mut self) -> &Gitignore {
+        let matcher = self
+            .preloaded
+            .get_or_insert_with(|| cached_ignore_file(&self.path, &self.base));
+        Arc::as_ref(matcher)
+    }
+
+    /// A per-directory ignore file applies to descendants of its directory,
+    /// never to that directory itself or any ancestor of it.
+    fn base_is_strict_ancestor_of(&self, ancestor: &Path) -> bool {
+        ancestor != self.normalized_base.as_path()
+            && ancestor.starts_with(self.normalized_base.as_path())
+    }
+}
+
 fn ignore_sources_for_target(work_dir: &Path, target_file: &Path) -> Vec<IgnoreSource> {
     let mut sources = Vec::new();
-    let mut dir = target_file.to_path_buf();
-    dir.pop();
-
-    while dir.starts_with(work_dir) {
-        let rel = dir.strip_prefix(work_dir).unwrap_or(Path::new(""));
-        push_ignore_source_beneath(&mut sources, work_dir, rel, &dir, LIBRAIGNORE_FILE);
-        push_ignore_source_beneath(&mut sources, work_dir, rel, &dir, GITIGNORE_FILE);
-        if dir == work_dir {
-            break;
-        }
-        if !dir.pop() {
-            break;
+    let work_dir_cmp = normalize_path_for_comparison(work_dir);
+    let target_cmp = normalize_path_for_comparison(target_file);
+    if let Ok(relative) = target_cmp.strip_prefix(&work_dir_cmp) {
+        let mut dir_rel = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        loop {
+            let dir_abs = if dir_rel.as_os_str().is_empty() {
+                work_dir.to_path_buf()
+            } else {
+                work_dir.join(&dir_rel)
+            };
+            push_ignore_source_beneath(
+                &mut sources,
+                work_dir,
+                &dir_rel,
+                &dir_abs,
+                LIBRAIGNORE_FILE,
+            );
+            push_ignore_source_beneath(&mut sources, work_dir, &dir_rel, &dir_abs, GITIGNORE_FILE);
+            if dir_rel.as_os_str().is_empty() || !dir_rel.pop() {
+                break;
+            }
         }
     }
 
@@ -7205,11 +7430,11 @@ fn push_ignore_source_beneath(
     let epoch = ignore_walk_op_epoch();
     if let Some(cached) = lookup_walk_ignore_matcher(epoch, &path) {
         if let Some(matcher) = cached {
-            sources.push(IgnoreSource {
+            sources.push(IgnoreSource::new(
                 path,
-                base: dir_abs.to_path_buf(),
-                preloaded: Some(matcher),
-            });
+                dir_abs.to_path_buf(),
+                Some(matcher),
+            ));
         }
         return;
     }
@@ -7221,11 +7446,11 @@ fn push_ignore_source_beneath(
         Ok(bytes) => {
             let matcher = cached_ignore_file_from_bytes(&path, dir_abs, &bytes);
             store_walk_ignore_matcher(epoch, path.clone(), Some(Arc::clone(&matcher)));
-            sources.push(IgnoreSource {
+            sources.push(IgnoreSource::new(
                 path,
-                base: dir_abs.to_path_buf(),
-                preloaded: Some(matcher),
-            });
+                dir_abs.to_path_buf(),
+                Some(matcher),
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             store_walk_ignore_matcher(epoch, path, None);
@@ -7238,12 +7463,40 @@ fn push_ignore_source_beneath(
 
 fn push_ignore_source(sources: &mut Vec<IgnoreSource>, path: PathBuf, base: PathBuf) {
     if path.exists() {
-        sources.push(IgnoreSource {
-            path,
-            base,
-            preloaded: None,
-        });
+        sources.push(IgnoreSource::new(path, base, None));
     }
+}
+
+/// Normalize a worktree/target pair and return the target's strict ancestor
+/// directories from the worktree root downward.
+///
+/// Returns `None` when the target is outside the worktree or contains a
+/// non-normal component. Keeping the containment decision here prevents the
+/// ignore engine from panicking on mixed verbatim/non-verbatim roots.
+fn normalized_ignore_paths(
+    work_dir: &Path,
+    target_file: &Path,
+) -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let work_dir = normalize_path_for_comparison(work_dir);
+    let target_file = normalize_path_for_comparison(target_file);
+    if !target_file.starts_with(&work_dir) {
+        return None;
+    }
+    let relative = target_file.strip_prefix(&work_dir).ok()?;
+    let components: Vec<_> = relative.components().collect();
+    if components
+        .iter()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut cursor = work_dir.clone();
+    let mut ancestors = Vec::with_capacity(components.len().saturating_sub(1));
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        cursor.push(component.as_os_str());
+        ancestors.push(cursor.clone());
+    }
+    Some((work_dir, target_file, ancestors))
 }
 
 fn ignore_verdict_as_dir(
@@ -7252,64 +7505,55 @@ fn ignore_verdict_as_dir(
     target_file: &Path,
     is_dir: bool,
 ) -> Option<bool> {
-    // Boolean checks must not recover verbose pattern line numbers: that path
-    // reopens the source by pathname and performs I/O after the beneath read.
-    let verdict = |matched| match matched {
-        Match::Ignore(_) => Some(true),
-        Match::Whitelist(_) => Some(false),
-        Match::None => None,
-    };
-    if let Some(answer) = verdict(ignore.matched(target_file, is_dir)) {
-        return Some(answer);
-    }
-    // The target itself was already checked above, including is_dir=true.
-    let mut parent = target_file.parent().unwrap_or(work_dir);
-    while parent.starts_with(work_dir) {
-        if let Some(answer) = verdict(ignore.matched(parent, true)) {
-            return Some(answer);
-        }
-        let Some(next) = parent.parent() else {
-            break;
-        };
-        parent = next;
-    }
-    None
+    ignore_verdict_for_matchers_as_dir(&[ignore], work_dir, target_file, is_dir)
 }
 
-fn ignore_match_info(
-    ignore: &Gitignore,
-    work_dir: &Path,
-    target_file: &Path,
-) -> Option<IgnoreMatchInfo> {
-    ignore_match_info_as_dir(ignore, work_dir, target_file, target_file.is_dir())
-}
-
-fn ignore_match_info_as_dir(
-    ignore: &Gitignore,
+fn ignore_verdict_for_matchers_as_dir(
+    matchers: &[&Gitignore],
     work_dir: &Path,
     target_file: &Path,
     is_dir: bool,
-) -> Option<IgnoreMatchInfo> {
-    if let Some(info) = glob_match_info(ignore.matched(target_file, is_dir)) {
-        return Some(info);
-    }
-
-    let mut parent_dir = if is_dir {
-        target_file.to_path_buf()
-    } else {
-        target_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| work_dir.to_path_buf())
-    };
-    while parent_dir.starts_with(work_dir) {
-        if let Some(info) = glob_match_info(ignore.matched(&parent_dir, true)) {
-            return Some(info);
+) -> Option<bool> {
+    let (_, target_file, ancestors) = normalized_ignore_paths(work_dir, target_file)?;
+    // Git cannot re-include a path beneath an excluded parent directory, so
+    // strict ancestors must be judged top-down before the leaf is considered.
+    for ancestor in &ancestors {
+        for ignore in matchers {
+            match ignore.matched(ancestor, true) {
+                Match::Ignore(_) => return Some(true),
+                // The highest-precedence source that matches this ancestor
+                // decides it; a whitelist clears this level.
+                Match::Whitelist(_) => break,
+                Match::None => {}
+            }
         }
-        parent_dir.pop();
     }
-
+    // Boolean checks must not recover verbose pattern line numbers: that path
+    // reopens the source by pathname and performs I/O after the beneath read.
+    for ignore in matchers {
+        match ignore.matched(&target_file, is_dir) {
+            Match::Ignore(_) => return Some(true),
+            Match::Whitelist(_) => return Some(false),
+            Match::None => {}
+        }
+    }
     None
+}
+
+fn ignore_verdict_across_matchers_as_dir(
+    matchers: &[Arc<Gitignore>],
+    work_dir: &Path,
+    target_file: &Path,
+    is_dir: bool,
+) -> Option<bool> {
+    match matchers {
+        [] => None,
+        [only] => ignore_verdict_as_dir(only, work_dir, target_file, is_dir),
+        many => {
+            let refs: Vec<&Gitignore> = many.iter().map(Arc::as_ref).collect();
+            ignore_verdict_for_matchers_as_dir(&refs, work_dir, target_file, is_dir)
+        }
+    }
 }
 
 /// Convert an `ignore` crate match into [`IgnoreMatchInfo`], recovering the
@@ -7340,6 +7584,7 @@ fn glob_match_info(m: Match<&ignore::gitignore::Glob>) -> Option<IgnoreMatchInfo
 /// pattern is not found verbatim.
 fn find_pattern_line(source: &Path, pattern: &str) -> Option<usize> {
     let contents = fs::read_to_string(source).ok()?;
+    let contents = strip_utf8_bom_str(&contents);
     // Return the LAST matching line: within one `.libraignore`, the last pattern
     // that matches a path is the deciding one, so on duplicate identical
     // patterns the later line is the rule the matcher actually applied.
@@ -7455,8 +7700,18 @@ pub fn build_exclude_matcher(
     if patterns.is_empty() {
         return Ok(None);
     }
-    let mut builder = GitignoreBuilder::new(work_dir);
-    for pattern in patterns {
+    let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(work_dir));
+    builder
+        .case_insensitive(ignore_rules_case_insensitive(work_dir))
+        .map_err(|error| format!("failed to configure exclude patterns: {error}"))?;
+    for (index, pattern) in patterns.iter().enumerate() {
+        // A pattern list read from a BOM-prefixed file puts U+FEFF at the
+        // start of its first entry. Strip it once at that boundary only.
+        let pattern = if index == 0 {
+            strip_utf8_bom_str(pattern)
+        } else {
+            pattern.as_str()
+        };
         builder
             .add_line(None, pattern)
             .map_err(|error| format!("invalid exclude pattern '{pattern}': {error}"))?;
@@ -7485,9 +7740,11 @@ pub fn exclude_matcher_verdict(
     abs_path: &Path,
     is_dir: bool,
 ) -> Option<bool> {
-    if let Ok(rel) = abs_path.strip_prefix(work_dir) {
+    let work_dir = normalize_path_for_comparison(work_dir);
+    let abs_path = normalize_path_for_comparison(abs_path);
+    if let Ok(rel) = abs_path.strip_prefix(&work_dir) {
         let comps: Vec<_> = rel.components().collect();
-        let mut cur = work_dir.to_path_buf();
+        let mut cur = work_dir.clone();
         for comp in comps.iter().take(comps.len().saturating_sub(1)) {
             cur.push(comp.as_os_str());
             if matches!(matcher.matched(&cur, true), Match::Ignore(_)) {
@@ -7495,7 +7752,7 @@ pub fn exclude_matcher_verdict(
             }
         }
     }
-    match matcher.matched(abs_path, is_dir) {
+    match matcher.matched(&abs_path, is_dir) {
         Match::Ignore(_) => Some(true),
         Match::Whitelist(_) => Some(false),
         Match::None => None,
@@ -7665,8 +7922,16 @@ impl PerDirectoryMatcher {
         } else {
             self.work_dir.join(dir_rel)
         };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut builder = GitignoreBuilder::new(&dir_abs);
+        let text = String::from_utf8_lossy(strip_utf8_bom(&bytes));
+        let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(&dir_abs));
+        builder
+            .case_insensitive(ignore_rules_case_insensitive(&dir_abs))
+            .map_err(|err| {
+                format!(
+                    "failed to configure per-directory exclude file '{}': {err}",
+                    rel_file.display()
+                )
+            })?;
         let mut has_rule = false;
         for line in text.lines() {
             // LF-04 (Git 2.56.0 probe): skip malformed lines such as unclosed
@@ -7729,7 +7994,9 @@ pub fn per_directory_verdict(
     abs_path: &Path,
     is_dir: bool,
 ) -> Result<Option<bool>, String> {
-    let Ok(rel) = abs_path.strip_prefix(work_dir) else {
+    let work_dir_cmp = normalize_path_for_comparison(work_dir);
+    let abs_path_cmp = normalize_path_for_comparison(abs_path);
+    let Ok(rel) = abs_path_cmp.strip_prefix(&work_dir_cmp) else {
         return Err(format!(
             "path '{}' escapes worktree '{}'",
             abs_path.display(),
@@ -7771,7 +8038,7 @@ pub fn per_directory_verdict(
     // using the rules from its parent and shallower ancestors.
     let mut ancestor_dirs = vec![PathBuf::new()];
     let mut cur_rel = PathBuf::new();
-    let mut cur_abs = work_dir.to_path_buf();
+    let mut cur_abs = work_dir_cmp;
     for comp in comps.iter().take(comps.len().saturating_sub(1)) {
         cur_rel.push(comp.as_os_str());
         cur_abs.push(comp.as_os_str());
@@ -7781,7 +8048,7 @@ pub fn per_directory_verdict(
         ancestor_dirs.push(cur_rel.clone());
     }
 
-    eval_chain(&ancestor_dirs, abs_path, is_dir)
+    eval_chain(&ancestor_dirs, &abs_path_cmp, is_dir)
 }
 
 /// Whether any ignore file failed to read during this thread's active
@@ -7818,10 +8085,17 @@ fn latch_ignore_read_failed() {
 /// semantics — an INDENTED `#…` line is a real pattern, and a line the
 /// builder rejects contributes nothing.
 pub fn ignore_file_defines_any_pattern(ignore_path: &Path, base: &Path) -> bool {
-    let mut builder = GitignoreBuilder::new(base);
+    let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(base));
+    if builder
+        .case_insensitive(ignore_rules_case_insensitive(base))
+        .is_err()
+    {
+        return false;
+    }
     let Ok(contents) = fs::read_to_string(ignore_path) else {
         return false;
     };
+    let contents = strip_utf8_bom_str(&contents);
     let mut added = false;
     for line in contents.lines() {
         if builder
@@ -7835,6 +8109,28 @@ pub fn ignore_file_defines_any_pattern(ignore_path: &Path, base: &Path) -> bool 
         return false;
     }
     builder.build().map(|set| !set.is_empty()).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn ignore_rules_case_insensitive(base: &Path) -> bool {
+    if let Some(entry) =
+        crate::internal::config::current_cli_config_override_last("core.ignorecase")
+        && let Some(value) = entry.effective_value()
+        && let Some(parsed) = crate::internal::config::parse_git_bool(value)
+    {
+        return parsed;
+    }
+    // Outside a repository (standalone matchers/tests) or when the probe
+    // cannot classify the mount, preserve Windows' default case-insensitive
+    // view instead of silently falling back to case-sensitive matching.
+    crate::utils::path_case::effective_ignore_case_for_dir_sync(base).unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn ignore_rules_case_insensitive(_base: &Path) -> bool {
+    // Git ignore matching is case-sensitive on Unix even when core.ignorecase
+    // is set or a case-insensitive filesystem is mounted.
+    false
 }
 
 fn load_ignore_file(ignore_path: &Path, base: &Path) -> Result<Arc<Gitignore>, ()> {
@@ -7859,7 +8155,7 @@ fn load_ignore_file_from_bytes(
     base: &Path,
     bytes: &[u8],
 ) -> Result<Arc<Gitignore>, ()> {
-    let contents = match std::str::from_utf8(bytes) {
+    let contents = match std::str::from_utf8(strip_utf8_bom(bytes)) {
         Ok(text) => text,
         Err(error) => {
             latch_ignore_read_failed();
@@ -7870,7 +8166,14 @@ fn load_ignore_file_from_bytes(
             return Err(());
         }
     };
-    let mut builder = GitignoreBuilder::new(base);
+    let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(base));
+    if let Err(error) = builder.case_insensitive(ignore_rules_case_insensitive(base)) {
+        crate::utils::error::emit_warning(format!(
+            "failed to configure ignore file {}: {error}",
+            ignore_path.display()
+        ));
+        return Err(());
+    }
     for line in contents.lines() {
         if let Err(error) = builder.add_line(Some(ignore_path.to_path_buf()), line) {
             eprintln!(
@@ -8308,6 +8611,187 @@ mod test {
         assert_eq!(to_relative(".", "src"), PathBuf::from(".."));
     }
 
+    #[test]
+    fn strip_utf8_bom_removes_only_one_leading_marker() {
+        assert_eq!(strip_utf8_bom(b"\xEF\xBB\xBF*.log\n"), b"*.log\n");
+        assert_eq!(strip_utf8_bom(b"*.log\n"), b"*.log\n");
+        assert_eq!(
+            strip_utf8_bom(b"\xEF\xBB\xBF\xEF\xBB\xBF*.log\n"),
+            b"\xEF\xBB\xBF*.log\n"
+        );
+        assert_eq!(strip_utf8_bom_str("\u{feff}*.log"), "*.log");
+        assert_eq!(strip_utf8_bom_str("\u{feff}\u{feff}*.log"), "\u{feff}*.log");
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_preserves_ordinary_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("repo/file.txt")),
+            PathBuf::from("repo/file.txt")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_and_unc_spellings() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\repo\file.txt")),
+            PathBuf::from(r"C:\repo\file.txt")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\c:\repo")),
+            PathBuf::from(r"c:\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\repo")),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\Volume{abc}\repo")),
+            PathBuf::from(r"\\?\Volume{abc}\repo")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_sub_path_and_to_relative_normalize_mixed_verbatim_windows_paths() {
+        let verbatim_child = Path::new(r"\\?\C:\repo\src\main.rs");
+        let plain_root = Path::new(r"C:\repo");
+        assert!(is_sub_path(verbatim_child, plain_root));
+        assert!(is_sub_path(r"C:\repo\src\main.rs", r"\\?\C:\repo"));
+        assert!(is_sub_path(r"\\?\c:\repo\src\main.rs", plain_root));
+        assert!(!is_sub_path(r"\\?\C:\repository\src\main.rs", plain_root));
+
+        let expected = PathBuf::from("src").join("main.rs");
+        assert_eq!(to_relative(verbatim_child, plain_root), expected);
+        assert_eq!(
+            to_relative(r"C:\repo\src\main.rs", r"\\?\C:\repo"),
+            expected
+        );
+        assert_eq!(
+            to_relative(r"\\?\c:\repo\src\main.rs", r"C:\repo"),
+            expected
+        );
+    }
+
+    #[test]
+    fn libraignore_bom_first_rule_is_applied_and_attributed() {
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        let ignore_file = workdir.join(LIBRAIGNORE_FILE);
+        fs::write(&ignore_file, b"\xEF\xBB\xBF*.log\n").unwrap();
+
+        assert!(ignore_file_defines_any_pattern(&ignore_file, &workdir));
+        let target = workdir.join("first.log");
+        assert!(check_gitignore(&workdir, &target));
+        let info = check_gitignore_match(&workdir, &target).expect("BOM rule should match");
+        assert!(info.ignored);
+        assert_eq!(info.pattern, "*.log");
+        assert_eq!(info.line, Some(1));
+    }
+
+    #[test]
+    fn parent_directory_ignore_dominates_deeper_negation() {
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        let root_ignore = workdir.join(LIBRAIGNORE_FILE);
+        fs::write(&root_ignore, "build/\n!build/keep.txt\n").unwrap();
+        let build = workdir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join(LIBRAIGNORE_FILE), "!keep.txt\n").unwrap();
+        fs::write(build.join(GITIGNORE_FILE), "!keep.txt\n").unwrap();
+
+        let keep = build.join("keep.txt");
+        assert!(check_gitignore(&workdir, &keep));
+        let info = check_gitignore_match(&workdir, &keep).expect("parent ignore should decide");
+        assert!(info.ignored);
+        assert_eq!(info.pattern, "build/");
+        assert_eq!(info.source.as_deref(), Some(root_ignore.as_path()));
+    }
+
+    #[tokio::test]
+    async fn lower_precedence_excludes_file_is_not_loaded_after_gitignore_decides() {
+        use std::sync::Arc;
+
+        use crate::internal::config::{CliConfigOverrides, with_cli_config_overrides};
+
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        let gitignore = workdir.join(GITIGNORE_FILE);
+        fs::write(&gitignore, "ordinary.txt\n").unwrap();
+        // Invalid UTF-8 in an existing file fails deterministically when the
+        // lower-precedence ignore source is actually loaded on any platform.
+        let blocked_excludes = workdir.join("blocked-excludes");
+        fs::write(&blocked_excludes, [0xff, b'\n']).unwrap();
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=blocked-excludes"])
+                .expect("parse excludesFile override"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                optional_cascaded_config_path(CORE_EXCLUDES_FILE_KEY, &workdir),
+                Some(blocked_excludes.clone()),
+                "the lower-precedence configured source must be present to test laziness"
+            );
+            let _walk = begin_secure_ignore_walk();
+            let target = workdir.join("ordinary.txt");
+
+            assert!(check_gitignore_with_layers_as_dir(
+                &workdir,
+                &target,
+                &crate::internal::layer::ExclusionSnapshot::default(),
+                false,
+            ));
+            assert!(
+                !ignore_read_failed(),
+                "higher-precedence .gitignore must not eagerly load core.excludesFile"
+            );
+
+            let info = check_gitignore_match(&workdir, &target)
+                .expect("higher-precedence .gitignore should decide the target");
+            assert!(info.ignored);
+            assert_eq!(info.source.as_deref(), Some(gitignore.as_path()));
+            assert_eq!(info.pattern, "ordinary.txt");
+            assert!(
+                !ignore_read_failed(),
+                "check_gitignore_match must not eagerly load core.excludesFile"
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn child_negation_reincludes_when_parent_directory_is_not_ignored() {
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        fs::write(workdir.join(LIBRAIGNORE_FILE), "build/*\n!build/keep.txt\n").unwrap();
+
+        assert!(!check_gitignore(
+            &workdir,
+            &workdir.join("build").join("keep.txt")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_libraignore_matches_case_variant_directory() {
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        fs::write(workdir.join(LIBRAIGNORE_FILE), "build/\n").unwrap();
+
+        let target = workdir.join("BUILD").join("out.bin");
+        assert!(check_gitignore(&workdir, &target));
+        let info =
+            check_gitignore_match(&workdir, &target).expect("case-insensitive rule should match");
+        assert!(info.ignored);
+        assert_eq!(info.pattern, "build/");
+    }
+
     #[tokio::test]
     #[serial(cwd, env)]
     async fn list_workdir_files_prunes_libraignored_directories() {
@@ -8621,18 +9105,25 @@ mod test {
         fs::write(gitdir.join("worktree_id"), b"topic-identity\n").unwrap();
         fs::create_dir(root.join("src")).unwrap();
         let (storage, workdir, local) = try_get_paths_full(Some(root.join("src"))).unwrap();
-        assert_eq!(storage, common.canonicalize().unwrap());
-        assert_eq!(workdir, root.canonicalize().unwrap());
-        assert_eq!(local, gitdir.canonicalize().unwrap());
+        assert_eq!(
+            storage,
+            normalize_canonical_path(common.canonicalize().unwrap())
+        );
+        assert_eq!(
+            workdir,
+            normalize_canonical_path(root.canonicalize().unwrap())
+        );
+        assert_eq!(
+            local,
+            normalize_canonical_path(gitdir.canonicalize().unwrap())
+        );
         assert_eq!(try_get_paths_full(Some(main.clone())).unwrap().1, main);
+        let expected_common = normalize_canonical_path(common.canonicalize().unwrap());
         assert_eq!(
             try_get_storage_path(Some(common.clone())).unwrap(),
-            common.canonicalize().unwrap()
+            expected_common
         );
-        assert_eq!(
-            try_get_storage_path(Some(gitdir)).unwrap(),
-            common.canonicalize().unwrap()
-        );
+        assert_eq!(try_get_storage_path(Some(gitdir)).unwrap(), expected_common);
     }
 
     #[test]
@@ -8648,9 +9139,21 @@ mod test {
             fs::create_dir_all(local.join("objects")).unwrap();
             fs::write(local.join(DATABASE), b"independent repository").unwrap();
             let (storage, workdir, gitdir) = try_get_paths_full(Some(nested.join("src"))).unwrap();
-            assert_eq!(storage, local.canonicalize().unwrap(), "{suffix}");
-            assert_eq!(workdir, nested.canonicalize().unwrap(), "{suffix}");
-            assert_eq!(gitdir, local.canonicalize().unwrap(), "{suffix}");
+            assert_eq!(
+                storage,
+                normalize_canonical_path(local.canonicalize().unwrap()),
+                "{suffix}"
+            );
+            assert_eq!(
+                workdir,
+                normalize_canonical_path(nested.canonicalize().unwrap()),
+                "{suffix}"
+            );
+            assert_eq!(
+                gitdir,
+                normalize_canonical_path(local.canonicalize().unwrap()),
+                "{suffix}"
+            );
         }
     }
 
@@ -8715,7 +9218,7 @@ mod test {
         let (temp, _main, common) = managed_discovery_fixture();
         assert_eq!(
             try_get_paths_full(Some(common.clone())).unwrap().0,
-            fs::canonicalize(&common).unwrap()
+            normalize_canonical_path(fs::canonicalize(&common).unwrap())
         );
         assert!(try_get_storage_path(Some(common.join("objects"))).is_err());
         assert!(try_get_paths_full(Some(common.join("worktree"))).is_err());
@@ -8743,8 +9246,8 @@ mod test {
     #[test]
     fn managed_discovery_fuse_requires_registration_and_a_live_mount() {
         let (_temp, main, common) = managed_discovery_fixture();
-        let common = common.canonicalize().unwrap();
-        let main = main.canonicalize().unwrap();
+        let common = normalize_canonical_path(common.canonicalize().unwrap());
+        let main = normalize_canonical_path(main.canonicalize().unwrap());
         let workspace = common.join("worktree/fuse/topic/workspace");
         let upper = common.join("worktree/fuse/topic/upper");
         fs::create_dir_all(workspace.join(".libra/worktree")).unwrap();
@@ -8891,7 +9394,10 @@ mod test {
 
         let location = find_git_repository(Some(&nested)).expect("should detect Git repository");
 
-        assert_eq!(location.root, repo.canonicalize().unwrap());
+        assert_eq!(
+            location.root,
+            normalize_canonical_path(repo.canonicalize().unwrap())
+        );
         assert!(!location.is_bare);
     }
 
@@ -8919,7 +9425,10 @@ mod test {
 
         let location = find_git_repository(Some(&repo)).expect("should detect Git worktree");
 
-        assert_eq!(location.root, repo.canonicalize().unwrap());
+        assert_eq!(
+            location.root,
+            normalize_canonical_path(repo.canonicalize().unwrap())
+        );
         assert!(!location.is_bare);
     }
 
@@ -9160,7 +9669,8 @@ mod test {
         assert!(is_valid_storage_dir(&repo_gitdir));
         // Discovery canonicalizes the accepted gitdir (tmpdir paths may sit
         // behind a symlink), so compare against the canonical form too.
-        let expected_gitdir = fs::canonicalize(&repo_gitdir).unwrap_or(repo_gitdir.clone());
+        let expected_gitdir =
+            normalize_canonical_path(fs::canonicalize(&repo_gitdir).unwrap_or(repo_gitdir.clone()));
         let (storage, workdir) = try_get_paths(Some(repo_root.clone())).unwrap();
         assert_eq!(storage, expected_gitdir);
         assert_eq!(workdir, repo_root);
@@ -9324,7 +9834,10 @@ mod test {
         let location = find_git_repository(Some(&git.join("objects")))
             .expect("should detect parent Git worktree from inside .git");
 
-        assert_eq!(location.root, repo.canonicalize().unwrap());
+        assert_eq!(
+            location.root,
+            normalize_canonical_path(repo.canonicalize().unwrap())
+        );
         assert!(!location.is_bare);
     }
 
@@ -9343,7 +9856,10 @@ mod test {
         let location = find_git_repository(Some(&bare))
             .expect("should detect a bare repository named .git as bare");
 
-        assert_eq!(location.root, bare.canonicalize().unwrap());
+        assert_eq!(
+            location.root,
+            normalize_canonical_path(bare.canonicalize().unwrap())
+        );
         assert!(location.is_bare);
     }
 

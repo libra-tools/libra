@@ -237,8 +237,9 @@ fn classify_path(
     };
     // Collapse `.`/`..` lexically (no filesystem/symlink resolution — the path
     // need not exist) so containment can be checked safely.
-    let normalized = normalize_lexical(&raw);
-    let Ok(relative) = normalized.strip_prefix(workdir) else {
+    let normalized = util::normalize_path_for_comparison(&normalize_lexical(&raw));
+    let normalized_workdir = util::normalize_path_for_comparison(workdir);
+    let Ok(relative) = normalized.strip_prefix(&normalized_workdir) else {
         return Err(
             CliError::fatal(format!("path '{path_str}' is outside the repository"))
                 .with_exit_code(128)
@@ -292,9 +293,11 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// Render the ignore source path relative to the worktree root when it lives
 /// inside it (so output reads `sub/.gitignore`, not an absolute path).
 fn display_source(source: &Path, workdir: &Path) -> String {
+    let source = util::normalize_path_for_comparison(source);
+    let workdir = util::normalize_path_for_comparison(workdir);
     source
-        .strip_prefix(workdir)
-        .unwrap_or(source)
+        .strip_prefix(&workdir)
+        .unwrap_or(&source)
         .to_string_lossy()
         .into_owned()
 }
