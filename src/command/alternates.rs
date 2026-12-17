@@ -164,7 +164,7 @@ async fn read_foreign_config(objects_dir: &Path) -> Result<Option<(String, bool)
             use sea_orm::{ConnectionTrait, DbBackend, Statement};
             let db_path = foreign_db_path(objects_dir)
                 .ok_or_else(|| "cannot resolve base repo sqlite path".to_string())?;
-            let url = format!("sqlite://{}?mode=ro", db_path.display());
+            let url = crate::internal::db::sqlite_url_for_path_with_query(&db_path, "mode=ro");
             let mut options = sea_orm::ConnectOptions::new(url);
             options.map_sqlx_sqlite_pool_opts(crate::internal::db::sqlite_pool_options);
             let conn = sea_orm::Database::connect(options)

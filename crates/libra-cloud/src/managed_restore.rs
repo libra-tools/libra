@@ -7898,7 +7898,7 @@ async fn open_restored_libra_db_single_conn(
     let db_rel = vec![".libra".to_string(), "libra.db".to_string()];
     let db_path = ensure_no_symlink_in_rel_path(repo_root, &db_rel)?;
     let _ = open_existing_regular_nofollow(&db_path)?;
-    let url = format!("sqlite://{}", db_path.display());
+    let url = libra_core::internal::db::sqlite_url_for_path(&db_path);
     let mut opts = ConnectOptions::new(url);
     opts.max_connections(1);
     Database::connect(opts)
