@@ -49,7 +49,7 @@ pub fn windows_hook_command_with_resolver<R>(
 where
     R: Fn(&str) -> Option<PathBuf>,
 {
-    let normalized_hook = strip_windows_verbatim_prefix_path(hook_path);
+    let normalized_hook = crate::utils::util::strip_verbatim_prefix(hook_path);
     let hook_program = normalized_hook
         .to_str()
         .ok_or_else(|| {
@@ -143,26 +143,8 @@ fn is_posix_shell_interpreter(interpreter: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn strip_windows_verbatim_prefix_path(path: &Path) -> PathBuf {
-    let rendered = path.to_string_lossy();
-    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn normalize_windows_dispatch_arg(arg: &str) -> String {
-    if let Some(rest) = arg.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = arg.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        arg.to_string()
-    }
+    crate::utils::shell_cmd::strip_windows_verbatim_prefix(arg)
 }
 
 #[cfg(target_os = "windows")]

@@ -62,29 +62,9 @@ pub(super) fn resolve_hook_binary_path(input: Option<&str>) -> Result<String> {
 
     let canonical = fs::canonicalize(&path)
         .with_context(|| format!("failed to resolve Libra binary path '{}'", path.display()))?;
-    let canonical = strip_windows_verbatim_prefix(canonical);
+    let canonical = util::strip_verbatim_prefix(&canonical);
 
     Ok(quote_command_path(&canonical))
-}
-
-/// `std::fs::canonicalize` returns `\\?\C:\...` on Windows, which `cmd.exe`
-/// cannot execute as a command path. Rewrite verbatim disk and UNC prefixes to
-/// their ordinary Win32 spelling before persisting the path in hook settings.
-#[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let rendered = path.to_string_lossy();
-    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
 }
 
 /// Quote a path for safe inclusion in a shell command stored on disk.

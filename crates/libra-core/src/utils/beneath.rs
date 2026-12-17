@@ -1993,7 +1993,10 @@ fn read_regular_file_in_dir(dir: &fs::File, name: &std::ffi::OsStr) -> io::Resul
         let dir_path = final_path_name(dir.as_raw_handle() as HANDLE)?;
         let file = open_windows_nofollow(&dir_path.join(name), false, false, true)?;
         let root_path = final_path_name(dir.as_raw_handle() as HANDLE)?;
-        assert_handle_beneath(&file, &strip_nt_prefix_path(&root_path))?;
+        assert_handle_beneath(
+            &file,
+            &crate::utils::util::strip_verbatim_prefix(&root_path),
+        )?;
         let meta = file.metadata()?;
         if meta.is_dir() {
             return Err(io::Error::other(
@@ -3712,8 +3715,8 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 
 #[cfg(windows)]
 fn path_is_beneath(candidate: &Path, root: &Path) -> bool {
-    let candidate = strip_nt_prefix_path(candidate);
-    let root = strip_nt_prefix_path(root);
+    let candidate = crate::utils::util::strip_verbatim_prefix(candidate);
+    let root = crate::utils::util::strip_verbatim_prefix(root);
     paths_equal_windows(&candidate, &root) || path_starts_with_windows(&candidate, &root)
 }
 
@@ -3736,26 +3739,14 @@ fn assert_final_path_matches(file: &fs::File, expected: &Path) -> io::Result<()>
     use windows_sys::Win32::Foundation::HANDLE;
     let opened = final_path_name(file.as_raw_handle() as HANDLE)?;
     if !paths_equal_windows(
-        &strip_nt_prefix_path(&opened),
-        &strip_nt_prefix_path(expected),
+        &crate::utils::util::strip_verbatim_prefix(&opened),
+        &crate::utils::util::strip_verbatim_prefix(expected),
     ) {
         return Err(io::Error::other(BeneathReparseOrEscapeError(
             "beneath open resolved to a different path than requested",
         )));
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn strip_nt_prefix_path(path: &Path) -> PathBuf {
-    let rendered = path.to_string_lossy();
-    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
 }
 
 #[cfg(windows)]

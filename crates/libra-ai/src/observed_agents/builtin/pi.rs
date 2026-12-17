@@ -349,7 +349,10 @@ pub fn attribute_pi_sessions(discovery: PiDiscovery, repo_root: &Path) -> Result
             repo_root.display()
         )
     })?;
-    let roots = [without_verbatim_prefix(canonical), repo_root.to_path_buf()];
+    let roots = [
+        crate::utils::util::strip_verbatim_prefix(&canonical),
+        repo_root.to_path_buf(),
+    ];
     let mut result = PiRepoSessions {
         refused: discovery.refused,
         partial_reasons: discovery.partial_reasons,
@@ -450,44 +453,6 @@ fn is_pi_session_id(id: &str) -> bool {
         && bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-/// `path` in the form Pi records a cwd. On Windows `canonicalize` returns a
-/// verbatim path (`\\?\C:\…`, `\\?\UNC\server\share\…`) while Pi records the
-/// plain one (`C:\…`, `\\server\share\…`), so the prefix is rewritten; any
-/// other verbatim form is kept and so matches no header.
-#[cfg(windows)]
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    use std::{ffi::OsString, path::Prefix};
-
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return path;
-    };
-    let root = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:\\", char::from(drive))),
-        Prefix::VerbatimUNC(server, share) => {
-            let mut plain = OsString::from(r"\\");
-            plain.push(server);
-            plain.push(r"\");
-            plain.push(share);
-            plain.push(r"\");
-            plain
-        }
-        _ => return path,
-    };
-    let mut plain = PathBuf::from(root);
-    for component in components {
-        if let Component::Normal(part) = component {
-            plain.push(part);
-        }
-    }
-    plain
-}
-
-#[cfg(not(windows))]
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
 }
 
 /// The session file version this normalizer reads (`CURRENT_SESSION_VERSION`,
@@ -3693,14 +3658,14 @@ mod tests {
         let canonical = repo.path().canonicalize().expect("canonical repo root");
         let verbatim = canonical.to_str().expect("utf-8 root");
         assert!(verbatim.starts_with(r"\\?\"), "{verbatim}");
-        let plain = without_verbatim_prefix(canonical.clone());
+        let plain = crate::utils::util::strip_verbatim_prefix(&canonical);
         assert_eq!(plain.to_str().expect("utf-8 root"), &verbatim[4..]);
         assert_eq!(
-            without_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\repo")),
+            crate::utils::util::strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
             PathBuf::from(r"\\server\share\repo")
         );
         assert_eq!(
-            without_verbatim_prefix(PathBuf::from(r"\\?\GLOBALROOT\repo")),
+            crate::utils::util::strip_verbatim_prefix(Path::new(r"\\?\GLOBALROOT\repo")),
             PathBuf::from(r"\\?\GLOBALROOT\repo"),
             "other verbatim forms are kept"
         );
