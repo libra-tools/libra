@@ -3642,7 +3642,8 @@ fn strip_relative_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str>
 
 /// Normalize a repository-root-relative prefix (no leading/trailing slash).
 fn normalize_relative_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
+    let trimmed = crate::utils::index_path::normalize(trimmed);
     let trimmed = trimmed.trim_start_matches("./").trim_matches('/');
     if trimmed.is_empty() || trimmed == "." {
         None
@@ -3715,7 +3716,8 @@ fn relative_diff_arg(args: &FormatPatchArgs) -> Result<Option<String>, CliError>
         return Ok(Some("--relative".to_string()));
     }
     if let Ok(relative) = target.strip_prefix(&cwd) {
-        let relative = relative.to_string_lossy().replace('\\', "/");
+        let relative_text = relative.to_string_lossy();
+        let relative = crate::utils::index_path::normalize(&relative_text);
         if relative.is_empty() {
             return Ok(Some("--relative".to_string()));
         }
