@@ -4330,10 +4330,22 @@ mod scoped_io {
                 read_run_metadata(&root, &budget),
                 Err(CheckpointInputIoError::Budget { .. })
             ));
+            // Backdate well behind coarse filesystem ticks so an in-place rewrite advances mtime.
+            fn backdate_mtime(path: &Path) {
+                let backdated = std::time::SystemTime::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(backdated)
+                    .unwrap();
+            }
             fs::write(fixture.run.join("state.json"), b"first").unwrap();
+            backdate_mtime(&fixture.run.join("state.json"));
             fs::write(fixture.run.join("manifest.json"), b"manifest").unwrap();
             let first = read_run_metadata(&root, &budget).unwrap();
-            thread::sleep(Duration::from_millis(2));
             fs::write(fixture.run.join("state.json"), b"other").unwrap();
             let second = read_run_metadata(&root, &budget).unwrap();
             assert_eq!(
@@ -4345,6 +4357,7 @@ mod scoped_io {
             // Inject a same-inode content change after the first actual read chunk.
             // Calibrate only setup checks on this same pinned root; no guessed timer.
             fs::write(fixture.run.join("state.json"), vec![1_u8; 64 * 1024]).unwrap();
+            backdate_mtime(&fixture.run.join("state.json"));
             fs::remove_file(fixture.run.join("manifest.json")).unwrap();
             let setup_checks = Arc::new(AtomicUsize::new(0));
             let setup_counter = setup_checks.clone();
