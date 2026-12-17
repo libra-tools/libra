@@ -80,10 +80,13 @@ fn detached_command(executable: &Path, repo_root: &Path) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(
+            crate::utils::windows_process::CREATE_NO_WINDOW
+                | DETACHED_PROCESS
+                | CREATE_NEW_PROCESS_GROUP,
+        );
     }
     command
 }

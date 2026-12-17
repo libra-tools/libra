@@ -264,9 +264,8 @@ pub fn spawn_background_upgrade() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
     // Fire-and-forget: never wait, never reap here — the worker is a detached
     // process with its own bounded lifetime.
