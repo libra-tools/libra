@@ -2,7 +2,6 @@
 
 use std::{
     io::Error as IoError,
-    ops::Deref,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
