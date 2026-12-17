@@ -886,9 +886,29 @@ impl From<CliError> for GrepRunError {
     }
 }
 
+/// Default pager for `-O`: Git's `less`, or `more` on Windows when `less`
+/// cannot be resolved through `PATH`/`PATHEXT`. Unlike normal paging, `-O`
+/// must launch a program instead of silently falling back to stdout.
+fn default_open_in_pager_command() -> String {
+    #[cfg(windows)]
+    {
+        if crate::utils::command_line::resolve_windows_executable("less").is_some() {
+            "less".to_string()
+        } else {
+            "more".to_string()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "less".to_string()
+    }
+}
+
 /// Resolve the pager command for `-O`/`--open-files-in-pager` following Git's
-/// 5-level priority: explicit `-O<cmd>` > `GIT_PAGER` > `core.pager` > `PAGER` > `less`.
-/// `LIBRA_PAGER` controls normal output paging policy and does not participate here.
+/// 5-level priority: explicit `-O<cmd>` > `GIT_PAGER` > `core.pager` > `PAGER` >
+/// `default_open_in_pager_command` (`less`, or `more` on Windows when `less`
+/// cannot be resolved through `PATH`/`PATHEXT`). `LIBRA_PAGER` controls normal
+/// output paging policy and does not participate here.
 async fn resolve_open_in_pager_command(explicit: &str) -> CliResult<String> {
     if !explicit.trim().is_empty() {
         return Ok(explicit.to_string());
@@ -919,7 +939,7 @@ async fn resolve_open_in_pager_command(explicit: &str) -> CliResult<String> {
     {
         return Ok(pager);
     }
-    Ok("less".to_string())
+    Ok(default_open_in_pager_command())
 }
 
 /// Launch the `-O` pager with each matched path passed as a distinct positional
@@ -955,21 +975,26 @@ fn run_open_files_in_pager(pager_cmd: &str, files: &[String]) -> CliResult<()> {
 
 #[cfg(not(unix))]
 fn run_open_files_in_pager(pager_cmd: &str, files: &[String]) -> CliResult<()> {
-    let mut parts = pager_cmd.split_whitespace();
-    let Some(program) = parts.next() else {
+    if pager_cmd.trim().is_empty() {
         return Err(CliError::fatal("pager command must not be empty")
             .with_stable_code(StableErrorCode::CliInvalidArguments)
             .with_exit_code(128));
-    };
-    let status = std::process::Command::new(program)
-        .args(parts)
-        .args(files)
-        .status()
+    }
+    let file_args: Vec<std::ffi::OsString> = files
+        .iter()
+        .map(|file| std::ffi::OsString::from(file.as_str()))
+        .collect();
+    let mut command = libra_core::utils::shell_cmd::build_shell_command(pager_cmd, &file_args)
         .map_err(|err| {
             CliError::fatal(format!("failed to launch pager '{pager_cmd}': {err}"))
                 .with_stable_code(StableErrorCode::IoWriteFailed)
                 .with_exit_code(128)
         })?;
+    let status = command.status().map_err(|err| {
+        CliError::fatal(format!("failed to launch pager '{pager_cmd}': {err}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_exit_code(128)
+    })?;
     if !status.success() {
         if let Some(code) = status.code() {
             return Err(CliError::silent_exit(code));
@@ -6332,6 +6357,49 @@ mod tests {
         let none = parse(&["libra", "grep", "hit"]);
         assert_eq!(none.open_files_in_pager, None);
         assert_eq!(none.pattern.as_deref(), Some("hit"));
+    }
+
+    #[test]
+    fn open_files_pager_formatting_handles_quoted_paths_and_rejects_nul() {
+        use std::ffi::OsString;
+
+        let pager = r#""C:\Program Files\Git\usr\bin\less.exe" -FRX"#;
+        let files = vec![
+            OsString::from(r"C:\work tree\sub dir\file with spaces.rs"),
+            OsString::from("src/plain.rs"),
+        ];
+        let formatted = libra_core::utils::shell_cmd::format_windows_shell_command(pager, &files)
+            .expect("quoted Windows pager command should format");
+        assert_eq!(
+            formatted,
+            r#""C:\Program Files\Git\usr\bin\less.exe" -FRX "C:\work tree\sub dir\file with spaces.rs" src/plain.rs"#
+        );
+
+        assert!(
+            libra_core::utils::shell_cmd::build_shell_command("less\0bad", &[]).is_err(),
+            "interior NUL in pager command must be rejected"
+        );
+        assert!(
+            libra_core::utils::shell_cmd::build_shell_command(
+                "less",
+                &[OsString::from("file\0bad")]
+            )
+            .is_err(),
+            "interior NUL in pager argument must be rejected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(env)]
+    fn default_open_in_pager_uses_less_when_present_else_more() {
+        let dir = tempfile::tempdir().expect("create PATH fixture");
+        let _path = crate::utils::test::ScopedEnvVar::set("PATH", dir.path());
+        let _pathext = crate::utils::test::ScopedEnvVar::set("PATHEXT", ".EXE;.COM");
+
+        assert_eq!(default_open_in_pager_command(), "more");
+        fs::write(dir.path().join("less.exe"), b"").expect("write less stub");
+        assert_eq!(default_open_in_pager_command(), "less");
     }
 
     #[test]
