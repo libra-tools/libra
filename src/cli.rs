@@ -3685,6 +3685,15 @@ fn repo_resolution_error(error: std::io::Error, path: Option<&Path>) -> CliError
         }
         return cli_error;
     }
+    if error
+        .get_ref()
+        .is_some_and(|detail| detail.is::<utils::util::ProtectedRepositoryStorage>())
+    {
+        return CliError::fatal(
+            "protected Libra repository storage; use an isolated test repository or an installed Libra release",
+        )
+        .with_stable_code(utils::error::StableErrorCode::RepoStateInvalid);
+    }
     CliError::fatal(error.to_string())
         .with_stable_code(utils::error::StableErrorCode::RepoStateInvalid)
 }
@@ -5620,9 +5629,56 @@ async fn sequencer_control_for(
 /// pre-§C.4.2 behaviour and diagnostics. Probing first and pinning second
 /// would be a TOCTOU: a `.libra` removed in between would install a pin whose
 /// paths nothing could resolve.
-fn pin_invocation_scope() -> crate::internal::worktree_scope::ScopeOverrideGuard {
+fn command_uses_ambient_repository(command: &Commands) -> bool {
+    if let Commands::LsRemote(command::ls_remote::LsRemoteArgs {
+        repository: Some(repo),
+        ..
+    }) = command
+        && (repo.contains("://")
+            || repo.contains(':')
+            || repo.starts_with('/')
+            || repo.starts_with("./")
+            || repo.starts_with("../")
+            || Path::new(repo).exists())
+    {
+        return false;
+    }
+    !matches!(
+        command,
+        Commands::Clone(_)
+            | Commands::UploadPack(_)
+            | Commands::Completions(_)
+            | Commands::Logfile(_)
+            | Commands::Upgrade(_)
+            | Commands::Auth(_)
+            | Commands::Login(_)
+            | Commands::Whoami(_)
+            | Commands::Logout(_)
+            | Commands::Mailinfo(_)
+            | Commands::Sandbox(_)
+            | Commands::Mega2(command::mega2::Mega2Args {
+                command: command::mega2::Mega2Subcommand::Browser(_),
+                ..
+            })
+            | Commands::Grep(command::grep::GrepArgs { no_index: true, .. })
+            | Commands::Archive(command::archive::ArchiveArgs { list: true, .. })
+            | Commands::MergeFile(command::merge_file::MergeFileArgs {
+                object_id: false,
+                ..
+            })
+            | Commands::Cache(command::cache::CacheArgs {
+                command: command::cache::CacheCommand::Info,
+                ..
+            })
+    )
+}
+
+fn pin_invocation_scope_for(
+    workdir: std::path::PathBuf,
+) -> CliResult<crate::internal::worktree_scope::ScopeOverrideGuard> {
     use crate::internal::worktree_scope::WorktreeScope;
-    WorktreeScope::pin_request_scope(utils::util::cur_dir())
+    WorktreeScope::pin_request_scope_with_protection(workdir)
+        .map_err(|error| repo_resolution_error(error, None))
 }
 
 fn prepare_cli_invocation_state() {
@@ -7587,7 +7643,15 @@ async fn parse_async_scoped_inner(
                 )),
             };
         }
-        let _invocation_scope = pin_invocation_scope();
+        let _invocation_scope = if command_uses_ambient_repository(&args.command) {
+            Some(pin_invocation_scope_for(utils::util::cur_dir())?)
+        } else if let Commands::Init(init_args) = &args.command
+            && let Some(reinit_target) = command::init::existing_reinit_target(init_args)
+        {
+            Some(pin_invocation_scope_for(reinit_target)?)
+        } else {
+            None
+        };
         // OL-09 census seam: every concrete CLI command is classified before any
         // dispatch-specific mutation code runs. The actual operation transaction
         // is owned by the command/Agent boundary; keeping this call at the

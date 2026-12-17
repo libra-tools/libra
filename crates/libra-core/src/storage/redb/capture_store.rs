@@ -2876,6 +2876,8 @@ impl RedbCaptureStore {
     /// internal/queue tables, secondary indexes, and Unix private security
     /// posture (`0700` dir, `0600` file, `O_NOFOLLOW`, effective-UID owner).
     pub async fn create(path: impl AsRef<Path>) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("create redb capture database", err))?;
         #[cfg(unix)]
         {
             Self::create_with_expected_owners(path, UnixExpectedOwners::current_effective()).await
@@ -2991,6 +2993,8 @@ impl RedbCaptureStore {
         path: impl AsRef<Path>,
         context: RedbRepairContext,
     ) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("open redb capture database", err))?;
         #[cfg(unix)]
         {
             Self::open_read_write_with_expected_owners(
@@ -3033,6 +3037,8 @@ impl RedbCaptureStore {
         context: RedbRepairContext,
         owners: UnixExpectedOwners,
     ) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("open redb capture database", err))?;
         #[cfg(test)]
         {
             Self::open_read_write_with_hook(path, context, owners, None).await
@@ -3112,6 +3118,8 @@ impl RedbCaptureStore {
     /// Unix `O_NOFOLLOW` & effective-UID ownership, `LBR-AGENT-048` on future
     /// schema).
     pub async fn open_read_only(path: impl AsRef<Path>) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("open redb capture database read-only", err))?;
         #[cfg(unix)]
         {
             Self::open_read_only_with_expected_owners(path, UnixExpectedOwners::current_effective())

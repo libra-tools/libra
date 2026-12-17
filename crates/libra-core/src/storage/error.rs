@@ -148,6 +148,13 @@ pub enum StorageBackendError {
         raw_os_error: Option<i32>,
     },
 
+    /// Repository storage path matched a protected source-checkout or
+    /// `LIBRA_PROTECTED_REPO_STORAGE` boundary (path-free).
+    #[error(
+        "storage policy refusal ({context}): protected Libra repository storage; use an isolated test repository or an installed Libra release"
+    )]
+    ProtectedRepositoryStorage { context: &'static str },
+
     /// A branch/reference namespace directory-file conflict (`a` vs `a/b`).
     #[error("cannot create reference '{target}': '{conflicting}' exists")]
     RefNamespaceConflict { target: String, conflicting: String },
@@ -166,6 +173,7 @@ impl StorageBackendError {
             | Self::PreReleaseGateLocked { .. }
             | Self::BackendMismatch { .. } => StableErrorCode::CliInvalidTarget,
             Self::RefNamespaceConflict { .. } => StableErrorCode::ConflictOperationBlocked,
+            Self::ProtectedRepositoryStorage { .. } => StableErrorCode::RepoStateInvalid,
             Self::SchemaTooNew { role, .. } => match role {
                 DatabaseRole::Capture => StableErrorCode::CaptureSchemaTooNew,
                 DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
@@ -222,10 +230,19 @@ impl From<StorageBackendError> for CliError {
 }
 
 impl StorageBackendError {
-    /// Construct a sanitized [`StorageBackendError::Io`] from an `io::Error`,
-    /// discarding any arbitrary custom error string payload.
+    /// Construct a sanitized [`StorageBackendError`] from an `io::Error`.
+    ///
+    /// Recognized `ProtectedRepositoryStorage` refusals are promoted to their
+    /// dedicated path-free variant; all other `io::Error` values discard any
+    /// arbitrary custom error string payload.
     #[must_use]
     pub fn io(context: &'static str, source: io::Error) -> Self {
+        if source
+            .get_ref()
+            .is_some_and(|err| err.is::<crate::utils::util::ProtectedRepositoryStorage>())
+        {
+            return Self::ProtectedRepositoryStorage { context };
+        }
         Self::Io {
             context,
             kind: source.kind(),
@@ -316,6 +333,33 @@ mod tests {
         assert!(
             !cli_rendered.contains(secret_token),
             "CliError must not leak credential token: {cli_rendered}"
+        );
+    }
+
+    #[test]
+    fn protected_repository_storage_preserves_policy_reason_and_code_without_leaking_paths() {
+        let secret_path = "/Users/private-home/source/.libra";
+        let source = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            crate::utils::util::ProtectedRepositoryStorage::new(format!(
+                "protected Libra repository storage '{secret_path}'"
+            )),
+        );
+        let err = StorageBackendError::io("open redb writable", source);
+        assert!(matches!(
+            err,
+            StorageBackendError::ProtectedRepositoryStorage {
+                context: "open redb writable"
+            }
+        ));
+        assert_eq!(err.stable_error_code(), StableErrorCode::RepoStateInvalid);
+        assert_eq!(err.io_kind(), None);
+
+        let displayed = err.to_string();
+        assert!(displayed.contains("protected Libra repository storage"));
+        assert!(
+            !displayed.contains(secret_path),
+            "Display must not leak private path: {displayed}"
         );
     }
 }

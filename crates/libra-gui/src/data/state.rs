@@ -203,6 +203,9 @@ pub fn classify_storage_error(error: &crate::storage::StorageBackendError) -> So
     match error {
         StorageBackendError::SchemaTooNew { .. }
         | StorageBackendError::UnsupportedSchemaVersion { .. } => SourceState::SchemaNew,
+        StorageBackendError::ProtectedRepositoryStorage { .. } => SourceState::Unreadable {
+            kind: ErrorKind::PermissionDenied,
+        },
         StorageBackendError::RepairAborted { .. } => SourceState::Corrupt,
         StorageBackendError::WriteLockBusy { .. }
         | StorageBackendError::DatabaseLocked { .. }

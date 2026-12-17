@@ -278,6 +278,8 @@ pub fn open_redb_read_only(
     role: DatabaseRole,
 ) -> StorageResult<ReadOnlyDatabase> {
     let path = path.as_ref();
+    crate::utils::util::check_protected_repository_path(path)
+        .map_err(|err| StorageBackendError::io("open redb read-only", err))?;
     let started = Instant::now();
     let mut backoff_ms = WRITE_BACKOFF_MIN_MS;
     let mut confirmed_after_idle = false;
@@ -336,6 +338,8 @@ pub fn create_redb_writable(
     context: RedbRepairContext,
 ) -> StorageResult<Database> {
     let path = path.as_ref();
+    crate::utils::util::check_protected_repository_path(path)
+        .map_err(|err| StorageBackendError::io("create redb database", err))?;
     if fs::symlink_metadata(path).is_ok() {
         ensure_redb_writable_before_repair(path)?;
     }
@@ -371,6 +375,8 @@ pub fn open_redb_writable_for_repair(
     context: RedbRepairContext,
 ) -> StorageResult<(Database, RedbRepairReport)> {
     let path = path.as_ref();
+    crate::utils::util::check_protected_repository_path(path)
+        .map_err(|err| StorageBackendError::io("open redb writable", err))?;
     ensure_redb_writable_before_repair(path)?;
     let repaired = Arc::new(AtomicBool::new(false));
     let repaired_cb = Arc::clone(&repaired);

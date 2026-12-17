@@ -743,6 +743,7 @@ async fn open_literal_connection(
     role: DatabaseRole,
     read_only: bool,
 ) -> io::Result<DatabaseConnection> {
+    crate::utils::util::check_protected_repository_path(db_path)?;
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
     // Absolute paths also prevent a relative filename starting with `file:`
@@ -801,6 +802,7 @@ pub async fn create_configuration_database(
     role: DatabaseRole,
 ) -> io::Result<DatabaseConnection> {
     require_configuration_role(role)?;
+    crate::utils::util::check_protected_repository_path(db_path)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1034,6 +1036,7 @@ pub async fn create_database_for_role(
 ) -> io::Result<DatabaseConnection> {
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
+    crate::utils::util::check_protected_repository_path(Path::new(db_path))?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

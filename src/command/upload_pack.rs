@@ -213,6 +213,14 @@ pub async fn execute_safe(
         })?;
 
         let storage_dir = try_get_storage_path(Some(args.directory.clone())).map_err(|err| {
+            if err
+                .get_ref()
+                .is_some_and(|detail| detail.is::<crate::utils::util::ProtectedRepositoryStorage>())
+            {
+                return CliError::fatal(err.to_string())
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::RepoStateInvalid);
+            }
             CliError::fatal(format!(
                 "failed to open target repository '{}': {err}",
                 args.directory.display()

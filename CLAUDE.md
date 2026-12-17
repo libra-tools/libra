@@ -57,8 +57,11 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo check
 cargo build
 
-# Run full test suite (L1 only by default; L2/L3 auto-skip when env vars are unset)
-cargo test --all
+# Run the full local suite and fail if the checkout's SQLite schema changes.
+python3 tests/check_repository_schema.py -- cargo test --all
+
+# Pre-PR affected-test runner (auto-detects libra/git diff, maps tests/INDEX.md + static guards via cargo nextest)
+python3 -B tests/run_affected_tests.py
 
 # Local accelerated full suite. Every `cargo blaze` test command, focused or
 # full, must export both variables. ra-jit starts the test binary itself after
@@ -66,7 +69,7 @@ cargo test --all
 # 33554432 is 32 MiB. 1.99.0 is the rustc this ra-jit accelerates.
 # See docs/development/integration/integration-test-plan.md section 3.4.
 env RUST_MIN_STACK=33554432 RUSTUP_TOOLCHAIN=1.99.0 \
-  bash -c 'set -a; source .env.test; set +a; exec cargo blaze test --all'
+  bash -c 'set -a; source .env.test; set +a; exec python3 tests/check_repository_schema.py -- cargo blaze test --all'
 
 # Faster full suite via cargo-nextest (one process per test; external-resource
 # mutual exclusion comes from the generated .config/nextest.toml — regenerate
@@ -77,7 +80,7 @@ env RUST_MIN_STACK=33554432 RUSTUP_TOOLCHAIN=1.99.0 \
 # GOV-LTR-CO-01 requires dual-env nextest; the recorded in-process
 # cargo-test deferral stays diagnostic and cannot replace nextest. Pinned install:
 cargo install cargo-nextest --version 0.9.143 --locked   # verify: cargo nextest --version
-cargo nextest run --all
+python3 tests/check_repository_schema.py -- cargo nextest run --all
 
 # Local test evidence/driver artifacts (junit archives, batch logs) should go
 # to a persistent scratch dir surviving reboots — set LIBRA_TEST_SCRATCH_DIR
