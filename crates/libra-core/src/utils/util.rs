@@ -412,7 +412,7 @@ pub fn is_global_libra_home(path: &Path) -> bool {
     .any(|config_dir| path == config_dir || path.starts_with(&config_dir))
 }
 
-fn is_valid_storage_dir(path: &Path) -> bool {
+pub fn is_valid_storage_dir(path: &Path) -> bool {
     // The Libra home must be refused before the `libra.db` check: adopting it
     // made repository discovery read global-side files as repo-local config,
     // failing commands with `no such table: config` on home DBs that lack the
