@@ -4943,8 +4943,14 @@ async fn test_global_vault_key_migrates_and_decrypts() {
         "stderr: {}",
         String::from_utf8_lossy(&seeded.stderr)
     );
-    std::fs::rename(config_dir.join("vault-unseal-key"), &legacy_key).unwrap();
-    std::fs::remove_dir_all(home.join(".config")).unwrap();
+    assert!(
+        legacy_key.is_file(),
+        "seeded legacy vault key should be colocated beside LIBRA_CONFIG_GLOBAL_DB"
+    );
+    assert!(
+        !config_dir.join("vault-unseal-key").exists(),
+        "seeding via LIBRA_CONFIG_GLOBAL_DB must not write under XDG config"
+    );
 
     let db_before = digest(&legacy_db);
     let key_before = digest(&legacy_key);

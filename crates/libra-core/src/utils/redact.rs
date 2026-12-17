@@ -37,6 +37,7 @@ const CREDENTIAL_QUERY_PARAMS: &[&str] = &[
     "auth",
     "sig",
     "signature",
+    "awsaccesskeyid",
     "x-amz-signature",
     "x-amz-credential",
     "x-amz-security-token",
@@ -262,6 +263,7 @@ fn is_credential_query_param_name(name: &str) -> bool {
         || lower.contains("jwt")
         || lower.contains("session_id")
         || lower.contains("sessionid")
+        || lower.contains("accesskeyid")
         || lower.ends_with("_key")
         || lower.ends_with("-key")
 }
@@ -466,6 +468,22 @@ mod tests {
                 "proxy.example:8080?access_token=short-secret&env=prod#id_token=frag-sec"
             ),
             "proxy.example:8080?access_token=<REDACTED>&env=prod#id_token=<REDACTED>"
+        );
+    }
+
+    #[test]
+    fn redacts_aws_presigned_query_credentials() {
+        assert_eq!(
+            redact_url_credentials(
+                "https://bucket.s3.example/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261216%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeef&X-Amz-Security-Token=tok&X-Amz-Expires=3600"
+            ),
+            "https://bucket.s3.example/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=<REDACTED>&X-Amz-Signature=<REDACTED>&X-Amz-Security-Token=<REDACTED>&X-Amz-Expires=3600"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                "https://bucket.s3.example/object?AWSAccessKeyId=AKIAEXAMPLE&Expires=1700000000&Signature=abcdef"
+            ),
+            "https://bucket.s3.example/object?AWSAccessKeyId=<REDACTED>&Expires=1700000000&Signature=<REDACTED>"
         );
     }
 }
