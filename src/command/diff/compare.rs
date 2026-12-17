@@ -3293,6 +3293,9 @@ fn populate_worktree_into_pairs(
                 detail: e.to_string(),
             })?;
             calculate_object_hash(ObjectType::Blob, &data)
+        } else if racily_clean_entry_matches_content(entry, &metadata, &absolute, index_file_mtime)
+        {
+            entry.hash
         } else {
             zero
         };

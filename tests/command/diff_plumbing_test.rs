@@ -6721,3 +6721,62 @@ fn gic02_diff_plumbing_indent_heuristic_config() {
     assert_eq!(out_str(&di_default), out_str(&dt_indent));
     assert_eq!(out_str(&di_cfg_false), out_str(&dt_no_indent));
 }
+
+/// Git parity (`ie_match_stat` / `ce_modified_check_fs`): when a file's cached
+/// stat fields all match the index entry and its mtime equals the index file
+/// mtime (racily clean), `diff-files` and `diff-index` must compare content —
+/// staying empty when unchanged and still reporting `M` with an all-zero
+/// worktree hash when modified.
+#[test]
+fn diff_plumbing_checks_content_for_racily_clean_entries() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let file_path = root.join("tracked.txt");
+    let index_path = root.join(".libra/index");
+    let file_mtime = fs::symlink_metadata(&file_path)
+        .expect("stat tracked.txt")
+        .modified()
+        .expect("tracked.txt mtime");
+
+    // Force index mtime == file mtime without altering tracked.txt.
+    fs::File::options()
+        .write(true)
+        .open(&index_path)
+        .expect("open index")
+        .set_times(fs::FileTimes::new().set_modified(file_mtime))
+        .expect("align index mtime to tracked.txt");
+
+    let clean_files = run_libra_command(&["diff-files", "--raw", "--", "tracked.txt"], root);
+    assert_cli_success(&clean_files, "diff-files on unchanged racily-clean entry");
+    assert!(
+        clean_files.stdout.is_empty(),
+        "unchanged racily-clean entry must stay clean in diff-files: {}",
+        out_str(&clean_files)
+    );
+    let clean_index =
+        run_libra_command(&["diff-index", "--raw", "HEAD", "--", "tracked.txt"], root);
+    assert_cli_success(&clean_index, "diff-index on unchanged racily-clean entry");
+    assert!(
+        clean_index.stdout.is_empty(),
+        "unchanged racily-clean entry must stay clean in diff-index: {}",
+        out_str(&clean_index)
+    );
+
+    // Same-size modified racily-clean entry must still report `M` with zero sha.
+    make_racy_modified_entry(root, "racy.txt");
+    let dirty_files = run_libra_command(&["diff-files", "--raw", "--", "racy.txt"], root);
+    assert_cli_success(&dirty_files, "diff-files on modified racily-clean entry");
+    assert!(
+        out_str(&dirty_files).contains(" 0000000000000000000000000000000000000000 M\tracy.txt"),
+        "modified racily-clean entry must report M with zero sha in diff-files: {}",
+        out_str(&dirty_files)
+    );
+    let dirty_index = run_libra_command(&["diff-index", "--raw", "HEAD", "--", "racy.txt"], root);
+    assert_cli_success(&dirty_index, "diff-index on modified racily-clean entry");
+    assert!(
+        out_str(&dirty_index).contains(" 0000000000000000000000000000000000000000 M\tracy.txt"),
+        "modified racily-clean entry must report M with zero sha in diff-index: {}",
+        out_str(&dirty_index)
+    );
+}
