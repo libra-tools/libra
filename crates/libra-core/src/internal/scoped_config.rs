@@ -811,7 +811,12 @@ impl ScopedConfig {
     }
 
     /// Git `--replace-all`: drop every existing value for `key`, then store one.
-    pub async fn replace_all(scope: ConfigScope, key: &str, value: &str) -> Result<(), String> {
+    pub async fn replace_all(
+        scope: ConfigScope,
+        key: &str,
+        value: &str,
+        encrypted: bool,
+    ) -> Result<(), String> {
         if scope == ConfigScope::Local && is_core_objectformat_key(key) {
             return Err(
                 "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
@@ -825,7 +830,7 @@ impl ScopedConfig {
                     .await
                     .map_err(|e| format!("failed to replace config '{key}': {e}"))?;
                 store
-                    .set(key, value, false)
+                    .set(key, value, encrypted)
                     .await
                     .map_err(|e| format!("failed to replace config '{key}': {e}"))
             }
@@ -834,7 +839,7 @@ impl ScopedConfig {
                 ConfigKv::unset_all_with_conn(&txn, key)
                     .await
                     .map_err(|e| format!("failed to replace config '{key}': {e}"))?;
-                ConfigKv::set_with_conn(&txn, key, value, false)
+                ConfigKv::set_with_conn(&txn, key, value, encrypted)
                     .await
                     .map_err(|e| format!("failed to replace config '{key}': {e}"))?;
                 txn.commit()

@@ -6368,6 +6368,7 @@ fn read_regular_file_bounded(
     Ok(buf)
 }
 
+#[derive(Debug)]
 struct BoundedProcessOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
@@ -10246,6 +10247,40 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn clean_nested_tracked_file_classifies_as_nothing_to_commit() {
+        use clap::Parser;
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+
+        std::fs::create_dir_all(repo.path().join("drawings")).expect("mkdir drawings");
+        std::fs::write(repo.path().join("drawings").join("pic.png"), b"png")
+            .expect("write nested tracked file");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::try_parse_from(["add", "-A"]).expect("parse add -A"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage nested file");
+        execute_safe(
+            CommitArgs::try_parse_from(["commit", "--no-gpg-sign", "-m", "initial"])
+                .expect("parse commit"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("initial commit");
+
+        let classification = classify_nothing_to_commit().expect("classify clean tree");
+        assert!(
+            matches!(classification, CommitError::NothingToCommit),
+            "tracked nested paths must not be reported as untracked: {classification:?}"
+        );
+    }
+
     #[cfg(all(feature = "storage-redb", not(feature = "storage-sqlite")))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
@@ -12020,8 +12055,7 @@ mod tests {
             std::time::Duration::from_millis(200),
         )
         .await
-        .err()
-        .expect("stalled signing helper must time out");
+        .expect_err("stalled signing helper must time out");
         let elapsed = start.elapsed();
 
         assert!(
@@ -12062,8 +12096,7 @@ mod tests {
             std::time::Duration::from_millis(250),
         )
         .await
-        .err()
-        .expect("grandchild holding pipes open must time out");
+        .expect_err("grandchild holding pipes open must time out");
         let elapsed = start.elapsed();
 
         assert!(
@@ -12107,8 +12140,7 @@ mod tests {
             std::time::Duration::from_millis(200),
         )
         .await
-        .err()
-        .expect("child stalling after closing pipes must time out");
+        .expect_err("child stalling after closing pipes must time out");
         let elapsed = start.elapsed();
 
         assert!(
@@ -12191,7 +12223,7 @@ mod tests {
             },
         };
 
-        let dir = tempdir().expect("create tempdir");
+        let dir = tempfile::tempdir().expect("create tempdir");
         let tmp_pid_file = dir.path().join("descendant.pid.tmp");
         let pid_file = dir.path().join("descendant.pid");
         let tmp_pid_path = tmp_pid_file.to_string_lossy().replace('\'', "''");
@@ -12252,10 +12284,9 @@ mod tests {
             "failed to open live signing descendant {descendant} before timeout"
         );
 
-        let err = task
-            .await
-            .expect("signing subprocess task join")
-            .expect_err("stalled Windows signing subprocess must time out");
+        let Err(err) = task.await.expect("signing subprocess task join") else {
+            panic!("stalled Windows signing subprocess must time out");
+        };
         assert!(
             err.to_string().contains("timed out"),
             "expected timeout error, got: {err}"
