@@ -70062,7 +70062,11 @@ static int path_matches_watched(const char *p) {
 }
 
 static void check_path(const char *fn, const char *p) {
-    if (in_hook || !p) return;
+    /* Prevent GCC/Clang from deleting the NULL check when inlined into glibc
+     * hooks declared with __nonnull__ (e.g. statx(0, NULL, ...) probe in Rust std). */
+    const char *volatile vp = p;
+    if (in_hook || !vp) return;
+    p = vp;
     in_hook = 1;
     if (path_matches_watched(p)) {
         write_log_line(fn, p);
@@ -70071,7 +70075,11 @@ static void check_path(const char *fn, const char *p) {
 }
 
 static void check_dirfd_path(const char *fn, int dirfd, const char *p) {
-    if (in_hook || !p) return;
+    /* Prevent GCC/Clang from deleting the NULL check when inlined into glibc
+     * hooks declared with __nonnull__ (e.g. statx(0, NULL, ...) probe in Rust std). */
+    const char *volatile vp = p;
+    if (in_hook || !vp) return;
+    p = vp;
     in_hook = 1;
     if (path_matches_watched(p)) {
         write_log_line(fn, p);
@@ -70214,7 +70222,11 @@ static int path_matches_watched(const char *p) {
 }
 
 static void check_path(const char *fn, const char *p) {
-    if (in_hook || !p) return;
+    /* Prevent GCC/Clang from deleting the NULL check when inlined into glibc
+     * hooks declared with __nonnull__ (e.g. statx(0, NULL, ...) probe in Rust std). */
+    const char *volatile vp = p;
+    if (in_hook || !vp) return;
+    p = vp;
     in_hook = 1;
     if (path_matches_watched(p)) {
         write_log_line(fn, p);
@@ -70223,7 +70235,11 @@ static void check_path(const char *fn, const char *p) {
 }
 
 static void check_dirfd_path(const char *fn, int dirfd, const char *p) {
-    if (in_hook || !p) return;
+    /* Prevent GCC/Clang from deleting the NULL check when inlined into glibc
+     * hooks declared with __nonnull__ (e.g. statx(0, NULL, ...) probe in Rust std). */
+    const char *volatile vp = p;
+    if (in_hook || !vp) return;
+    p = vp;
     in_hook = 1;
     if (path_matches_watched(p)) {
         write_log_line(fn, p);
@@ -70457,10 +70473,16 @@ int renameat(int olddirfd, const char *oldp, int newdirfd, const char *newp) {
             .arg(&lib_path)
             .arg(&src_path);
         #[cfg(target_os = "linux")]
-        cmd.args(["-shared", "-fPIC", "-O2", "-o"])
-            .arg(&lib_path)
-            .arg(&src_path)
-            .arg("-ldl");
+        cmd.args([
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-fno-delete-null-pointer-checks",
+            "-o",
+        ])
+        .arg(&lib_path)
+        .arg(&src_path)
+        .arg("-ldl");
         let out = cmd
             .output()
             .expect("compile GC-13 OS filesystem syscall interposer with cc");
@@ -70554,7 +70576,9 @@ static struct { const void *rep; const void *orig; } pause_interposers[] = {
 #include <unistd.h>
 
 static void maybe_pause(const char *path, int oflag) {
-    if (!path || (oflag & O_CREAT) != 0) return;
+    const char *volatile vpath = path;
+    if (!vpath || (oflag & O_CREAT) != 0) return;
+    path = vpath;
     if (!strstr(path, "/capture-spool/tmp/")) return;
     const char *paused_marker = getenv("LIBRA_RB10G_PAUSE_MARKER");
     const char *release_marker = getenv("LIBRA_RB10G_RELEASE_MARKER");
@@ -70634,10 +70658,16 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             .arg(&lib_path)
             .arg(&src_path);
         #[cfg(target_os = "linux")]
-        cmd.args(["-shared", "-fPIC", "-O2", "-o"])
-            .arg(&lib_path)
-            .arg(&src_path)
-            .arg("-ldl");
+        cmd.args([
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-fno-delete-null-pointer-checks",
+            "-o",
+        ])
+        .arg(&lib_path)
+        .arg(&src_path)
+        .arg("-ldl");
         let out = cmd
             .output()
             .expect("compile RB-10g spool pause shim with cc");

@@ -651,20 +651,7 @@ async fn load_config_entry(dotted_key: &str) -> Result<Option<ConfigKvEntry>, St
 }
 
 fn resolve_home_directory() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let env_keys = ["USERPROFILE", "HOME"];
-    #[cfg(not(windows))]
-    let env_keys = ["HOME", "USERPROFILE"];
-
-    for key in env_keys {
-        if let Some(value) = std::env::var_os(key)
-            && !value.is_empty()
-        {
-            return Ok(PathBuf::from(value));
-        }
-    }
-
-    dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())
+    crate::utils::util::home_dir().ok_or_else(|| "cannot determine home directory".to_string())
 }
 
 fn ensure_vault_ssh_tmp_dir() -> Result<PathBuf, String> {
@@ -692,7 +679,7 @@ fn ensure_vault_ssh_tmp_dir() -> Result<PathBuf, String> {
 }
 
 fn cleanup_expired_vault_ssh_temp_files() -> Result<usize, String> {
-    let home = match dirs::home_dir() {
+    let home = match crate::utils::util::home_dir() {
         Some(home) => home,
         None => return Ok(0),
     };
@@ -771,7 +758,7 @@ async fn try_load_legacy_ssh_key_path() -> Option<String> {
     }
 
     let repo_id = load_config("libra", None, "repoid").await?;
-    let home = dirs::home_dir()?;
+    let home = crate::utils::util::home_dir()?;
     let key_path = home
         .join(".libra")
         .join("ssh-keys")
