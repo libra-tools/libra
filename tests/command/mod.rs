@@ -414,6 +414,9 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
         // do not fall back to writing `default.profraw` inside the temp repo.
         command.env("LLVM_PROFILE_FILE", llvm_profile_file);
     }
+    if let Some(storage) = std::env::var_os("LIBRA_PROTECTED_REPO_STORAGE") {
+        command.env("LIBRA_PROTECTED_REPO_STORAGE", storage);
+    }
     LimitedCommand { inner: command }
 }
 

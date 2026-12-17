@@ -185,6 +185,10 @@ set -a; source .env.test; set +a
 
 ### 3.4 本机 `cargo blaze test`
 
+本地验收统一用 `python3 tests/check_repository_schema.py -- <测试命令>` 包裹 `cargo test`、nextest 或 blaze。脚本通过 linked worktree 的 `commondir` 找到公共 SQLite 库，在测试前后只读比较迁移收据、Schema 定义和 SQLite Schema 版本。测试退出 `0` 后发现变化也会判失败，临时 fixture 的迁移不影响结果。
+
+源码构建（含 `--release`）自动保护构建 checkout 的存储。`LIBRA_PROTECTED_REPO_STORAGE` 可以增加受保护的绝对存储目录，分隔方式与平台的 `PATH` 相同。脚本将当前 checkout 的公共存储追加到该变量并传给测试进程。
+
 每次用 blaze 跑测试都使用下面的前缀，全量和单个测试一样。当前安装的 `cargo blaze` 是 ra-jit：它先执行 `cargo test --no-run`，再自己启动测试二进制，不读取 `.cargo/config.toml` 的 `[env]`。栈下限必须出现在 blaze 进程自己的环境里，libtest 才会按它创建测试线程。
 
 - `RUST_MIN_STACK=33554432`：32 MiB。不设置时新线程是 2 MiB，调试版异步帧会栈溢出并中止整个测试进程。`command::ls_remote::pkt_line_boundary_tests::pkt_line_empty_discovery_http_tail_maps_net_002` 在 2 MiB 下约 3 秒中止，在 16 MiB 及以上通过。
@@ -195,7 +199,7 @@ set -a; source .env.test; set +a
 ```bash
 # 全量 L1。L2/L3 仍由 .env.test 决定跳过还是执行。
 env RUST_MIN_STACK=33554432 RUSTUP_TOOLCHAIN=1.99.0 \
-  bash -c 'set -a; source .env.test; set +a; exec cargo blaze test --all'
+  bash -c 'set -a; source .env.test; set +a; exec python3 tests/check_repository_schema.py -- cargo blaze test --all'
 
 # 单个测试。过滤器换掉即可，两个变量不能省。
 env RUST_MIN_STACK=33554432 RUSTUP_TOOLCHAIN=1.99.0 \

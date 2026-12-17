@@ -348,6 +348,16 @@ impl From<InitError> for CliError {
                     .with_stable_code(stable_code)
                     .with_hint(error.recovery_hint())
             }
+            InitError::Io(error)
+                if error.get_ref().is_some_and(|detail| {
+                    detail.is::<crate::utils::util::ProtectedRepositoryStorage>()
+                }) =>
+            {
+                CliError::fatal(
+                    "protected Libra repository storage; use an isolated test repository or an installed Libra release",
+                )
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+            }
             InitError::Io(error) => match error.kind() {
                 io::ErrorKind::InvalidInput => CliError::command_usage(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
@@ -887,6 +897,20 @@ fn refuse_bare_symlink_conversion_marker(
 /// the CLI preflight, exactly like the in-command path does for a target the
 /// operation layer can still open (ADR-IG-03 item 2). Returns the aside path
 /// when a residue was moved.
+pub(crate) fn existing_reinit_target(args: &InitArgs) -> Option<PathBuf> {
+    if args.separate_git_dir.is_some() || args.separate_libra_dir.is_some() {
+        return None;
+    }
+    let current_dir = cur_dir();
+    let resolved_current_dir = resolve_template_target_path(&current_dir).ok()?;
+    let target_dir = resolve_init_target(&current_dir, &args.repo_directory).ok()?;
+    if target_dir != resolved_current_dir {
+        return None;
+    }
+    let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::is_valid_storage_dir(&root_dir).then_some(target_dir)
+}
+
 pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, InitError> {
     let Some(raw_source) = args.from_git_repository.as_deref() else {
         return Ok(None);
@@ -895,6 +919,7 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
     refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
     let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::check_protected_repository_path(&root_dir)?;
     if init_conversion::read_marker(&root_dir).is_none() {
         return Ok(None);
     }
@@ -937,6 +962,8 @@ async fn run_init_internal(
     let _scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
     let current_dir = cur_dir();
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
+    let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::check_protected_repository_path(&root_dir)?;
 
     // Legacy Libra `--separate-libra-dir` remains refused with a migration hint.
     if args.separate_libra_dir.is_some() {

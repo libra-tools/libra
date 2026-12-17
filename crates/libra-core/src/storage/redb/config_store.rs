@@ -1035,6 +1035,8 @@ impl RedbConfigStore {
     ///   parent_dir, ReplaceIfExists = false)` → requested-path identity verify.
     /// - **Other platforms:** fail closed (`BackendInternal`).
     pub fn create(path: impl AsRef<Path>, role: DatabaseRole) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("create redb config store", err))?;
         Self::create_inner(path.as_ref(), role, || Ok(()), |_| {})
     }
 

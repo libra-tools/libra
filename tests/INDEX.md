@@ -277,6 +277,18 @@ relevant source entry above.
 
 ---
 
+## Cross-repo static guards (unit tests in `src/`)
+
+These unit tests live inside the root `libra` crate (`--lib`) rather than `tests/`,
+so they are not integration `--test` targets, but they scan production source files
+across the workspace and must run before pushing PRs that touch storage paths or CLI wiring:
+
+- `libra --lib command::maintenance::tests::every_storage_rooted_file_is_a_classified_gc_source`:
+  scans `src/` and `crates/` for `<storage>.join(...)` literals and fails if any new
+  storage-rooted path is missing from `GC_OBJECT_FILE_SOURCE_INVENTORY` or `NOT_AN_OBJECT_SOURCE`.
+
+---
+
 ## Maintenance
 
 - Every new `tests/<name>.rs` must add a row here in the same PR (enforced by

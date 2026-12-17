@@ -347,6 +347,8 @@ impl SqliteGitStateStore {
 
     /// Open an existing repository SQLite database strictly read-only.
     pub async fn open_read_only(path: impl AsRef<Path>) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("open sqlite Git state store read-only", err))?;
         let filename = std::path::absolute(path.as_ref()).map_err(|err| {
             StorageBackendError::io("resolve sqlite git state read-only path", err)
         })?;

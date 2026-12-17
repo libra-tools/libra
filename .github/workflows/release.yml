@@ -98,6 +98,7 @@ jobs:
         shell: bash
         env:
           CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
+          LIBRA_OFFICIAL_RELEASE_BUILD: "1"
         run: |
           set -euo pipefail
           BINARY_NAME="${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}"
@@ -157,6 +158,8 @@ jobs:
       - name: Build Dual-Channel Binaries (Windows)
         if: matrix.target.os == 'windows'
         shell: pwsh
+        env:
+          LIBRA_OFFICIAL_RELEASE_BUILD: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true

@@ -1158,6 +1158,8 @@ impl RedbGitStateStore {
     /// and all `RB-05` state tables initialized (`0600` on Unix, `hard_link` publish).
     pub fn create(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref();
+        crate::utils::util::check_protected_repository_path(path)
+            .map_err(|err| StorageBackendError::io("create redb git state store", err))?;
         if fs::symlink_metadata(path).is_ok() {
             return Err(StorageBackendError::Io {
                 context: "create redb git state store",
