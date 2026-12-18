@@ -42,6 +42,32 @@ use super::{init_repo_via_cli, run_libra_command};
 #[path = "../helpers/reasoning_artifact.rs"]
 mod reasoning_lifecycle_fixture;
 
+fn set_mtime(path: &Path, mtime: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)?.set_modified(mtime)
+    }
+
+    #[cfg(windows)]
+    {
+        let original_permissions = std::fs::metadata(path)?.permissions();
+        let was_readonly = original_permissions.readonly();
+        if was_readonly {
+            let mut writable = original_permissions.clone();
+            writable.set_readonly(false);
+            std::fs::set_permissions(path, writable)?;
+        }
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(mtime));
+        if was_readonly {
+            std::fs::set_permissions(path, original_permissions)?;
+        }
+        result
+    }
+}
+
 const SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
 
 #[tokio::test]
@@ -799,10 +825,11 @@ fn run_two_gc_scans(repo: &Path) {
     for entry in walkdir::WalkDir::new(repo.join(".libra/objects")) {
         let entry = entry.expect("enumerate fixture objects");
         if entry.file_type().is_file() {
-            std::fs::File::open(entry.path())
-                .expect("open fixture object")
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
-                .expect("age fixture object");
+            set_mtime(
+                entry.path(),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            )
+            .expect("age fixture object");
         }
     }
     let args = ["maintenance", "run", "--task", "gc"];

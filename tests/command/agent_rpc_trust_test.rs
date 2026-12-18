@@ -10,6 +10,32 @@ use std::path::Path;
 
 use super::{init_repo_via_cli, run_libra_command_with_stdin_and_env};
 
+fn set_mtime(path: &Path, mtime: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)?.set_modified(mtime)
+    }
+
+    #[cfg(windows)]
+    {
+        let original_permissions = std::fs::metadata(path)?.permissions();
+        let was_readonly = original_permissions.readonly();
+        if was_readonly {
+            let mut writable = original_permissions.clone();
+            writable.set_readonly(false);
+            std::fs::set_permissions(path, writable)?;
+        }
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(mtime));
+        if was_readonly {
+            std::fs::set_permissions(path, original_permissions)?;
+        }
+        result
+    }
+}
+
 fn plant_script(dir: &Path, slug: &str, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(format!("libra-agent-{slug}"));
@@ -207,12 +233,11 @@ fn mtime_only_drift_revokes_trust() {
     );
 
     // Backdate the binary's mtime — bytes unchanged.
-    let touch = std::process::Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(&binary)
-        .status()
-        .expect("run touch");
-    assert!(touch.success(), "touch must backdate the fixture");
+    set_mtime(
+        &binary,
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800),
+    )
+    .expect("backdate the fixture");
 
     let invoke = run_with_path(
         &["agent", "rpc", "invoke", "ext", "provider_kind"],

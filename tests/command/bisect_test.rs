@@ -37,7 +37,8 @@ fn run_libra_command(args: &[&str], cwd: &std::path::Path) -> std::process::Outp
     let config_home = home.join(".config");
     std::fs::create_dir_all(&config_home).expect("failed to create isolated config directory");
 
-    Command::new(env!("CARGO_BIN_EXE_libra"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -47,9 +48,16 @@ fn run_libra_command(args: &[&str], cwd: &std::path::Path) -> std::process::Outp
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LANG", "C")
         .env("LC_ALL", "C")
-        .env("LIBRA_TEST_ENV", "1")
-        .output()
-        .expect("failed to execute libra binary")
+        .env("LIBRA_TEST_ENV", "1");
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    command.output().expect("failed to execute libra binary")
 }
 
 /// Initialize a repository through the CLI to exercise the real process entrypoint.
@@ -1240,7 +1248,8 @@ fn bisect_first_parent_shrinks_candidate_set() {
     std::fs::create_dir_all(home.join(".config")).unwrap();
 
     let run = |args: &[&str]| -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_libra"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+        command
             .args(args)
             .current_dir(p)
             .env_clear()
@@ -1250,9 +1259,16 @@ fn bisect_first_parent_shrinks_candidate_set() {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("LIBRA_COMMITTER_NAME", "Tester")
-            .env("LIBRA_COMMITTER_EMAIL", "t@t.test")
-            .output()
-            .expect("run libra")
+            .env("LIBRA_COMMITTER_EMAIL", "t@t.test");
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        command.output().expect("run libra")
     };
     let commit_file = |name: &str, msg: &str| {
         std::fs::write(p.join(name), format!("{name}\n")).unwrap();

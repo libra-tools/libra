@@ -510,6 +510,7 @@ async fn test_remove_modified_file() {
         .open(&file_path)
         .unwrap();
     file.write_all(b" - Modified").unwrap();
+    drop(file);
 
     // Remove the file
     let args = RemoveArgs {

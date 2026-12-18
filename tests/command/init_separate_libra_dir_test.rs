@@ -255,7 +255,9 @@ fn cfp07_clone_separate_git_dir_persists_core_worktree_and_resolves_paths() {
     );
     assert_eq!(
         libra::utils::util::resolve_repo_gitdir(&work),
-        Some(fs::canonicalize(&git_dir).unwrap())
+        Some(libra::utils::util::normalize_canonical_path(
+            fs::canonicalize(&git_dir).unwrap(),
+        ))
     );
 }
 

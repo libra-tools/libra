@@ -97,7 +97,8 @@ fn identity_tests_preserve_inherited_environment() {
         let ready = root.join("child-ready");
         let returned = root.join("original-returned");
         std::fs::create_dir_all(&libra_home).expect("isolated Libra home");
-        let child = Command::new(std::env::current_exe().expect("command-test executable"))
+        let mut command = Command::new(std::env::current_exe().expect("command-test executable"));
+        command
             .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
             .env_clear()
             .env(CHILD_CASE, case)
@@ -118,9 +119,19 @@ fn identity_tests_preserve_inherited_environment() {
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn supervised identity test");
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            let child_tmp = root.join("child-tmp");
+            std::fs::create_dir_all(&child_tmp).expect("create isolated child temp directory");
+            command.env("TEMP", &child_tmp).env("TMP", &child_tmp);
+            for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        let child = command.spawn().expect("spawn supervised identity test");
         let mut child = ReapedChild(child);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {

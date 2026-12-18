@@ -540,7 +540,9 @@ fn libra_dir_snapshot(repo: &Path) -> std::collections::BTreeMap<String, Vec<u8>
                 // The SQLite database is touched by any command that opens it
                 // (WAL checkpointing), so the no-write assertion covers the
                 // object/ref files gc actually writes.
-                if rel.starts_with("libra.db") || rel.starts_with("object-index-repair-locks/") {
+                let rel_norm = rel.replace('\\', "/");
+                if rel.starts_with("libra.db") || rel_norm.starts_with("object-index-repair-locks/")
+                {
                     continue;
                 }
                 if let Ok(bytes) = fs::read(&path) {

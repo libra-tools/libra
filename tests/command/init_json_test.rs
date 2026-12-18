@@ -35,7 +35,10 @@ fn json_init_returns_structured_schema() {
         Path::new(path).is_absolute(),
         "path should be absolute, got: {path}"
     );
-    assert!(path.ends_with("/.libra"));
+    assert!(
+        Path::new(path).file_name() == Some(std::ffi::OsStr::new(".libra")),
+        "expected path ending in .libra, got: {path}"
+    );
     assert_eq!(data["bare"], false);
     assert_eq!(data["initial_branch"].as_str(), Some("main"));
     assert_eq!(data["object_format"].as_str(), Some("sha1"));

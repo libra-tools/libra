@@ -21,6 +21,32 @@ use super::{
 
 mod squash_conflicts;
 
+fn set_mtime(path: &Path, mtime: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)?.set_modified(mtime)
+    }
+
+    #[cfg(windows)]
+    {
+        let original_permissions = fs::metadata(path)?.permissions();
+        let was_readonly = original_permissions.readonly();
+        if was_readonly {
+            let mut writable = original_permissions.clone();
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable)?;
+        }
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(mtime));
+        if was_readonly {
+            fs::set_permissions(path, original_permissions)?;
+        }
+        result
+    }
+}
+
 fn git(args: &[&str], cwd: &Path) {
     let output = Command::new("git")
         .current_dir(cwd)
@@ -1479,18 +1505,10 @@ async fn test_incremental_repack_consolidates_with_linked_worktree_roots() {
     // Age the fetch packs past the deletion grace window (a just-written
     // pack is deliberately RETAINED so an in-flight fetch's ref update can
     // land — here we prove the aged-out deletion path).
-    let stamp = (chrono::Utc::now() - chrono::Duration::hours(2))
-        .format("%Y%m%d%H%M")
-        .to_string();
+    let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
     for entry in std::fs::read_dir(&pack_dir).expect("read pack dir") {
         let entry = entry.expect("pack entry");
-        let status = std::process::Command::new("touch")
-            .arg("-t")
-            .arg(&stamp)
-            .arg(entry.path())
-            .status()
-            .expect("spawn touch");
-        assert!(status.success(), "backdating pack must succeed");
+        set_mtime(&entry.path(), mtime).expect("backdating pack must succeed");
     }
     let repack = run_libra_command(
         &["maintenance", "run", "--task", "incremental-repack"],

@@ -1708,7 +1708,9 @@ fn test_clone_object_alternates_flags_are_noops() {
     );
     let alts = run_libra_command(&["alternates", "list"], &d3);
     assert!(
-        String::from_utf8_lossy(&alts.stdout).contains(".libra/objects"),
+        String::from_utf8_lossy(&alts.stdout)
+            .replace('\\', "/")
+            .contains(".libra/objects"),
         "clone d3 borrows from the source"
     );
 }
@@ -7773,6 +7775,19 @@ fn cln04_fetch_no_tags_updates_only_start_tag() {
 // CLN-05 (Issue #530): `clone --bundle-uri` single bundle
 // ============================================================================
 
+fn path_to_file_uri(path: &Path) -> String {
+    match url::Url::from_file_path(path) {
+        Ok(url) => url.to_string(),
+        Err(()) => {
+            if cfg!(windows) {
+                format!("file:///{}", path.display().to_string().replace('\\', "/"))
+            } else {
+                format!("file://{}", path.display())
+            }
+        }
+    }
+}
+
 struct Cln05FxB {
     _root: tempfile::TempDir,
     home: std::path::PathBuf,
@@ -8305,7 +8320,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--depth=1".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8323,7 +8338,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--depth=1".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8341,7 +8356,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--shallow-since=2020-01-01".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8359,7 +8374,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--shallow-since=2020-01-01".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8377,7 +8392,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--shallow-exclude=A".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8395,7 +8410,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=clone-from/B.bundle".into(),
         "--shallow-exclude=A".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8413,7 +8428,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=".into(),
         "--depth=1".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8431,7 +8446,7 @@ cln05_u_refusal_gates!(
         "clone".into(),
         "--bundle-uri=".into(),
         "--depth=1".into(),
-        format!("file://{}", fx.clone_from.display()),
+        path_to_file_uri(&fx.clone_from),
         "d".into(),
     ]
 );
@@ -8459,7 +8474,10 @@ fn cln05_relative_path_applied() {
 #[test]
 fn cln05_file_url_applied() {
     let fx = cln05_fx_b();
-    let uri = format!("--bundle-uri=file://{}/B.bundle", fx.clone_from.display());
+    let uri = format!(
+        "--bundle-uri={}",
+        path_to_file_uri(&fx.clone_from.join("B.bundle"))
+    );
     let out = super::run_libra_command(&["--json", "clone", &uri, "clone-from", "d"], &fx.work);
     let json = cln05_parse_json(&out);
     assert_eq!(
@@ -8737,7 +8755,7 @@ fn cln05_last_wins() {
 #[test]
 fn cln05_no_bundle_uri_cancels() {
     let fx = cln05_fx_b();
-    let src_url = format!("file://{}", fx.clone_from.display());
+    let src_url = path_to_file_uri(&fx.clone_from);
     let out = super::run_libra_command(
         &[
             "clone",
@@ -9438,17 +9456,17 @@ fn cln06_clone_with_list(fx: &Cln05FxB, bundle_uri_arg: &str, dest: &str) -> std
 #[test]
 fn cln06_all_file_url() {
     let fx = cln06_fx_b();
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     let list_path = cln06_write_list(
         &fx,
         "list-all-file.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = all\n\
-             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
-             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n"
+             [bundle \"bundle-1\"]\n\turi = {cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = {cf}/bundle-2.bundle\n"
         ),
     );
-    let uri = format!("file://{}", list_path.display());
+    let uri = path_to_file_uri(&list_path);
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, &uri, "dst"));
     assert_eq!(
         cln06_applied_names(&json),
@@ -9491,16 +9509,16 @@ fn cln06_interior_prerequisite() {
 }
 
 fn cln06_some_missing_list(fx: &Cln05FxB) -> String {
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     cln06_write_list(
         fx,
         "list-some-missing.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = all\n\
-             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
-             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
-             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\
-             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+             [bundle \"bundle-0\"]\n\turi = {cf}/bundle-0.bundle\n\
+             [bundle \"bundle-1\"]\n\turi = {cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = {cf}/bundle-2.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = {cf}/bundle-5.bundle\n"
         ),
     );
     "list-some-missing.cfg".to_string()
@@ -9524,8 +9542,8 @@ fn cln06_all_some_missing_warning() {
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
     let warnings = cln05_warnings(&json);
     let expected = format!(
-        "failed to download bundle from URI 'file://{}/bundle-0.bundle'",
-        fx.clone_from.display()
+        "failed to download bundle from URI '{}'",
+        path_to_file_uri(&fx.clone_from.join("bundle-0.bundle"))
     );
     assert!(
         warnings.iter().any(|w| w.contains(&expected)),
@@ -9534,16 +9552,16 @@ fn cln06_all_some_missing_warning() {
 }
 
 fn cln06_thin_list(fx: &Cln05FxB) -> String {
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     cln06_write_list(
         fx,
         "list-thin.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = all\n\
-             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
-             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\
-             [bundle \"bundle-3\"]\n\turi = file://{cf}/bundle-3.bundle\n\
-             [bundle \"bundle-4\"]\n\turi = file://{cf}/bundle-4.bundle\n"
+             [bundle \"bundle-1\"]\n\turi = {cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = {cf}/bundle-2.bundle\n\
+             [bundle \"bundle-3\"]\n\turi = {cf}/bundle-3.bundle\n\
+             [bundle \"bundle-4\"]\n\turi = {cf}/bundle-4.bundle\n"
         ),
     );
     "list-thin.cfg".to_string()
@@ -9582,14 +9600,14 @@ fn cln06_thin_bundle_completed_no_warning() {
 #[test]
 fn cln06_all_all_missing() {
     let fx = cln06_fx_b();
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     cln06_write_list(
         &fx,
         "list-all-missing.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = all\n\
-             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
-             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+             [bundle \"bundle-0\"]\n\turi = {cf}/bundle-0.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = {cf}/bundle-5.bundle\n"
         ),
     );
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-all-missing.cfg", "dst"));
@@ -9599,15 +9617,15 @@ fn cln06_all_all_missing() {
 #[test]
 fn cln06_any_mode() {
     let fx = cln06_fx_b();
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     cln06_write_list(
         &fx,
         "list-any.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = any\n\
-             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
-             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
-             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+             [bundle \"bundle-0\"]\n\turi = {cf}/bundle-0.bundle\n\
+             [bundle \"bundle-1\"]\n\turi = {cf}/bundle-1.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = {cf}/bundle-5.bundle\n"
         ),
     );
     let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-any.cfg", "dst"));
@@ -9741,14 +9759,14 @@ fn cln06_later_supplier_applied() {
 }
 
 fn cln06_creation_token_list(fx: &Cln05FxB) -> String {
-    let cf = fx.clone_from.display();
+    let cf = path_to_file_uri(&fx.clone_from);
     cln06_write_list(
         fx,
         "list-token.cfg",
         &format!(
             "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n\
-             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\tcreationToken = 1\n\
-             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\tcreationToken = 2\n"
+             [bundle \"bundle-1\"]\n\turi = {cf}/bundle-1.bundle\n\tcreationToken = 1\n\
+             [bundle \"bundle-2\"]\n\turi = {cf}/bundle-2.bundle\n\tcreationToken = 2\n"
         ),
     );
     "list-token.cfg".to_string()
@@ -9895,7 +9913,7 @@ fn cln07_all_wanted_in_bundle_fetches_nothing() {
 fn cln07_bundle_list_all_wanted_fetches_nothing() {
     let fx = cln06_fx_b();
     let list_name = cln06_creation_token_list(&fx);
-    let list_uri = format!("file://{}", fx.work.join(&list_name).display());
+    let list_uri = path_to_file_uri(&fx.work.join(&list_name));
     let out = super::run_libra_command(
         &[
             "--json",
@@ -13029,7 +13047,7 @@ fn cfp01_bundle_uri_refs_bundles_config_and_git_trace_packet() {
     // 1. Clone with `--no-local --bundle-uri=<creationToken-list>` + `GIT_TRACE_PACKET`:
     //    verifies `refs/bundles/heads/{base,left}` persistence, `fetch.bundleURI` &
     //    `fetch.bundleCreationToken`, and `clone> have <tip>` packet trace lines.
-    let list_uri = format!("file://{}/{}", fx.work.display(), list);
+    let list_uri = path_to_file_uri(&fx.work.join(&list));
     let out = run_libra_command_with_env(
         &[
             "clone",
@@ -13125,7 +13143,7 @@ fn cfp01_bundle_uri_refs_bundles_config_and_git_trace_packet() {
         &[
             "clone",
             "--no-local",
-            &format!("--bundle-uri=file://{}", full_bundle.display()),
+            &format!("--bundle-uri={}", path_to_file_uri(&full_bundle)),
             all_src.to_str().unwrap(),
             "dst-nowant",
         ],
@@ -13615,7 +13633,7 @@ fn cfp01_clone_recurse_submodules_filter_propagation_and_reference_if_able() {
         &run_libra_command(&["commit", "-m", "super c1", "--no-verify"], &super_src),
         "commit super c1",
     );
-    let sub_url = format!("file://{}", sub_src.display());
+    let sub_url = path_to_file_uri(&sub_src);
     assert_cli_success(
         &run_libra_command(&["submodule", "add", &sub_url, "sub"], &super_src),
         "submodule add sub",
@@ -13624,7 +13642,7 @@ fn cfp01_clone_recurse_submodules_filter_propagation_and_reference_if_able() {
         &run_libra_command(&["commit", "-m", "add sub", "--no-verify"], &super_src),
         "commit super add sub",
     );
-    let super_url = format!("file://{}", super_src.display());
+    let super_url = path_to_file_uri(&super_src);
 
     // 3. Upfront validation guards for `--also-filter-submodules`.
     let err_no_filter = run_libra_command(

@@ -2172,7 +2172,7 @@ async fn test_config_path_json_reports_source_and_legacy_fields() {
     assert_eq!(doc["data"]["legacy_exists"], false);
     assert_eq!(
         doc["data"]["legacy_path"],
-        home.join(".libra/config.db").to_str().unwrap()
+        home.join(".libra").join("config.db").to_str().unwrap()
     );
 }
 
@@ -2789,7 +2789,7 @@ async fn test_config_typed_get() {
     assert_cli_success(&pa, "--path get");
     let pout = String::from_utf8_lossy(&pa.stdout);
     assert!(
-        !pout.trim().starts_with('~') && pout.trim().ends_with("/work"),
+        !pout.trim().starts_with('~') && std::path::Path::new(pout.trim()).ends_with("work"),
         "--path must expand a leading ~/: {pout}"
     );
 
@@ -15616,8 +15616,10 @@ fn gic02_include_path_includeif_onbranch_and_tc1703_reinit() {
     // 3. Cycle guard fails closed with exit 128.
     let cyc_a = env.outside.join("cyc-a.ini");
     let cyc_b = env.outside.join("cyc-b.ini");
-    std::fs::write(&cyc_a, format!("[include]\n\tpath = {}\n", cyc_b.display())).expect("cyc_a");
-    std::fs::write(&cyc_b, format!("[include]\n\tpath = {}\n", cyc_a.display())).expect("cyc_b");
+    let cyc_a_path = cyc_a.to_string_lossy().replace('\\', "/");
+    let cyc_b_path = cyc_b.to_string_lossy().replace('\\', "/");
+    std::fs::write(&cyc_a, format!("[include]\n\tpath = {cyc_b_path}\n")).expect("cyc_a");
+    std::fs::write(&cyc_b, format!("[include]\n\tpath = {cyc_a_path}\n")).expect("cyc_b");
     let cyc_spec = format!("include.path={}", cyc_a.display());
     let cyc_out = env.run(&["-c", &cyc_spec, "config", "--list"]);
     assert!(

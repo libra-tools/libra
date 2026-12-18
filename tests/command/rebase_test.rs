@@ -10010,6 +10010,14 @@ fn rebase_sign_failpoint_inert_without_libra_test() {
     // Spawn libra directly with LIBRA_TEST explicitly absent, setting only the failpoint var.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
     cmd.env_clear();
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);
     }

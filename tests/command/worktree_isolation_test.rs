@@ -45,6 +45,12 @@ fn abbrev_head(dir: &std::path::Path) -> String {
         .to_string()
 }
 
+fn canon(path: &std::path::Path) -> std::path::PathBuf {
+    libra::utils::util::normalize_canonical_path(
+        path.canonicalize().expect("canonicalize test path"),
+    )
+}
+
 #[test]
 fn linked_worktree_has_isolated_head_and_index() {
     let repo = repo_with_feature();
@@ -243,8 +249,14 @@ fn rev_parse_git_dir_is_worktree_local() {
             .to_string();
     let wt_libra = wt.join(".libra");
     // The linked worktree's --git-dir must be ITS OWN .libra, not the main's.
+    let canonical_git_dir = std::fs::canonicalize(&git_dir)
+        .ok()
+        .map(libra::utils::util::normalize_canonical_path);
+    let canonical_wt_libra = std::fs::canonicalize(&wt_libra)
+        .ok()
+        .map(libra::utils::util::normalize_canonical_path);
     assert!(
-        std::fs::canonicalize(&git_dir).ok() == std::fs::canonicalize(&wt_libra).ok(),
+        canonical_git_dir == canonical_wt_libra,
         "linked --git-dir should be the worktree-local gitdir: got {git_dir}, want {}",
         wt_libra.display()
     );
@@ -2306,13 +2318,36 @@ fn gc_and_repack_run_in_multi_worktree_repo_keeping_private_roots() {
     assert_cli_success(&cat, "staged-only blob survives repack");
 }
 
+fn set_mtime(path: &std::path::Path, mtime: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)?.set_modified(mtime)
+    }
+
+    #[cfg(windows)]
+    {
+        let original_permissions = std::fs::metadata(path)?.permissions();
+        let was_readonly = original_permissions.readonly();
+        if was_readonly {
+            let mut writable = original_permissions.clone();
+            writable.set_readonly(false);
+            std::fs::set_permissions(path, writable)?;
+        }
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(mtime));
+        if was_readonly {
+            std::fs::set_permissions(path, original_permissions)?;
+        }
+        result
+    }
+}
+
 /// Age every loose object file past the gc prune grace window so a test can
 /// prove ROOT-based survival rather than freshness-based survival.
 pub(crate) fn backdate_loose_objects(repo: &std::path::Path) {
-    // POSIX `touch -t [[CC]YY]MMDDhhmm` (portable, unlike GNU `-d`).
-    let stamp = (chrono::Utc::now() - chrono::Duration::hours(2))
-        .format("%Y%m%d%H%M")
-        .to_string();
+    let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
     let objects = repo.join(".libra/objects");
     let shards = std::fs::read_dir(&objects).expect("read objects dir");
     for shard in shards {
@@ -2323,18 +2358,13 @@ pub(crate) fn backdate_loose_objects(repo: &std::path::Path) {
         let files = std::fs::read_dir(shard.path()).expect("read objects shard");
         for file in files {
             let file = file.expect("loose object entry");
-            let status = std::process::Command::new("touch")
-                .arg("-t")
-                .arg(&stamp)
-                .arg(file.path())
-                .status()
-                .expect("spawn touch");
-            assert!(
-                status.success(),
-                "backdating '{}' must succeed (a silently-fresh object would let the \
-                 grace window mask a missing root)",
-                file.path().display()
-            );
+            set_mtime(&file.path(), mtime).unwrap_or_else(|error| {
+                panic!(
+                    "backdating '{}' must succeed (a silently-fresh object would let the \
+                     grace window mask a missing root): {error}",
+                    file.path().display()
+                )
+            });
         }
     }
 }
@@ -2481,7 +2511,7 @@ fn editor_buffers_are_worktree_local_not_shared() {
         8,
         "each editor-driven command ran once per worktree: {paths:?}"
     );
-    let wt_canon = wt.canonicalize().expect("canonicalize wt");
+    let wt_canon = canon(&wt);
     for (pair, name) in [
         (&paths[0..2], "TAG_EDITMSG"),
         (&paths[2..4], "NOTES_EDITMSG"),
@@ -3439,10 +3469,11 @@ fn linked_cherry_pick_edit_message_isolated() {
     let edited = edited.trim();
     // Canonicalize the expectation: the resolver hands out canonical paths,
     // and macOS tempdirs live behind the /var -> /private/var alias.
-    let expected_gitdir = wt
-        .join(".libra")
-        .canonicalize()
-        .unwrap_or_else(|_| wt.join(".libra"));
+    let expected_gitdir = libra::utils::util::normalize_canonical_path(
+        wt.join(".libra")
+            .canonicalize()
+            .unwrap_or_else(|_| wt.join(".libra")),
+    );
     assert_eq!(
         edited,
         expected_gitdir
@@ -4456,15 +4487,11 @@ fn sequencer_state_rows_are_gc_roots_across_scopes() {
         .join(&oid[..2])
         .join(&oid[2..]);
     assert!(loose.exists(), "the orphan commit is a loose object");
-    assert!(
-        std::process::Command::new("touch")
-            .args(["-t", "200001010000"])
-            .arg(&loose)
-            .status()
-            .expect("spawn touch")
-            .success(),
-        "backdate the orphan object"
-    );
+    set_mtime(
+        &loose,
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+    )
+    .expect("backdate the orphan object");
     assert_cli_success(
         &run_libra_command(&["maintenance", "run", "--task", "gc"], main),
         "gc records the candidate",
@@ -5882,7 +5909,7 @@ fn worktree_add_sweeps_stale_scope_rows() {
     // Pre-create the (empty) directory so its canonical path — and thus the
     // deterministic instance id — can be computed before the add.
     std::fs::create_dir_all(&wt).unwrap();
-    let canonical = std::fs::canonicalize(&wt).unwrap();
+    let canonical = canon(&wt);
     let stale_id = libra::utils::util::worktree_instance_id(&canonical);
 
     // Plant "leaked" rows for that id, as if a prior remove's GC failed.
@@ -6988,7 +7015,7 @@ fn remove_is_lease_gated_and_expiry_unblocks() {
         ),
         "worktree add",
     );
-    let wt_canonical = wt.canonicalize().expect("canonical wt");
+    let wt_canonical = canon(&wt);
     let wt_id = std::fs::read_to_string(wt.join(".libra").join("worktree_id"))
         .expect("id")
         .trim()
@@ -7334,7 +7361,7 @@ fn worktree_repair_path_refuses_v1_registry_until_upgrade() {
 fn v1_upgrade_never_crowns_a_linked_entry_as_main() {
     let dir = repo_with_feature();
     let main = dir.path();
-    let canonical_main = main.canonicalize().expect("canonical main");
+    let canonical_main = canon(main);
     let wt = main.join("wt-crown");
     assert_cli_success(
         &run_libra_command(
@@ -7353,7 +7380,7 @@ fn v1_upgrade_never_crowns_a_linked_entry_as_main() {
         .expect("linked gitdir id")
         .trim()
         .to_string();
-    let canonical_wt = wt.canonicalize().expect("canonical wt");
+    let canonical_wt = canon(&wt);
     let registry = main.join(".libra").join("worktrees.json");
 
     // Case 1: multi-main v1 — the linked entry is (wrongly) marked main too.
@@ -7691,7 +7718,7 @@ async fn worktree_remove_delete_crash_repair() {
         &run_libra_command(&["switch", "feature"], &wt),
         "seed scoped HEAD row",
     );
-    let canonical_wt = wt.canonicalize().expect("canonical wt");
+    let canonical_wt = canon(&wt);
     let worktree_id = std::fs::read_to_string(wt.join(".libra").join("worktree_id"))
         .expect("id")
         .trim()
@@ -7705,12 +7732,17 @@ async fn worktree_remove_delete_crash_repair() {
     );
     let conn = Database::connect(&db_url).await.expect("connect repo db");
     let backend = conn.get_database_backend();
+    let payload = serde_json::json!({
+        "path": canonical_wt.to_string_lossy(),
+        "delete_dir": true,
+    })
+    .to_string()
+    .replace('\'', "''");
     conn.execute_raw(Statement::from_string(
         backend,
         format!(
             "INSERT INTO worktree_intent_journal (op, worktree_id, payload, created_at) \
-             VALUES ('remove', '{worktree_id}', '{{\"path\":\"{}\",\"delete_dir\":true}}', 0);",
-            canonical_wt.to_string_lossy().replace('\\', "/")
+             VALUES ('remove', '{worktree_id}', '{payload}', 0);"
         ),
     ))
     .await
@@ -7908,7 +7940,7 @@ async fn move_crash_ambiguous_states_keep_journal() {
         ),
         "worktree add",
     );
-    let canonical_wt = wt.canonicalize().expect("canonical src");
+    let canonical_wt = canon(&wt);
     let dest = main.join("wt-move-dest");
     let worktree_id = std::fs::read_to_string(wt.join(".libra").join("worktree_id"))
         .expect("id")
@@ -7919,7 +7951,8 @@ async fn move_crash_ambiguous_states_keep_journal() {
         "sqlite://{}?mode=rwc",
         main.join(".libra/libra.db").display()
     );
-    let plant = |payload: String| {
+    let plant = |payload: serde_json::Value| {
+        let payload = payload.to_string().replace('\'', "''");
         let db_url = db_url.clone();
         let worktree_id = worktree_id.clone();
         async move {
@@ -7958,12 +7991,11 @@ async fn move_crash_ambiguous_states_keep_journal() {
 
     // Case 1: Present/Present — entry registered at src, dest recreated.
     std::fs::create_dir_all(&dest).expect("recreate dest");
-    let payload = format!(
-        "{{\"src\":\"{}\",\"dest\":\"{}\"}}",
-        canonical_wt.to_string_lossy(),
-        dest.to_string_lossy()
-    );
-    plant(payload.clone()).await;
+    plant(serde_json::json!({
+        "src": canonical_wt.to_string_lossy(),
+        "dest": dest.to_string_lossy(),
+    }))
+    .await;
     assert_cli_success(
         &run_libra_command(&["worktree", "repair", "--confirm"], main),
         "repair with ambiguous move (present/present)",
@@ -8039,8 +8071,8 @@ async fn move_crash_recovery_never_adopts_foreign_destination_entry() {
             "worktree add",
         );
     }
-    let x_canonical = x.canonicalize().expect("canonical x");
-    let y_canonical = y.canonicalize().expect("canonical y");
+    let x_canonical = canon(&x);
+    let y_canonical = canon(&y);
     let x_id = std::fs::read_to_string(x.join(".libra").join("worktree_id"))
         .expect("x id")
         .trim()
@@ -8085,13 +8117,17 @@ async fn move_crash_recovery_never_adopts_foreign_destination_entry() {
     .await
     .expect("mirror row");
     // Stale move journal for X targeting Y's (now-tombstoned) path.
+    let payload = serde_json::json!({
+        "src": x_canonical.to_string_lossy(),
+        "dest": y_canonical.to_string_lossy(),
+    })
+    .to_string()
+    .replace('\'', "''");
     conn.execute_raw(Statement::from_string(
         backend,
         format!(
             "INSERT INTO worktree_intent_journal (op, worktree_id, payload, created_at) \
-             VALUES ('move', '{x_id}', '{{\"src\":\"{}\",\"dest\":\"{}\"}}', 0);",
-            x_canonical.to_string_lossy(),
-            y_canonical.to_string_lossy()
+             VALUES ('move', '{x_id}', '{payload}', 0);"
         ),
     ))
     .await
@@ -8144,7 +8180,7 @@ async fn stale_reattach_journal_does_not_unfreeze_later_detach() {
         ),
         "worktree add",
     );
-    let canonical_wt = wt.canonicalize().expect("canonical wt");
+    let canonical_wt = canon(&wt);
     let worktree_id = std::fs::read_to_string(wt.join(".libra").join("worktree_id"))
         .expect("id")
         .trim()
@@ -8168,12 +8204,17 @@ async fn stale_reattach_journal_does_not_unfreeze_later_detach() {
     );
     let conn = Database::connect(&db_url).await.expect("connect");
     let backend = conn.get_database_backend();
+    let payload = serde_json::json!({
+        "path": canonical_wt.to_string_lossy(),
+        "reattach": true,
+    })
+    .to_string()
+    .replace('\'', "''");
     conn.execute_raw(Statement::from_string(
         backend,
         format!(
             "INSERT INTO worktree_intent_journal (op, worktree_id, payload, created_at) \
-             VALUES ('add', '{worktree_id}', '{{\"path\":\"{}\",\"reattach\":true}}', 0);",
-            canonical_wt.to_string_lossy()
+             VALUES ('add', '{worktree_id}', '{payload}', 0);"
         ),
     ))
     .await
@@ -8621,7 +8662,8 @@ async fn interrupted_add_new_branch_crash_repair() {
         "sqlite://{}?mode=rwc",
         main.join(".libra/libra.db").display()
     );
-    let plant = |payload: String| {
+    let plant = |payload: serde_json::Value| {
+        let payload = payload.to_string().replace('\'', "''");
         let db_url = db_url.clone();
         async move {
             let conn = Database::connect(&db_url).await.expect("connect");
@@ -8638,10 +8680,13 @@ async fn interrupted_add_new_branch_crash_repair() {
             conn.close().await.expect("close");
         }
     };
-    plant(format!(
-        "{{\"path\":\"{}\",\"create_branch\":{{\"name\":\"crash-topic\",\"start\":\"{feature_tip}\"}}}}",
-        wt.to_string_lossy()
-    ))
+    plant(serde_json::json!({
+        "path": wt.to_string_lossy(),
+        "create_branch": {
+            "name": "crash-topic",
+            "start": feature_tip.as_str(),
+        },
+    }))
     .await;
 
     // Lock-failure leg first: with the branch-attach lock unacquirable
@@ -8725,10 +8770,13 @@ async fn interrupted_add_new_branch_crash_repair() {
         &run_libra_command(&["branch", "crash-topic-2", "HEAD"], main),
         "create second branch at the moved tip",
     );
-    plant(format!(
-        "{{\"path\":\"{}\",\"create_branch\":{{\"name\":\"crash-topic-2\",\"start\":\"{feature_tip}\"}}}}",
-        wt.to_string_lossy()
-    ))
+    plant(serde_json::json!({
+        "path": wt.to_string_lossy(),
+        "create_branch": {
+            "name": "crash-topic-2",
+            "start": feature_tip.as_str(),
+        },
+    }))
     .await;
     assert_cli_success(
         &run_libra_command(&["worktree", "repair", "--confirm"], main),
@@ -8822,7 +8870,7 @@ fn create_legacy_symlink_worktree(main: &std::path::Path, name: &str) -> std::pa
     let wt = main.join(name);
     std::fs::create_dir_all(&wt).expect("mkdir legacy wt");
     std::os::unix::fs::symlink(main.join(".libra"), wt.join(".libra")).expect("legacy symlink");
-    let canonical = wt.canonicalize().expect("canonical legacy wt");
+    let canonical = canon(&wt);
     // Register it (v2 entry with a persisted id, as the v1→v2 upgrade
     // would have backfilled by canonical-path synthesis).
     assert_cli_success(
@@ -9310,7 +9358,8 @@ async fn layout_migration_crash_matrix() {
         "sqlite://{}?mode=rwc",
         main.join(".libra/libra.db").display()
     );
-    let plant = |wt_id: String, payload: String| {
+    let plant = |wt_id: String, payload: serde_json::Value| {
+        let payload = payload.to_string().replace('\'', "''");
         let db_url = db_url.clone();
         async move {
             let conn = Database::connect(&db_url).await.expect("connect");
@@ -9363,10 +9412,7 @@ async fn layout_migration_crash_matrix() {
     std::fs::create_dir_all(frozen.join(".libra")).unwrap();
     std::fs::write(
         frozen.join(".libra").join("commondir"),
-        format!(
-            "{}\n",
-            main.join(".libra").canonicalize().unwrap().display()
-        ),
+        format!("{}\n", canon(&main.join(".libra")).display()),
     )
     .unwrap();
     std::fs::write(
@@ -9394,10 +9440,10 @@ async fn layout_migration_crash_matrix() {
     let wt1 = create_legacy_symlink_worktree(main, "wt-crash-pre");
     let id1 = plant(
         "legacy-wt-crash-pre".to_string(),
-        format!(
-            "{{\"path\":\"{}\",\"head\":\"{shared_head}\"}}",
-            wt1.to_string_lossy()
-        ),
+        serde_json::json!({
+            "path": wt1.to_string_lossy(),
+            "head": shared_head.as_str(),
+        }),
     )
     .await;
     let prepared1 = wt1.join(format!(".libra.migrate-{id1}"));
@@ -9424,20 +9470,17 @@ async fn layout_migration_crash_matrix() {
     let wt2 = create_legacy_symlink_worktree(main, "wt-crash-mid");
     let id2 = plant(
         "legacy-wt-crash-mid".to_string(),
-        format!(
-            "{{\"path\":\"{}\",\"head\":\"{shared_head}\"}}",
-            wt2.to_string_lossy()
-        ),
+        serde_json::json!({
+            "path": wt2.to_string_lossy(),
+            "head": shared_head.as_str(),
+        }),
     )
     .await;
     let prepared2 = wt2.join(format!(".libra.migrate-{id2}"));
     std::fs::create_dir_all(&prepared2).unwrap();
     std::fs::write(
         prepared2.join("commondir"),
-        format!(
-            "{}\n",
-            main.join(".libra").canonicalize().unwrap().display()
-        ),
+        format!("{}\n", canon(&main.join(".libra")).display()),
     )
     .unwrap();
     std::fs::write(prepared2.join("worktree_id"), "legacy-wt-crash-mid\n").unwrap();
@@ -9477,10 +9520,10 @@ async fn layout_migration_crash_matrix() {
     let wt4 = create_legacy_symlink_worktree(main, "wt-crash-installed");
     let id4 = plant(
         "legacy-wt-crash-installed".to_string(),
-        format!(
-            "{{\"path\":\"{}\",\"head\":\"{shared_head}\"}}",
-            wt4.to_string_lossy()
-        ),
+        serde_json::json!({
+            "path": wt4.to_string_lossy(),
+            "head": shared_head.as_str(),
+        }),
     )
     .await;
     // Manufacture the installed state directly: backup the legacy link, then
@@ -9494,10 +9537,7 @@ async fn layout_migration_crash_matrix() {
     std::fs::create_dir_all(&gitdir4).unwrap();
     std::fs::write(
         gitdir4.join("commondir"),
-        format!(
-            "{}\n",
-            main.join(".libra").canonicalize().unwrap().display()
-        ),
+        format!("{}\n", canon(&main.join(".libra")).display()),
     )
     .unwrap();
     std::fs::write(gitdir4.join("worktree_id"), "legacy-wt-crash-installed\n").unwrap();
@@ -9541,17 +9581,17 @@ async fn layout_migration_crash_matrix() {
         ),
         "fresh worktree at the contested path",
     );
-    let wt3_canonical = wt3.canonicalize().expect("canonical wt3");
+    let wt3_canonical = canon(&wt3);
     let wt3_id = std::fs::read_to_string(wt3.join(".libra").join("worktree_id"))
         .expect("id")
         .trim()
         .to_string();
     plant(
         wt3_id,
-        format!(
-            "{{\"path\":\"{}\",\"head\":\"{shared_head}\"}}",
-            wt3_canonical.to_string_lossy()
-        ),
+        serde_json::json!({
+            "path": wt3_canonical.to_string_lossy(),
+            "head": shared_head.as_str(),
+        }),
     )
     .await;
     assert_cli_success(
@@ -9648,17 +9688,17 @@ async fn layout_migration_crash_matrix() {
         ),
         "worktree for move guard",
     );
-    let wt5_canonical = wt5.canonicalize().expect("canonical wt5");
+    let wt5_canonical = canon(&wt5);
     let wt5_id = std::fs::read_to_string(wt5.join(".libra").join("worktree_id"))
         .expect("id")
         .trim()
         .to_string();
     plant(
         wt5_id,
-        format!(
-            "{{\"path\":\"{}\",\"head\":\"{shared_head}\"}}",
-            wt5_canonical.to_string_lossy()
-        ),
+        serde_json::json!({
+            "path": wt5_canonical.to_string_lossy(),
+            "head": shared_head.as_str(),
+        }),
     )
     .await;
     let blocked = run_libra_command(
