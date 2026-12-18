@@ -122,8 +122,8 @@ pub(crate) fn announce_resolve_rename_notices(
         info_println!(
             output,
             "notice: resolve strategy disables rename detection; treating {} -> {} in {} as delete/add",
-            notice.old.display(),
-            notice.new.display(),
+            crate::utils::index_path::normalize(notice.old.to_string_lossy().as_ref()),
+            crate::utils::index_path::normalize(notice.new.to_string_lossy().as_ref()),
             df_branch_label(notice.side, upstream)
         );
     }
@@ -849,7 +849,10 @@ pub(crate) fn apply_renames_with_blocked(
             MergeSide::Ours => branches.0,
             MergeSide::Theirs => branches.1,
         };
-        format!("{branch}:{}", path.display())
+        format!(
+            "{branch}:{}",
+            crate::utils::index_path::normalize(path.to_string_lossy().as_ref())
+        )
     };
     let mut notes = Vec::new();
     // A rename/rename(1to2) arrives as one decision per side; Git reports and
@@ -905,7 +908,12 @@ pub(crate) fn apply_renames_with_blocked(
                     &theirs_entry,
                     &label(MergeSide::Ours, &ours_path),
                     &label(MergeSide::Theirs, &theirs_path),
-                    &format!("base:{}", decision.old.display()),
+                    &format!(
+                        "base:{}",
+                        crate::utils::index_path::normalize(
+                            decision.old.to_string_lossy().as_ref()
+                        )
+                    ),
                     conflict_style,
                     context,
                 )?;
@@ -928,7 +936,9 @@ pub(crate) fn apply_renames_with_blocked(
                 if binary_fallback {
                     crate::utils::error::emit_warning(format!(
                         "Cannot merge binary files: {} ({} vs. {})",
-                        decision.old.display(),
+                        crate::utils::index_path::normalize(
+                            decision.old.to_string_lossy().as_ref()
+                        ),
                         label(MergeSide::Ours, &ours_path),
                         label(MergeSide::Theirs, &theirs_path)
                     ));
@@ -1158,7 +1168,12 @@ pub(crate) fn apply_renames_with_blocked(
                             MergeSide::Ours => &decision.old,
                         },
                     ),
-                    &format!("base:{}", decision.old.display()),
+                    &format!(
+                        "base:{}",
+                        crate::utils::index_path::normalize(
+                            decision.old.to_string_lossy().as_ref()
+                        )
+                    ),
                     conflict_style,
                     context,
                 )?;
@@ -1324,10 +1339,10 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "CONFLICT (rename/rename): {} renamed to {} in {} and to {} in {}.",
-                old.display(),
-                ours_path.display(),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
+                crate::utils::index_path::normalize(ours_path.to_string_lossy().as_ref()),
                 df_branch_label(MergeSide::Ours, upstream),
-                theirs_path.display(),
+                crate::utils::index_path::normalize(theirs_path.to_string_lossy().as_ref()),
                 df_branch_label(MergeSide::Theirs, upstream)
             ),
             RenameConflictNote::RenameDelete {
@@ -1337,8 +1352,8 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "CONFLICT (rename/delete): {} renamed to {} in {}, but deleted in {}.",
-                old.display(),
-                new.display(),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref()),
                 df_branch_label(*rename_side, upstream),
                 df_branch_label(
                     match rename_side {
@@ -1351,8 +1366,8 @@ pub(crate) fn announce_rename_notices(
             RenameConflictNote::Collision { old, new } => info_println!(
                 output,
                 "CONFLICT (rename involved in collision): rename of {} -> {} has content conflicts AND collides with another path; this may result in nested conflict markers.",
-                old.display(),
-                new.display()
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectoryInWay {
                 path,
@@ -1361,9 +1376,9 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
-                path.display(),
+                crate::utils::index_path::normalize(path.to_string_lossy().as_ref()),
                 df_branch_label(*branch, upstream),
-                moved.display()
+                crate::utils::index_path::normalize(moved.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectoryMove {
                 old,
@@ -1375,11 +1390,11 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "Path updated: {} renamed to {} in {}, inside a directory that was renamed in {}; moving it to {}.",
-                orig.display(),
-                old.display(),
+                crate::utils::index_path::normalize(orig.to_string_lossy().as_ref()),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
                 df_branch_label(*added_side, upstream),
                 df_branch_label(*rename_side, upstream),
-                new.display()
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectoryMove {
                 old,
@@ -1391,11 +1406,11 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "CONFLICT (file location): {} renamed to {} in {}, inside a directory that was renamed in {}, suggesting it should perhaps be moved to {}.",
-                orig.display(),
-                old.display(),
+                crate::utils::index_path::normalize(orig.to_string_lossy().as_ref()),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
                 df_branch_label(*added_side, upstream),
                 df_branch_label(*rename_side, upstream),
-                new.display()
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectoryMove {
                 old,
@@ -1407,10 +1422,10 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "Path updated: {} added in {} inside a directory that was renamed in {}; moving it to {}.",
-                old.display(),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
                 df_branch_label(*added_side, upstream),
                 df_branch_label(*rename_side, upstream),
-                new.display()
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectoryMove {
                 old,
@@ -1422,15 +1437,15 @@ pub(crate) fn announce_rename_notices(
             } => info_println!(
                 output,
                 "CONFLICT (file location): {} added in {} inside a directory that was renamed in {}, suggesting it should perhaps be moved to {}.",
-                old.display(),
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref()),
                 df_branch_label(*added_side, upstream),
                 df_branch_label(*rename_side, upstream),
-                new.display()
+                crate::utils::index_path::normalize(new.to_string_lossy().as_ref())
             ),
             RenameConflictNote::DirectorySplit { old } => info_println!(
                 output,
                 "CONFLICT (directory rename split): Unclear where to rename {} to; it was renamed to multiple other directories, with no destination getting a majority of the files.",
-                old.display()
+                crate::utils::index_path::normalize(old.to_string_lossy().as_ref())
             ),
         }
     }
@@ -2000,14 +2015,19 @@ pub(crate) fn apply_incremental_renames(
                     &format!(
                         "{}:{}",
                         df_branch_label(MergeSide::Ours, upstream),
-                        ours_path.display()
+                        crate::utils::index_path::normalize(ours_path.to_string_lossy().as_ref())
                     ),
                     &format!(
                         "{}:{}",
                         df_branch_label(MergeSide::Theirs, upstream),
-                        theirs_path.display()
+                        crate::utils::index_path::normalize(theirs_path.to_string_lossy().as_ref())
                     ),
-                    &format!("base:{}", decision.old.display()),
+                    &format!(
+                        "base:{}",
+                        crate::utils::index_path::normalize(
+                            decision.old.to_string_lossy().as_ref()
+                        )
+                    ),
                     conflict_style,
                     context,
                 )?;
@@ -2238,19 +2258,36 @@ pub(crate) fn apply_incremental_renames(
                         "{}:{}",
                         df_branch_label(MergeSide::Ours, upstream),
                         match decision.side {
-                            MergeSide::Ours => decision.new.display(),
-                            MergeSide::Theirs => decision.old.display(),
+                            MergeSide::Ours => crate::utils::index_path::normalize(
+                                decision.new.to_string_lossy().as_ref(),
+                            )
+                            .into_owned(),
+                            MergeSide::Theirs => crate::utils::index_path::normalize(
+                                decision.old.to_string_lossy().as_ref(),
+                            )
+                            .into_owned(),
                         }
                     ),
                     &format!(
                         "{}:{}",
                         df_branch_label(MergeSide::Theirs, upstream),
                         match decision.side {
-                            MergeSide::Theirs => decision.new.display(),
-                            MergeSide::Ours => decision.old.display(),
+                            MergeSide::Theirs => crate::utils::index_path::normalize(
+                                decision.new.to_string_lossy().as_ref(),
+                            )
+                            .into_owned(),
+                            MergeSide::Ours => crate::utils::index_path::normalize(
+                                decision.old.to_string_lossy().as_ref(),
+                            )
+                            .into_owned(),
                         }
                     ),
-                    &format!("base:{}", decision.old.display()),
+                    &format!(
+                        "base:{}",
+                        crate::utils::index_path::normalize(
+                            decision.old.to_string_lossy().as_ref()
+                        )
+                    ),
                     conflict_style,
                     context,
                 )?;

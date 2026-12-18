@@ -2,6 +2,7 @@
 
 mod state;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
@@ -7603,7 +7604,7 @@ fn create_tree_from_index(
     let mut items: HashMap<PathBuf, merge::MergeTreeEntry> = HashMap::new();
     for path in index.tracked_files() {
         let path_str = path_to_index_key(&path)?;
-        if let Some(entry) = index.get(path_str, 0) {
+        if let Some(entry) = index.get(path_str.as_ref(), 0) {
             items.insert(
                 path.clone(),
                 merge::MergeTreeEntry {
@@ -8371,6 +8372,17 @@ Once you are satisfied with your changes, run\n\
         let path = PathBuf::from(OsString::from_vec(vec![0x66, 0x80]));
         let err = path_to_index_key(&path).expect_err("non-UTF-8 path should fail");
         assert!(err.contains("path is not valid UTF-8"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_to_index_key_normalizes_windows_separators() {
+        use std::path::Path;
+
+        assert_eq!(
+            super::path_to_index_key(Path::new(r"sub\keep.txt")).as_deref(),
+            Ok("sub/keep.txt")
+        );
     }
 
     #[test]
@@ -9394,7 +9406,7 @@ async fn reset_workdir_tracked_only(
         // only leave the index through a decision the ADR-MG-01 guard has
         // already refused.
         if current_index
-            .get(path_to_index_key(&path_buf)?, 0)
+            .get(path_to_index_key(&path_buf)?.as_ref(), 0)
             .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
         {
             continue;
@@ -9424,7 +9436,7 @@ async fn reset_workdir_tracked_only(
 
     for path_buf in new_index.tracked_files() {
         let path_str = path_to_index_key(&path_buf)?;
-        if let Some(entry) = new_index.get(path_str, 0) {
+        if let Some(entry) = new_index.get(path_str.as_ref(), 0) {
             // Pass-through gitlink: nothing to materialize in the working tree.
             if entry.mode & 0o170000 == 0o160000 {
                 continue;
@@ -9445,8 +9457,9 @@ async fn reset_workdir_tracked_only(
     Ok(())
 }
 
-fn path_to_index_key(path: &Path) -> Result<&str, String> {
+fn path_to_index_key(path: &Path) -> Result<Cow<'_, str>, String> {
     path.to_str()
+        .map(crate::utils::index_path::normalize)
         .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))
 }
 
