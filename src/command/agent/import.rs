@@ -1283,7 +1283,7 @@ fn codex_sessions_root() -> Option<PathBuf> {
     if let Some(home) = test_support::codex_home() {
         return Some(home.join(".codex").join("sessions"));
     }
-    dirs::home_dir().map(|home| home.join(".codex").join("sessions"))
+    crate::utils::util::home_dir().map(|home| home.join(".codex").join("sessions"))
 }
 
 const CODEX_DISCOVERY_HEADER_CAP: u64 = 1024 * 1024;

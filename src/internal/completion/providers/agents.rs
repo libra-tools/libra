@@ -309,7 +309,7 @@ fn resolve_provider_home(env_var: &str, dot_subdir: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)?;
+        .or_else(crate::utils::util::home_dir)?;
     Some(home.join(dot_subdir))
 }
 

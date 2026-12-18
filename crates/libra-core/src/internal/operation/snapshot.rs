@@ -1375,18 +1375,6 @@ fn windows_final_path_name(file: &fs::File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn strip_windows_nt_prefix(path: &Path) -> PathBuf {
-    let rendered = path.to_string_lossy();
-    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-#[cfg(windows)]
 fn windows_file_change_time(file: &fs::File) -> io::Result<SystemTime> {
     use std::os::windows::io::AsRawHandle;
 
@@ -1432,8 +1420,8 @@ fn windows_file_change_time(file: &fs::File) -> io::Result<SystemTime> {
 
 #[cfg(windows)]
 fn windows_path_is_beneath(candidate: &Path, root: &Path) -> bool {
-    let candidate = strip_windows_nt_prefix(candidate);
-    let root = strip_windows_nt_prefix(root);
+    let candidate = util::strip_verbatim_prefix(candidate);
+    let root = util::strip_verbatim_prefix(root);
     if candidate.as_os_str().eq_ignore_ascii_case(root.as_os_str()) {
         return true;
     }

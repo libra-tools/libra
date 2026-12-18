@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
-    process::Command as ProcessCommand,
 };
 
 use clap::{Parser, Subcommand};
@@ -2051,14 +2050,21 @@ async fn run_foreach(
             println!("Entering '{display_path}'");
         }
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = ProcessCommand::new("cmd");
-            c.args(["/C", &shell_cmd]);
-            c
-        } else {
-            let mut c = ProcessCommand::new("/bin/sh");
-            c.args(["-c", &shell_cmd]);
-            c
+        #[cfg(windows)]
+        let mut cmd =
+            libra_core::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(&shell_cmd))
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "invalid foreach shell command in '{}': {error}",
+                        display_path
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                })?;
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", &shell_cmd]);
+            command
         };
         cmd.current_dir(&sub_abs)
             .env("name", &logical_name)
@@ -2925,6 +2931,9 @@ mod tests {
             .expect("submodule summary");
 
             let marker = root.path().join("foreach-marker.txt");
+            #[cfg(windows)]
+            let cmd = format!("echo %name%^|%sm_path%^|%sha1%>\"{}\"", marker.display());
+            #[cfg(not(windows))]
             let cmd = format!(
                 "printf '%s|%s|%s\\n' \"$name\" \"$sm_path\" \"$sha1\" > \"{}\"",
                 marker.display()

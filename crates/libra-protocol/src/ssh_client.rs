@@ -747,7 +747,7 @@ fn home_directory() -> Option<std::path::PathBuf> {
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
+        .or_else(libra_core::utils::util::home_dir)
 }
 
 fn home_ssh_known_hosts() -> std::path::PathBuf {
@@ -869,20 +869,7 @@ fn user_known_hosts_file_from_ssh_config() -> Option<std::path::PathBuf> {
 }
 
 fn expand_tilde(value: &str, home: &std::path::Path) -> std::path::PathBuf {
-    if value == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("~\\"))
-    {
-        return if rest.is_empty() {
-            home.to_path_buf()
-        } else {
-            home.join(rest)
-        };
-    }
-    std::path::PathBuf::from(value)
+    libra_core::utils::util::expand_tilde_with_home(value, Some(home))
 }
 
 /// Parsed SSH command invocation: executable plus any leading arguments.

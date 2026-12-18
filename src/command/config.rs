@@ -6238,7 +6238,7 @@ fn tilde_home_dir() -> Option<std::path::PathBuf> {
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
+        .or_else(crate::utils::util::home_dir)
 }
 
 fn join_tilde_home(home: &str, separator: char, rest: &str) -> String {

@@ -155,9 +155,9 @@ pub struct FilterProcess {
 }
 
 impl FilterProcess {
-    /// Spawn a filter process via the platform shell (`sh -c` on Unix,
-    /// `cmd /C` on Windows) with `workdir` as its current directory and perform
-    /// the Git filter v2 handshake.
+    /// Spawn a filter process via the platform shell (`/bin/sh -c` on Unix,
+    /// `cmd.exe /V:OFF /S /C` on Windows) with `workdir` as its current
+    /// directory and perform the Git filter v2 handshake.
     pub fn spawn(
         driver: impl Into<String>,
         command: &str,
@@ -175,7 +175,10 @@ impl FilterProcess {
         max_output_bytes: usize,
     ) -> Result<Self, FilterProcessError> {
         let driver = driver.into();
-        let mut cmd = build_shell_command(command);
+        let mut cmd = build_shell_command(command).map_err(|source| FilterProcessError::Spawn {
+            command: command.to_string(),
+            source,
+        })?;
         cmd.current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1084,17 +1087,39 @@ fn decode_header_line(bytes: &[u8]) -> Result<String, FilterProcessError> {
 }
 
 #[cfg(unix)]
-fn build_shell_command(command: &str) -> Command {
+fn build_shell_command(command: &str) -> io::Result<Command> {
+    if command.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filter process command contains an interior NUL byte",
+        ));
+    }
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(command);
-    cmd
+    Ok(cmd)
 }
 
-#[cfg(not(unix))]
-fn build_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg(command);
-    cmd
+#[cfg(windows)]
+fn build_shell_command(command: &str) -> io::Result<Command> {
+    use std::os::windows::process::CommandExt as _;
+
+    if command.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filter process command is empty",
+        ));
+    }
+    let mut cmd = crate::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(command))?;
+    cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    Ok(cmd)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn build_shell_command(_command: &str) -> io::Result<Command> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "filter process shell execution is unsupported on this platform",
+    ))
 }
 
 #[cfg(test)]
@@ -1401,5 +1426,24 @@ while True:
             proc.is_aborted(),
             "filter process must abort after exceeding pathname byte cap"
         );
+    }
+
+    #[test]
+    fn filter_process_rejects_interior_nul_command_without_panicking() {
+        let dir = tempdir().expect("tempdir");
+        let error = FilterProcess::spawn("bad", "filter\0command", dir.path())
+            .err()
+            .expect("interior NUL must be rejected before spawn");
+        assert!(matches!(error, FilterProcessError::Spawn { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_filter_process_rejects_empty_command() {
+        let dir = tempdir().expect("tempdir");
+        let error = FilterProcess::spawn("empty", "   ", dir.path())
+            .err()
+            .expect("empty filter command must be rejected before spawn");
+        assert!(matches!(error, FilterProcessError::Spawn { .. }));
     }
 }

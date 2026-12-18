@@ -101,7 +101,7 @@ impl CommandSpec {
             &attempt,
             &mut self.env,
             std::env::var_os(RUSTUP_HOME_ENV_VAR).is_some(),
-            dirs::home_dir().as_deref(),
+            crate::utils::util::home_dir().as_deref(),
         );
         Ok(self)
     }
@@ -259,7 +259,7 @@ fn apply_task_worktree_env_overrides(cwd: &Path, env: &mut HashMap<String, Strin
         cwd,
         env,
         std::env::var_os(RUSTUP_HOME_ENV_VAR).is_some(),
-        dirs::home_dir().as_deref(),
+        crate::utils::util::home_dir().as_deref(),
     );
 }
 
@@ -921,23 +921,12 @@ pub(crate) mod windows_sandbox {
         Ok(())
     }
 
-    fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-        let rendered = path.to_string_lossy();
-        if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{rest}"))
-        } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
-            PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
-        }
-    }
-
     fn canonical_cwd(exec_env: &ExecEnv) -> io::Result<PathBuf> {
         let cwd = exec_env
             .spawn_cwd
             .canonicalize()
             .unwrap_or_else(|_| exec_env.spawn_cwd.clone());
-        let cwd = strip_windows_verbatim_prefix(&cwd);
+        let cwd = crate::utils::util::strip_verbatim_prefix(&cwd);
         let absolute = if cwd.is_absolute() {
             cwd
         } else {
@@ -960,7 +949,7 @@ pub(crate) mod windows_sandbox {
         cwd: &Path,
         environment: &WindowsEnvironment,
     ) -> io::Result<PathBuf> {
-        let candidate = strip_windows_verbatim_prefix(Path::new(program));
+        let candidate = crate::utils::util::strip_verbatim_prefix(Path::new(program));
         if candidate.is_absolute() || program.contains(['\\', '/']) || program.contains(':') {
             let path = if candidate.is_absolute() {
                 candidate
@@ -1046,7 +1035,7 @@ pub(crate) mod windows_sandbox {
             std::env::current_dir()?.join(path)
         };
         let path = path.canonicalize().unwrap_or(path);
-        Ok(strip_windows_verbatim_prefix(&path))
+        Ok(crate::utils::util::strip_verbatim_prefix(&path))
     }
 
     fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {

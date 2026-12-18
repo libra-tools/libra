@@ -90,7 +90,8 @@ pub enum SchemaCompatibility {
 /// Boundary conditions:
 /// - On Windows, strips the `\\?\` extended-length prefix and converts
 ///   backslashes to forward slashes so sqlx accepts the URL. Canonical paths
-///   may spell the prefix with either slash style.
+///   may spell the prefix with either slash style and the UNC marker in any
+///   ASCII case.
 /// - On Unix, returns the input unchanged (allocation-only).
 fn normalize_path_for_sqlite(db_path: &str) -> String {
     #[cfg(windows)]
@@ -99,10 +100,16 @@ fn normalize_path_for_sqlite(db_path: &str) -> String {
         // canonical //?/C:/... path leaves '?' in the SQLite connection URL,
         // which sqlx parses as the start of query parameters.
         let path = db_path.replace('\\', "/");
-        if let Some(unc) = path.strip_prefix("//?/UNC/") {
-            format!("//{unc}")
-        } else if let Some(local) = path.strip_prefix("//?/") {
-            local.to_string()
+        if let Some(rest) = path.strip_prefix("//?/") {
+            let is_unc = rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC/"));
+            if is_unc {
+                format!("//{}", rest.get(4..).unwrap_or_default())
+            } else {
+                rest.to_string()
+            }
         } else {
             path
         }
@@ -111,6 +118,50 @@ fn normalize_path_for_sqlite(db_path: &str) -> String {
     {
         db_path.to_string()
     }
+}
+
+/// Build a SQLite connection URL for `db_path`.
+///
+/// The path is normalized for SQLite URL syntax before formatting.
+pub fn sqlite_url_for_path(db_path: &Path) -> String {
+    sqlite_url_for_path_with_query(db_path, "")
+}
+
+/// Build a SQLite connection URL for `db_path` with an optional query string.
+///
+/// `query` may include a leading `?` or omit it; an empty query (including a
+/// lone `?`) produces no trailing `?`.
+pub fn sqlite_url_for_path_with_query(db_path: &Path, query: &str) -> String {
+    let normalized_path = normalize_path_for_sqlite(&db_path.to_string_lossy());
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.is_empty() {
+        format!("sqlite://{normalized_path}")
+    } else {
+        format!("sqlite://{normalized_path}?{query}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_url_helpers_append_optional_query() {
+    let path = Path::new("repo").join("libra.db");
+    assert_eq!(sqlite_url_for_path(&path), "sqlite://repo/libra.db");
+    assert_eq!(
+        sqlite_url_for_path_with_query(&path, ""),
+        "sqlite://repo/libra.db"
+    );
+    assert_eq!(
+        sqlite_url_for_path_with_query(&path, "?"),
+        "sqlite://repo/libra.db"
+    );
+    assert_eq!(
+        sqlite_url_for_path_with_query(&path, "mode=ro"),
+        "sqlite://repo/libra.db?mode=ro"
+    );
+    assert_eq!(
+        sqlite_url_for_path_with_query(&path, "?mode=ro"),
+        "sqlite://repo/libra.db?mode=ro"
+    );
 }
 
 #[cfg(all(test, windows))]
@@ -127,6 +178,30 @@ fn windows_sqlite_paths_drop_verbatim_prefix_before_url_parsing() {
     assert_eq!(
         normalize_path_for_sqlite(r"\\?\UNC\server\share\repo\libra.db"),
         "//server/share/repo/libra.db"
+    );
+    assert_eq!(
+        normalize_path_for_sqlite(r"\\?\unc\server\share\repo\libra.db"),
+        "//server/share/repo/libra.db"
+    );
+    assert_eq!(
+        normalize_path_for_sqlite("//?/unc/server/share/repo/libra.db"),
+        "//server/share/repo/libra.db"
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_sqlite_url_helpers_drop_verbatim_prefixes() {
+    assert_eq!(
+        sqlite_url_for_path(Path::new(r"\\?\C:\Users\example\repo\.libra\libra.db")),
+        "sqlite://C:/Users/example/repo/.libra/libra.db"
+    );
+    assert_eq!(
+        sqlite_url_for_path_with_query(
+            Path::new(r"\\?\UNC\server\share\repo\libra.db"),
+            "?mode=ro"
+        ),
+        "sqlite:////server/share/repo/libra.db?mode=ro"
     );
 }
 
@@ -240,8 +315,7 @@ pub(crate) async fn open_connection_without_schema_management_within(
         ));
     }
 
-    let normalized_path = normalize_path_for_sqlite(db_path);
-    let mut option = ConnectOptions::new(format!("sqlite://{normalized_path}"));
+    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
     option.sqlx_logging(false); // TODO use better option
     option.connect_timeout(open_timeout);
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
@@ -940,8 +1014,7 @@ async fn get_db_conn_for_path(db_path: &Path) -> io::Result<DatabaseConnection> 
 
 /// Build the SQLite connection URL for a strictly read-only connection (`mode=ro`).
 pub fn sqlite_readonly_url(db_path: &str) -> String {
-    let normalized_path = normalize_path_for_sqlite(db_path);
-    format!("sqlite://{normalized_path}?mode=ro")
+    sqlite_url_for_path_with_query(Path::new(db_path), "mode=ro")
 }
 
 /// Open an existing SQLite database strictly read-only (`SQLITE_OPEN_READONLY`,
@@ -1224,8 +1297,7 @@ pub async fn ensure_ai_runtime_contract_schema(conn: &DatabaseConnection) -> Res
 }
 
 async fn connect_database(db_path: &str) -> io::Result<DatabaseConnection> {
-    let normalized_path = normalize_path_for_sqlite(db_path);
-    let mut option = ConnectOptions::new(format!("sqlite://{normalized_path}"));
+    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
     option.sqlx_logging(false); // TODO use better option
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
     Database::connect(option)

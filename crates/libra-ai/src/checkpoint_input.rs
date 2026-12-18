@@ -701,23 +701,6 @@ mod tests {
         oid
     }
 
-    fn sqlite_test_url(path: &Path, query: &str) -> String {
-        #[cfg(windows)]
-        {
-            let normalized = path.to_string_lossy().replace('\\', "/");
-            let normalized = normalized
-                .strip_prefix("//?/UNC/")
-                .map(|rest| format!("//{rest}"))
-                .or_else(|| normalized.strip_prefix("//?/").map(str::to_owned))
-                .unwrap_or(normalized);
-            format!("sqlite://{normalized}{query}")
-        }
-        #[cfg(not(windows))]
-        {
-            format!("sqlite://{}{query}", path.display())
-        }
-    }
-
     fn seed_catalog(storage: &Path, checkpoint_id: &str, files: &[CheckpointInputFile]) {
         let tree_oid = catalog_root_for(storage, checkpoint_id, files);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -726,7 +709,7 @@ mod tests {
             .expect("catalog runtime");
         runtime.block_on(async {
             let db_path = storage.join("libra.db");
-            let url = sqlite_test_url(&db_path, "?mode=rwc");
+            let url = crate::internal::db::sqlite_url_for_path_with_query(&db_path, "mode=rwc");
             let mut options = ConnectOptions::new(url);
             options.max_connections(1);
             options.sqlx_logging(false);

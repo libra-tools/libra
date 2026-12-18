@@ -2188,6 +2188,34 @@ pub fn home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+/// Expand a leading `~`, `~/`, or `~\` against `home`.
+///
+/// Returns `raw` unchanged as a `PathBuf` when `home` is `None`, when `raw`
+/// names another user (`~user`), or when `raw` has no supported tilde prefix.
+/// Both `/` and `\` separators are accepted so Windows-style spellings expand
+/// consistently on every platform.
+pub fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
+    let Some(home) = home else {
+        return PathBuf::from(raw);
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
+    }
+    PathBuf::from(raw)
+}
+
+/// Expand a leading `~`, `~/`, or `~\` against [`home_dir`].
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    expand_tilde_with_home(raw, home_dir().as_deref())
+}
+
 /// Git's per-user config file under the XDG config home: an absolute non-empty
 /// `XDG_CONFIG_HOME` wins (`$XDG_CONFIG_HOME/git/<file>`), otherwise
 /// `$HOME/.config/git/<file>`; with neither set there is no global file.
@@ -2263,16 +2291,7 @@ fn read_cascaded_config_value_sync(key: &str) -> Option<String> {
 }
 
 fn expand_config_path(raw: &str, workdir: &Path) -> PathBuf {
-    let expanded = if raw == "~" {
-        home_dir().unwrap_or_else(|| PathBuf::from(raw))
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        home_dir()
-            .map(|home| home.join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw))
-    } else {
-        PathBuf::from(raw)
-    };
-
+    let expanded = expand_tilde(raw);
     if expanded.is_absolute() {
         expanded
     } else {
@@ -8792,6 +8811,30 @@ mod test {
             strip_verbatim_prefix(Path::new("repo/file.txt")),
             PathBuf::from("repo/file.txt")
         );
+    }
+
+    #[test]
+    fn expand_tilde_with_home_handles_supported_forms() {
+        let home = Path::new(r"C:\Users\Jane Doe");
+        assert_eq!(expand_tilde_with_home("~", Some(home)), home.to_path_buf());
+        assert_eq!(
+            expand_tilde_with_home("~/foo", Some(home)),
+            home.join("foo")
+        );
+        assert_eq!(
+            expand_tilde_with_home("~\\foo", Some(home)),
+            home.join("foo")
+        );
+        assert_eq!(expand_tilde_with_home("~/", Some(home)), home.to_path_buf());
+        assert_eq!(
+            expand_tilde_with_home("~user/foo", Some(home)),
+            PathBuf::from("~user/foo")
+        );
+        assert_eq!(
+            expand_tilde_with_home("/abs/foo", Some(home)),
+            PathBuf::from("/abs/foo")
+        );
+        assert_eq!(expand_tilde_with_home("~", None), PathBuf::from("~"));
     }
 
     #[cfg(windows)]

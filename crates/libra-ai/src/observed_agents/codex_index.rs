@@ -894,7 +894,7 @@ pub(crate) async fn locate_live(
         .ok_or(LiveCandidateUnavailable)?;
     let home = std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)
+        .or_else(crate::utils::util::home_dir)
         .unwrap_or_else(|| root.clone());
     command
         .env_clear()

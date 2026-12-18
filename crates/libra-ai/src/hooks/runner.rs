@@ -273,7 +273,6 @@ impl HookRunner {
 
 #[cfg(target_os = "windows")]
 fn hook_shell_command(script: &str) -> Command {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let shell = std::env::var_os("COMSPEC")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
@@ -285,7 +284,7 @@ fn hook_shell_command(script: &str) -> Command {
         .arg("/S")
         .arg("/C")
         .raw_arg(format!("\"{script}\""))
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
     command
 }
 

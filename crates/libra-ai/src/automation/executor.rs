@@ -144,7 +144,24 @@ impl AutomationExecutor {
         safety: serde_json::Value,
         started_at: chrono::DateTime<Utc>,
     ) -> AutomationRunResult {
-        let mut process = shell_command(command);
+        let mut process = match shell_command(command) {
+            Ok(process) => process,
+            Err(error) => {
+                return AutomationRunResult::new(
+                    rule.id.clone(),
+                    trigger.kind(),
+                    rule.action.kind(),
+                    AutomationRunStatus::Failed,
+                    "automation shell action failed to spawn",
+                    json!({
+                        "command": command,
+                        "safety": safety,
+                        "error": error.to_string(),
+                    }),
+                    started_at,
+                );
+            }
+        };
         process.current_dir(&self.working_dir);
         let timeout_duration =
             Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS));
@@ -199,18 +216,16 @@ impl AutomationExecutor {
     }
 }
 
-#[cfg(unix)]
-fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("sh");
-    process.arg("-c").arg(command);
-    process
-}
-
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut process = Command::new("cmd");
-    process.arg("/C").arg(command);
-    process
+fn shell_command(command: &str) -> anyhow::Result<Command> {
+    let std_command = crate::utils::shell_cmd::build_shell_command(command, &[])?;
+    let process = Command::from(std_command);
+    #[cfg(windows)]
+    let process = {
+        let mut process = process;
+        process.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        process
+    };
+    Ok(process)
 }
 
 #[cfg(test)]
@@ -380,5 +395,16 @@ mod tests {
             result.details.get("method").and_then(|v| v.as_str()),
             Some("PUT")
         );
+    }
+
+    #[test]
+    fn shell_command_rejects_interior_nul_without_panicking() {
+        assert!(shell_command("echo\0bad").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_command_rejects_empty_command() {
+        assert!(shell_command("   ").is_err());
     }
 }

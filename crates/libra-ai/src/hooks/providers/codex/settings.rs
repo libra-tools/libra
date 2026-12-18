@@ -526,7 +526,7 @@ pub(super) fn codex_hook_trust_gaps() -> Result<usize> {
 /// absolute — Codex trust-state keys embed the absolute hooks.json path),
 /// else `<home>/.codex`, where `<home>` honours the crate's test override
 /// (`LIBRA_TEST_HOME`, mirroring the vault and hook-runtime modules) before
-/// falling back to [`dirs::home_dir`].
+/// falling back to `crate::utils::util::home_dir()`.
 fn resolve_codex_home() -> Result<PathBuf> {
     if let Some(raw) = std::env::var_os("CODEX_HOME")
         && !raw.is_empty()
@@ -543,7 +543,7 @@ fn resolve_codex_home() -> Result<PathBuf> {
     }
     let home = std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)
+        .or_else(crate::utils::util::home_dir)
         .context(
             "failed to resolve the home directory for Codex hook installation \
              (set CODEX_HOME to override)",
