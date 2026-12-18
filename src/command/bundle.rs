@@ -2334,11 +2334,42 @@ pub(crate) mod bundle_uri {
         out
     }
 
+    /// Strip the extra root slash or `localhost/` before a Windows drive in
+    /// `file://` URIs (RFC 8089).
+    #[cfg(windows)]
+    fn strip_windows_file_uri_root(rest: &str) -> &str {
+        const LOCALHOST_PREFIX: &str = "localhost/";
+
+        if let Some(prefix) = rest.get(..LOCALHOST_PREFIX.len())
+            && prefix.eq_ignore_ascii_case(LOCALHOST_PREFIX)
+        {
+            let remainder = &rest[LOCALHOST_PREFIX.len()..];
+            let bytes = remainder.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return remainder;
+            }
+        }
+
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && matches!(bytes.get(3).copied(), None | Some(b'/' | b'\\'))
+        {
+            return &rest[1..];
+        }
+
+        rest
+    }
+
     fn parse_bundle_uri(raw_uri: &str, base_dir: &Path) -> ParsedBundleUri {
         if let Some(rest) = raw_uri.strip_prefix("file://") {
             if rest.is_empty() {
                 return ParsedBundleUri::Invalid;
             }
+            #[cfg(windows)]
+            let rest = strip_windows_file_uri_root(rest);
             return ParsedBundleUri::LocalPath(normalize_lexical_path(Path::new(rest)));
         }
         if let Some((scheme, _)) = raw_uri.split_once("://")
@@ -5250,6 +5281,23 @@ pub(crate) mod bundle_uri {
         };
 
         use super::*;
+
+        #[cfg(windows)]
+        #[test]
+        fn parse_bundle_uri_accepts_windows_drive_file_urls() {
+            let expected = ParsedBundleUri::LocalPath(PathBuf::from(r"C:\repo\a.bundle"));
+            for uri in [
+                "file:///C:/repo/a.bundle",
+                "file://C:/repo/a.bundle",
+                "file://localhost/C:/repo/a.bundle",
+            ] {
+                assert_eq!(
+                    parse_bundle_uri(uri, Path::new(r"C:\base")),
+                    expected,
+                    "unexpected parse result for {uri}"
+                );
+            }
+        }
 
         #[derive(Default)]
         struct FakeStore {

@@ -1804,6 +1804,22 @@ fn emit_directory_chain(
     Ok(())
 }
 
+/// Convert Windows path separators to `/` for archive headers and listings.
+#[cfg(windows)]
+fn normalize_archive_separators(path: &Path) -> Cow<'_, Path> {
+    let lossy = path.to_string_lossy();
+    match crate::utils::index_path::normalize(lossy.as_ref()) {
+        Cow::Borrowed(_) => Cow::Borrowed(path),
+        Cow::Owned(owned) => Cow::Owned(PathBuf::from(owned)),
+    }
+}
+
+/// Borrow the original path so raw non-UTF-8 Unix bytes are preserved.
+#[cfg(not(windows))]
+fn normalize_archive_separators(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
 /// Ensure a directory path carries exactly one trailing `/` (preserving raw
 /// non-UTF-8 `OsStr` bytes on Unix).
 fn ensure_trailing_slash(path: &Path) -> PathBuf {
@@ -1951,6 +1967,8 @@ fn append_tar_entry_with_pax<W: Write>(
     mtime: i64,
     data: &[u8],
 ) -> io::Result<()> {
+    let normalized_path = normalize_archive_separators(archive_path);
+    let archive_path = normalized_path.as_ref();
     let path_bytes = os_str_bytes(archive_path.as_os_str())
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(archive_path.to_string_lossy().into_owned().into_bytes()));
@@ -2095,11 +2113,12 @@ fn write_tar_archive_with_options<W: Write>(
     let mut remaining_bytes = MAX_TOTAL_ARCHIVE_BYTES;
     for entry in entries {
         let raw_path = apply_prefix(prefix, &entry.path);
+        let normalized_path = normalize_archive_separators(&raw_path);
         let entry_type = tar_entry_type(&entry.mode);
         let archive_path = if entry_type == tar::EntryType::Directory {
-            ensure_trailing_slash(&raw_path)
+            ensure_trailing_slash(normalized_path.as_ref())
         } else {
-            raw_path
+            normalized_path.into_owned()
         };
         let entry_limit = MAX_ARCHIVE_BLOB_BYTES.min(remaining_bytes);
         let data = load_entry_bytes_bounded(entry, entry_limit)?;
@@ -2321,7 +2340,9 @@ fn write_zip_archive_with_origin<W: Write + Seek>(
 
     let mut remaining_bytes = MAX_TOTAL_ARCHIVE_BYTES;
     for entry in entries {
-        let archive_path = apply_prefix(prefix, &entry.path);
+        let raw_path = apply_prefix(prefix, &entry.path);
+        let normalized_path = normalize_archive_separators(&raw_path);
+        let archive_path = normalized_path.as_ref();
         let path = archive_path
             .to_str()
             .ok_or_else(|| {
@@ -3423,10 +3444,11 @@ fn create_archive(entries: &[ArchiveEntry], spec: &ArchiveWriteSpec<'_>) -> CliR
 fn emit_verbose_entries(entries: &[ArchiveEntry]) -> CliResult<()> {
     let mut stderr = io::stderr();
     for entry in entries {
+        let normalized_path = normalize_archive_separators(&entry.path);
         let display_path = if entry.mode == TreeItemMode::Tree {
-            ensure_trailing_slash(&entry.path)
+            ensure_trailing_slash(normalized_path.as_ref())
         } else {
-            entry.path.clone()
+            normalized_path.into_owned()
         };
         let bytes = os_str_bytes(display_path.as_os_str());
         let write_result = match bytes {
@@ -5085,6 +5107,16 @@ mod tests {
         assert!(validate_pathspec("../README.md").is_err());
         assert!(validate_pathspec("/tmp/README.md").is_err());
         assert!(validate_pathspec("src/../README.md").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_archive_separators_uses_forward_slashes() {
+        let normalized = normalize_archive_separators(Path::new(r"pre\a\bin\sh"));
+        assert_eq!(normalized.as_ref(), Path::new("pre/a/bin/sh"));
+
+        let portable = normalize_archive_separators(Path::new("pre/a/bin/sh"));
+        assert!(matches!(portable, Cow::Borrowed(_)));
     }
 
     #[test]

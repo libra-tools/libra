@@ -1424,6 +1424,24 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     }
 }
 
+/// Return `true` when a patch path is absolute or rooted on the host platform.
+#[cfg(windows)]
+fn is_absolute_or_rooted_patch_path(path: &str) -> bool {
+    path.starts_with('/')
+        || Path::new(path).is_absolute()
+        || path.starts_with('\\')
+        || matches!(
+            Path::new(path).components().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        )
+}
+
+/// Return `true` when a patch path is absolute or rooted on the host platform.
+#[cfg(not(windows))]
+fn is_absolute_or_rooted_patch_path(path: &str) -> bool {
+    path.starts_with('/') || Path::new(path).is_absolute()
+}
+
 /// Normalize a `--directory` value following Git's `option_parse_directory`
 /// (`apply.c`): reject NUL bytes, absolute paths, and leading `..` escapes,
 /// while collapsing trailing `/`, leading `./`, repeated `//`, internal `/./`,
@@ -1432,7 +1450,7 @@ fn normalize_directory(raw: &str) -> Result<String, String> {
     if raw.contains('\0') {
         return Err(format!("unable to normalize directory '{raw}'"));
     }
-    if raw.starts_with('/') || Path::new(raw).is_absolute() {
+    if is_absolute_or_rooted_patch_path(raw) {
         return Err(format!(
             "unable to normalize directory '{raw}': path must be relative"
         ));
@@ -5852,7 +5870,7 @@ fn parse_diff_git_sides(
 
 /// Strip components from an already-deprefixed header path.
 fn strip_header_path(path: &str, remaining_strip: u32) -> Result<String, String> {
-    if Path::new(path).is_absolute() || path.contains('\0') {
+    if is_absolute_or_rooted_patch_path(path) || path.contains('\0') {
         return Err(format!("refusing absolute or NUL patch path '{path}'"));
     }
     if remaining_strip == 0 {
@@ -7598,7 +7616,7 @@ fn strip_validated_raw_path(raw: &str, strip: u32) -> Result<Option<String>, Str
     } else {
         raw
     };
-    if Path::new(effective).is_absolute() || effective.contains('\0') {
+    if is_absolute_or_rooted_patch_path(effective) || effective.contains('\0') {
         return Err(format!("refusing absolute or NUL patch path '{effective}'"));
     }
     Ok(strip_path(effective, strip))
@@ -7848,6 +7866,29 @@ mod tests {
                 theirs_mode: Some(0o100644),
             })
         );
+    }
+
+    #[test]
+    fn rejects_absolute_and_rooted_patch_paths_before_strip() {
+        assert!(strip_validated_raw_path("/abs/evil.txt", 1).is_err());
+        assert!(strip_header_path("/abs/evil.txt", 1).is_err());
+
+        #[cfg(windows)]
+        for path in [
+            r"\abs\evil.txt",
+            r"C:\evil.txt",
+            "C:evil.txt",
+            r"\\server\share\x",
+        ] {
+            assert!(
+                strip_validated_raw_path(path, 1).is_err(),
+                "strip_validated_raw_path must reject {path:?}"
+            );
+            assert!(
+                strip_header_path(path, 1).is_err(),
+                "strip_header_path must reject {path:?}"
+            );
+        }
     }
 
     /// AP-08 AC4: `patch_targets` projects `--directory` AFTER `-p<n>` stripping

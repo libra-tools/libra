@@ -2020,13 +2020,14 @@ pub async fn run_commit(
                 live_index.display()
             ))
         })?;
-        let isolated_index = tempfile::NamedTempFile::new_in(parent)
+        let tmp = tempfile::NamedTempFile::new_in(parent)
             .map_err(|error| CommitError::IndexSave(error.to_string()))?;
+        let isolated_index = tmp.into_temp_path();
         let live_index_bytes = std::fs::read(&live_index)
             .map_err(|error| CommitError::IndexLoad(error.to_string()))?;
-        std::fs::write(isolated_index.path(), live_index_bytes)
+        std::fs::write(&isolated_index, live_index_bytes)
             .map_err(|error| CommitError::IndexSave(error.to_string()))?;
-        let isolated_path = isolated_index.path().to_path_buf();
+        let isolated_path = isolated_index.to_path_buf();
         if !verbose_preview {
             return path::with_index_override(
                 isolated_path,
