@@ -5743,7 +5743,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             for (relative, pin) in [
                 (
                     "crates/libra-ai/src/observed_agents/builtin/pi.rs",
-                    "825797ace9f306ef917d0106e2c6d5f475ff2ffb427085e8d56fdce8c9d180d7",
+                    "e997249bbd2cdfbf6283237a471b5fb24251cb9b6a1a78fadff86105028083cf",
                 ),
                 (
                     "crates/libra-ai/src/capture/snapshot.rs",
@@ -5831,7 +5831,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             for (relative, pin) in [
                 (
                     "crates/libra-ai/src/observed_agents/builtin/pi.rs",
-                    "99f759a9214352e512ff12f86c2cb4ffb1c95f1029a52eddf6c6b10aebc74d34",
+                    "13395a4dae05de84ff6cd20f26a180f39f9ff7aabadcf665d90bbd0b0d7277e0",
                 ),
                 (
                     "crates/libra-ai/src/capture/snapshot.rs",
