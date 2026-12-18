@@ -110,7 +110,7 @@ fn blocking_read_times_out() {
     let call = tool_call(
         2,
         "libra_test_block",
-        &format!(r#"{{"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "pid_file": pid_file }).to_string(),
     );
     let started = Instant::now();
     let output = run_mcp(repo.path(), &session(&call), &block_env());
@@ -139,7 +139,7 @@ fn timed_out_worker_is_killed() {
     let call = tool_call(
         2,
         "libra_test_block",
-        &format!(r#"{{"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "pid_file": pid_file }).to_string(),
     );
     let output = run_mcp(repo.path(), &session(&call), &block_env());
     assert!(
@@ -167,7 +167,7 @@ fn deadline_reply_does_not_wait_for_stdout_holder() {
     let call = tool_call(
         2,
         "libra_test_block",
-        &format!(r#"{{"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "pid_file": pid_file }).to_string(),
     );
     let mut extra = block_env();
     extra.push(("LIBRA_MCP_TEST_HOLD_STDOUT", "1"));
@@ -274,7 +274,7 @@ fn slots_return_after_workers_killed() {
         calls.push_str(&tool_call(
             id,
             "libra_test_block",
-            &format!(r#"{{"pid_file":"{}"}}"#, pid_file.display()),
+            &serde_json::json!({ "pid_file": pid_file }).to_string(),
         ));
         calls.push('\n');
     }
@@ -570,7 +570,7 @@ fn worker_memory_limit_is_tool_error() {
     let call = tool_call(
         2,
         "libra_test_alloc",
-        &format!(r#"{{"mb":1024,"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "mb": 1024, "pid_file": pid_file }).to_string(),
     );
     let output = run_mcp_owned(repo.path(), &session(&call), &env);
     assert!(
@@ -594,7 +594,7 @@ fn worker_memory_limit_reason() {
     let call = tool_call(
         2,
         "libra_test_alloc",
-        &format!(r#"{{"mb":1024,"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "mb": 1024, "pid_file": pid_file }).to_string(),
     );
     let output = run_mcp_owned(repo.path(), &session(&call), &memory_env(&peak));
     let stdout = String::from_utf8(output.stdout).expect("utf-8");
@@ -613,7 +613,7 @@ fn worker_over_memory_is_killed() {
     let call = tool_call(
         2,
         "libra_test_alloc",
-        &format!(r#"{{"mb":1024,"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "mb": 1024, "pid_file": pid_file }).to_string(),
     );
     let output = run_mcp_owned(repo.path(), &session(&call), &memory_env(&peak));
     assert!(
@@ -641,7 +641,7 @@ fn worker_peak_memory_bounded() {
     let call = tool_call(
         2,
         "libra_test_alloc",
-        &format!(r#"{{"mb":1024,"pid_file":"{}"}}"#, pid_file.display()),
+        &serde_json::json!({ "mb": 1024, "pid_file": pid_file }).to_string(),
     );
     let output = run_mcp_owned(repo.path(), &session(&call), &memory_env(&peak_file));
     assert!(
@@ -672,7 +672,7 @@ fn slots_return_after_memory_kills() {
         calls.push_str(&tool_call(
             id,
             "libra_test_alloc",
-            &format!(r#"{{"mb":1024,"pid_file":"{}"}}"#, pid_file.display()),
+            &serde_json::json!({ "mb": 1024, "pid_file": pid_file }).to_string(),
         ));
         calls.push('\n');
     }

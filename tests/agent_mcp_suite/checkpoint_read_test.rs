@@ -1,8 +1,9 @@
 //! Actor-scoped MCP checkpoint read tools and `libra_diff` checkpoint mode gates
 //! (plan-20261019 MC-07 AC-1..8).
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::{
-    collections::BTreeSet,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
@@ -60,6 +61,7 @@ fn init_committed_repo() -> tempfile::TempDir {
     repo
 }
 
+#[cfg(unix)]
 fn head_oid(cwd: &Path) -> String {
     let out = run_libra(cwd, &["rev-parse", "HEAD"]);
     String::from_utf8(out.stdout)
@@ -105,6 +107,7 @@ fn run_mcp(cwd: &Path, args: &[&str], calls: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
 fn tool_call(id: i64, name: &str, arguments: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -114,6 +117,7 @@ fn tool_call(id: i64, name: &str, arguments: Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn create_checkpoint(repo: &Path, actor: &str, op_id: &str) -> String {
     let frames = run_mcp(
         repo,
@@ -131,6 +135,7 @@ fn create_checkpoint(repo: &Path, actor: &str, op_id: &str) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn list_returns_actor_checkpoints() {
     let repo = init_committed_repo();
@@ -158,6 +163,7 @@ fn list_returns_actor_checkpoints() {
     assert_eq!(actual, expected);
 }
 
+#[cfg(unix)]
 #[test]
 fn list_excludes_other_actor_checkpoints() {
     let repo = init_committed_repo();
@@ -188,6 +194,7 @@ fn list_excludes_other_actor_checkpoints() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn show_returns_target() {
     let repo = init_committed_repo();
@@ -207,6 +214,7 @@ fn show_returns_target() {
     assert_eq!(frames[1]["result"]["structuredContent"]["target_oid"], head);
 }
 
+#[cfg(unix)]
 #[test]
 fn show_foreign_actor_refused() {
     let repo = init_committed_repo();
@@ -262,6 +270,7 @@ fn show_is_read_only() {
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_checkpoint_mode_shows_change() {
     let repo = init_committed_repo();
@@ -297,6 +306,7 @@ fn diff_checkpoint_mode_shows_change() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn diff_checkpoint_foreign_actor_refused() {
     let repo = init_committed_repo();
