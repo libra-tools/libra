@@ -1360,6 +1360,139 @@ pub async fn remove_credentials() {
 
 // ── Internal helpers ──
 
+#[cfg(windows)]
+fn closed_vault_backend_error() -> libvault::errors::RvError {
+    libvault::errors::RvError::ErrString("vault backend closed".to_string())
+}
+
+#[cfg(windows)]
+struct ClosableVaultBackend {
+    inner: tokio::sync::RwLock<Option<SqliteBackend>>,
+    db_path: PathBuf,
+}
+
+#[cfg(windows)]
+#[async_trait::async_trait]
+impl libvault::storage::Backend for ClosableVaultBackend {
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> std::result::Result<Vec<String>, libvault::errors::RvError> {
+        let inner = self.inner.read().await;
+        let backend = inner.as_ref().ok_or_else(closed_vault_backend_error)?;
+        backend.list(prefix).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Option<libvault::storage::BackendEntry>, libvault::errors::RvError>
+    {
+        let inner = self.inner.read().await;
+        let backend = inner.as_ref().ok_or_else(closed_vault_backend_error)?;
+        backend.get(key).await
+    }
+
+    async fn put(
+        &self,
+        entry: &libvault::storage::BackendEntry,
+    ) -> std::result::Result<(), libvault::errors::RvError> {
+        let inner = self.inner.read().await;
+        let backend = inner.as_ref().ok_or_else(closed_vault_backend_error)?;
+        backend.put(entry).await
+    }
+
+    async fn delete(&self, key: &str) -> std::result::Result<(), libvault::errors::RvError> {
+        let inner = self.inner.read().await;
+        let backend = inner.as_ref().ok_or_else(closed_vault_backend_error)?;
+        backend.delete(key).await
+    }
+}
+
+#[cfg(windows)]
+static ACTIVE_VAULT_BACKENDS: once_cell::sync::Lazy<
+    std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<ClosableVaultBackend>)>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(windows)]
+fn register_active_vault_backend(backend: &Arc<ClosableVaultBackend>) {
+    let key = crate::utils::util::normalize_path_for_comparison(&backend.db_path);
+    let mut registry = ACTIVE_VAULT_BACKENDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.retain(|(_, weak)| weak.strong_count() > 0);
+    registry.push((key, Arc::downgrade(backend)));
+}
+
+/// Close active SQLite vault backends beneath `dir` and wait for their
+/// `vault.db` handles to be released.
+///
+/// `libvault` 0.4.0's detached lease-expiration thread keeps a strong `Arc`
+/// to the vault core, so dropping `RustyVault` alone does not close its SQLite
+/// pool on Windows. Clearing the wrapper's inner backend releases `vault.db`
+/// before directory moves or recursive deletes.
+#[cfg(windows)]
+pub async fn close_vault_backends_under_dir(dir: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir_key = crate::utils::util::normalize_path_for_comparison(
+        &std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.to_path_buf()),
+    );
+
+    let matching = {
+        let mut registry = ACTIVE_VAULT_BACKENDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retain(|(_, weak)| weak.strong_count() > 0);
+        let mut matching = Vec::new();
+        let mut remaining = Vec::with_capacity(registry.len());
+        for (key, weak) in registry.drain(..) {
+            if !crate::utils::path_case::path_starts_with_casefold(&key, &dir_key) {
+                remaining.push((key, weak));
+            } else if let Some(backend) = weak.upgrade() {
+                matching.push(backend);
+            }
+        }
+        *registry = remaining;
+        matching
+    };
+
+    let mut dropped_db_paths = Vec::new();
+    for backend in matching {
+        let dropped = backend.inner.write().await.take();
+        let was_open = dropped.is_some();
+        drop(dropped);
+        if was_open && !dropped_db_paths.contains(&backend.db_path) {
+            dropped_db_paths.push(backend.db_path.clone());
+        }
+    }
+
+    for db_path in dropped_db_paths {
+        for _ in 0..50 {
+            if !db_path.exists() {
+                break;
+            }
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&db_path)
+            {
+                Ok(file) => {
+                    drop(file);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+}
+
 async fn create_vault(root_dir: &Path) -> Result<RustyVault> {
     let db_path = root_dir.join(VAULT_DB_NAME);
     let table_name = "vault".to_string();
@@ -1372,6 +1505,22 @@ async fn create_vault(root_dir: &Path) -> Result<RustyVault> {
     conf.insert("timeout".to_string(), Value::String("5s".to_string()));
     conf.insert("table".to_string(), Value::String(table_name.clone()));
 
+    #[cfg(windows)]
+    let backend = {
+        let sqlite_backend = SqliteBackend::new(&conf)
+            .await
+            .map_err(|e| anyhow!("vault sqlite backend creation failed: {e}"))?;
+        let canonical_db_path = std::fs::canonicalize(&db_path)
+            .or_else(|_| std::path::absolute(&db_path))
+            .unwrap_or_else(|_| db_path.clone());
+        let backend = Arc::new(ClosableVaultBackend {
+            inner: tokio::sync::RwLock::new(Some(sqlite_backend)),
+            db_path: canonical_db_path,
+        });
+        register_active_vault_backend(&backend);
+        backend
+    };
+    #[cfg(not(windows))]
     let backend = Arc::new(
         SqliteBackend::new(&conf)
             .await
@@ -2778,6 +2927,22 @@ mod tests {
         config::ConfigKv,
         db::{create_database, reset_db_conn_instance_for_path},
     };
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn init_vault_then_close_vault_backends_under_dir_allows_removing_vault_db() {
+        let dir = tempdir().expect("tempdir");
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).expect("create .libra");
+        super::init_vault(&storage).await.expect("init vault");
+        let vault_db = storage.join("vault.db");
+        assert!(vault_db.exists(), "vault init must create vault.db");
+
+        super::close_vault_backends_under_dir(&storage).await;
+
+        std::fs::remove_file(&vault_db)
+            .expect("closing vault backends must release vault.db on Windows");
+    }
 
     /// plan-20260921: imported GPG key discovery, selection, desprotection and
     /// sign/verify round-trips. Fixtures in `tests/data/fake-gpg/` are fixed

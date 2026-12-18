@@ -427,7 +427,37 @@ impl WorktreeIo {
             .drain(..)
             .collect();
         for worker in workers {
+            #[cfg(not(windows))]
             kill_worker(worker);
+
+            #[cfg(windows)]
+            {
+                let WorkerProc {
+                    mut child,
+                    stdin,
+                    stdout,
+                } = worker;
+                drop(stdin);
+                drop(stdout);
+                kill_pid(child.id());
+                let _ = child.kill();
+                // TerminateProcess is asynchronous on Windows; poll briefly
+                // so the helper releases its directory handles before the
+                // caller removes the worktree, but keep shutdown bounded.
+                let mut still_running = true;
+                for _ in 0..50 {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            still_running = false;
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                if still_running {
+                    reap_child_async(child);
+                }
+            }
         }
     }
 }
