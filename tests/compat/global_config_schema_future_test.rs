@@ -714,7 +714,14 @@ fn config_doctor_uses_global_role() {
     assert_eq!(default["data"]["configured_path"], data["configured_path"]);
     assert_eq!(
         default["data"]["legacy_path"],
-        serde_json::json!(fixture.home.join(".libra/config.db").to_str().unwrap())
+        serde_json::json!(
+            fixture
+                .home
+                .join(".libra")
+                .join("config.db")
+                .to_str()
+                .unwrap()
+        )
     );
 
     // The global-schema doctor must stay diagnosable with a newer global

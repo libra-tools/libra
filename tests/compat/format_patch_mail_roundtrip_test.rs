@@ -187,6 +187,7 @@ fn no_numbered_series_applies_with_git_am_glob() {
         ],
     );
 
+    #[cfg(unix)]
     let output = Command::new("sh")
         .args(["-c", "git am 000[12]-*.patch"])
         .current_dir(&target)
@@ -199,6 +200,29 @@ fn no_numbered_series_applies_with_git_am_glob() {
         .env("LC_ALL", "C")
         .output()
         .expect("spawn shell for Git am glob");
+    #[cfg(not(unix))]
+    let output = {
+        let mut patches = fs::read_dir(&target)
+            .expect("read numbered patch directory")
+            .map(|entry| {
+                entry
+                    .expect("read numbered patch entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| {
+                (name.starts_with("0001-") || name.starts_with("0002-")) && name.ends_with(".patch")
+            })
+            .collect::<Vec<_>>();
+        patches.sort();
+        assert_eq!(
+            patches.len(),
+            2,
+            "expected two numbered patches: {patches:?}"
+        );
+        fixture.git(&target, &["am", &patches[0], &patches[1]])
+    };
     assert_success("git", &["am", "000[12]-*.patch"], &output);
     assert_eq!(
         fs::read_to_string(target.join("file.txt")).expect("read applied file"),

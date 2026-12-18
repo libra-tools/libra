@@ -241,7 +241,11 @@ fn algorithm_selectors_execute_real_backends_and_obey_precedence() {
 
     fs::write(repo.join(".libra_attributes"), "*.c diff=identity\n")
         .expect("write textconv attributes");
-    fixture.success(&repo, &["config", "set", "diff.identity.textconv", "cat"]);
+    let identity_textconv = if cfg!(windows) { "type" } else { "cat" };
+    fixture.success(
+        &repo,
+        &["config", "set", "diff.identity.textconv", identity_textconv],
+    );
     let myers_textconv =
         stdout(&fixture.success(&repo, &["diff", "--algorithm=myers", "--", "code.c"]));
     let patience_textconv =
