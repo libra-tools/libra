@@ -85,6 +85,11 @@ impl WorktreeFileWriter {
     /// `executable` selects `0o777` (entry `100755`) or `0o666` (entry
     /// `100644`); the kernel applies the process `umask`.
     pub fn create(dest: &Path, executable: bool) -> io::Result<Self> {
+        #[cfg(windows)]
+        let dest_buf = crate::utils::path_ntfs::to_extended_length_path_if_needed(dest);
+        #[cfg(windows)]
+        let dest = dest_buf.as_path();
+
         let parent = dest
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());

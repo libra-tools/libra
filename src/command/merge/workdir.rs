@@ -80,6 +80,12 @@ pub(crate) async fn write_workdir_entry(
     mode: TreeItemMode,
     content: &[u8],
 ) -> Result<(), String> {
+    libra_core::utils::path_ntfs::guard_single_worktree_path(
+        workdir,
+        &util::path_to_string(relative),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
     if mode == TreeItemMode::Link {
         return write_workdir_symlink(workdir, relative, content);
     }
@@ -466,6 +472,13 @@ pub(crate) async fn reset_workdir_tracked_only(
         .filter(|path| !is_gitlink_index_path(new_index, path).unwrap_or(false))
         .cloned()
         .collect();
+    let write_strs: Vec<String> = writes
+        .iter()
+        .map(|path| util::path_to_string(path))
+        .collect();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &write_strs)
+        .await
+        .map_err(|err| PullMergeError::WorktreeCheck(err.to_string()))?;
     let mut removals: Vec<PathBuf> = current_index
         .tracked_files()
         .into_iter()
