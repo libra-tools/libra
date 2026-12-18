@@ -276,7 +276,10 @@ pub(crate) fn resolve_git_source_dir(git_repo: &Path) -> Result<PathBuf, InitErr
         });
     }
 
-    git_dir.canonicalize().map_err(InitError::Io)
+    git_dir
+        .canonicalize()
+        .map(crate::utils::util::normalize_canonical_path)
+        .map_err(InitError::Io)
 }
 
 /// Parse a Git `gitdir:` pointer file into the real git directory path.
@@ -313,7 +316,10 @@ fn resolve_gitdir_pointer(pointer: &Path) -> Result<PathBuf, InitError> {
             path: pointer.to_path_buf(),
         });
     }
-    resolved.canonicalize().map_err(InitError::Io)
+    resolved
+        .canonicalize()
+        .map(crate::utils::util::normalize_canonical_path)
+        .map_err(InitError::Io)
 }
 
 /// Resolve the working-tree root of the source Git repository if one exists.
@@ -334,7 +340,10 @@ fn source_worktree_root(git_repo: &Path, git_dir: &Path) -> Option<PathBuf> {
     if !dot_git.exists() {
         return None;
     }
-    let canonical_dot_git = dot_git.canonicalize().ok()?;
+    let canonical_dot_git = dot_git
+        .canonicalize()
+        .map(crate::utils::util::normalize_canonical_path)
+        .ok()?;
     (canonical_dot_git == git_dir).then(|| git_repo.to_path_buf())
 }
 
@@ -374,7 +383,12 @@ mod tests {
         write_git_markers(&dot_git);
 
         let resolved = resolve_git_source_dir(repo.path()).expect("worktree repo must resolve");
-        assert_eq!(resolved, dot_git.canonicalize().expect("canonicalize .git"));
+        assert_eq!(
+            resolved,
+            crate::utils::util::normalize_canonical_path(
+                dot_git.canonicalize().expect("canonicalize .git")
+            )
+        );
     }
 
     /// Bare layout: when there is no `.git` subdir but the markers sit
@@ -388,7 +402,9 @@ mod tests {
         let resolved = resolve_git_source_dir(repo.path()).expect("bare repo must resolve");
         assert_eq!(
             resolved,
-            repo.path().canonicalize().expect("canonicalize repo root")
+            crate::utils::util::normalize_canonical_path(
+                repo.path().canonicalize().expect("canonicalize repo root")
+            )
         );
     }
 

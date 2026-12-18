@@ -1440,7 +1440,7 @@ fn resolve_git_path(raw_path: &str) -> CliResult<String> {
         target.push(component);
     }
     let relative = util::to_relative(&target, &cwd_canon);
-    Ok(util::path_to_string(&relative))
+    Ok(crate::utils::index_path::normalize(&util::path_to_string(&relative)).into_owned())
 }
 
 fn map_repo_path_error(err: std::io::Error) -> CliError {

@@ -467,6 +467,22 @@ fn is_unambiguous_direct_remote_spec(repository: &str) -> bool {
         || repository.starts_with("..\\")
 }
 
+/// Return `true` for a Windows drive-rooted local path such as `C:\repo` or
+/// `C:/repo`. `Url::parse` otherwise accepts the drive letter as a URL scheme.
+#[cfg(windows)]
+fn is_windows_drive_path(spec: &str) -> bool {
+    let bytes = spec.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+#[cfg(not(windows))]
+fn is_windows_drive_path(_spec: &str) -> bool {
+    false
+}
+
 /// Resolve a remote specification to an absolute local directory path for
 /// `--upload-pack`. Network URLs (SSH, HTTP(S), Git, etc.) and bundle files are
 /// rejected with `InvalidUploadPack` (exit 129, `LBR-CLI-002`).
@@ -474,26 +490,27 @@ fn resolve_local_upload_pack_target(
     remote_url: &str,
     visible_remote: &str,
 ) -> Result<PathBuf, LsRemoteError> {
-    if is_ssh_spec(remote_url) {
-        return Err(LsRemoteError::InvalidUploadPack(
-            "--upload-pack is only supported for local repositories".to_string(),
-        ));
-    }
-
-    let local_path = if let Ok(url) = Url::parse(remote_url) {
-        if url.scheme() != "file" {
+    let local_path =
+        if is_windows_drive_path(remote_url) || (cfg!(windows) && remote_url.starts_with("\\\\")) {
+            PathBuf::from(remote_url)
+        } else if is_ssh_spec(remote_url) {
             return Err(LsRemoteError::InvalidUploadPack(
                 "--upload-pack is only supported for local repositories".to_string(),
             ));
-        }
-        url.to_file_path()
-            .map_err(|()| LsRemoteError::InvalidRemote {
-                spec: visible_remote.to_string(),
-                reason: "invalid file:// repository URL".to_string(),
-            })?
-    } else {
-        PathBuf::from(remote_url)
-    };
+        } else if let Ok(url) = Url::parse(remote_url) {
+            if url.scheme() != "file" {
+                return Err(LsRemoteError::InvalidUploadPack(
+                    "--upload-pack is only supported for local repositories".to_string(),
+                ));
+            }
+            url.to_file_path()
+                .map_err(|()| LsRemoteError::InvalidRemote {
+                    spec: visible_remote.to_string(),
+                    reason: "invalid file:// repository URL".to_string(),
+                })?
+        } else {
+            PathBuf::from(remote_url)
+        };
 
     if local_path.is_file() {
         return Err(LsRemoteError::InvalidUploadPack(
@@ -523,14 +540,19 @@ fn resolve_local_upload_pack_target(
 /// The original URL is preserved for `From <url>`, `--get-url`, `--json`, and
 /// diagnostic messages (ADR-I1044-03).
 fn resolve_missing_dot_git_libra_alias(spec: &str) -> Option<String> {
+    let is_windows_local_path =
+        is_windows_drive_path(spec) || (cfg!(windows) && spec.starts_with("\\\\"));
     if crate::internal::protocol::allow_policy::is_ext_spec(spec)
-        || is_ssh_spec(spec)
-        || Url::parse(spec).is_ok()
+        || (!is_windows_local_path && (is_ssh_spec(spec) || Url::parse(spec).is_ok()))
     {
         return None;
     }
 
-    let trimmed = spec.trim_end_matches('/');
+    let trimmed = if cfg!(windows) {
+        spec.trim_end_matches(['/', '\\'])
+    } else {
+        spec.trim_end_matches('/')
+    };
     let path = Path::new(trimmed);
     if path.file_name() != Some(std::ffi::OsStr::new(".git")) {
         return None;
@@ -2009,5 +2031,36 @@ mod tests {
         }
         .into();
         assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_missing_dot_git_libra_alias_accepts_windows_drive_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let libra_dir = tmp.path().join(util::ROOT_DIR);
+        std::fs::create_dir_all(&libra_dir).expect("create .libra");
+        std::fs::write(libra_dir.join(util::DATABASE), b"").expect("write libra.db");
+
+        let dot_git = tmp.path().join(".git");
+        let dot_git_s = dot_git.to_string_lossy().into_owned();
+        let parent_s = tmp.path().to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_missing_dot_git_libra_alias(&dot_git_s),
+            Some(parent_s.clone())
+        );
+        assert_eq!(
+            resolve_missing_dot_git_libra_alias(&format!("{dot_git_s}\\")),
+            Some(parent_s)
+        );
+
+        assert_eq!(
+            resolve_missing_dot_git_libra_alias("http://example.com/.git"),
+            None
+        );
+        assert_eq!(
+            resolve_missing_dot_git_libra_alias("file:///C:/repo/.git"),
+            None
+        );
     }
 }

@@ -1950,7 +1950,8 @@ async fn run_grep(
     let mut matched_file_count = 0usize;
 
     for search_file in &files {
-        let path_str = search_file.path.display().to_string();
+        let path_str =
+            crate::utils::index_path::normalize(&search_file.path.to_string_lossy()).into_owned();
         let display_name = format_entry_display(
             args,
             search_file.revision.as_deref(),
