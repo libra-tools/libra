@@ -594,6 +594,77 @@ fn build_detached_maintenance_args(
     args
 }
 
+#[cfg(windows)]
+static STDIO_INHERIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Temporarily clears `HANDLE_FLAG_INHERIT` on the parent's standard handles so
+/// `CreateProcessW` cannot pass caller pipes to the detached maintenance worker.
+#[cfg(windows)]
+struct NonInheritableStdioGuard {
+    restored_handles: Vec<windows_sys::Win32::Foundation::HANDLE>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+impl NonInheritableStdioGuard {
+    fn new() -> Self {
+        use windows_sys::Win32::{
+            Foundation::{
+                GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+                SetHandleInformation,
+            },
+            System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            },
+        };
+
+        let lock = STDIO_INHERIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut restored_handles = Vec::new();
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: `GetStdHandle` takes a standard-handle identifier and has
+            // no pointer arguments.
+            let handle = unsafe { GetStdHandle(std_id) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+
+            let mut flags = 0u32;
+            // SAFETY: `handle` is non-null and not `INVALID_HANDLE_VALUE`;
+            // `flags` is a valid writable local, and failure returns zero.
+            let queried = unsafe { GetHandleInformation(handle, &mut flags) };
+            if queried != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                // SAFETY: clearing only the inheritance bit on a handle from
+                // `GetStdHandle` is serialized by `STDIO_INHERIT_LOCK`.
+                let cleared = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                if cleared != 0 {
+                    restored_handles.push(handle);
+                }
+            }
+        }
+
+        Self {
+            restored_handles,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NonInheritableStdioGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        for &handle in &self.restored_handles {
+            // SAFETY: `handle` came from `GetStdHandle` and had its inherit flag
+            // cleared by this guard; restoring it is still protected by `_lock`.
+            let _ =
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
+    }
+}
+
 /// Spawn a detached background `libra maintenance run --no-detach ...` worker
 /// with null stdio and a new session so parent pipes and signals never block or
 /// terminate the worker (CS-25d).
@@ -658,13 +729,13 @@ fn spawn_detached_maintenance_run(
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(
-            CREATE_NEW_PROCESS_GROUP
-                | DETACHED_PROCESS
-                | crate::utils::windows_process::CREATE_NO_WINDOW,
+            CREATE_NEW_PROCESS_GROUP | crate::utils::windows_process::CREATE_NO_WINDOW,
         );
     }
+
+    #[cfg(windows)]
+    let stdio_guard = NonInheritableStdioGuard::new();
 
     let _child = cmd.spawn().map_err(|e| {
         CliError::fatal(format!(
@@ -673,6 +744,10 @@ fn spawn_detached_maintenance_run(
         ))
         .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
+
+    #[cfg(windows)]
+    drop(stdio_guard);
+
     Ok(())
 }
 
