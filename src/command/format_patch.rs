@@ -1141,7 +1141,19 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             // Git prints generated paths to stdout; without an explicit output
             // directory only the bare file name is printed.
             let shown = if args.output_directory.is_some() {
-                path.display().to_string()
+                if cfg!(windows) {
+                    let dir = out_dir.to_string_lossy();
+                    let trimmed = dir.trim_end_matches('/');
+                    let sep = if trimmed.ends_with('\\') { "" } else { "/" };
+                    path.file_name()
+                        .map(|name| {
+                            let name = name.to_string_lossy();
+                            format!("{trimmed}{sep}{name}")
+                        })
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                } else {
+                    path.to_string_lossy().into_owned()
+                }
             } else {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -1155,7 +1167,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             number: patch.number,
             commit: patch.commit,
             subject: patch.subject,
-            path: path.display().to_string(),
+            path: path.to_string_lossy().into_owned(),
         });
     }
 

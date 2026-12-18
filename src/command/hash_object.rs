@@ -573,8 +573,23 @@ fn is_well_formed_tree(data: &[u8], raw_hash_len: usize) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn path_has_windows_trailing_space_or_dot(path: &Path) -> bool {
+    use std::path::Component;
+
+    // Win32 strips trailing spaces/dots from non-verbatim components; reject
+    // them so `f.txt ` cannot silently open `f.txt`.
+    path.components().any(|component| match component {
+        Component::Normal(segment) => {
+            let lossy = segment.to_string_lossy();
+            lossy.ends_with(' ') || lossy.ends_with('.')
+        }
+        _ => false,
+    })
+}
+
 fn read_file(path: &Path) -> CliResult<Vec<u8>> {
-    fs::read(path).map_err(|error| {
+    let map_error = |error: io::Error| {
         CliError::fatal(format!(
             "failed to read '{}': {}",
             path.display(),
@@ -582,7 +597,15 @@ fn read_file(path: &Path) -> CliResult<Vec<u8>> {
         ))
         .with_stable_code(StableErrorCode::IoReadFailed)
         .with_hint("verify the path exists and is readable.")
-    })
+    };
+    #[cfg(windows)]
+    if path_has_windows_trailing_space_or_dot(path) {
+        return Err(map_error(io::Error::new(
+            io::ErrorKind::NotFound,
+            "path component ends with a space or period",
+        )));
+    }
+    fs::read(path).map_err(map_error)
 }
 
 fn read_stdin() -> CliResult<Vec<u8>> {

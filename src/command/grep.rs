@@ -5213,7 +5213,8 @@ fn format_entry_display_human(
 ) -> String {
     let maybe_quote = |raw: &str| -> String {
         if args.null {
-            raw.to_string()
+            // `quote_pathname` normalizes Windows separators, but `-z` bypasses it.
+            crate::utils::index_path::normalize(raw).into_owned()
         } else {
             quote_pathname(Path::new(raw), quote_path)
         }

@@ -879,7 +879,7 @@ async fn resolve_rev_parse(
         // `--git-dir` already yields an absolute path in Libra; canonicalize to
         // guarantee Git's "canonicalized absolute path" contract, falling back
         // to the resolved path if canonicalization fails.
-        let abs = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let abs = util::normalize_canonical_path(std::fs::canonicalize(&dir).unwrap_or(dir));
         return Ok(RevParseOutput {
             mode: "absolute_git_dir",
             input: None,

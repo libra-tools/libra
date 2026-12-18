@@ -1936,7 +1936,11 @@ fn is_df_replaced_by_non_dir(workdir: &Path, rel: &Path) -> bool {
     let abs = workdir.join(rel);
     let is_enotdir = matches!(
         std::fs::symlink_metadata(&abs),
-        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotADirectory
+                || (cfg!(windows)
+                    && (err.kind() == std::io::ErrorKind::NotFound
+                        || matches!(err.raw_os_error(), Some(3 | 267))))
     );
     if !is_enotdir {
         return false;

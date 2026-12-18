@@ -311,7 +311,7 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
     if raw_dst_has_trailing_sep && dst_meta.as_ref().is_some_and(|m| m.is_symlink) {
         return Err(MvError::Message(format!(
             "fatal: destination is beyond a symbolic link: '{}'",
-            util::to_workdir_path(&destination).display()
+            display_workdir_path(&destination)
         )));
     }
 
@@ -335,7 +335,7 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
     if sources.len() > 1 && !destination_is_dir {
         return Err(MvError::Message(format!(
             "fatal: destination '{}' is not a directory",
-            util::to_workdir_path(&destination).display()
+            display_workdir_path(&destination)
         )));
     }
 
@@ -360,7 +360,7 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
                 if args.skip_errors && plan_targets_existing_planned_destination(&move_plan, &plan)
                 {
                     skipped.push(MvSkipped {
-                        source: util::path_to_string(&util::to_workdir_path(src)),
+                        source: display_workdir_path(src),
                         reason: "destination is already targeted by an earlier source".to_string(),
                     });
                     continue;
@@ -369,7 +369,7 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
             }
             Err(err) if args.skip_errors => {
                 skipped.push(MvSkipped {
-                    source: util::path_to_string(&util::to_workdir_path(src)),
+                    source: display_workdir_path(src),
                     reason: strip_fatal_prefix(&err),
                 });
                 continue;
@@ -381,6 +381,9 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
     }
 
     if !sparse_refused.is_empty() {
+        for path in &mut sparse_refused {
+            *path = index_path::normalize(path.as_str()).into_owned();
+        }
         sparse_refused.sort();
         sparse_refused.dedup();
         return Err(MvError::SparseRefused(sparse_refused));
@@ -389,8 +392,8 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
     if has_duplicate_target(&move_plan) {
         return Err(MvError::Message(format!(
             "fatal: multiple sources moving to the same target path, source={}, destination={}",
-            util::to_workdir_path(&sources[sources.len() - 1]).display(),
-            util::to_workdir_path(&destination).display()
+            display_workdir_path(&sources[sources.len() - 1]),
+            display_workdir_path(&destination)
         )));
     }
 
@@ -414,6 +417,14 @@ fn strip_fatal_prefix(message: &str) -> String {
         .strip_prefix("fatal: ")
         .unwrap_or(message)
         .to_string()
+}
+
+fn display_workdir_path(path: &Path) -> String {
+    display_rel_path(&util::to_workdir_path(path))
+}
+
+fn display_rel_path(path: &Path) -> String {
+    index_path::normalize(path.to_string_lossy().as_ref()).into_owned()
 }
 
 fn is_beneath_symlink_error(err: &io::Error) -> bool {
@@ -440,7 +451,7 @@ fn reject_path_beyond_symlink(workdir_root: &File, path: &Path, role: &str) -> R
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
                     "fatal: '{}' is outside of the repository",
-                    rel.display()
+                    display_rel_path(&rel)
                 ));
             }
         }
@@ -448,7 +459,7 @@ fn reject_path_beyond_symlink(workdir_root: &File, path: &Path, role: &str) -> R
             Ok(meta) if meta.is_symlink => {
                 return Err(format!(
                     "fatal: {role} is beyond a symbolic link: '{}'",
-                    rel.display()
+                    display_rel_path(&rel)
                 ));
             }
             Ok(meta) if !meta.is_dir => {
@@ -459,13 +470,13 @@ fn reject_path_beyond_symlink(workdir_root: &File, path: &Path, role: &str) -> R
             Err(err) if is_beneath_symlink_error(&err) => {
                 return Err(format!(
                     "fatal: {role} is beyond a symbolic link: '{}'",
-                    rel.display()
+                    display_rel_path(&rel)
                 ));
             }
             Err(err) => {
                 return Err(format!(
                     "fatal: failed to inspect {role} ancestor '{}': {err}",
-                    current.display()
+                    display_rel_path(&current)
                 ));
             }
         }
@@ -492,11 +503,11 @@ fn lstat_worktree_entry(
         }
         Err(err) if is_beneath_symlink_error(&err) => Err(format!(
             "fatal: {role} is beyond a symbolic link: '{}'",
-            rel.display()
+            display_rel_path(&rel)
         )),
         Err(err) => Err(format!(
             "fatal: failed to inspect {role} '{}': {err}",
-            rel.display()
+            display_rel_path(&rel)
         )),
     }
 }
@@ -585,8 +596,8 @@ fn validate_source_and_collect_moves(
     if src == destination {
         return Err(format!(
             "fatal: can not move directory into itself, source={}, destination={}",
-            src_rel.display(),
-            util::to_workdir_path(destination).display()
+            display_rel_path(&src_rel),
+            display_workdir_path(destination)
         ));
     }
 
@@ -634,8 +645,8 @@ fn validate_source_and_collect_moves(
         }
         return Err(format!(
             "fatal: bad source, source={}, destination={}",
-            src_rel.display(),
-            util::to_workdir_path(destination).display()
+            display_rel_path(&src_rel),
+            display_workdir_path(destination)
         ));
     }
 
@@ -655,8 +666,8 @@ fn validate_source_and_collect_moves(
             if !ignore_case {
                 return Err(format!(
                     "fatal: destination already exists, source={}, destination={}",
-                    src_rel.display(),
-                    destination_rel.display()
+                    display_rel_path(&src_rel),
+                    display_rel_path(&destination_rel)
                 ));
             }
             return plan_case_only_directory_rename(
@@ -713,16 +724,16 @@ fn plan_sparse_only_file_move(
     if is_conflicted_in_index(index, src) {
         return Err(format!(
             "fatal: conflicted, source={}, destination={}",
-            src_rel_str,
-            util::to_workdir_path(destination).display()
+            display_workdir_path(src),
+            display_workdir_path(destination)
         ));
     }
     let target = if destination_is_dir {
         let src_name = src.file_name().ok_or_else(|| {
             format!(
                 "fatal: bad source, source={}, destination={}",
-                src_rel_str,
-                util::to_workdir_path(destination).display()
+                display_workdir_path(src),
+                display_workdir_path(destination)
             )
         })?;
         destination.join(src_name)
@@ -775,15 +786,15 @@ fn plan_sparse_only_dir_move(
         let src_name = src.file_name().ok_or_else(|| {
             format!(
                 "fatal: bad source, source={}, destination={}",
-                src_rel_str,
-                util::to_workdir_path(destination).display()
+                display_workdir_path(src),
+                display_workdir_path(destination)
             )
         })?;
         if destination.starts_with(src) {
             return Err(format!(
                 "fatal: can not move directory into itself, source={}, destination={}",
-                src_rel_str,
-                util::to_workdir_path(destination).display()
+                display_workdir_path(src),
+                display_workdir_path(destination)
             ));
         }
         destination.join(src_name)
@@ -791,7 +802,7 @@ fn plan_sparse_only_dir_move(
         if lstat_worktree_entry(workdir_root, destination, "destination")?.is_some() {
             return Err(format!(
                 "fatal: destination '{}' is not a directory",
-                util::to_workdir_path(destination).display()
+                display_workdir_path(destination)
             ));
         }
         destination.to_path_buf()
@@ -848,7 +859,6 @@ fn check_destination_collision(
     ignore_case: bool,
 ) -> Result<(), String> {
     let src_rel = util::to_workdir_path(src);
-    let src_rel_str = util::path_to_string(&src_rel);
     let src_rel_key = index_path::key_from_path(&src_rel);
     let dst_rel_key = index_path::key_from_path(Path::new(dst_rel_str));
     let case_only_pair = match (src_rel_key.as_deref(), dst_rel_key.as_deref()) {
@@ -860,7 +870,8 @@ fn check_destination_collision(
         if case_only_pair && same_entry && !ignore_case {
             return Err(format!(
                 "fatal: destination already exists, source={}, destination={}",
-                src_rel_str, dst_rel_str
+                display_rel_path(&src_rel),
+                display_workdir_path(target)
             ));
         }
         let case_only = ignore_case && case_only_pair && same_entry;
@@ -868,13 +879,15 @@ fn check_destination_collision(
             if !force {
                 return Err(format!(
                     "fatal: destination already exists, source={}, destination={}",
-                    src_rel_str, dst_rel_str
+                    display_rel_path(&src_rel),
+                    display_workdir_path(target)
                 ));
             }
             if !(meta.is_file || meta.is_symlink) {
                 return Err(format!(
                     "fatal: cannot overwrite, source={}, destination={}",
-                    src_rel_str, dst_rel_str
+                    display_rel_path(&src_rel),
+                    display_workdir_path(target)
                 ));
             }
         }
@@ -885,7 +898,8 @@ fn check_destination_collision(
     {
         return Err(format!(
             "fatal: destination already exists, source={}, destination={}",
-            src_rel_str, dst_rel_str
+            display_rel_path(&src_rel),
+            display_workdir_path(target)
         ));
     }
     Ok(())
@@ -908,7 +922,7 @@ fn validate_source_directory(
         if lstat_worktree_entry(workdir_root, destination, "destination")?.is_some() {
             return Err(format!(
                 "fatal: destination '{}' is not a directory",
-                util::to_workdir_path(destination).display()
+                display_workdir_path(destination)
             ));
         }
         return plan_directory_rename_with_sparse(
@@ -927,16 +941,16 @@ fn validate_source_directory(
     let src_name = src.file_name().ok_or_else(|| {
         format!(
             "fatal: bad source, source={}, destination={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(destination).display()
+            display_workdir_path(src),
+            display_workdir_path(destination)
         )
     })?;
 
     if destination.starts_with(src) {
         return Err(format!(
             "fatal: can not move directory into itself, source={}, destination={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(destination).display()
+            display_workdir_path(src),
+            display_workdir_path(destination)
         ));
     }
 
@@ -951,8 +965,8 @@ fn validate_source_directory(
     {
         return Err(format!(
             "fatal: destination already exists, source={}, destination={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(destination).display()
+            display_workdir_path(src),
+            display_workdir_path(destination)
         ));
     }
 
@@ -992,13 +1006,13 @@ fn plan_directory_rename_with_sparse(
         if is_beneath_symlink_error(&err) {
             format!(
                 "fatal: source is beyond a symbolic link: '{}'",
-                src_rel.display()
+                display_rel_path(&src_rel)
             )
         } else {
             format!(
                 "fatal: failed to list source directory, source={}, destination={}, error={}",
-                src_rel.display(),
-                target_dir_rel.display(),
+                display_rel_path(&src_rel),
+                display_rel_path(&target_dir_rel),
                 err
             )
         }
@@ -1083,8 +1097,8 @@ fn plan_directory_rename_with_sparse(
             // Match existing behavior for `mv dir newname`: requires at least one tracked file.
             return Err(format!(
                 "fatal: not under version control, source={}, destination={}",
-                src_rel.display(),
-                target_dir_rel.display()
+                display_rel_path(&src_rel),
+                display_rel_path(&target_dir_rel)
             ));
         }
         return Ok(MovePlan {
@@ -1149,7 +1163,8 @@ fn plan_directory_rename_with_sparse(
                 } else {
                     plan.fs_moves
                         .push((entry_src_abs.clone(), entry_dst_abs.clone()));
-                    plan.dirty_out_of_cone.push(entry_dst_rel);
+                    plan.dirty_out_of_cone
+                        .push(index_path::normalize(&entry_dst_rel).into_owned());
                     plan.index_updates.push(IndexMoveOp {
                         src: entry_src_abs,
                         dst: entry_dst_abs,
@@ -1213,7 +1228,7 @@ fn plan_directory_rename_with_sparse(
             continue;
         };
         let dst_dir_abs = target_dir.join(suffix);
-        let dst_dir_rel_str = util::path_to_string(&util::to_workdir_path(&dst_dir_abs));
+        let dst_dir_rel_str = display_workdir_path(&dst_dir_abs);
         if let Some(meta) = lstat_worktree_entry(workdir_root, &dst_dir_abs, "destination")? {
             if !meta.is_dir || meta.is_symlink {
                 return Err(format!(
@@ -1274,16 +1289,16 @@ fn validate_source_file(
     let Some(src_entry) = src_rel_key.as_deref().and_then(|key| index.get(key, 0)) else {
         return Err(format!(
             "fatal: not under version control, source={}, destination={}",
-            src_rel.display(),
-            util::to_workdir_path(destination).display()
+            display_rel_path(&src_rel),
+            display_workdir_path(destination)
         ));
     };
 
     if is_conflicted_in_index(index, src) {
         return Err(format!(
             "fatal: conflicted, source={}, destination={}",
-            src_rel.display(),
-            util::to_workdir_path(destination).display()
+            display_rel_path(&src_rel),
+            display_workdir_path(destination)
         ));
     }
 
@@ -1291,8 +1306,8 @@ fn validate_source_file(
         let src_name = src.file_name().ok_or_else(|| {
             format!(
                 "fatal: bad source, source={}, destination={}",
-                src_rel.display(),
-                util::to_workdir_path(destination).display()
+                display_rel_path(&src_rel),
+                display_workdir_path(destination)
             )
         })?;
         destination.join(src_name)
@@ -1410,15 +1425,15 @@ fn plan_case_only_directory_rename(
     let Some(src_key) = index_path::key_from_path(&src_rel) else {
         return Err(format!(
             "fatal: not under version control, source={}, destination={}",
-            src_rel.display(),
-            dst_rel.display()
+            display_rel_path(&src_rel),
+            display_rel_path(&dst_rel)
         ));
     };
     let Some(dst_root_key) = index_path::key_from_path(&dst_rel) else {
         return Err(format!(
             "fatal: not under version control, source={}, destination={}",
-            src_rel.display(),
-            dst_rel.display()
+            display_rel_path(&src_rel),
+            display_rel_path(&dst_rel)
         ));
     };
     let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
@@ -1454,8 +1469,8 @@ fn plan_case_only_directory_rename(
     if index_updates.is_empty() {
         return Err(format!(
             "fatal: not under version control, source={}, destination={}",
-            src_rel.display(),
-            dst_rel.display()
+            display_rel_path(&src_rel),
+            display_rel_path(&dst_rel)
         ));
     }
     Ok(MovePlan {
@@ -1597,12 +1612,16 @@ fn rename_beneath(
 ) -> Result<(), String> {
     use std::{ffi::CString, os::fd::AsRawFd};
 
-    let (src_parent, c_src_leaf) = split_parent_and_leaf(src_rel)
-        .map_err(|e| format!("fatal: invalid source path '{}': {e}", src_rel.display()))?;
+    let (src_parent, c_src_leaf) = split_parent_and_leaf(src_rel).map_err(|e| {
+        format!(
+            "fatal: invalid source path '{}': {e}",
+            display_rel_path(src_rel)
+        )
+    })?;
     let (dst_parent, c_dst_leaf) = split_parent_and_leaf(dst_rel).map_err(|e| {
         format!(
             "fatal: invalid destination path '{}': {e}",
-            dst_rel.display()
+            display_rel_path(dst_rel)
         )
     })?;
 
@@ -1612,12 +1631,12 @@ fn rename_beneath(
     )
     .map_err(|err| {
         if is_beneath_symlink_error(&err) {
-            format!("fatal: source is beyond a symbolic link: '{}'", src_rel.display())
+            format!("fatal: source is beyond a symbolic link: '{}'", display_rel_path(src_rel))
         } else {
             format!(
                 "fatal: failed to open source parent directory, source={}, destination={}, error={}",
-                src_rel.display(),
-                dst_rel.display(),
+                display_rel_path(src_rel),
+                display_rel_path(dst_rel),
                 err
             )
         }
@@ -1630,13 +1649,13 @@ fn rename_beneath(
         if is_beneath_symlink_error(&err) {
             format!(
                 "fatal: destination is beyond a symbolic link: '{}'",
-                dst_rel.display()
+                display_rel_path(dst_rel)
             )
         } else {
             format!(
                 "fatal: failed to open destination parent directory, source={}, destination={}, error={}",
-                src_rel.display(),
-                dst_rel.display(),
+                display_rel_path(src_rel),
+                display_rel_path(dst_rel),
                 err
             )
         }
@@ -1658,8 +1677,8 @@ fn rename_beneath(
         let err = io::Error::last_os_error();
         return Err(format!(
             "fatal: failed to move, source={}, destination={}, error={}",
-            src_rel.display(),
-            dst_rel.display(),
+            display_rel_path(src_rel),
+            display_rel_path(dst_rel),
             err
         ));
     }
@@ -1738,7 +1757,7 @@ fn rename_beneath(
                          be restored: it is at '{}' (intended '{}'); step error={}, \
                          restore error={}",
                         tmp_display,
-                        dst_rel.display(),
+                        display_rel_path(dst_rel),
                         step2_err,
                         restore_err
                     ));
@@ -1749,8 +1768,8 @@ fn rename_beneath(
 
     Err(format!(
         "fatal: failed to move, source={}, destination={}, error={}",
-        src_rel.display(),
-        dst_rel.display(),
+        display_rel_path(src_rel),
+        display_rel_path(dst_rel),
         err
     ))
 }
@@ -1767,13 +1786,13 @@ fn split_windows_parent_and_leaf(
             _ => {
                 return Err(format!(
                     "path '{}' must be relative to the worktree",
-                    rel.display()
+                    display_rel_path(rel)
                 ));
             }
         }
     }
     let Some(leaf) = components.pop() else {
-        return Err(format!("path '{}' has no file name", rel.display()));
+        return Err(format!("path '{}' has no file name", display_rel_path(rel)));
     };
     let parent = if components.is_empty() {
         None
@@ -1794,12 +1813,16 @@ fn rename_beneath(
     dst_rel: &Path,
     case_only: bool,
 ) -> Result<(), String> {
-    let (src_parent, src_leaf) = split_windows_parent_and_leaf(src_rel)
-        .map_err(|e| format!("fatal: invalid source path '{}': {e}", src_rel.display()))?;
+    let (src_parent, src_leaf) = split_windows_parent_and_leaf(src_rel).map_err(|e| {
+        format!(
+            "fatal: invalid source path '{}': {e}",
+            display_rel_path(src_rel)
+        )
+    })?;
     let (dst_parent, dst_leaf) = split_windows_parent_and_leaf(dst_rel).map_err(|e| {
         format!(
             "fatal: invalid destination path '{}': {e}",
-            dst_rel.display()
+            display_rel_path(dst_rel)
         )
     })?;
 
@@ -1809,12 +1832,12 @@ fn rename_beneath(
     )
     .map_err(|err| {
         if is_beneath_symlink_error(&err) {
-            format!("fatal: source is beyond a symbolic link: '{}'", src_rel.display())
+            format!("fatal: source is beyond a symbolic link: '{}'", display_rel_path(src_rel))
         } else {
             format!(
                 "fatal: failed to open source parent directory, source={}, destination={}, error={}",
-                src_rel.display(),
-                dst_rel.display(),
+                display_rel_path(src_rel),
+                display_rel_path(dst_rel),
                 err
             )
         }
@@ -1827,13 +1850,13 @@ fn rename_beneath(
         if is_beneath_symlink_error(&err) {
             format!(
                 "fatal: destination is beyond a symbolic link: '{}'",
-                dst_rel.display()
+                display_rel_path(dst_rel)
             )
         } else {
             format!(
                 "fatal: failed to open destination parent directory, source={}, destination={}, error={}",
-                src_rel.display(),
-                dst_rel.display(),
+                display_rel_path(src_rel),
+                display_rel_path(dst_rel),
                 err
             )
         }
@@ -1874,8 +1897,8 @@ fn rename_beneath(
                 Err(error) => {
                     return Err(format!(
                         "fatal: failed to move, source={}, destination={}, error={error}",
-                        src_rel.display(),
-                        dst_rel.display()
+                        display_rel_path(src_rel),
+                        display_rel_path(dst_rel)
                     ));
                 }
             }
@@ -1901,16 +1924,16 @@ fn rename_beneath(
                             "fatal: case rename failed mid-way and the file could not \
                              be restored: it is at '{}' (intended '{}'); step error={}, \
                              restore error={}",
-                            candidate_rel.display(),
-                            dst_rel.display(),
+                            display_rel_path(&candidate_rel),
+                            display_rel_path(dst_rel),
                             step2,
                             restore
                         ));
                     }
                     return Err(format!(
                         "fatal: failed to move, source={}, destination={}, error={step2}",
-                        src_rel.display(),
-                        dst_rel.display()
+                        display_rel_path(src_rel),
+                        display_rel_path(dst_rel)
                     ));
                 }
             }
@@ -1920,8 +1943,8 @@ fn rename_beneath(
             .unwrap_or_default();
         return Err(format!(
             "fatal: failed to move, source={}, destination={}, could not allocate a temporary sibling name{detail}",
-            src_rel.display(),
-            dst_rel.display()
+            display_rel_path(src_rel),
+            display_rel_path(dst_rel)
         ));
     }
 
@@ -1931,8 +1954,8 @@ fn rename_beneath(
         Ok(()) => Ok(()),
         Err(error) => Err(format!(
             "fatal: failed to move, source={}, destination={}, error={error}",
-            src_rel.display(),
-            dst_rel.display()
+            display_rel_path(src_rel),
+            display_rel_path(dst_rel)
         )),
     }
 }
@@ -1946,8 +1969,8 @@ fn rename_beneath(
 ) -> Result<(), String> {
     Err(format!(
         "fatal: handle-relative worktree rename from '{}' to '{}' is unsupported on this platform",
-        src_rel.display(),
-        dst_rel.display()
+        display_rel_path(src_rel),
+        display_rel_path(dst_rel)
     ))
 }
 
@@ -2015,10 +2038,14 @@ async fn perform_moves(
                 let dst_wd = util::to_workdir_path(dst);
                 println!(
                     "Checking rename of '{}' to '{}'",
-                    src_wd.display(),
-                    dst_wd.display()
+                    display_rel_path(&src_wd),
+                    display_rel_path(&dst_wd)
                 );
-                println!("Renaming {} to {}", src_wd.display(), dst_wd.display());
+                println!(
+                    "Renaming {} to {}",
+                    display_rel_path(&src_wd),
+                    display_rel_path(&dst_wd)
+                );
             }
             if plan.fs_moves.is_empty() {
                 for op in &plan.index_updates {
@@ -2026,10 +2053,14 @@ async fn perform_moves(
                     let dst_wd = util::to_workdir_path(&op.dst);
                     println!(
                         "Checking rename of '{}' to '{}'",
-                        src_wd.display(),
-                        dst_wd.display()
+                        display_rel_path(&src_wd),
+                        display_rel_path(&dst_wd)
                     );
-                    println!("Renaming {} to {}", src_wd.display(), dst_wd.display());
+                    println!(
+                        "Renaming {} to {}",
+                        display_rel_path(&src_wd),
+                        display_rel_path(&dst_wd)
+                    );
                 }
             }
         }
@@ -2077,13 +2108,13 @@ async fn perform_moves(
             if is_beneath_symlink_error(&err) {
                 return Err(format!(
                     "fatal: destination is beyond a symbolic link: '{}'",
-                    dst_workdir.display()
+                    display_rel_path(&dst_workdir)
                 ));
             }
             return Err(format!(
                 "fatal: failed to create destination directory, source={}, destination={}, error={}",
-                src_workdir.display(),
-                dst_workdir.display(),
+                display_rel_path(&src_workdir),
+                display_rel_path(&dst_workdir),
                 err
             ));
         }
@@ -2098,8 +2129,8 @@ async fn perform_moves(
         if case_only_pair && same_entry && !ignore_case {
             return Err(format!(
                 "fatal: destination already exists, source={}, destination={}",
-                src_workdir.display(),
-                dst_workdir.display()
+                display_rel_path(&src_workdir),
+                display_rel_path(&dst_workdir)
             ));
         }
         let case_only = ignore_case && case_only_pair && same_entry;
@@ -2111,8 +2142,8 @@ async fn perform_moves(
         {
             return Err(format!(
                 "fatal: failed to remove destination before force move, source={}, destination={}, error={}",
-                src_workdir.display(),
-                dst_workdir.display(),
+                display_rel_path(&src_workdir),
+                display_rel_path(&dst_workdir),
                 err
             ));
         }
@@ -2124,8 +2155,8 @@ async fn perform_moves(
         if verbose && !output.is_json() && !output.quiet {
             println!(
                 "Renaming {} to {}",
-                src_workdir.display(),
-                dst_workdir.display()
+                display_rel_path(&src_workdir),
+                display_rel_path(&dst_workdir)
             );
         }
     }
@@ -2137,12 +2168,12 @@ async fn perform_moves(
             if is_beneath_symlink_error(&err) {
                 return Err(format!(
                     "fatal: destination is beyond a symbolic link: '{}'",
-                    dst_dir_workdir.display()
+                    display_rel_path(&dst_dir_workdir)
                 ));
             }
             return Err(format!(
                 "fatal: failed to create destination directory '{}': {err}",
-                dst_dir_workdir.display()
+                display_rel_path(&dst_dir_workdir)
             ));
         }
         moved_count += 1;
@@ -2156,7 +2187,7 @@ async fn perform_moves(
         {
             return Err(format!(
                 "fatal: failed to remove '{}' while moving outside sparse cone: {err}",
-                removal_workdir.display()
+                display_rel_path(&removal_workdir)
             ));
         }
         if let Some(parent) = removal_workdir.parent()
@@ -2177,21 +2208,13 @@ async fn perform_moves(
     // Update index entries (and materialize any out-of-cone -> in-cone moves).
     for op in &plan.index_updates {
         let src_workdir = util::to_workdir_path(&op.src);
-        let src_rel = util::path_to_string(&src_workdir);
-        let src_key = index_path::key_from_path(&src_workdir).ok_or_else(|| {
-            format!(
-                "fatal: source path is not valid UTF-8: '{}'",
-                src_workdir.display()
-            )
-        })?;
+        let src_rel = display_rel_path(&src_workdir);
+        let src_key = index_path::key_from_path(&src_workdir)
+            .ok_or_else(|| format!("fatal: source path is not valid UTF-8: '{src_rel}'"))?;
         let dst_workdir = util::to_workdir_path(&op.dst);
-        let dst_rel = util::path_to_string(&dst_workdir);
-        let dst_key = index_path::key_from_path(&dst_workdir).ok_or_else(|| {
-            format!(
-                "fatal: destination path is not valid UTF-8: '{}'",
-                dst_workdir.display()
-            )
-        })?;
+        let dst_rel = display_rel_path(&dst_workdir);
+        let dst_key = index_path::key_from_path(&dst_workdir)
+            .ok_or_else(|| format!("fatal: destination path is not valid UTF-8: '{dst_rel}'"))?;
 
         remove_index_entry_all_stages(index, &dst_key);
 
@@ -2304,8 +2327,8 @@ fn move_pairs_for_output(pairs: &[(PathBuf, PathBuf)]) -> Vec<MovePair> {
     pairs
         .iter()
         .map(|(source, destination)| MovePair {
-            source: util::to_workdir_path(source).display().to_string(),
-            destination: util::to_workdir_path(destination).display().to_string(),
+            source: display_workdir_path(source),
+            destination: display_workdir_path(destination),
         })
         .collect()
 }
@@ -2313,8 +2336,8 @@ fn move_pairs_for_output(pairs: &[(PathBuf, PathBuf)]) -> Vec<MovePair> {
 fn index_ops_for_output(ops: &[IndexMoveOp]) -> Vec<MovePair> {
     ops.iter()
         .map(|op| MovePair {
-            source: util::to_workdir_path(&op.src).display().to_string(),
-            destination: util::to_workdir_path(&op.dst).display().to_string(),
+            source: display_workdir_path(&op.src),
+            destination: display_workdir_path(&op.dst),
         })
         .collect()
 }

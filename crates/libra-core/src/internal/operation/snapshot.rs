@@ -472,6 +472,9 @@ impl WorkspaceSnapshotter {
     }
 
     async fn is_bare(&self) -> Result<bool, ScanError> {
+        if crate::utils::util::global_bare_context_active() {
+            return Ok(true);
+        }
         if self.scope.scope.worktree_id().is_some() {
             return Ok(false);
         }
