@@ -98,12 +98,16 @@ fn resolve_objects_dir(input: &str) -> CliResult<PathBuf> {
     candidates.push(p.join("objects"));
     for candidate in candidates {
         if looks_like_object_dir(&candidate) {
-            return std::fs::canonicalize(&candidate).or(Ok(candidate));
+            return std::fs::canonicalize(&candidate)
+                .map(util::normalize_canonical_path)
+                .or(Ok(candidate));
         }
     }
     // Otherwise the input must itself be an object dir.
     if looks_like_object_dir(p) {
-        return std::fs::canonicalize(p).or_else(|_| Ok(p.to_path_buf()));
+        return std::fs::canonicalize(p)
+            .map(util::normalize_canonical_path)
+            .or_else(|_| Ok(p.to_path_buf()));
     }
     Err(CliError::fatal(format!(
         "'{input}' is not a readable object directory or repository (expected an \
@@ -226,8 +230,14 @@ pub(crate) async fn guarded_add(
     this_object_format: &str,
 ) -> CliResult<()> {
     // Refuse a self-reference.
-    let me = std::fs::canonicalize(clone_objects).unwrap_or_else(|_| clone_objects.to_path_buf());
-    if std::fs::canonicalize(base_objects).unwrap_or_else(|_| base_objects.to_path_buf()) == me {
+    let me = std::fs::canonicalize(clone_objects)
+        .map(util::normalize_canonical_path)
+        .unwrap_or_else(|_| clone_objects.to_path_buf());
+    if std::fs::canonicalize(base_objects)
+        .map(util::normalize_canonical_path)
+        .unwrap_or_else(|_| base_objects.to_path_buf())
+        == me
+    {
         return Err(CliError::fatal("a repository cannot borrow from itself")
             .with_stable_code(StableErrorCode::CliInvalidArguments));
     }

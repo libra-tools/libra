@@ -1844,6 +1844,8 @@ async fn run_init_internal(
                     root_dir.display()
                 ))));
             }
+            #[cfg(windows)]
+            crate::internal::vault::close_vault_backends_under_dir(&root_dir).await;
             crate::utils::beneath::clear_cached_root();
             if let Some(mut guard) = conversion_guard.take() {
                 let failures = guard.rollback();
@@ -3837,6 +3839,8 @@ async fn rollback_failed_vault_init(root_dir: &Path) {
     use crate::internal::vault;
 
     vault::remove_credentials().await;
+    #[cfg(windows)]
+    vault::close_vault_backends_under_dir(root_dir).await;
 
     for suffix in ["", "-wal", "-shm"] {
         let path = root_dir.join(format!("vault.db{suffix}"));

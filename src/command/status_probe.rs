@@ -413,7 +413,14 @@ pub(crate) fn probe_rename_destinations(
             }
         };
         match root_stat {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue, // gone
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue; // gone
+            }
             Err(error) => {
                 outcome.io_blocked.push(IoBlockedEvent {
                     path: root.clone(),
@@ -500,7 +507,14 @@ pub(crate) fn probe_rename_destinations(
                 Ok(meta) if meta.is_symlink() => continue,
                 Ok(meta) if !meta.is_dir() => continue,
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     outcome.io_blocked.push(IoBlockedEvent {
                         path: dir.clone(),
@@ -566,7 +580,14 @@ pub(crate) fn probe_rename_destinations(
                     continue;
                 }
                 Ok(Ok(listing)) => listing,
-                Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Ok(Err(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Ok(Err(error)) => {
                     if filter.could_qualify(&dir, &dir_abs) {
                         outcome.io_blocked.push(IoBlockedEvent {
@@ -631,7 +652,14 @@ pub(crate) fn probe_rename_destinations(
                 };
                 let meta = match entry_stat {
                     Ok(meta) => meta,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(error) => {
                         // §B.3.2: an error on an entry that could never be
                         // a destination (outside the pathspec, or an

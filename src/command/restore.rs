@@ -3641,7 +3641,6 @@ async fn restore_conflict_merge(
     }
     drop(lock);
 
-    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
     let mut restored = Vec::new();
     for path in &all_matched {
         let path_str = path_to_utf8_typed(path)?;
@@ -3651,6 +3650,15 @@ async fn restore_conflict_merge(
             stage_payload(&index, path_str, 1)?
         } else {
             None
+        };
+        let eol = if [ours.as_deref(), theirs.as_deref(), base.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|text| text.contains("\r\n"))
+        {
+            "\r\n"
+        } else {
+            "\n"
         };
         let content =
             build_conflict_markers(ours.as_deref(), theirs.as_deref(), base.as_deref(), eol);

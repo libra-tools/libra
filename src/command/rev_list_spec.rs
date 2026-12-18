@@ -98,10 +98,31 @@ fn injected_stat_failure(_arg: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(windows)]
+fn is_missing_worktree_path_error(err: &std::io::Error) -> bool {
+    // ERROR_INVALID_NAME, ERROR_BAD_PATHNAME, ERROR_FILENAME_EXCED_RANGE
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::InvalidFilename
+    ) || matches!(err.raw_os_error(), Some(123 | 161 | 206))
+}
+
+#[cfg(not(windows))]
+fn is_missing_worktree_path_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// Check whether `arg` exists relative to the process current directory using
 /// `symlink_metadata` (does not follow symlinks or read contents). `NotFound`
-/// and `NotADirectory` map to `Ok(false)`; any other I/O error fails closed
-/// with `LBR-IO-001` (exit 128), matching Git's `check_filename`.
+/// and `NotADirectory` map to `Ok(false)`, and on Windows invalid path-name
+/// errors from revision-like arguments also map to `Ok(false)`; any other I/O
+/// error fails closed with `LBR-IO-001` (exit 128), matching Git's
+/// `check_filename`.
 pub(super) fn check_worktree_path_exists(arg: &str) -> CliResult<bool> {
     if let Some(detail) = injected_stat_failure(arg) {
         return Err(CliError::fatal(format!("failed to stat '{arg}': {detail}"))
@@ -110,14 +131,7 @@ pub(super) fn check_worktree_path_exists(arg: &str) -> CliResult<bool> {
     }
     match std::fs::symlink_metadata(arg) {
         Ok(_) => Ok(true),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(err) if is_missing_worktree_path_error(&err) => Ok(false),
         Err(err) => Err(CliError::fatal(format!("failed to stat '{arg}': {err}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
             .with_exit_code(128)),

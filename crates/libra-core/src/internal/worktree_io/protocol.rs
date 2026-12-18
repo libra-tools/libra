@@ -794,6 +794,7 @@ pub fn kind_to_u8(kind: io::ErrorKind) -> u8 {
         io::ErrorKind::NotFound => 0,
         io::ErrorKind::PermissionDenied => 1,
         io::ErrorKind::TimedOut => 2,
+        io::ErrorKind::NotADirectory => 4,
         _ => 3,
     }
 }
@@ -806,6 +807,7 @@ pub fn io_from_wire(kind: u8, raw_os: Option<i32>) -> io::Error {
         0 => io::ErrorKind::NotFound,
         1 => io::ErrorKind::PermissionDenied,
         2 => io::ErrorKind::TimedOut,
+        4 => io::ErrorKind::NotADirectory,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, "status io worker")

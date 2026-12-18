@@ -2130,22 +2130,29 @@ pub(crate) async fn move_worktree_locked(
     #[cfg(windows)]
     let move_result = {
         directory_guard.write_detached_marker()?;
-        drop(target_scope_lease);
-        let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
-        match res {
+        match leave_worktree_cwd_if_inside(&state, &src_path, "move") {
             Ok(()) => {
-                let marker = dest_path.join(util::ROOT_DIR).join(DETACHED_MARKER);
-                match fs::remove_file(&marker) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(io::Error::other(format!(
-                        "worktree renamed to '{}', but failed to clear detached marker '{}': {err}",
-                        dest_path.display(),
-                        marker.display()
-                    ))),
+                drop(target_scope_lease);
+                crate::utils::beneath::clear_cached_root();
+                crate::command::status_io_worker::shutdown_idle_helpers();
+                let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
+                match res {
+                    Ok(()) => {
+                        let marker = dest_path.join(util::ROOT_DIR).join(DETACHED_MARKER);
+                        match fs::remove_file(&marker) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                            Err(err) => Err(io::Error::other(format!(
+                                "worktree renamed to '{}', but failed to clear detached marker '{}': {err}",
+                                dest_path.display(),
+                                marker.display()
+                            ))),
+                        }
+                    }
+                    Err(err) => Err(err),
                 }
             }
-            Err(err) => Err(err),
+            Err(err) => Err(io::Error::other(err.to_string())),
         }
     };
     #[cfg(not(windows))]
@@ -3162,6 +3169,55 @@ async fn remove_worktree_detach(
     })
 }
 
+fn leave_worktree_cwd_if_inside(
+    state: &WorktreeState,
+    target: &Path,
+    action: &str,
+) -> WorktreeResult<()> {
+    // `remove --delete-dir .` and Windows `move` run with cwd INSIDE the target:
+    // move out before deleting or renaming it, or every later cwd-based lookup
+    // (and the user's shell) sits in a missing directory.
+    // Test commands run in one process, so this exceptional cwd repair must
+    // participate in the same lock as ChangeDirGuard.
+    #[cfg(test)]
+    let _cwd_lock = crate::utils::test::cwd_lock_guard();
+    if let Ok(cwd) = env::current_dir() {
+        // Registry targets are canonicalized and may carry `\\?\` on
+        // Windows while `current_dir()` is spelled `D:\...`. Compare the
+        // normalized/canonicalized forms so removal/move from inside the
+        // worktree always leaves the directory first.
+        let target_canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+        let target_cmp = util::normalize_path_for_comparison(&target_canon);
+        let cwd_cmp = util::normalize_path_for_comparison(&cwd_canon);
+        if cwd_cmp.starts_with(&target_cmp) {
+            // Never leave the process inside `.libra/worktree/linked/...`:
+            // managed containers are metadata, not discoverable
+            // repositories, and later registry writes call storage_path().
+            // The registered main worktree is both outside the target and
+            // a valid repository root.
+            let main_root = state
+                .entries
+                .iter()
+                .find(|entry| entry.is_main)
+                .map(|entry| PathBuf::from(&entry.path))
+                .filter(|path| {
+                    path.is_dir()
+                        && !util::normalize_path_for_comparison(path).starts_with(&target_cmp)
+                });
+            if let Some(destination) = main_root.as_deref().or_else(|| target.parent()) {
+                env::set_current_dir(destination).map_err(|error| {
+                    WorktreeError::IoWrite(format!(
+                        "failed to leave worktree directory '{}' before {action}: {error}",
+                        target.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn remove_worktree_delete_dir(
     db: &WorktreeDb,
@@ -3230,49 +3286,7 @@ async fn remove_worktree_delete_dir(
     // A swapped directory must never receive our detached marker or have
     // its contents removed. Leave the journal for explicit recovery.
     directory_guard.verify()?;
-    {
-        // `remove --delete-dir .` runs with cwd INSIDE the target: move out
-        // before deleting it, or every later cwd-based lookup (and the user's
-        // shell) sits in a deleted directory.
-        // Test commands run in one process, so this exceptional cwd repair must
-        // participate in the same lock as ChangeDirGuard.
-        #[cfg(test)]
-        let _cwd_lock = crate::utils::test::cwd_lock_guard();
-        if let Ok(cwd) = env::current_dir() {
-            // Registry targets are canonicalized and may carry `\\?\` on
-            // Windows while `current_dir()` is spelled `D:\...`. Compare the
-            // normalized/canonicalized forms so removal from inside the
-            // worktree always leaves the directory before deletion.
-            let target_canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-            let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
-            let target_cmp = util::normalize_path_for_comparison(&target_canon);
-            let cwd_cmp = util::normalize_path_for_comparison(&cwd_canon);
-            if cwd_cmp.starts_with(&target_cmp) {
-                // Never leave the process inside `.libra/worktree/linked/...`:
-                // managed containers are metadata, not discoverable
-                // repositories, and later registry writes call storage_path().
-                // The registered main worktree is both outside the deleted
-                // directory and a valid repository root.
-                let main_root = state
-                    .entries
-                    .iter()
-                    .find(|entry| entry.is_main)
-                    .map(|entry| PathBuf::from(&entry.path))
-                    .filter(|path| {
-                        path.is_dir()
-                            && !util::normalize_path_for_comparison(path).starts_with(&target_cmp)
-                    });
-                if let Some(destination) = main_root.as_deref().or_else(|| target.parent()) {
-                    env::set_current_dir(destination).map_err(|error| {
-                        WorktreeError::IoWrite(format!(
-                            "failed to leave worktree directory '{}' before deletion: {error}",
-                            target.display()
-                        ))
-                    })?;
-                }
-            }
-        }
-    }
+    leave_worktree_cwd_if_inside(state, target, "deletion")?;
     #[cfg(windows)]
     {
         // On Windows, an open lock handle inside `<target>/.libra/info` blocks

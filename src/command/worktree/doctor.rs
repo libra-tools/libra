@@ -322,7 +322,10 @@ pub(crate) async fn collect_worktree_scope_report(
                     {
                         let label = candidate
                             .strip_prefix(worktree_root)
-                            .map(|relative| relative.display().to_string())
+                            .map(|relative| {
+                                crate::utils::index_path::normalize(&relative.to_string_lossy())
+                                    .into_owned()
+                            })
                             .unwrap_or_else(|_| candidate.display().to_string());
                         sources.push(label);
                     }

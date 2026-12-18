@@ -278,6 +278,22 @@ impl RemoteClient {
             return Ok(Self::Ssh(client));
         }
 
+        #[cfg(windows)]
+        {
+            let bytes = spec.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+            {
+                return local_or_bundle_client(
+                    trim_trailing_local_separators(PathBuf::from(spec)),
+                    spec,
+                )
+                .map_err(RemoteClientInitError::InvalidSpec);
+            }
+        }
+
         if let Ok(mut url) = Url::parse(spec) {
             // Convert Windows path like "D:\test\1" to "file:///d:/test/1"
             if url.scheme().len() == 1 {
@@ -295,6 +311,7 @@ impl RemoteClient {
                     let path = url.to_file_path().map_err(|_| {
                         RemoteClientInitError::InvalidSpec(format!("invalid file url: {spec}"))
                     })?;
+                    let path = trim_trailing_local_separators(path);
                     local_or_bundle_client(path, spec).map_err(RemoteClientInitError::InvalidSpec)
                 }
                 "git" => {
@@ -320,15 +337,40 @@ impl RemoteClient {
                 ))),
             }
         } else {
-            let normalized = spec.trim_end_matches('/');
-            let normalized = if normalized.is_empty() && spec.starts_with('/') {
-                "/"
-            } else {
-                normalized
-            };
-            local_or_bundle_client(PathBuf::from(normalized), spec)
+            local_or_bundle_client(trim_trailing_local_separators(PathBuf::from(spec)), spec)
                 .map_err(RemoteClientInitError::InvalidSpec)
         }
+    }
+}
+
+fn trim_trailing_local_separators(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy().into_owned();
+
+    #[cfg(windows)]
+    {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return if raw.is_empty() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+            };
+        }
+        if trimmed.ends_with(':') {
+            return PathBuf::from(format!("{trimmed}\\"));
+        }
+        PathBuf::from(trimmed)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let trimmed = raw.trim_end_matches('/');
+        let trimmed = if trimmed.is_empty() && !raw.is_empty() {
+            "/"
+        } else {
+            trimmed
+        };
+        PathBuf::from(trimmed)
     }
 }
 

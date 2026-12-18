@@ -231,6 +231,8 @@ pub struct WindowsShebang {
 
 #[cfg(target_os = "windows")]
 fn read_windows_shebang(path: &Path) -> Option<WindowsShebang> {
+    use std::{fs::File, io::Read};
+
     let mut file = File::open(path).ok()?;
     let mut buffer = [0u8; 512];
     let read = file.read(&mut buffer).ok()?;

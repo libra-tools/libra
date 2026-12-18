@@ -2883,7 +2883,7 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                 let size = metadata.len() as u32;
 
                 if entry.mtime == mtime && entry.size == size {
-                    let mode = tree_item_mode_from_metadata(&metadata);
+                    let mode = tree_item_mode_for_entry(&metadata, Some(entry.mode));
                     items.push(TreeItem::new(mode, entry.hash, file_name));
                     continue;
                 }
@@ -2891,7 +2891,7 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                 let content = fs::read(&path).map_err(|e| e.to_string())?;
                 let blob_hash = object::write_git_object(git_dir, "blob", &content)
                     .map_err(|e| e.to_string())?;
-                let mode = tree_item_mode_from_metadata(&metadata);
+                let mode = tree_item_mode_for_entry(&metadata, Some(entry.mode));
                 items.push(TreeItem::new(mode, blob_hash, file_name));
             }
         }
@@ -3204,7 +3204,7 @@ fn create_tree_from_paths(
 
 fn worktree_relative_path_to_string(path: &Path) -> Result<String, String> {
     path.to_str()
-        .map(ToString::to_string)
+        .map(|path| crate::utils::index_path::normalize(path).into_owned())
         .ok_or_else(|| format!("invalid path encoding: {}", path.display()))
 }
 
@@ -3221,6 +3221,19 @@ fn tree_item_mode_from_metadata(metadata: &fs::Metadata) -> TreeItemMode {
     {
         let _ = metadata;
         TreeItemMode::Blob
+    }
+}
+
+fn tree_item_mode_for_entry(metadata: &fs::Metadata, index_mode: Option<u32>) -> TreeItemMode {
+    #[cfg(unix)]
+    {
+        let _ = index_mode;
+        tree_item_mode_from_metadata(metadata)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        index_mode.map_or(TreeItemMode::Blob, index_mode_to_tree_mode)
     }
 }
 

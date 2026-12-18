@@ -391,7 +391,9 @@ fn resolve_reference_objects_dir(path: &Path) -> Option<PathBuf> {
     let gitdir = util::resolve_repo_gitdir(path)?;
     let objects = gitdir.join("objects");
     if objects.is_dir() {
-        Some(fs::canonicalize(&objects).unwrap_or(objects))
+        Some(util::normalize_canonical_path(
+            fs::canonicalize(&objects).unwrap_or(objects),
+        ))
     } else {
         None
     }
@@ -2218,7 +2220,9 @@ fn rewrite_alternates_absolute(source_objects: &Path, dest_objects: &Path) -> Re
             if trimmed.is_empty() {
                 continue;
             }
-            let key = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            let key = util::normalize_canonical_path(
+                fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed)),
+            );
             if seen.insert(key) {
                 rewritten.push(trimmed.to_string());
             }
@@ -2234,7 +2238,8 @@ fn rewrite_alternates_absolute(source_objects: &Path, dest_objects: &Path) -> Re
         } else {
             source_objects.join(trimmed)
         };
-        let absolute = fs::canonicalize(&resolved).unwrap_or(resolved);
+        let absolute =
+            util::normalize_canonical_path(fs::canonicalize(&resolved).unwrap_or(resolved));
         if seen.insert(absolute.clone()) {
             rewritten.push(absolute.display().to_string());
         }
@@ -2658,7 +2663,11 @@ async fn cleanup_failed_clone(local_path: &Path, created_by_clone: bool) -> Opti
     let close_error = db::close_cached_db_conn_instances_under_dir(local_path)
         .await
         .err();
+    #[cfg(windows)]
+    crate::internal::vault::close_vault_backends_under_dir(local_path).await;
     crate::utils::beneath::clear_cached_root();
+    #[cfg(windows)]
+    crate::command::status_io_worker::shutdown_idle_helpers();
     let cleanup_result = if created_by_clone {
         fs::remove_dir_all(local_path)
     } else {
@@ -3182,6 +3191,11 @@ async fn execute_clone_inner(
             resolve_clone_branch_arg(&discovery, branch).is_some()
         };
         if !found {
+            if env::current_dir().ok().as_deref() != Some(original_dir) {
+                #[cfg(test)]
+                let _cwd_lock = crate::utils::test::cwd_lock_guard();
+                let _ = env::set_current_dir(original_dir);
+            }
             let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone).await;
             return Err((
                 CloneError::RemoteBranchNotFound {

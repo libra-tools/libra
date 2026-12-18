@@ -337,8 +337,8 @@ pub(crate) fn refuse_symlink_traversal(
         if let Some(blocker) = directory_content_outside(&full, workdir, &removed)? {
             return Err(PullMergeError::WorkdirReset(format!(
                 "refusing to replace directory '{}' with a file: '{}' is in the way",
-                path.display(),
-                blocker.display()
+                crate::utils::index_path::normalize(&path.to_string_lossy()).into_owned(),
+                crate::utils::index_path::normalize(&blocker.to_string_lossy()).into_owned()
             )));
         }
     }

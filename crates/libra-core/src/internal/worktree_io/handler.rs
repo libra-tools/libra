@@ -67,7 +67,14 @@ fn seal_object_store_capability(request: &IoRequest) -> io::Result<Option<Object
     };
     match ObjectStoreCapability::seal(&bytes_to_path(objects_root)) {
         Ok(capability) => Ok(Some(capability)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
