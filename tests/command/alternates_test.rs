@@ -296,7 +296,9 @@ fn clone_shared_registers_alternate_for_local_libra_source() {
     assert_cli_success(&out, "clone --shared");
     let alts = run_libra_command(&["alternates", "list"], &clone_path);
     assert!(
-        String::from_utf8_lossy(&alts.stdout).contains(".libra/objects"),
+        String::from_utf8_lossy(&alts.stdout)
+            .replace('\\', "/")
+            .contains(".libra/objects"),
         "alternate registered: {}",
         String::from_utf8_lossy(&alts.stdout)
     );

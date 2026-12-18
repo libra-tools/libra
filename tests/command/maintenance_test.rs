@@ -955,12 +955,10 @@ async fn agent_object_gc_findings_reachability() {
     // Age the orphan past the prune grace window (backdate its mtime).
     let orphan_file = loose_object_file(repo.path(), &orphan_oid);
     assert!(orphan_file.exists(), "orphan loose object on disk");
-    let touch = std::process::Command::new("touch")
-        .args(["-t", "200001010000"])
-        .arg(&orphan_file)
-        .status()
-        .expect("spawn touch");
-    assert!(touch.success(), "backdate orphan object");
+    auto_maint_helpers::set_file_mtime(
+        &orphan_file,
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+    );
 
     // §C.4.3 writer-vs-deleter quarantine: nothing is deleted the first time
     // it is seen unreachable. The first run RECORDS the candidate; only a
@@ -1281,12 +1279,10 @@ fn gc_defers_deletion_while_a_publisher_holds_the_maintenance_lock() {
     let orphan_file = loose_object_file(repo.path(), &orphan_oid);
     assert!(orphan_file.exists(), "orphan loose object on disk");
     // Age it past the loose-object grace window, as the PD-04 fixture does.
-    let touch = std::process::Command::new("touch")
-        .args(["-t", "200001010000"])
-        .arg(&orphan_file)
-        .status()
-        .expect("spawn touch");
-    assert!(touch.success(), "backdate the orphan object");
+    auto_maint_helpers::set_file_mtime(
+        &orphan_file,
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+    );
 
     // Quarantine phase 1: record the candidate.
     let first = run_libra_command(&["maintenance", "run", "--task", "gc"], repo.path());
@@ -1358,12 +1354,10 @@ fn gc_refuses_to_prune_with_an_unenumerable_agent_run() {
     fs::create_dir_all(&run_dir).expect("create run dir");
     fs::write(run_dir.join("findings.md"), "findings the run owns\n").expect("write findings");
     // Backdate it well past any grace window: age must not buy permission.
-    let touch = std::process::Command::new("touch")
-        .args(["-t", "200001010000"])
-        .arg(&run_dir)
-        .status()
-        .expect("spawn touch");
-    assert!(touch.success(), "backdate the run directory");
+    auto_maint_helpers::set_file_mtime(
+        &run_dir,
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+    );
 
     let gc = run_libra_command(&["maintenance", "run", "--task", "gc"], repo.path());
     let combined = format!(
@@ -1427,10 +1421,10 @@ fn gc_preserves_v1_and_v2_agent_run_manifest_roots() {
         assert_cli_success(&hashed, "hash manifest root");
         let oid = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
         fs::remove_file(repo.path().join(name)).expect("remove untracked source");
-        fs::File::open(loose_object_file(repo.path(), &oid))
-            .expect("open root object")
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-            .expect("age root object");
+        auto_maint_helpers::set_file_mtime(
+            &loose_object_file(repo.path(), &oid),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
         roots.push(oid);
     }
     let run_dir = repo.path().join(".libra/sessions/agent-runs/versioned-run");
@@ -1486,10 +1480,7 @@ fn gc_refuses_unknown_agent_run_manifest_schemas_without_pruning() {
     let oid = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
     fs::remove_file(repo.path().join("owned.md")).expect("remove untracked source");
     let object_path = loose_object_file(repo.path(), &oid);
-    fs::File::open(&object_path)
-        .expect("open protected object")
-        .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-        .expect("age protected object");
+    auto_maint_helpers::set_file_mtime(&object_path, std::time::SystemTime::UNIX_EPOCH);
     fs::write(
         repo.path().join(".libra/gc-prune-candidates.json"),
         serde_json::to_vec(&std::collections::BTreeMap::from([(oid, 0)]))
@@ -1695,12 +1686,10 @@ async fn namespace_reference_is_gc_root() {
     for oid in [&ns_oid, &orphan_oid] {
         let obj_file = loose_object_file(repo.path(), oid);
         assert!(obj_file.exists(), "loose object {oid} must exist on disk");
-        let touch = std::process::Command::new("touch")
-            .args(["-t", "200001010000"])
-            .arg(&obj_file)
-            .status()
-            .expect("spawn touch");
-        assert!(touch.success(), "backdate loose object {oid}");
+        auto_maint_helpers::set_file_mtime(
+            &obj_file,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+        );
     }
 
     // Point a namespace_reference row at `ns_oid` so only namespace_reference keeps it alive.
@@ -1896,32 +1885,42 @@ mod auto_maint_helpers {
     }
 
     pub fn set_file_mtime(path: &Path, mtime: SystemTime) {
-        #[cfg(unix)]
-        let orig_mode = {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(path)
-                .expect("stat file for mtime")
-                .permissions()
-                .mode();
-            if mode & 0o200 == 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))
-                    .expect("make file temporarily writable for mtime");
-            }
-            mode
-        };
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .expect("open file for set_modified");
-        file.set_modified(mtime).expect("set file mtime");
-        drop(file);
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if orig_mode & 0o200 == 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(orig_mode))
-                    .expect("restore original file mode");
+            let file = fs::File::open(path).expect("open file for set_modified");
+            file.set_modified(mtime).expect("set file mtime");
+            drop(file);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+            let original_permissions = fs::metadata(path)
+                .expect("stat file for set_modified")
+                .permissions();
+            let was_readonly = original_permissions.readonly();
+            if was_readonly {
+                let mut writable = original_permissions.clone();
+                writable.set_readonly(false);
+                fs::set_permissions(path, writable).expect("make file writable for set_modified");
             }
+            let mut options = fs::OpenOptions::new();
+            if path.is_dir() {
+                options
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            } else {
+                options.write(true);
+            }
+            let result = options.open(path).and_then(|file| file.set_modified(mtime));
+            if was_readonly {
+                fs::set_permissions(path, original_permissions)
+                    .expect("restore original file permissions");
+            }
+            result.expect("set file mtime");
         }
     }
 

@@ -1745,7 +1745,7 @@ fn mv_refuses_tracked_path_beneath_symlinked_source_ancestor() {
                 "/C",
                 "mklink",
                 "/J",
-                &p.join("in_cone/sub").to_string_lossy(),
+                &p.join("in_cone").join("sub").to_string_lossy(),
                 &outside.path().to_string_lossy(),
             ])
             .status()

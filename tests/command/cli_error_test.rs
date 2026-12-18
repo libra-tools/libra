@@ -146,7 +146,12 @@ fn command_usage_error_uses_cli_exit_code_and_json_report() {
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
     assert!(stderr.starts_with("error: unexpected argument '--bad' found"));
     assert!(stderr.contains("Error-Code: LBR-CLI-002"));
-    assert!(stderr.contains("Usage: libra add [OPTIONS] [PATHSPEC]..."));
+    let expected_usage = if cfg!(windows) {
+        "Usage: libra.exe add [OPTIONS] [PATHSPEC]..."
+    } else {
+        "Usage: libra add [OPTIONS] [PATHSPEC]..."
+    };
+    assert!(stderr.contains(expected_usage));
     assert_eq!(report.error_code, "LBR-CLI-002");
     assert_eq!(report.category, "cli");
     assert_eq!(report.exit_code, 129);

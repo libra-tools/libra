@@ -3093,10 +3093,11 @@ fn completions_dynamic_worktrees_scope_filters_and_whitespace_paths() {
         Some(0)
     );
 
-    let canonical_spaced = std::fs::canonicalize(&spaced_wt)
-        .unwrap_or(spaced_wt.clone())
-        .to_string_lossy()
-        .into_owned();
+    let canonical_spaced = libra::utils::util::normalize_canonical_path(
+        std::fs::canonicalize(&spaced_wt).unwrap_or(spaced_wt.clone()),
+    )
+    .to_string_lossy()
+    .into_owned();
 
     // Remove/move-source return registered linked worktrees (both names and paths).
     let remove_names = parse_dynamic_candidate_values(
@@ -3983,6 +3984,7 @@ fn completions_dynamic_automation_rules_linked_worktree_overlay_and_malformed_co
     );
 
     let marker = dir.path().join("rule-must-never-execute");
+    let marker_toml = marker.display().to_string().replace('\\', "\\\\");
     std::fs::write(
         repo.join(".libra/automations.toml"),
         format!(
@@ -4007,7 +4009,7 @@ schedule = "0 0 * * *"
 kind = "prompt"
 prompt = "PRIVATE_AUTOMATION_PROMPT"
 "#,
-            marker.display()
+            marker_toml
         ),
     )
     .expect("write common automations.toml");

@@ -8011,21 +8011,17 @@ fn output_to_file() {
     // The `--json` + `--output` combination moved to `output_json_to_file`
     // (`LS-36`), which supersedes this card's rejection.
     // AC8: an unwritable directory fails instead of truncating anything.
-    let readonly = repo.join("R");
-    std::fs::create_dir_all(&readonly).expect("mkdir R");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let readonly = repo.join("R");
+        std::fs::create_dir_all(&readonly).expect("mkdir R");
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555))
             .expect("chmod R");
-    }
-    assert!(
-        stderr_of(&["log", "--output=R/out.log"]).contains("LBR-IO-002"),
-        "AC8"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            stderr_of(&["log", "--output=R/out.log"]).contains("LBR-IO-002"),
+            "AC8"
+        );
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755))
             .expect("restore R");
     }

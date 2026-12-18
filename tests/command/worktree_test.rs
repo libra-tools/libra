@@ -23,6 +23,10 @@ use tempfile::tempdir;
 
 use super::*;
 
+fn canon(path: &Path) -> PathBuf {
+    util::normalize_canonical_path(path.canonicalize().expect("canonicalize test path"))
+}
+
 /// Include the facade and every worktree implementation module in source guards.
 /// Discover files at test time so later splits cannot silently evade the guards.
 pub(super) fn worktree_production_sources() -> Vec<(PathBuf, String)> {
@@ -313,7 +317,7 @@ async fn test_worktree_list_json_outputs_structured_entries() {
     let worktrees = parsed["data"]["worktrees"]
         .as_array()
         .expect("worktrees should be an array");
-    let main_path = repo_dir.path().canonicalize().unwrap();
+    let main_path = canon(repo_dir.path());
     let main_entry = worktrees
         .iter()
         .find(|entry| entry["path"] == main_path.to_string_lossy().as_ref())
@@ -323,7 +327,7 @@ async fn test_worktree_list_json_outputs_structured_entries() {
     assert_eq!(main_entry["locked"], false);
     assert_eq!(main_entry["exists"], true);
 
-    let linked_path = wt_path.canonicalize().unwrap();
+    let linked_path = canon(&wt_path);
     let linked_entry = worktrees
         .iter()
         .find(|entry| entry["path"] == linked_path.to_string_lossy().as_ref())
@@ -384,7 +388,7 @@ async fn test_worktree_add_json_reports_created_path() {
     );
 
     let parsed = parse_json_stdout(&output);
-    let canonical = repo_dir.path().join("wt_add_json").canonicalize().unwrap();
+    let canonical = canon(&repo_dir.path().join("wt_add_json"));
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["command"], "worktree.add");
     assert_eq!(parsed["data"]["path"], canonical.to_string_lossy().as_ref());
@@ -421,7 +425,7 @@ async fn test_worktree_lock_unlock_structured_outputs_report_state() {
         String::from_utf8_lossy(&lock.stderr)
     );
     let locked = parse_json_stdout(&lock);
-    let canonical = repo_dir.path().join("wt_lock_json").canonicalize().unwrap();
+    let canonical = canon(&repo_dir.path().join("wt_lock_json"));
     assert_eq!(locked["command"], "worktree.lock");
     assert_eq!(locked["data"]["path"], canonical.to_string_lossy().as_ref());
     assert_eq!(locked["data"]["locked"], true);
@@ -466,7 +470,7 @@ async fn test_worktree_move_json_reports_source_and_destination() {
     );
     assert_cli_success(&add, "worktree add");
 
-    let source = repo_dir.path().join("wt_move_json").canonicalize().unwrap();
+    let source = canon(&repo_dir.path().join("wt_move_json"));
     let destination = repo_dir.path().join("wt_move_json_dest");
     let output = run_libra_command(
         &[
@@ -488,7 +492,7 @@ async fn test_worktree_move_json_reports_source_and_destination() {
     );
 
     let parsed = parse_json_stdout(&output);
-    let canonical_destination = destination.canonicalize().unwrap();
+    let canonical_destination = canon(&destination);
     assert_eq!(parsed["command"], "worktree.move");
     assert_eq!(parsed["data"]["source"], source.to_string_lossy().as_ref());
     assert_eq!(
@@ -518,7 +522,7 @@ async fn test_worktree_prune_machine_reports_pruned_paths() {
     );
     assert_cli_success(&add, "worktree add");
     let wt_path = repo_dir.path().join("wt_prune_machine");
-    let canonical = wt_path.canonicalize().unwrap();
+    let canonical = canon(&wt_path);
     fs::remove_dir_all(&wt_path).expect("failed to remove worktree directory before prune");
 
     let output = run_libra_command(&["--machine", "worktree", "prune"], repo_dir.path());
@@ -599,8 +603,8 @@ fn test_worktree_umount_json_reports_cleanup() {
         .join("libra-task-worktree-fuse-29353-019ddec6-de60-7383");
     let workspace = cleanup_root.join("workspace");
     fs::create_dir_all(&workspace).expect("create task workspace");
-    let canonical_cleanup_root = cleanup_root.canonicalize().expect("canonical cleanup root");
-    let canonical_workspace = workspace.canonicalize().expect("canonical workspace");
+    let canonical_cleanup_root = canon(&cleanup_root);
+    let canonical_workspace = canon(&workspace);
     let cleanup_arg = cleanup_root.to_string_lossy().to_string();
 
     let output = run_libra_command(
@@ -680,7 +684,7 @@ async fn test_worktree_remove_machine_rejects_main_with_stable_error() {
         .await
         .expect("worktree repair should initialize state");
     let before_paths = worktree_paths();
-    let main_path = repo_dir.path().canonicalize().unwrap();
+    let main_path = canon(repo_dir.path());
     let main_arg = main_path.to_string_lossy().to_string();
 
     let output = run_libra_command(
@@ -898,7 +902,7 @@ async fn test_worktree_add_normalizes_missing_parent_with_dotdot() {
         .await
         .expect("worktree add should succeed");
 
-    let expected = repo_dir.path().join("wt_norm").canonicalize().unwrap();
+    let expected = canon(&repo_dir.path().join("wt_norm"));
     let state = read_worktree_state();
     let entry = state
         .entries
@@ -948,11 +952,7 @@ async fn test_worktree_add_resolves_dotdot_through_symlinked_parent() {
         .await
         .expect("worktree add should succeed");
 
-    let expected = repo_dir
-        .path()
-        .join("b/wt_symlink")
-        .canonicalize()
-        .expect("the worktree must be created where the kernel resolves the path");
+    let expected = canon(&repo_dir.path().join("b/wt_symlink"));
     let state = read_worktree_state();
     let entry = state
         .entries
@@ -1011,7 +1011,7 @@ async fn test_worktree_add_parent_relative_and_absolute_path_are_equivalent() {
         .await
         .expect("first worktree add should succeed");
 
-    let abs_target = root_dir.path().join("wt_rel_abs").canonicalize().unwrap();
+    let abs_target = canon(&root_dir.path().join("wt_rel_abs"));
     let abs_target_str = abs_target.to_string_lossy().to_string();
 
     exec_worktree(&["add", "wt_rel_abs", "--path", abs_target_str.as_str()])
@@ -1049,8 +1049,8 @@ async fn test_worktree_add_symlink_path_is_canonicalized_to_real_path() {
         .await
         .expect("worktree add through symlink should succeed");
 
-    let real_canonical = real_target.canonicalize().unwrap();
-    let symlink_abs = symlink_path.canonicalize().unwrap();
+    let real_canonical = canon(&real_target);
+    let symlink_abs = canon(&symlink_path);
     assert_eq!(
         real_canonical, symlink_abs,
         "sanity check: symlink should resolve to real target"
@@ -1103,7 +1103,7 @@ async fn test_worktree_add_symlink_and_real_path_are_deduplicated() {
         .await
         .expect("add via real parent should not fail");
 
-    let canonical = via_real.canonicalize().unwrap();
+    let canonical = canon(&via_real);
     let paths = worktree_paths();
     let matches = paths
         .iter()
@@ -1173,7 +1173,7 @@ async fn test_worktree_add_rejects_existing_non_empty_directory() {
         "rejected add should preserve existing directory contents"
     );
 
-    let canonical_target = wt_path.canonicalize().unwrap();
+    let canonical_target = canon(&wt_path);
     let paths = worktree_paths();
     assert!(
         !paths
@@ -1269,7 +1269,7 @@ async fn test_worktree_add_rolls_back_link_on_restore_failure() {
         "failed restore should remove the partial .libra link"
     );
 
-    let canonical_target = wt_path.canonicalize().unwrap();
+    let canonical_target = canon(&wt_path);
     let paths = worktree_paths();
     assert!(
         !paths
@@ -1374,7 +1374,7 @@ async fn test_worktree_add_rolls_back_populated_files_when_state_save_fails() {
         "rollback should clear partially restored files from existing target directory"
     );
 
-    let canonical_target = wt_path.canonicalize().unwrap();
+    let canonical_target = canon(&wt_path);
     let paths = worktree_paths();
     assert!(
         !paths
@@ -1422,8 +1422,8 @@ async fn test_worktree_move_across_filesystems_is_refused() {
     .await;
     assert!(result.is_err(), "cross-filesystem move must be refused");
 
-    let canonical_repo = repo_dir.path().canonicalize().unwrap();
-    let canonical_source = src_path.canonicalize().unwrap();
+    let canonical_repo = canon(repo_dir.path());
+    let canonical_source = canon(&src_path);
     let after_paths = worktree_paths();
     assert_eq!(
         vec![
@@ -1499,7 +1499,7 @@ async fn wd_move_cross_device_refuses_without_copy() {
     assert_eq!(fs::read_dir(&sibling).unwrap().count(), 1);
     assert_eq!(
         worktree_paths()[1],
-        source.canonicalize().unwrap().to_string_lossy().to_string()
+        canon(&source).to_string_lossy().to_string()
     );
     assert_eq!(fs::read_link(source.join("tracked-link")).unwrap(), outside);
 }
@@ -1774,7 +1774,7 @@ async fn test_worktree_move_moves_unlocked_non_main_worktree() {
     );
     assert!(!dest.exists());
 
-    let src_canonical = src.canonicalize().unwrap();
+    let src_canonical = canon(&src);
 
     exec_worktree(&[
         "move",
@@ -1789,7 +1789,7 @@ async fn test_worktree_move_moves_unlocked_non_main_worktree() {
     assert!(!src.exists(), "source directory should be moved away");
     assert!(dest.is_dir(), "destination directory should be created");
 
-    let dest_canonical = dest.canonicalize().unwrap();
+    let dest_canonical = canon(&dest);
     let paths = worktree_paths();
     assert!(
         paths
@@ -1818,7 +1818,7 @@ async fn test_worktree_move_main_is_rejected_without_side_effects() {
         .expect("worktree repair should initialize worktree state");
 
     let before_paths = worktree_paths();
-    let main_path = repo_dir.path().canonicalize().unwrap();
+    let main_path = canon(repo_dir.path());
     assert!(
         before_paths
             .iter()
@@ -1877,7 +1877,7 @@ async fn test_worktree_move_locked_is_rejected_without_side_effects() {
     assert!(src.is_dir());
     assert!(!dest.exists());
 
-    let src_canonical = src.canonicalize().unwrap();
+    let src_canonical = canon(&src);
 
     assert!(
         exec_worktree(&[
@@ -2051,11 +2051,7 @@ async fn test_worktree_prune_keeps_locked_worktrees() {
         .expect("worktree lock should succeed");
 
     let wt_path = repo_dir.path().join("wt_locked_prune");
-    let canonical = wt_path
-        .canonicalize()
-        .expect("locked worktree path should canonicalize before removal")
-        .to_string_lossy()
-        .to_string();
+    let canonical = canon(&wt_path).to_string_lossy().to_string();
     fs::remove_dir_all(&wt_path).expect("failed to remove locked worktree directory");
 
     exec_worktree(&["prune"])
@@ -2193,7 +2189,7 @@ async fn test_worktree_repair_persists_main_flag_fix_without_duplicates() {
     );
     assert_eq!(
         main_entries[0].path,
-        repo_dir.path().canonicalize().unwrap().to_string_lossy(),
+        canon(repo_dir.path()).to_string_lossy(),
         "repair should persist the original repository root as main"
     );
 }
@@ -2210,7 +2206,7 @@ async fn test_worktree_main_flag_remains_single_and_stable() {
         .await
         .expect("worktree add should succeed");
 
-    let repo_main = repo_dir.path().canonicalize().unwrap();
+    let repo_main = canon(repo_dir.path());
 
     let wt_path = repo_dir.path().join("wt_main");
     let _guard_wt = test::ChangeDirGuard::new(&wt_path);
@@ -2352,7 +2348,7 @@ async fn test_worktree_remove_json_reports_kept_directory() {
         .expect("worktree add should succeed");
 
     let wt_path = repo_dir.path().join("wt_keep_json");
-    let canonical = wt_path.canonicalize().expect("worktree should exist");
+    let canonical = canon(&wt_path);
     let output = run_libra_command(
         &["--json", "worktree", "remove", "--path", "wt_keep_json"],
         repo_dir.path(),
@@ -2423,7 +2419,7 @@ async fn test_worktree_remove_machine_reports_deleted_directory() {
         .expect("worktree add should succeed");
 
     let wt_path = repo_dir.path().join("wt_delete_machine");
-    let canonical = wt_path.canonicalize().expect("worktree should exist");
+    let canonical = canon(&wt_path);
     let output = run_libra_command(
         &[
             "--machine",
@@ -2650,11 +2646,7 @@ fn named_worktree_defaults_use_common_storage_from_every_scope() {
             .iter()
             .find(|entry| entry["name"] == name)
             .expect("named list entry");
-        let expected = main
-            .join(".libra/worktree/linked")
-            .join(name)
-            .canonicalize()
-            .unwrap();
+        let expected = canon(&main.join(".libra/worktree/linked").join(name));
         assert_eq!(entry["path"], expected.to_string_lossy().as_ref());
         assert_eq!(entry["is_main"], false);
     }
@@ -2749,10 +2741,7 @@ fn named_worktree_explicit_path_and_move_keep_logical_identity() {
         .iter()
         .find(|entry| entry["name"] == "review")
         .expect("stable name survives move");
-    assert_eq!(
-        entry["path"],
-        moved.canonicalize().unwrap().to_string_lossy().as_ref()
-    );
+    assert_eq!(entry["path"], canon(&moved).to_string_lossy().as_ref());
 }
 
 #[test]
@@ -3264,10 +3253,7 @@ fn named_worktree_adopts_unnamed_v3_detached_entry_only_at_explicit_path() {
         .iter()
         .find(|entry| entry["name"] == "adopted")
         .unwrap();
-    assert_eq!(
-        adopted["path"],
-        linked.canonicalize().unwrap().to_string_lossy().as_ref()
-    );
+    assert_eq!(adopted["path"], canon(&linked).to_string_lossy().as_ref());
     assert!(adopted.get("state").is_none_or(|state| state == "active"));
     assert_eq!(
         entries
@@ -3822,7 +3808,7 @@ fn incomplete_reset_recovery_blocks_fuse_worktree_remove() {
         "commit",
     );
 
-    let common = std::fs::canonicalize(root.join(".libra")).expect("canonical common");
+    let common = canon(&root.join(".libra"));
     let fuse_root = common.join("worktree/fuse/fuse-wt");
     let workspace = fuse_root.join("workspace");
     let upper = fuse_root.join("upper");
@@ -3831,7 +3817,7 @@ fn incomplete_reset_recovery_blocks_fuse_worktree_remove() {
     let retained = upper.join("retained.txt");
     std::fs::write(&retained, b"precious-upper-data\n").expect("write retained");
 
-    let canon_root = std::fs::canonicalize(root).expect("canonical root");
+    let canon_root = canon(root);
     let fuse_registry = common.join("worktrees-fuse.json");
     let registry_json = serde_json::json!({
         "schema_version": 1,
