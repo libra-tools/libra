@@ -22,10 +22,12 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub async fn open(persistent: bool) -> Self {
-        let root = std::env::current_dir()
-            .expect("isolated child worktree")
-            .canonicalize()
-            .expect("canonicalize isolated child worktree");
+        let root = crate::utils::util::normalize_canonical_path(
+            std::env::current_dir()
+                .expect("isolated child worktree")
+                .canonicalize()
+                .expect("canonicalize isolated child worktree"),
+        );
         let storage = root.join(".libra");
         fs::create_dir_all(storage.join("objects")).expect("object directory");
         fs::write(storage.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
@@ -68,7 +70,9 @@ impl Fixture {
     pub async fn linked_scope(&self) -> PinnedRequestScope {
         let workdir = self.root.parent().expect("sandbox root").join("linked");
         fs::create_dir_all(workdir.join(".libra")).expect("private linked gitdir");
-        let workdir = workdir.canonicalize().expect("canonical linked worktree");
+        let workdir = crate::utils::util::normalize_canonical_path(
+            workdir.canonicalize().expect("canonical linked worktree"),
+        );
         let gitdir = workdir.join(".libra");
         let worktree_id = crate::utils::util::worktree_instance_id(&workdir);
         fs::write(gitdir.join("worktree_id"), &worktree_id).expect("linked identity");
@@ -117,7 +121,7 @@ impl Fixture {
 }
 
 pub(super) fn lock_path(scope: &PinnedRequestScope) -> PathBuf {
-    scope.gitdir.join("info/operation-v2.lock")
+    scope.gitdir.join("info").join("operation-v2.lock")
 }
 
 pub(super) fn busy_error(error: &OperationError, scope: &PinnedRequestScope) {

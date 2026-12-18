@@ -129,7 +129,8 @@ impl Fixture {
         let root = self.directory.path().join("linked");
         let gitdir = root.join(".libra");
         fs::create_dir_all(&gitdir).expect("private linked gitdir");
-        let root = root.canonicalize().expect("canonical linked worktree");
+        let root =
+            util::normalize_canonical_path(root.canonicalize().expect("canonical linked worktree"));
         let gitdir = root.join(".libra");
         let worktree_id = util::worktree_instance_id(&root);
         fs::write(gitdir.join("worktree_id"), &worktree_id).expect("linked identity");

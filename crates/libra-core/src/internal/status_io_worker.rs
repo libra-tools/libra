@@ -1056,14 +1056,34 @@ mod tests {
         std::fs::write(root.join(".gitattributes"), b"*.bin filter=lfs\n").expect("LFS attrs");
         let original = b"original LFS payload\n";
         std::fs::write(root.join("tracked.bin"), original).expect("original payload");
+        let oid = crate::utils::lfs::calc_lfs_file_hash(root.join("tracked.bin"))
+            .expect("original LFS oid");
         let root_fd = crate::utils::beneath::open_root(&root).expect("pin root");
 
-        std::fs::rename(&root, &retired).expect("retire original root");
-        std::fs::create_dir(&root).expect("replacement root");
-        std::fs::write(root.join(".gitattributes"), b"*.txt filter=lfs\n")
-            .expect("replacement attrs");
-        std::fs::write(root.join("tracked.bin"), b"replacement payload\n")
-            .expect("replacement payload");
+        #[cfg(unix)]
+        {
+            std::fs::rename(&root, &retired).expect("retire original root");
+            std::fs::create_dir(&root).expect("replacement root");
+            std::fs::write(root.join(".gitattributes"), b"*.txt filter=lfs\n")
+                .expect("replacement attrs");
+            std::fs::write(root.join("tracked.bin"), b"replacement payload\n")
+                .expect("replacement payload");
+        }
+        #[cfg(windows)]
+        {
+            // Directory pins omit FILE_SHARE_DELETE, so a held root cannot be
+            // renamed or replaced while pinned. Assert that security invariant
+            // directly rather than weakening the pin for the test.
+            let error = std::fs::rename(&root, &retired)
+                .expect_err("pinned Windows root must reject rename with ERROR_SHARING_VIOLATION");
+            assert_eq!(
+                error.raw_os_error(),
+                Some(32),
+                "expected ERROR_SHARING_VIOLATION (32) while root is pinned: {error:?}"
+            );
+            assert!(!retired.exists());
+            assert!(root.join("tracked.bin").is_file());
+        }
 
         let hash = super::hash_file_blob_beneath(
             &root,
@@ -1072,14 +1092,15 @@ mod tests {
             "sha1",
         )
         .expect("hash pinned LFS file");
-        let oid = crate::utils::lfs::calc_lfs_file_hash(retired.join("tracked.bin"))
-            .expect("original LFS oid");
         let pointer = crate::utils::lfs::format_pointer_string(&oid, original.len() as u64);
         let expected = Blob::from_content(&pointer).id;
         assert_eq!(
             hash, expected,
             "LFS decision and bytes must use pinned root"
         );
+
+        drop(root_fd);
+        crate::utils::beneath::clear_cached_root();
     }
 
     #[test]
