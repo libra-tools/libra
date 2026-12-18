@@ -13,8 +13,9 @@
 //! descent, is returned as an I/O error (mapped to `IoBlocked` by callers).
 //! There is no fallback to a naked path open after a beneath failure.
 
+#[cfg(not(windows))]
+use std::cell::RefCell;
 use std::{
-    cell::RefCell,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -36,22 +37,76 @@ struct RootIdentity {
     index: u64,
 }
 
+#[cfg(not(windows))]
 thread_local! {
     static CACHED_ROOT: RefCell<Option<(PathBuf, RootIdentity, fs::File)>> =
         const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
+type CachedRootSlot = std::sync::Mutex<Option<(PathBuf, RootIdentity, fs::File)>>;
+
+#[cfg(windows)]
+static ALL_CACHED_ROOTS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<std::sync::Weak<CachedRootSlot>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(windows)]
+thread_local! {
+    static CACHED_ROOT: std::sync::Arc<CachedRootSlot> = register_cached_root_slot();
+}
+
+#[cfg(windows)]
+fn register_cached_root_slot() -> std::sync::Arc<CachedRootSlot> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let mut roots = ALL_CACHED_ROOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roots.retain(|weak| weak.strong_count() > 0);
+        roots.push(std::sync::Arc::downgrade(&slot));
+    }
+    slot
+}
+
 /// Release the thread-local root pin.
 ///
-/// Destructive callers must invoke this after dropping their own root handle
-/// and immediately before unlinking the root: on Windows an open_root pin
+/// On Windows this clears every live thread's cached root pin. Destructive
+/// callers must invoke this after dropping their own root handle and
+/// immediately before unlinking the root: on Windows an open_root pin
 /// intentionally omits FILE_SHARE_DELETE, so the cached handle otherwise
 /// turns a valid worktree removal into os error 32.
 #[doc(hidden)]
 pub fn clear_cached_root() {
+    #[cfg(not(windows))]
     CACHED_ROOT.with(|slot| {
         slot.borrow_mut().take();
     });
+
+    #[cfg(windows)]
+    {
+        let slots: Vec<std::sync::Arc<CachedRootSlot>> = {
+            let mut roots = ALL_CACHED_ROOTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slots = Vec::with_capacity(roots.len());
+            roots.retain(|weak| {
+                if let Some(slot) = weak.upgrade() {
+                    slots.push(slot);
+                    true
+                } else {
+                    false
+                }
+            });
+            drop(roots);
+            slots
+        };
+        for slot in slots {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+        }
+    }
 }
 
 /// Open the repository working tree as a directory fd/handle.
@@ -86,7 +141,10 @@ pub fn open_root(root: &Path) -> io::Result<fs::File> {
         return open_root_uncached(&abs);
     }
     CACHED_ROOT.with(|slot| {
+        #[cfg(not(windows))]
         let mut slot = slot.borrow_mut();
+        #[cfg(windows)]
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached, identity, file)) = slot.as_ref()
             && cached == &abs
             && root_cache_still_valid(file, identity, &abs)
@@ -4415,5 +4473,30 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_cached_root_releases_pin_cached_on_another_thread() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("cached-root");
+        fs::create_dir(&root).expect("create root");
+
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            drop(open_root(&worker_root).expect("pin root"));
+            pinned_tx.send(()).expect("signal pinned root");
+            release_rx.recv().expect("wait for release");
+        });
+
+        pinned_rx.recv().expect("wait for pinned root");
+        fs::remove_dir(&root).expect_err("cache must deny deleting the pinned root");
+        clear_cached_root();
+        fs::remove_dir(&root).expect("cleared cache must allow deleting the root");
+
+        release_tx.send(()).expect("release worker");
+        worker.join().expect("join worker");
     }
 }

@@ -1615,6 +1615,21 @@ async fn deinit_clear_submodule_dir(
                     .with_stable_code(StableErrorCode::RepoStateInvalid));
                 }
             }
+            crate::internal::db::close_cached_db_conn_instances_under_dir(sub_abs)
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!(
+                        "failed to close cached database handles in '{}' before clearing: {err}",
+                        sub_abs.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+            crate::utils::beneath::clear_cached_root();
+            #[cfg(windows)]
+            {
+                crate::internal::vault::close_vault_backends_under_dir(sub_abs).await;
+                crate::command::status_io_worker::shutdown_idle_helpers();
+            }
             clear_directory_contents_nofollow_fallback(workdir, rel_path, sub_abs).map_err(
                 |err| {
                     CliError::fatal(format!(
@@ -1972,9 +1987,13 @@ fn clear_dir_nofollow_recursive_fallback(dir: &Path) -> std::io::Result<()> {
         }
         if meta.is_dir() {
             clear_dir_nofollow_recursive_fallback(&path)?;
-            fs::remove_dir(&path)?;
+            fs::remove_dir(&path).map_err(|err| {
+                std::io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
+            })?;
         } else {
-            fs::remove_file(&path)?;
+            fs::remove_file(&path).map_err(|err| {
+                std::io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
+            })?;
         }
     }
     Ok(())
@@ -2603,6 +2622,21 @@ async fn run_absorbgitdirs(
                 ))
                 .with_stable_code(StableErrorCode::RepoStateInvalid));
             }
+            crate::internal::db::close_cached_db_conn_instances_under_dir(&dot_libra)
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!(
+                        "failed to close cached database handles in '{}' before relocating submodule metadata: {err}",
+                        dot_libra.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+            crate::utils::beneath::clear_cached_root();
+            #[cfg(windows)]
+            {
+                crate::internal::vault::close_vault_backends_under_dir(&dot_libra).await;
+                crate::command::status_io_worker::shutdown_idle_helpers();
+            }
             if fs::rename(&dot_libra, &target_module_dir).is_err() {
                 copy_dir_recursive(&dot_libra, &target_module_dir).map_err(|err| {
                     CliError::fatal(format!(
@@ -2620,9 +2654,11 @@ async fn run_absorbgitdirs(
                     .with_stable_code(StableErrorCode::IoWriteFailed)
                 })?;
             }
-            let canonical_module = target_module_dir
-                .canonicalize()
-                .unwrap_or_else(|_| target_module_dir.clone());
+            let canonical_module = util::normalize_canonical_path(
+                target_module_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| target_module_dir.clone()),
+            );
             fs::write(
                 &dot_libra,
                 format!("gitdir: {}\n", canonical_module.display()),
@@ -2634,7 +2670,9 @@ async fn run_absorbgitdirs(
                 ))
                 .with_stable_code(StableErrorCode::IoWriteFailed)
             })?;
-            let canonical_sub = sub_abs.canonicalize().unwrap_or_else(|_| sub_abs.clone());
+            let canonical_sub = util::normalize_canonical_path(
+                sub_abs.canonicalize().unwrap_or_else(|_| sub_abs.clone()),
+            );
             set_storage_config(
                 &canonical_module,
                 "core.worktree",
@@ -3069,6 +3107,114 @@ mod tests {
             assert!(
                 !sub_storage.join("shallow").exists(),
                 "TC-0660: --no-recommend-shallow must unshallow recommended shallow submodule"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn absorbgitdirs_and_deinit_release_cached_handles_and_normalize_gitdir_pointer() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sub_src = root.path().join("sub-src");
+        init_committed_libra_repo(&sub_src, &[("lib.txt", "v1\n", "sub c1")]).await;
+
+        let super_src = root.path().join("super-src");
+        init_committed_libra_repo(&super_src, &[("README.md", "super\n", "super init")]).await;
+        let sub_url = format!("file://{}", sub_src.display());
+
+        {
+            let _cwd = crate::utils::test::ChangeDirGuard::new(&super_src);
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "add", &sub_url, "libs/sub"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule add absorbed");
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "add", &sub_url, "libs/unabsorbed"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule add unabsorbed");
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "status"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule status");
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "sync"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule sync");
+
+            // Earlier commands cache SQLite pools and pin the worktree root; deinit
+            // must release both before clearing an unabsorbed submodule directory.
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "deinit", "libs/unabsorbed"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule deinit unabsorbed");
+            assert!(
+                !super_src.join("libs/unabsorbed/lib.txt").exists(),
+                "deinit must clear an unabsorbed submodule worktree"
+            );
+
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "absorbgitdirs"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule absorbgitdirs");
+
+            let pointer_path = super_src.join("libs/sub/.libra");
+            assert!(
+                pointer_path.is_file(),
+                "absorbed `.libra` must become a gitdir pointer file"
+            );
+            let pointer = fs::read_to_string(&pointer_path).expect("read gitdir pointer");
+            let gitdir = pointer
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("gitdir: "))
+                .expect("gitdir pointer line");
+            assert!(
+                Path::new(gitdir).is_dir(),
+                "gitdir pointer target must exist: {gitdir}"
+            );
+            #[cfg(windows)]
+            assert!(
+                !gitdir.starts_with("\\\\?\\"),
+                "gitdir pointer must not emit a verbatim prefix for short paths: {gitdir}"
+            );
+
+            let absorbed_storage = util::resolve_repo_gitdir(&super_src.join("libs/sub"))
+                .expect("resolve absorbed submodule storage");
+            let worktree = get_storage_config(&absorbed_storage, "core.worktree")
+                .await
+                .expect("read absorbed core.worktree")
+                .expect("absorbed submodule core.worktree must be set");
+            assert!(
+                Path::new(&worktree).is_dir(),
+                "core.worktree must point at a directory: {worktree}"
+            );
+            #[cfg(windows)]
+            assert!(
+                !worktree.starts_with("\\\\?\\"),
+                "core.worktree must not emit a verbatim prefix for short paths: {worktree}"
+            );
+
+            execute_safe(
+                SubmoduleArgs::parse_from(["submodule", "deinit", "-f", "libs/sub"]),
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("submodule deinit absorbed");
+            assert!(
+                !super_src.join("libs/sub/lib.txt").exists(),
+                "deinit -f must clear an absorbed submodule worktree"
             );
         }
     }
