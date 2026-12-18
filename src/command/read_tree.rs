@@ -6124,20 +6124,43 @@ mod tests {
             "unexpected error: {nested_err}"
         );
 
-        // Greek sigma / final sigma (`σ` U+03C3 vs `ς` U+03C2) both fold to `Σ`
-        // under Windows `OBJ_CASE_INSENSITIVE` / `$UpCase`.
-        let sigma_err = validate_case_insensitive_plan_collisions(["dir/σ.txt", "dir/ς.txt"])
-            .expect_err("Greek sigma/final-sigma collision must be rejected");
-        assert!(
-            sigma_err.contains("dir/σ.txt") && sigma_err.contains("dir/ς.txt"),
-            "unexpected error: {sigma_err}"
-        );
-        let sigma_dir_err = validate_case_insensitive_plan_collisions(["σ", "ς/child.txt"])
-            .expect_err("Greek sigma/final-sigma file/dir collision must be rejected");
-        assert!(
-            sigma_dir_err.contains("σ") && sigma_dir_err.contains("ς/child.txt"),
-            "unexpected error: {sigma_dir_err}"
-        );
+        // On Windows, `RtlUpcaseUnicodeChar` / NTFS `$UpCase` maps U+03C2 to
+        // U+03C2, so `σ.txt` and `ς.txt` remain distinct on NTFS.
+        #[cfg(not(windows))]
+        {
+            // Greek sigma / final sigma (`σ` U+03C3 vs `ς` U+03C2) both fold to
+            // `Σ` in the non-Windows ordinal case key used by the tests.
+            let sigma_err = validate_case_insensitive_plan_collisions(["dir/σ.txt", "dir/ς.txt"])
+                .expect_err("Greek sigma/final-sigma collision must be rejected");
+            assert!(
+                sigma_err.contains("dir/σ.txt") && sigma_err.contains("dir/ς.txt"),
+                "unexpected error: {sigma_err}"
+            );
+            let sigma_dir_err = validate_case_insensitive_plan_collisions(["σ", "ς/child.txt"])
+                .expect_err("Greek sigma/final-sigma file/dir collision must be rejected");
+            assert!(
+                sigma_dir_err.contains("σ") && sigma_dir_err.contains("ς/child.txt"),
+                "unexpected error: {sigma_dir_err}"
+            );
+        }
+
+        // Under Windows `RtlUpcaseUnicodeChar`, U+03C3 and U+03A3 both fold to
+        // U+03A3 (`Σ`).
+        #[cfg(windows)]
+        {
+            let sigma_err = validate_case_insensitive_plan_collisions(["dir/σ.txt", "dir/Σ.txt"])
+                .expect_err("Greek sigma/uppercase-sigma collision must be rejected");
+            assert!(
+                sigma_err.contains("dir/σ.txt") && sigma_err.contains("dir/Σ.txt"),
+                "unexpected error: {sigma_err}"
+            );
+            let sigma_dir_err = validate_case_insensitive_plan_collisions(["σ", "Σ/child.txt"])
+                .expect_err("Greek sigma/uppercase-sigma file/dir collision must be rejected");
+            assert!(
+                sigma_dir_err.contains("σ") && sigma_dir_err.contains("Σ/child.txt"),
+                "unexpected error: {sigma_dir_err}"
+            );
+        }
 
         // Non-colliding paths (including duplicate identical path) must succeed.
         validate_case_insensitive_plan_collisions(["Readme", "Readme", "dir/a.txt", "dir/b.txt"])

@@ -4852,6 +4852,8 @@ cat_file_refusal_gates!(
 
 #[test]
 fn plm02_deltabase_and_objectsize_disk_loose_and_packed_tc3229_tc3230_tc3279() {
+    const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+    const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let f1 = cf_f1_repo();
     let p = &f1.path;
 
@@ -4941,11 +4943,11 @@ fn plm02_deltabase_and_objectsize_disk_loose_and_packed_tc3229_tc3230_tc3279() {
     let git_tmp = tempfile::tempdir().unwrap();
     let git_dir = git_tmp.path();
     let run_git = |args: &[&str]| {
-        std::process::Command::new("/usr/bin/git")
+        std::process::Command::new(GIT_BIN)
             .args(args)
             .current_dir(git_dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", DEV_NULL)
+            .env("GIT_CONFIG_SYSTEM", DEV_NULL)
             .output()
             .expect("run /usr/bin/git")
     };
@@ -4961,7 +4963,7 @@ fn plm02_deltabase_and_objectsize_disk_loose_and_packed_tc3229_tc3230_tc3279() {
     assert!(run_git(&["repack", "-a", "-d", "-q"]).status.success());
 
     // Ask host git which of base_oid/mod_oid is the delta and what its deltabase + disk size are!
-    let git_check = std::process::Command::new("/usr/bin/git")
+    let git_check = std::process::Command::new(GIT_BIN)
         .args([
             "cat-file",
             "--batch-check=%(objectname) %(objectsize:disk) %(deltabase)",

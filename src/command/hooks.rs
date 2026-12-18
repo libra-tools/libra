@@ -1222,7 +1222,10 @@ mod tests {
             .expect("render fixed Codex capability diagnostic");
         assert_eq!(
             String::from_utf8(diagnostic).expect("fixed diagnostic is UTF-8"),
-            "libra: Session Capture is unavailable on this platform because secure repository-private key initialization requires Unix descriptor-relative no-replace file APIs; run the hook on a Unix host\n",
+            format!(
+                "libra: {}\n",
+                crate::internal::ai::capture::key::CAPTURE_UNSUPPORTED_PLATFORM_REMEDY
+            ),
             "the acknowledged callback must emit this exact path-free stderr diagnostic"
         );
 

@@ -36,6 +36,33 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[cfg(feature = "storage-sqlite")]
+fn sqlite_url(path: &Path, query: Option<&str>) -> String {
+    #[cfg(windows)]
+    let normalized = {
+        let text = path.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = text.strip_prefix("//?/") {
+            if rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC/"))
+            {
+                format!("//{}", &rest[4..])
+            } else {
+                rest.to_string()
+            }
+        } else {
+            text
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = path.display().to_string();
+    match query {
+        Some(q) => format!("sqlite://{normalized}?{q}"),
+        None => format!("sqlite://{normalized}"),
+    }
+}
+
 struct ImportRepo {
     _tmp: TempDir,
     repo: PathBuf,
@@ -48,6 +75,9 @@ impl ImportRepo {
         let repo = tmp.path().join("repo");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&repo).expect("create repo dir");
+        #[cfg(windows)]
+        libra_core::utils::windows_fs::create_private_directory(&home).expect("create home dir");
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&home).expect("create home dir");
         // The binary runs with `current_dir(repo)` and therefore sees the
         // canonical path, which is what it hashes into the Claude project
@@ -55,8 +85,12 @@ impl ImportRepo {
         // caller's spelling, and stock macOS reaches TMPDIR through
         // `/var -> private/var`, so an uncanonicalized fixture path makes
         // discovery look in a directory the binary never writes to.
-        let repo = repo.canonicalize().expect("canonical repo dir");
-        let home = home.canonicalize().expect("canonical home dir");
+        let repo = libra::utils::util::normalize_canonical_path(
+            repo.canonicalize().expect("canonical repo dir"),
+        );
+        let home = libra::utils::util::normalize_canonical_path(
+            home.canonicalize().expect("canonical home dir"),
+        );
         let fixture = Self {
             _tmp: tmp,
             repo,
@@ -72,6 +106,7 @@ impl ImportRepo {
         command
             .current_dir(&self.repo)
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("LIBRA_TEST_HOME", &self.home)
             // Hooks queue without their detached consumer (debug-build
             // seam); `finish_hook` runs the consumer the test observes.
@@ -259,7 +294,7 @@ impl ImportRepo {
 
     #[cfg(feature = "storage-sqlite")]
     async fn scalar(&self, sql: &str) -> i64 {
-        let url = format!("sqlite://{}?mode=ro", self.path_for_sql(sql).display());
+        let url = sqlite_url(&self.path_for_sql(sql), Some("mode=ro"));
         let conn = Database::connect(url).await.expect("open repo db");
         conn.query_one_raw(Statement::from_string(
             conn.get_database_backend(),
@@ -274,7 +309,7 @@ impl ImportRepo {
 
     #[cfg(feature = "storage-sqlite")]
     async fn text_rows(&self, sql: &str, column: &str) -> Vec<String> {
-        let url = format!("sqlite://{}?mode=ro", self.path_for_sql(sql).display());
+        let url = sqlite_url(&self.path_for_sql(sql), Some("mode=ro"));
         let conn = Database::connect(url).await.expect("open repo db");
         conn.query_all_raw(Statement::from_string(
             conn.get_database_backend(),
@@ -1015,12 +1050,11 @@ async fn agent_import_derives_working_dir_and_is_idempotent() {
             .text_rows("SELECT working_dir FROM agent_session", "working_dir")
             .await,
         vec![
-            fixture
-                .repo
-                .canonicalize()
-                .expect("canonical repo")
-                .to_string_lossy()
-                .into_owned(),
+            libra::utils::util::normalize_canonical_path(
+                fixture.repo.canonicalize().expect("canonical repo"),
+            )
+            .to_string_lossy()
+            .into_owned(),
         ]
     );
 
@@ -1070,12 +1104,9 @@ async fn import_uses_capture_foundation_services() {
     ]);
     assert!(imported.status.success(), "import: {}", describe(&imported));
 
-    let db = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open capture-foundation db");
+    let db = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open capture-foundation db");
     let row = db
         .query_one_raw(Statement::from_string(
             db.get_database_backend(),
@@ -1277,7 +1308,7 @@ async fn live_and_import_snapshot_hashes_match() {
 
     // Phase 2: remove the live evidence (checkpoint, catalog, coverage) and
     // import the same bytes again so the import writes its own tree.
-    let conn = Database::connect(format!("sqlite://{}", fixture.catalog_path().display()))
+    let conn = Database::connect(sqlite_url(&fixture.catalog_path(), None))
         .await
         .expect("open writable repo db");
     let libra_dir = fixture.repo.join(".libra");
@@ -1697,12 +1728,9 @@ async fn agent_import_same_digest_terminal_upgrade_writes_complete_schema_valid_
         2
     );
 
-    let db = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open result db");
+    let db = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open result db");
     let lifecycle = db
         .query_one_raw(Statement::from_string(
             db.get_database_backend(),
@@ -1900,12 +1928,9 @@ async fn agent_import_preserves_three_turn_checkpoint_and_lifecycle_chronology()
     let payload: Value = serde_json::from_slice(&output.stdout).expect("import JSON");
     assert_eq!(payload["data"]["results"][0]["checkpoints_written"], 3);
 
-    let db = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open chronology db");
+    let db = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open chronology db");
     let rows = db
         .query_all_raw(Statement::from_string(
             db.get_database_backend(),
@@ -2028,12 +2053,9 @@ async fn agent_import_normalizes_same_second_turns_in_public_checkpoint_order() 
     ]);
     assert!(imported.status.success(), "{}", describe(&imported));
 
-    let db = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open same-second chronology db");
+    let db = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open same-second chronology db");
     let rows = db
         .query_all_raw(Statement::from_string(
             db.get_database_backend(),
@@ -2492,12 +2514,9 @@ async fn agent_import_codex_malformed_arguments_upgrade_without_conflict() {
         "corrected import: {}",
         describe(&second)
     );
-    let db = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open result db");
+    let db = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open result db");
     let row = db
         .query_one_raw(Statement::from_string(
             db.get_database_backend(),
@@ -2528,10 +2547,12 @@ async fn agent_import_reuses_same_repository_live_session_from_subdirectory() {
     let fixture = ImportRepo::init();
     let subdir = fixture.repo.join("nested/work");
     std::fs::create_dir_all(&subdir).expect("create repo subdir");
-    let subdir = subdir.canonicalize().expect("canonical subdir");
+    let subdir = libra::utils::util::normalize_canonical_path(
+        subdir.canonicalize().expect("canonical subdir"),
+    );
     let transcript = fixture.write_discoverable_transcript_for_cwd("subdir123", &subdir);
     let repo_id = fixture.repo_id().await;
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url).await.expect("open repo db");
     conn.execute_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
@@ -2636,19 +2657,18 @@ async fn agent_import_refuses_mismatched_catalog_scope_and_fence() {
             ),
             _ => unreachable!("fixed scope-mismatch matrix"),
         };
-        let conn = Database::connect(format!(
-            "sqlite://{}",
-            fixture.repo.join(".libra/libra.db").display()
-        ))
-        .await
-        .expect("open repo db");
+        let conn = Database::connect(sqlite_url(&fixture.repo.join(".libra/libra.db"), None))
+            .await
+            .expect("open repo db");
         if label == "workspace_fence" {
-            let workspace_path = fixture
-                .repo
-                .canonicalize()
-                .expect("canonical workspace path")
-                .to_string_lossy()
-                .into_owned();
+            let workspace_path = libra::utils::util::normalize_canonical_path(
+                fixture
+                    .repo
+                    .canonicalize()
+                    .expect("canonical workspace path"),
+            )
+            .to_string_lossy()
+            .into_owned();
             conn.execute_raw(Statement::from_sql_and_values(
                 conn.get_database_backend(),
                 "INSERT INTO workspace_record (
@@ -2760,7 +2780,7 @@ async fn agent_import_preserves_newer_stopped_live_session_lifecycle() {
     let newer_event_at = 9_999_999_999_000_i64;
     let newer_stopped_at = 9_999_999_999_500_i64;
     let repo_id = fixture.repo_id().await;
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url).await.expect("open repo db");
     conn.execute_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
@@ -2807,12 +2827,9 @@ async fn agent_import_preserves_newer_stopped_live_session_lifecycle() {
         "uncovered historical turn must still be imported"
     );
 
-    let conn = Database::connect(format!(
-        "sqlite://{}?mode=ro",
-        fixture.catalog_path().display()
-    ))
-    .await
-    .expect("open result db");
+    let conn = Database::connect(sqlite_url(&fixture.catalog_path(), Some("mode=ro")))
+        .await
+        .expect("open result db");
     let row = conn
         .query_one_raw(Statement::from_string(
             conn.get_database_backend(),
@@ -2918,7 +2935,7 @@ async fn agent_import_tombstone_blocks_resurrection_until_audited_restore() {
         )
         .await;
 
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url)
         .await
         .expect("open writable repo db");
@@ -3059,7 +3076,7 @@ async fn agent_import_tombstone_blocks_resurrection_until_audited_restore() {
 #[tokio::test]
 async fn agent_import_tombstone_update_clears_legacy_source_fingerprint() {
     let fixture = ImportRepo::init();
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url).await.expect("open repo db");
     let legacy_source_fingerprint = "b".repeat(64);
     conn.execute_raw(Statement::from_sql_and_values(
@@ -3137,7 +3154,7 @@ async fn agent_import_tombstone_update_clears_legacy_source_fingerprint() {
 #[tokio::test]
 async fn agent_import_restore_refuses_while_erasure_is_unfinished() {
     let fixture = ImportRepo::init();
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url).await.expect("open repo db");
     conn.execute_raw(Statement::from_string(
         conn.get_database_backend(),
@@ -3233,7 +3250,7 @@ async fn doctor_retires_a_seeded_expired_object_writer_marker_without_deleting_o
     let oid = libra::utils::object::write_git_object(&libra_dir, "blob", b"crash residue")
         .expect("write crash-residue fixture object")
         .to_string();
-    let conn = Database::connect(format!("sqlite://{}", libra_dir.join("libra.db").display()))
+    let conn = Database::connect(sqlite_url(&libra_dir.join("libra.db"), None))
         .await
         .expect("open writable repo db");
     let mut marker = TracesInflightMarker::new("claude__object-crash", "object-crash", 0);
@@ -3271,10 +3288,7 @@ async fn agent_doctor_retires_marker_without_reading_fifo_cleanup_root() {
     };
 
     let fixture = ImportRepo::init();
-    let db_url = format!(
-        "sqlite://{}",
-        fixture.repo.join(".libra/libra.db").display()
-    );
+    let db_url = sqlite_url(&fixture.repo.join(".libra/libra.db"), None);
     let conn = Database::connect(db_url)
         .await
         .expect("open writable FIFO cleanup database");
@@ -4395,10 +4409,7 @@ async fn agent_import_marks_empty_subagent_content_partial() {
 #[tokio::test]
 async fn agent_import_marker_failure_is_fail_closed_and_preserves_existing_session() {
     let fixture = ImportRepo::init();
-    let db_url = format!(
-        "sqlite://{}",
-        fixture.repo.join(".libra/libra.db").display()
-    );
+    let db_url = sqlite_url(&fixture.repo.join(".libra/libra.db"), None);
     let conn = Database::connect(db_url)
         .await
         .expect("open writable repo db");
@@ -4443,7 +4454,7 @@ async fn agent_import_marker_failure_is_fail_closed_and_preserves_existing_sessi
 
     // The first import opened the capture store: catalog rows now live in
     // capture.db, while the marker trigger stays on libra.db's metadata_kv.
-    let catalog = Database::connect(format!("sqlite://{}", fixture.catalog_path().display()))
+    let catalog = Database::connect(sqlite_url(&fixture.catalog_path(), None))
         .await
         .expect("open writable capture db");
     catalog
@@ -4625,7 +4636,7 @@ async fn cov2_mixed_v1_v2_direct_import_idempotent() {
 
     let fixture = ImportRepo::init();
     let storage = fixture.repo.join(".libra");
-    let conn = Database::connect(format!("sqlite://{}", storage.join("libra.db").display()))
+    let conn = Database::connect(sqlite_url(&storage.join("libra.db"), None))
         .await
         .unwrap();
     let scope = CaptureScope::main_for_connection(&conn).await.unwrap();
@@ -4918,7 +4929,11 @@ fn hermes_source_session(repo: &std::path::Path, messages: serde_json::Value) ->
 
 #[test]
 fn hermes_source_jsonl_keeps_thinking_and_drops_revoked_rows() {
-    let repo = std::path::PathBuf::from("/work/repo");
+    let repo = std::path::PathBuf::from(if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    });
     let messages = serde_json::json!([
         {"active": 0, "compacted": 0, "reasoning": "revoked-thought", "reasoning_content": null},
         {"active": 1, "compacted": 0, "reasoning": null, "reasoning_content": "", "reasoning_details": "{\"raw\":1}", "codex_reasoning_items": "[]", "codex_message_items": null},
@@ -4992,7 +5007,11 @@ fn hermes_source_jsonl_keeps_thinking_and_drops_revoked_rows() {
 
 #[test]
 fn hermes_source_jsonl_accepts_the_local_transport_label() {
-    let repo = std::path::PathBuf::from("/work/repo");
+    let repo = std::path::PathBuf::from(if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    });
     let mut local = serde_json::from_str::<serde_json::Value>(&hermes_source_session(
         &repo,
         serde_json::json!([
@@ -5029,7 +5048,11 @@ fn hermes_source_jsonl_accepts_the_local_transport_label() {
 #[cfg(unix)]
 #[test]
 fn hermes_source_jsonl_accepts_only_the_local_uid_subject() {
-    let repo = std::path::PathBuf::from("/work/repo");
+    let repo = std::path::PathBuf::from(if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    });
     let mut local = serde_json::from_str::<serde_json::Value>(&hermes_source_session(
         &repo,
         serde_json::json!([
@@ -5160,7 +5183,9 @@ async fn hermes_source_sqlite_reads_wal_and_refuses_a_read_only_directory() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().expect("root");
-    let root = root.path().canonicalize().expect("canonical root");
+    let root = libra::utils::util::normalize_canonical_path(
+        root.path().canonicalize().expect("canonical root"),
+    );
     let repo = root.join("repo");
     std::fs::create_dir(&repo).expect("repo");
     let db = root.join("state.db");
@@ -5548,22 +5573,31 @@ fn scalar_text(fixture: &ImportRepo, sql: &str) -> String {
 /// A Pi provider root (`<home>/.pi`) under an isolated `LIBRA_TEST_HOME`,
 /// with a default-layout sessions root at `<home>/.pi/agent/sessions`.
 struct PiDiscoveryHome {
-    home: tempfile::TempDir,
+    _holder: tempfile::TempDir,
+    home: PathBuf,
     _home_env: libra::utils::test::ScopedEnvVar,
 }
 
 impl PiDiscoveryHome {
     fn new() -> Self {
-        let home = tempfile::tempdir().expect("pi home");
-        let home_env = libra::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", home.path());
+        let holder = tempfile::tempdir().expect("pi home");
+        #[cfg(windows)]
+        let home = holder.path().join("home");
+        #[cfg(windows)]
+        libra_core::utils::windows_fs::create_private_directory(&home)
+            .expect("create protected pi home");
+        #[cfg(not(windows))]
+        let home = holder.path().to_path_buf();
+        let home_env = libra::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", &home);
         Self {
+            _holder: holder,
             home,
             _home_env: home_env,
         }
     }
 
     fn sessions(&self) -> PathBuf {
-        self.home.path().join(".pi").join("agent").join("sessions")
+        self.home.join(".pi").join("agent").join("sessions")
     }
 
     /// Write one session file under `--<cwd>--` with a header line and a body.
@@ -5609,7 +5643,7 @@ fn pi_discovery_refuses_relative_and_parent_roots() {
             PiRootRefusal::ParentComponent,
         ),
         (
-            home.home.path().join(".pi").join("..").join(".pi"),
+            home.home.join(".pi").join("..").join(".pi"),
             PiRootRefusal::ParentComponent,
         ),
     ] {
@@ -5682,7 +5716,7 @@ fn pi_discovery_reads_nothing_outside_the_provider_root() {
         (project.path().join(".pi"), PiSessionLayout::Flat),
         (outside.path().to_path_buf(), PiSessionLayout::Default),
         // The home itself is not the provider root.
-        (home.home.path().to_path_buf(), PiSessionLayout::Default),
+        (home.home.clone(), PiSessionLayout::Default),
     ] {
         let discovery =
             discover_pi_sessions(&root, layout, PiDiscoveryLimits::default()).expect("discovery");
@@ -5719,19 +5753,15 @@ fn pi_discovery_refuses_symlinks() {
         "{\"type\":\"session\"}\n",
     )
     .expect("symlink target");
-    let agent = home.home.path().join(".pi").join("agent");
+    let agent = home.home.join(".pi").join("agent");
     // The root itself, and a directory above it, as symlinks.
     std::os::unix::fs::symlink(elsewhere.path(), agent.join("linked-sessions"))
         .expect("root symlink");
-    std::os::unix::fs::symlink(&agent, home.home.path().join(".pi").join("agent-link"))
+    std::os::unix::fs::symlink(&agent, home.home.join(".pi").join("agent-link"))
         .expect("ancestor symlink");
     for root in [
         agent.join("linked-sessions"),
-        home.home
-            .path()
-            .join(".pi")
-            .join("agent-link")
-            .join("sessions"),
+        home.home.join(".pi").join("agent-link").join("sessions"),
     ] {
         let discovery = discover_pi_sessions(
             &root,
@@ -6040,7 +6070,7 @@ fn pi_discovery_reports_partial_past_any_limit() {
         assert!(discovery.partial_reasons.contains(&reason), "{limits:?}");
     }
     // A flat explicit directory inside the provider root walks the same way.
-    let flat = home.home.path().join(".pi").join("flat");
+    let flat = home.home.join(".pi").join("flat");
     std::fs::create_dir_all(&flat).expect("flat dir");
     std::fs::write(flat.join("f.jsonl"), "{\"type\":\"session\"}\n").expect("flat session");
     let flat_discovery =
@@ -6105,7 +6135,9 @@ impl PiAttributionRepo {
 
     /// The canonical root, the form Pi records as a header `cwd`.
     fn canonical(&self) -> PathBuf {
-        self.dir.path().canonicalize().expect("canonical repo root")
+        libra::utils::util::normalize_canonical_path(
+            self.dir.path().canonicalize().expect("canonical repo root"),
+        )
     }
 }
 
@@ -6139,7 +6171,9 @@ fn write_pi_file(dir: &Path, name: &str, first_line: &str) -> PathBuf {
     std::fs::write(&path, format!("{first_line}\n{{\"type\":\"message\"}}\n"))
         .expect("pi session file");
     // Discovery reports the path with the macOS `/var` alias resolved.
-    path.canonicalize().expect("canonical session path")
+    libra::utils::util::normalize_canonical_path(
+        path.canonicalize().expect("canonical session path"),
+    )
 }
 
 fn pi_repo_sessions(
@@ -6250,7 +6284,9 @@ fn pi_attribution_default_layout_keeps_only_repo_sessions() {
     let sub = canonical.join("crates").join("core");
     let sibling = PathBuf::from(format!("{}-sibling", canonical.display()));
     let elsewhere = tempfile::tempdir().expect("another project");
-    let elsewhere = elsewhere.path().canonicalize().expect("canonical project");
+    let elsewhere = libra::utils::util::normalize_canonical_path(
+        elsewhere.path().canonicalize().expect("canonical project"),
+    );
     let repo_dir = home.sessions().join(pi_encoded_cwd_dir(&canonical));
     let at_root = write_pi_file(
         &repo_dir,
@@ -6329,8 +6365,10 @@ fn pi_attribution_flat_layout_keeps_only_repo_sessions() {
     let repo = PiAttributionRepo::new();
     let canonical = repo.canonical();
     let elsewhere = tempfile::tempdir().expect("another project");
-    let elsewhere = elsewhere.path().canonicalize().expect("canonical project");
-    let flat = home.home.path().join(".pi").join("shared-sessions");
+    let elsewhere = libra::utils::util::normalize_canonical_path(
+        elsewhere.path().canonicalize().expect("canonical project"),
+    );
+    let flat = home.home.join(".pi").join("shared-sessions");
     let mine = write_pi_file(&flat, "1_mine.jsonl", &pi_session_line("mine", &canonical));
     let deep = write_pi_file(
         &flat,
@@ -6394,7 +6432,7 @@ fn pi_attribution_reports_what_it_cannot_place() {
     let home = PiDiscoveryHome::new();
     let repo = PiAttributionRepo::new();
     let canonical = repo.canonical();
-    let flat = home.home.path().join(".pi").join("odd-sessions");
+    let flat = home.home.join(".pi").join("odd-sessions");
     write_pi_file(
         &flat,
         "not-a-session.jsonl",
@@ -8684,7 +8722,7 @@ async fn pi_explicit_import_commits_the_session_first_and_retries_once() {
     // triggers below must be installed there, not on the pre-split copy.
     let listed = fixture.run(&["agent", "checkpoint", "list", "--json"]);
     assert!(listed.status.success(), "{}", describe(&listed));
-    let db_url = format!("sqlite://{}", fixture.catalog_path().display());
+    let db_url = sqlite_url(&fixture.catalog_path(), None);
     let conn = Database::connect(db_url)
         .await
         .expect("open writable repo db");
@@ -8753,7 +8791,9 @@ fn pi_explicit_import_keeps_repositories_and_sessions_apart() {
     let fixture = ImportRepo::init();
     let elsewhere = fixture._tmp.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).expect("other directory");
-    let elsewhere = elsewhere.canonicalize().expect("canonical other directory");
+    let elsewhere = libra::utils::util::normalize_canonical_path(
+        elsewhere.canonicalize().expect("canonical other directory"),
+    );
     let outside = pi10_write(
         &fixture,
         PI10_SESSION_ID,

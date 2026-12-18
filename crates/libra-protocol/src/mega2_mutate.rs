@@ -524,6 +524,8 @@ mod tests {
 
     use super::*;
 
+    const MAX_MOCK_REQUEST_BYTES: usize = 64 * 1024;
+
     struct MockMutateServer {
         addr: SocketAddr,
         requests: Arc<AtomicUsize>,
@@ -548,9 +550,50 @@ mod tests {
                 while !stop_clone.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buf = vec![0u8; 32 * 1024];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let mut raw_bytes = Vec::new();
+                            let mut chunk = [0u8; 8 * 1024];
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let remaining =
+                                            MAX_MOCK_REQUEST_BYTES.saturating_sub(raw_bytes.len());
+                                        raw_bytes.extend_from_slice(&chunk[..n.min(remaining)]);
+                                        if raw_bytes.len() >= MAX_MOCK_REQUEST_BYTES {
+                                            break;
+                                        }
+                                        if let Some(header_end) = raw_bytes
+                                            .windows(4)
+                                            .position(|window| window == b"\r\n\r\n")
+                                            .map(|pos| pos + 4)
+                                        {
+                                            let content_length =
+                                                String::from_utf8_lossy(&raw_bytes[..header_end])
+                                                    .lines()
+                                                    .find_map(|line| {
+                                                        let (name, value) = line.split_once(':')?;
+                                                        if name
+                                                            .eq_ignore_ascii_case("content-length")
+                                                        {
+                                                            value.trim().parse::<usize>().ok()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .unwrap_or(0);
+                                            if raw_bytes.len()
+                                                >= header_end.saturating_add(content_length)
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let raw = String::from_utf8_lossy(&raw_bytes).to_string();
                             let body = raw
                                 .split_once("\r\n\r\n")
                                 .map(|(_, body)| body.to_string())

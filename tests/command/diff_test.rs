@@ -14668,6 +14668,9 @@ fn break_rewrites_binary_and_summary_t4031() {
 fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
     use std::{io::Write as _, process::Stdio};
 
+    const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+    const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
     let run_stdin = |bin: &str, args: &[&str], cwd: &Path, input: &[u8]| -> std::process::Output {
         let mut cmd = Command::new(bin);
         cmd.args(args)
@@ -14675,9 +14678,9 @@ fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if bin == "/usr/bin/git" {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        if bin == GIT_BIN {
+            cmd.env("GIT_CONFIG_GLOBAL", DEV_NULL)
+                .env("GIT_CONFIG_SYSTEM", DEV_NULL);
         } else {
             cmd.env("LIBRA_TEST", "1")
                 .env_remove("LIBRA_ERROR_JSON")
@@ -14699,7 +14702,7 @@ fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
     let bin = env!("CARGO_BIN_EXE_libra");
     let make_blob = |dir: &Path, use_git: bool, content: &str| -> String {
         let out = run_stdin(
-            if use_git { "/usr/bin/git" } else { bin },
+            if use_git { GIT_BIN } else { bin },
             &["hash-object", "-w", "--stdin"],
             dir,
             content.as_bytes(),
@@ -14710,7 +14713,7 @@ fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
     let make_tree = |dir: &Path, use_git: bool, blob: &str| -> String {
         let spec = format!("100644 blob {blob}\tshared.txt\n");
         let out = run_stdin(
-            if use_git { "/usr/bin/git" } else { bin },
+            if use_git { GIT_BIN } else { bin },
             &["mktree"],
             dir,
             spec.as_bytes(),

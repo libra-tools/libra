@@ -397,6 +397,8 @@ fn parse_cgph_chunks(raw: &[u8]) -> std::collections::HashMap<[u8; 4], Vec<u8>> 
 fn commit_graph_changed_paths_writes_and_verifies_bidx_bdat_and_matches_git_oracle() {
     use sha1::Digest as _;
 
+    const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+
     // 1. Dual-backend native Libra repo test (SQLite & pure-Redb) with `--changed-paths`.
     let repo = tempdir().expect("tempdir");
     let p = repo.path();
@@ -484,7 +486,14 @@ fn commit_graph_changed_paths_writes_and_verifies_bidx_bdat_and_matches_git_orac
     );
 
     // 2. Direct `/usr/bin/git commit-graph verify` oracle test in a `/tmp` tempdir!
-    if !std::path::Path::new("/usr/bin/git").is_file() {
+    #[cfg(windows)]
+    let git_available = std::process::Command::new(GIT_BIN)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let git_available = std::path::Path::new(GIT_BIN).is_file();
+    if !git_available {
         return;
     }
     let git_dir = tempfile::Builder::new()
@@ -493,7 +502,7 @@ fn commit_graph_changed_paths_writes_and_verifies_bidx_bdat_and_matches_git_orac
         .expect("tmp git dir");
     let g = git_dir.path();
     let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("/usr/bin/git")
+        let out = std::process::Command::new(GIT_BIN)
             .args(args)
             .current_dir(g)
             .output()

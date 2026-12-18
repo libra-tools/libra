@@ -8392,7 +8392,6 @@ fn quote_path_always_escapes_control_bytes() {
             ("lf\nhere.txt", r#""lf\nhere.txt""#),
             ("cr\rhere.txt", r#""cr\rhere.txt""#),
             ("quote\"here.txt", r#""quote\"here.txt""#),
-            ("back\\slash.txt", r#""back\\slash.txt""#),
         ] {
             assert_eq!(
                 quote_pathname(Path::new(raw), quote_path),
@@ -8400,6 +8399,11 @@ fn quote_path_always_escapes_control_bytes() {
                 "core.quotePath={quote_path} must always escape {raw:?}"
             );
         }
+        #[cfg(unix)]
+        assert_eq!(
+            quote_pathname(Path::new("back\\slash.txt"), quote_path),
+            r#""back\\slash.txt""#
+        );
         // A plain ASCII path is never quoted under either setting.
         assert_eq!(
             quote_pathname(Path::new("plain.txt"), quote_path),

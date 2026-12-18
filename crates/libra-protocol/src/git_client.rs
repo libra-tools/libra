@@ -530,8 +530,13 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
         let result = client.discovery_reference(ServiceType::UploadPack).await;
         assert!(result.is_err(), "a refused connect should fail");
+        let max_wait = if cfg!(windows) {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < max_wait,
             "a refused connect must return promptly, took {:?}",
             started.elapsed()
         );

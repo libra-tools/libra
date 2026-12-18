@@ -13870,9 +13870,10 @@ mod tests {
             "resolved\n",
             COMBINED_DIFF_CONTEXT,
         );
-        let expected_quoted = "\"a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
-        let expected_a = "\"a/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
-        let expected_b = "\"b/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
+        let sep = if cfg!(windows) { "/" } else { "\\\\" };
+        let expected_quoted = format!("\"a\\033[31mred\\nb\\rc\\t\\\"{sep}\\303\\251.txt\"");
+        let expected_a = format!("\"a/a\\033[31mred\\nb\\rc\\t\\\"{sep}\\303\\251.txt\"");
+        let expected_b = format!("\"b/a\\033[31mred\\nb\\rc\\t\\\"{sep}\\303\\251.txt\"");
         let lines: Vec<&str> = patch.lines().collect();
         assert_eq!(lines[0], format!("diff --cc {expected_quoted}"));
         assert_eq!(lines[1], "index 1111111,2222222..0000000");

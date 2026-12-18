@@ -12891,9 +12891,16 @@ fn cg02_shared_prefix_file_get_regexp_3() {
         "^sec\\.",
     ]);
     assert_cli_success(&out, "--file --get-regexp --name-only human");
+    #[cfg(windows)]
+    let expected_origin = {
+        let s = cfg.display().to_string();
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    };
+    #[cfg(not(windows))]
+    let expected_origin = cfg.display().to_string();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        format!("command\tfile:{}\tsec.k\n", cfg.display())
+        format!("command\tfile:{expected_origin}\tsec.k\n")
     );
 }
 
