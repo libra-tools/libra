@@ -1,5 +1,7 @@
 //! Repository-wide MCP write quota gates (plan-20261019 MC-06 AC-47..53).
 
+#![cfg(unix)]
+
 use std::{
     io::Write,
     path::Path,

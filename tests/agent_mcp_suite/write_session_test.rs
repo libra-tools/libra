@@ -6,15 +6,21 @@
 //! requiring `#[serial]`.
 
 use std::{
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
-
-use libra::internal::ai::mcp_server::session::{
-    McpStoreSnapshot, inspect_mcp_store, seed_pending_operation_for_test,
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::Child,
 };
+
+#[cfg(unix)]
+use libra::internal::ai::mcp_server::session::seed_pending_operation_for_test;
+use libra::internal::ai::mcp_server::session::{McpStoreSnapshot, inspect_mcp_store};
 use serde_json::{Value, json};
 
 fn isolated_command(args: &[&str], cwd: &Path) -> Command {
@@ -82,6 +88,7 @@ fn head_oid(cwd: &Path) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 fn add_linked_worktree(main_repo: &Path, branch: &str) -> (tempfile::TempDir, PathBuf) {
     let holder = tempfile::tempdir().expect("worktree holder");
     let wt_path = holder.path().join("linked-wt");
@@ -164,6 +171,7 @@ fn snapshot(storage: &Path) -> McpStoreSnapshot {
         .expect("inspect MCP store")
 }
 
+#[cfg(unix)]
 fn spawn_live_writer(
     cwd: &Path,
     actor: &str,
@@ -245,6 +253,7 @@ fn no_rows_without_allow_write() {
     assert_eq!(snap.operations.len(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_create_annotations() {
     let repo = init_committed_repo();
@@ -278,6 +287,7 @@ fn checkpoint_create_annotations() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn write_opens_stable_actor_session() {
     let repo = init_committed_repo();
@@ -309,6 +319,7 @@ fn write_opens_stable_actor_session() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn session_agent_id_is_actor() {
     let repo = init_committed_repo();
@@ -338,6 +349,7 @@ fn session_agent_id_is_actor() {
     assert_eq!(sess.agent_id.as_deref(), Some("workbuddy"));
 }
 
+#[cfg(unix)]
 #[test]
 fn session_is_repository_scoped() {
     let repo = init_committed_repo();
@@ -367,6 +379,7 @@ fn session_is_repository_scoped() {
     assert_eq!(sess.worktree_id, None);
 }
 
+#[cfg(unix)]
 #[test]
 fn sequential_worktrees_use_own_head() {
     let repo = init_committed_repo();
@@ -407,6 +420,7 @@ fn sequential_worktrees_use_own_head() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn replay_across_worktrees_returns_original() {
     let repo = init_committed_repo();
@@ -447,6 +461,7 @@ fn replay_across_worktrees_returns_original() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_targets_current_head() {
     let repo = init_committed_repo();
@@ -474,6 +489,7 @@ fn checkpoint_targets_current_head() {
     assert_eq!(ck.target_oid.as_deref(), Some(head.as_str()));
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_unborn_head_denied() {
     let repo = init_unborn_repo();
@@ -494,6 +510,7 @@ fn checkpoint_unborn_head_denied() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_operation_id_is_tool_error() {
     let repo = init_committed_repo();
@@ -510,6 +527,7 @@ fn missing_operation_id_is_tool_error() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn invalid_operation_id_is_tool_error() {
     let repo = init_committed_repo();
@@ -530,6 +548,7 @@ fn invalid_operation_id_is_tool_error() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn operation_id_colon_accepted() {
     let repo = init_committed_repo();
@@ -550,6 +569,7 @@ fn operation_id_colon_accepted() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_same_id() {
     let repo = init_committed_repo();
@@ -578,6 +598,7 @@ fn checkpoint_replay_same_id() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_no_new_row() {
     let repo = init_committed_repo();
@@ -602,6 +623,7 @@ fn checkpoint_replay_no_new_row() {
     assert_eq!(snap.checkpoints.len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_after_restart() {
     let repo = init_committed_repo();
@@ -631,6 +653,7 @@ fn checkpoint_replay_after_restart() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_after_head_moves() {
     let repo = init_committed_repo();
@@ -665,6 +688,7 @@ fn checkpoint_replay_after_head_moves() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_with_extra_args_is_rejected() {
     let repo = init_committed_repo();
@@ -693,6 +717,7 @@ fn checkpoint_replay_with_extra_args_is_rejected() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn checkpoint_replay_rejection_keeps_intent() {
     let repo = init_committed_repo();
@@ -732,6 +757,7 @@ fn checkpoint_replay_rejection_keeps_intent() {
     assert_eq!(before, after);
 }
 
+#[cfg(unix)]
 #[test]
 fn same_client_operation_id_two_actors() {
     let repo = init_committed_repo();
@@ -777,6 +803,7 @@ fn same_client_operation_id_two_actors() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn second_writer_same_worktree_refused() {
     let repo = init_committed_repo();
@@ -797,6 +824,7 @@ fn second_writer_same_worktree_refused() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn second_writer_other_worktree_refused() {
     let repo = init_committed_repo();
@@ -837,6 +865,7 @@ fn invalid_actor_is_usage_error() {
     assert_eq!(output.status.code(), Some(129));
 }
 
+#[cfg(unix)]
 fn run_concurrent_cross_actor_writes(repo: &Path) -> (Value, Value) {
     let expected_head = head_oid(repo);
     let repo_a = repo.to_path_buf();
@@ -887,6 +916,7 @@ fn run_concurrent_cross_actor_writes(repo: &Path) -> (Value, Value) {
     (t1.join().expect("thread 1"), t2.join().expect("thread 2"))
 }
 
+#[cfg(unix)]
 #[test]
 fn cross_actor_writes_one_succeeds() {
     let repo = init_committed_repo();
@@ -895,6 +925,7 @@ fn cross_actor_writes_one_succeeds() {
     assert_eq!(successes, 1, "r1={r1}\nr2={r2}");
 }
 
+#[cfg(unix)]
 #[test]
 fn cross_actor_writes_other_is_stale() {
     let repo = init_committed_repo();
@@ -957,6 +988,7 @@ fn stalled_write_exit_code_nonzero() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn stalled_write_releases_locks() {
     let repo = init_committed_repo();
@@ -984,6 +1016,7 @@ fn stalled_write_releases_locks() {
     assert_eq!(frames[1]["result"]["isError"], false, "resp={}", frames[1]);
 }
 
+#[cfg(unix)]
 #[test]
 fn stalled_write_is_quarantined() {
     let repo = init_committed_repo();
@@ -1013,6 +1046,7 @@ fn stalled_write_is_quarantined() {
     assert_eq!(op.status, "quarantined");
 }
 
+#[cfg(unix)]
 #[test]
 fn crash_before_links_reconciles_applied() {
     let repo = init_committed_repo();
@@ -1049,6 +1083,7 @@ fn crash_before_links_reconciles_applied() {
     assert_eq!(op.status, "applied");
 }
 
+#[cfg(unix)]
 #[test]
 fn crash_before_links_restores_links() {
     let clean_repo = init_committed_repo();
@@ -1093,6 +1128,7 @@ fn crash_before_links_restores_links() {
     assert_eq!(restored_links, expected_links);
 }
 
+#[cfg(unix)]
 #[test]
 fn crash_before_insert_reconciles_failed() {
     let repo = init_committed_repo();
@@ -1128,6 +1164,7 @@ fn crash_before_insert_reconciles_failed() {
     assert_eq!(op.status, "failed");
 }
 
+#[cfg(unix)]
 #[test]
 fn crash_before_insert_replay_creates() {
     let repo = init_committed_repo();
@@ -1167,6 +1204,7 @@ fn crash_before_insert_replay_creates() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn pending_commit_becomes_quarantined() {
     let repo = init_committed_repo();
@@ -1199,6 +1237,7 @@ fn pending_commit_becomes_quarantined() {
     assert_eq!(op.status, "quarantined");
 }
 
+#[cfg(unix)]
 #[test]
 fn quarantined_replay_is_tool_error() {
     let repo = init_committed_repo();
@@ -1318,6 +1357,7 @@ fn actor_lock_symlink_target_untouched() {
     assert_eq!(content, "untouched-target-data\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn actor_named_repo_does_not_collide() {
     let repo = init_committed_repo();
@@ -1345,6 +1385,7 @@ fn actor_named_repo_does_not_collide() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn operation_id_too_long_is_027() {
     let repo = init_committed_repo();
@@ -1366,6 +1407,7 @@ fn operation_id_too_long_is_027() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn usage_counts_groups_from_first_write() {
     let repo = init_committed_repo();
@@ -1383,6 +1425,7 @@ fn usage_counts_groups_from_first_write() {
     assert_eq!(usage.groups, 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn usage_counts_actual_payload_bytes() {
     let repo = init_committed_repo();
@@ -1405,6 +1448,7 @@ fn usage_counts_actual_payload_bytes() {
     assert_eq!(usage.payload_bytes, expected_bytes);
 }
 
+#[cfg(unix)]
 #[test]
 fn multibyte_request_over_byte_limit_is_034() {
     let repo = init_committed_repo();
