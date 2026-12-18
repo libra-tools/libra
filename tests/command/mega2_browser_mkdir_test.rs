@@ -337,10 +337,10 @@ async fn bad_create_request_does_not_misdiagnose_a_name_collision() {
 }
 
 fn libra(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(args)
-        .current_dir(dir)
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(dir).env_clear();
+    super::apply_windows_runtime_env(&mut command);
+    command
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
         .env("LANG", "C")

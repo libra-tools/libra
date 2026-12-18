@@ -385,6 +385,34 @@ impl DerefMut for LimitedChild {
     }
 }
 
+/// Forward minimal Windows OS runtime variables after `Command::env_clear()`
+/// so Winsock, `GetTempPathW`, and `cmd.exe` work without leaking user config
+/// (`APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOME`, and proxy vars stay isolated).
+#[allow(dead_code)]
+pub(crate) fn apply_windows_runtime_env(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        for key in [
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.env("NO_PROXY", "127.0.0.1,localhost");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Run the Libra binary with an isolated HOME so host config never leaks into tests.
 fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
     let home = cwd.join(".libra-test-home");
@@ -395,10 +423,9 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
     fs::create_dir_all(&config_home).expect("failed to create isolated config directory");
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(cwd).env_clear();
+    apply_windows_runtime_env(&mut command);
     command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("USERPROFILE", &home)

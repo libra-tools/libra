@@ -1632,7 +1632,8 @@ async fn live_installed_binary_read_smoke() {
         "installed binary hash does not match the frozen candidate"
     );
     let root = repo();
-    let output = Command::new(&installed)
+    let mut command = Command::new(&installed);
+    command
         .args([
             "--json",
             "mega2",
@@ -1644,7 +1645,9 @@ async fn live_installed_binary_read_smoke() {
             fixture.token_file.to_str().expect("token path"),
         ])
         .current_dir(root.path())
-        .env_clear()
+        .env_clear();
+    super::apply_windows_runtime_env(&mut command);
+    let output = command
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", root.path())
         .output()

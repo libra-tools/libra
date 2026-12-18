@@ -474,10 +474,10 @@ mod cln10_support {
             fs::create_dir_all(&cf).expect("create clone-from dir");
 
             let git = |args: &[&str]| -> Output {
-                let out = Command::new("git")
-                    .args(args)
-                    .current_dir(&cf)
-                    .env_clear()
+                let mut cmd = Command::new("git");
+                cmd.args(args).current_dir(&cf).env_clear();
+                crate::command::apply_windows_runtime_env(&mut cmd);
+                let out = cmd
                     .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                     .env("HOME", &home)
                     .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -578,11 +578,11 @@ mod cln10_support {
 
         pub fn libra_command(&self, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Command {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
-            cmd.args(args)
-                .current_dir(cwd)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            cmd.args(args).current_dir(cwd).env_clear();
+            crate::command::apply_windows_runtime_env(&mut cmd);
+            cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &self.home)
+                .env("USERPROFILE", &self.home)
                 .env("XDG_CONFIG_HOME", self.home.join(".config"))
                 .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global-config.db"))
                 .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system-config.db"));

@@ -176,10 +176,9 @@ fn tree_ok() -> String {
 /// Starts the binary with a cleared environment plus `env`.
 fn command(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(dir).env_clear();
+    super::apply_windows_runtime_env(&mut command);
     command
-        .args(args)
-        .current_dir(dir)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir)
         .env("LANG", "C")
