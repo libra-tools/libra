@@ -110,7 +110,8 @@ fn test_init_from_git_repository_converts_repo() {
         .output()
         .expect("failed to run remote -v");
     let remote_stdout = String::from_utf8_lossy(&remote_out.stdout);
-    let expected_remote = git_dir.join(".git").canonicalize().unwrap();
+    let expected_remote =
+        libra::utils::util::normalize_canonical_path(git_dir.join(".git").canonicalize().unwrap());
     assert!(
         remote_stdout.contains(expected_remote.to_str().unwrap()),
         "origin should point at {}, got: {remote_stdout}",
@@ -812,8 +813,14 @@ fn test_init_from_git_repository_json_reports_converted_from_without_stderr_nois
         .as_str()
         .expect("converted_from should be a string");
     assert!(
-        converted_from.ends_with("/.git"),
+        Path::new(converted_from).is_absolute()
+            && Path::new(converted_from).file_name() == Some(std::ffi::OsStr::new(".git")),
         "converted_from should point at the canonical .git directory, got: {converted_from}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !converted_from.starts_with(r"\\?\"),
+        "converted_from should strip the Windows verbatim prefix, got: {converted_from}"
     );
 }
 
@@ -822,7 +829,8 @@ fn test_init_from_git_repository_human_progress_is_only_init_stage_text() {
     let (temp_root, git_dir) = create_simple_git_repo();
     let libra_dir = temp_root.path().join("libra-repo-human");
     fs::create_dir_all(&libra_dir).unwrap();
-    let canonical_git_dir = git_dir.join(".git").canonicalize().unwrap();
+    let canonical_git_dir =
+        libra::utils::util::normalize_canonical_path(git_dir.join(".git").canonicalize().unwrap());
 
     let output = libra_command(&libra_dir)
         .args([
@@ -1358,7 +1366,8 @@ fn test_init_from_git_relative_gitdir() {
     let converted_from = envelope["data"]["converted_from"]
         .as_str()
         .expect("converted_from string");
-    let expected_real = real_git_dir.canonicalize().unwrap();
+    let expected_real =
+        libra::utils::util::normalize_canonical_path(real_git_dir.canonicalize().unwrap());
     assert_eq!(
         std::path::PathBuf::from(converted_from),
         expected_real,
