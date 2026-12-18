@@ -179,27 +179,17 @@ fn persist_temporary(temporary: NamedTempFile, target: &Path, _sync: bool) -> io
 }
 
 #[cfg(windows)]
+const TRANSIENT_REPLACE_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 100, 100, 100];
+
+#[cfg(windows)]
 fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io::Result<()> {
     if !sync {
-        match temporary.persist(target) {
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                let first_error = error.error;
-                if !should_retry_readonly_replace(target, &first_error) {
-                    return Err(first_error);
-                }
-                match crate::utils::windows_fs::clear_path_readonly(target) {
-                    Ok(()) => {}
-                    Err(clear_error) if clear_error.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(first_error),
-                }
-                return error
-                    .file
-                    .persist(target)
-                    .map(|_| ())
-                    .map_err(|retry_error| retry_error.error);
-            }
-        }
+        return retry_replace(temporary, target, |temporary| {
+            temporary
+                .persist(target)
+                .map(|_| ())
+                .map_err(|error| (error.error, error.file))
+        });
     }
 
     use windows_sys::Win32::Storage::FileSystem::{
@@ -216,9 +206,15 @@ fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io:
         return Err(io::Error::last_os_error());
     }
     let temporary = temporary.into_temp_path();
-    let move_replace = || -> io::Result<()> {
-        let source = crate::utils::windows_fs::wide(temporary.as_os_str())?;
-        let destination = crate::utils::windows_fs::wide(target.as_os_str())?;
+    retry_replace(temporary, target, |temporary| {
+        let source = match crate::utils::windows_fs::wide(temporary.as_os_str()) {
+            Ok(source) => source,
+            Err(error) => return Err((error, temporary)),
+        };
+        let destination = match crate::utils::windows_fs::wide(target.as_os_str()) {
+            Ok(destination) => destination,
+            Err(error) => return Err((error, temporary)),
+        };
         // SAFETY: both buffers are NUL-terminated and live for the synchronous call.
         let moved = unsafe {
             MoveFileExW(
@@ -228,24 +224,73 @@ fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io:
             )
         };
         if moved == 0 {
-            return Err(io::Error::last_os_error());
+            return Err((io::Error::last_os_error(), temporary));
         }
         Ok(())
-    };
-    match move_replace() {
-        Ok(()) => Ok(()),
-        Err(first_error) => {
-            if !should_retry_readonly_replace(target, &first_error) {
-                return Err(first_error);
+    })
+}
+
+#[cfg(windows)]
+fn retry_replace<S, F>(mut state: S, target: &Path, mut op: F) -> io::Result<()>
+where
+    F: FnMut(S) -> Result<(), (io::Error, S)>,
+{
+    let mut cleared_readonly = false;
+    let mut attempt = 0usize;
+    loop {
+        match op(state) {
+            Ok(()) => return Ok(()),
+            Err((error, next_state)) => {
+                state = next_state;
+                if !cleared_readonly && should_retry_readonly_replace(target, &error) {
+                    match crate::utils::windows_fs::clear_path_readonly(target) {
+                        Ok(()) => {}
+                        Err(clear_error) if clear_error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(error),
+                    }
+                    cleared_readonly = true;
+                    continue;
+                }
+                if attempt < TRANSIENT_REPLACE_DELAYS_MS.len()
+                    && is_transient_replace_error(target, &error)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        TRANSIENT_REPLACE_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(error);
             }
-            match crate::utils::windows_fs::clear_path_readonly(target) {
-                Ok(()) => {}
-                Err(clear_error) if clear_error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err(first_error),
-            }
-            move_replace()
         }
     }
+}
+
+#[cfg(windows)]
+fn target_is_directory(target: &Path) -> bool {
+    fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_transient_replace_error(target: &Path, error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    let raw_error = error.raw_os_error();
+    if raw_error == Some(ERROR_SHARING_VIOLATION as i32)
+        || raw_error == Some(ERROR_LOCK_VIOLATION as i32)
+    {
+        return true;
+    }
+    if error.kind() == io::ErrorKind::PermissionDenied
+        || raw_error == Some(ERROR_ACCESS_DENIED as i32)
+    {
+        return !target_is_directory(target);
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -334,5 +379,106 @@ mod tests {
             std::fs::read(nested_target).expect("read nested target"),
             b"new payload"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_persist_retries_transient_contention() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().expect("create contention test directory");
+            let target = temp.path().join("contended.txt");
+            std::fs::write(&target, b"old").expect("seed contended target");
+            let holder = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&target)
+                .expect("open contended target");
+            let releaser = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                drop(holder);
+            });
+
+            let mut writer = StreamingAtomicFile::new_in(temp.path(), sync)
+                .expect("create streaming atomic writer");
+            writer
+                .write_all(b"new payload")
+                .expect("write replacement payload");
+            writer
+                .persist(&target)
+                .expect("persist replacement after contention clears");
+            releaser.join().expect("join contention releaser");
+            assert_eq!(
+                std::fs::read(&target).expect("read replaced target"),
+                b"new payload",
+                "sync = {sync}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_persist_fails_fast_on_directory_target() {
+        let temp = tempfile::tempdir().expect("create directory target test directory");
+        let target = temp.path().join("directory-target");
+        std::fs::create_dir(&target).expect("create directory target");
+
+        assert!(!super::is_transient_replace_error(
+            &target,
+            &std::io::Error::from_raw_os_error(5),
+        ));
+
+        for sync in [false, true] {
+            let mut writer = StreamingAtomicFile::new_in(temp.path(), sync)
+                .expect("create streaming atomic writer");
+            writer
+                .write_all(b"new payload")
+                .expect("write replacement payload");
+            assert!(
+                writer.persist(&target).is_err(),
+                "persist must fail for directory target with sync = {sync}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_persist_propagates_persistent_contention() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION},
+            Storage::FileSystem::FILE_SHARE_READ,
+        };
+
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().expect("create persistent contention directory");
+            let target = temp.path().join("persistent-contention.txt");
+            std::fs::write(&target, b"old").expect("seed contended target");
+            let holder = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&target)
+                .expect("hold contended target");
+
+            let mut writer = StreamingAtomicFile::new_in(temp.path(), sync)
+                .expect("create streaming atomic writer");
+            writer
+                .write_all(b"new payload")
+                .expect("write replacement payload");
+            let result = writer.persist(&target);
+            drop(holder);
+            let error = result.expect_err("persist must fail while target remains contended");
+            let raw_error = error.raw_os_error();
+            assert!(
+                raw_error == Some(ERROR_ACCESS_DENIED as i32)
+                    || raw_error == Some(ERROR_SHARING_VIOLATION as i32)
+                    || raw_error == Some(ERROR_LOCK_VIOLATION as i32),
+                "persist lost contention error for sync = {sync}: {error:?}"
+            );
+        }
     }
 }
