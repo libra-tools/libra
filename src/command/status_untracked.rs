@@ -5,6 +5,7 @@ use std::{
 };
 
 use git_internal::internal::index::Index;
+use libra_core::internal::status_types::WorkdirPathProjector;
 
 use super::{
     status::{Changes, StatusError, StatusIndexSnapshot, UntrackedFiles},
@@ -272,36 +273,42 @@ pub(crate) fn collect_status_worktree_changes_with_snapshot_bounded(
     })
 }
 
-pub(crate) fn changes_to_current_directory(mut changes: Changes) -> Changes {
+pub(crate) fn changes_to_current_directory_with(
+    mut changes: Changes,
+    projector: &WorkdirPathProjector,
+) -> Changes {
     changes.new = changes
         .new
         .into_iter()
-        .map(path_to_current_preserving_directory_marker)
+        .map(|path| path_to_current_preserving_directory_marker_with(path, projector))
         .collect();
     changes.modified = changes
         .modified
         .into_iter()
-        .map(util::workdir_to_current)
+        .map(|path| projector.to_current(path))
         .collect();
     changes.deleted = changes
         .deleted
         .into_iter()
-        .map(util::workdir_to_current)
+        .map(|path| projector.to_current(path))
         .collect();
     changes.renamed = changes
         .renamed
         .into_iter()
-        .map(|(old, new)| (util::workdir_to_current(old), util::workdir_to_current(new)))
+        .map(|(old, new)| (projector.to_current(old), projector.to_current(new)))
         .collect();
     changes
 }
 
-fn path_to_current_preserving_directory_marker(path: PathBuf) -> PathBuf {
+fn path_to_current_preserving_directory_marker_with(
+    path: PathBuf,
+    projector: &WorkdirPathProjector,
+) -> PathBuf {
     if !path.to_string_lossy().ends_with('/') {
-        return util::workdir_to_current(path);
+        return projector.to_current(path);
     }
 
-    let relative = util::workdir_to_current(&path);
+    let relative = projector.to_current(&path);
     directory_marker(&relative)
 }
 
@@ -1091,5 +1098,34 @@ fn list_error(path: &Path, source: io::Error) -> StatusError {
     StatusError::ListWorkdirFiles {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slash_path(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn changes_to_current_directory_with_preserves_directory_markers() {
+        #[cfg(windows)]
+        let workdir = PathBuf::from(r"C:\Repo");
+        #[cfg(not(windows))]
+        let workdir = PathBuf::from("/repo");
+        let cwd = workdir.join("sub");
+        let projector = WorkdirPathProjector::from_parts(workdir, cwd);
+        let changes = Changes {
+            new: vec![PathBuf::from("dir/"), PathBuf::from("sub/nested/")],
+            ..Changes::default()
+        };
+
+        let projected = changes_to_current_directory_with(changes, &projector);
+
+        assert_eq!(projected.new.len(), 2);
+        assert_eq!(slash_path(&projected.new[0]), "../dir/");
+        assert_eq!(slash_path(&projected.new[1]), "nested/");
     }
 }

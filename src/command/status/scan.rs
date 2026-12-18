@@ -136,10 +136,8 @@ pub(super) async fn collect_status_data_with_budget(
         })?;
     let ignore_case = effective_ignore_case_for_status().await?;
 
-    let sort_base = util::cur_dir()
-        .strip_prefix(util::working_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let projector = WorkdirPathProjector::capture();
+    let sort_base = projector.sort_base();
     let head = Head::current_result()
         .await
         .map_err(|error| status_branch_store_error("resolve HEAD", error))?;
@@ -163,7 +161,7 @@ pub(super) async fn collect_status_data_with_budget(
         head_tree.as_ref(),
         budget,
     )
-    .to_relative();
+    .to_relative_with(&projector);
 
     // Debug-only test hook (SP-04): atomically replace `.libra/index` between
     // staged and unstaged computation so tests can prove a single `status`
@@ -190,16 +188,17 @@ pub(super) async fn collect_status_data_with_budget(
         budget,
     )
     .map_err(CliError::from)?;
-    let mut unstaged = status_untracked::changes_to_current_directory(worktree.unstaged);
+    let mut unstaged =
+        status_untracked::changes_to_current_directory_with(worktree.unstaged, &projector);
     let intent_to_add: Vec<PathBuf> = worktree
         .intent_to_add
         .into_iter()
-        .map(|path| util::workdir_to_current(&path))
+        .map(|path| projector.to_current(&path))
         .collect();
     let unmerged = unmerged::collect_bounded(&index_snapshot.index, budget)
         .into_iter()
         .map(|entry| {
-            let current_path = util::workdir_to_current(&entry.path);
+            let current_path = projector.to_current(&entry.path);
             entry.with_path(current_path)
         })
         .collect::<Vec<_>>();
@@ -220,7 +219,7 @@ pub(super) async fn collect_status_data_with_budget(
         .map(|path| {
             // The marker-preserving projection (directory markers are
             // built on the raw name; see `with_dir_marker`).
-            let projected = util::workdir_to_current(&path);
+            let projected = projector.to_current(&path);
             with_dir_marker(&path, projected)
         })
         .collect();
@@ -288,12 +287,12 @@ pub(super) async fn collect_status_data_with_budget(
         // deleted side to pair against.
         if extras.rename_untracked && !unstaged.deleted.is_empty() {
             let index_ref = &index;
-            let workdir = util::working_dir();
+            let workdir = projector.workdir();
             let compiled_pathspecs = if args.pathspec.is_empty() {
                 None
             } else {
                 Some(
-                    PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &workdir)
+                    PathspecSet::from_workdir(&args.pathspec, projector.cwd(), workdir)
                         .map_err(pathspec_error_to_cli)?,
                 )
             };
@@ -302,7 +301,7 @@ pub(super) async fn collect_status_data_with_budget(
                 ignore_case,
             );
             let filter = crate::command::status_probe::DestinationFilter {
-                workdir: &workdir,
+                workdir,
                 index: index_ref,
                 tracked: &tracked_paths,
                 pathspecs: compiled_pathspecs.as_ref(),
@@ -351,7 +350,7 @@ pub(super) async fn collect_status_data_with_budget(
             let destinations_display: Vec<PathBuf> = outcome
                 .destinations
                 .iter()
-                .map(util::workdir_to_current)
+                .map(|path| projector.to_current(path))
                 .collect();
             let consumed = detect_renames_with_destinations(
                 &mut unstaged,
@@ -371,7 +370,7 @@ pub(super) async fn collect_status_data_with_budget(
                         // collapse treats every marker as governed.
                         PathBuf::new()
                     } else {
-                        util::workdir_to_current(root)
+                        projector.to_current(root)
                     }
                 })
                 .collect();
@@ -597,12 +596,12 @@ pub(super) fn filter_status_data_by_pathspec(
     if args.pathspec.is_empty() {
         return Ok(());
     }
-    let pathspecs =
-        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
-            .map_err(pathspec_error_to_cli)?;
+    let projector = WorkdirPathProjector::capture();
+    let pathspecs = PathspecSet::from_workdir(&args.pathspec, projector.cwd(), projector.workdir())
+        .map_err(pathspec_error_to_cli)?;
 
-    filter_changes_by_pathspec(&mut data.staged, &pathspecs);
-    filter_changes_by_pathspec(&mut data.unstaged, &pathspecs);
+    filter_changes_by_pathspec(&mut data.staged, &pathspecs, &projector);
+    filter_changes_by_pathspec(&mut data.unstaged, &pathspecs, &projector);
     // §B.3.2: a blocked path OUTSIDE the requested pathspec is not this
     // run's problem — it must neither fail a narrowed status closed nor
     // leak through `io_blocked[]`. The base-scan walk is pathspec-blind,
@@ -618,7 +617,7 @@ pub(super) fn filter_status_data_by_pathspec(
         if pathspecs.matches_path(&event.path) {
             return true;
         }
-        let path = current_to_workdir(&event.path);
+        let path = projector.to_workdir(&event.path);
         roots.iter().any(|root| {
             root.as_os_str().is_empty() || path.starts_with(root) || root.starts_with(&path)
         })
@@ -667,9 +666,9 @@ pub(super) fn filter_status_data_by_pathspec(
         }
     }
     data.unmerged
-        .retain(|entry| current_relative_matches(&entry.path, &pathspecs));
+        .retain(|entry| current_relative_matches(&entry.path, &pathspecs, &projector));
     data.ignored_files
-        .retain(|path| current_relative_matches(path, &pathspecs));
+        .retain(|path| current_relative_matches(path, &pathspecs, &projector));
     if let Some(merge_state) = data.merge_state.as_mut() {
         merge_state
             .conflicted_paths
@@ -679,24 +678,28 @@ pub(super) fn filter_status_data_by_pathspec(
     Ok(())
 }
 
-fn filter_changes_by_pathspec(changes: &mut Changes, pathspecs: &PathspecSet) {
+fn filter_changes_by_pathspec(
+    changes: &mut Changes,
+    pathspecs: &PathspecSet,
+    projector: &WorkdirPathProjector,
+) {
     changes
         .new
-        .retain(|path| current_relative_matches(path, pathspecs));
+        .retain(|path| current_relative_matches(path, pathspecs, projector));
     changes
         .modified
-        .retain(|path| current_relative_matches(path, pathspecs));
+        .retain(|path| current_relative_matches(path, pathspecs, projector));
     changes
         .deleted
-        .retain(|path| current_relative_matches(path, pathspecs));
+        .retain(|path| current_relative_matches(path, pathspecs, projector));
     // Per-end pathspec semantics (§B.3): a rename pair survives only when
     // BOTH endpoints match. An old-only match demotes to a deletion and a
     // new-only match to an addition, so an out-of-scope endpoint can never
     // leak into the output through a rename record.
     let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (old, new) in changes.renamed.drain(..) {
-        let old_in = current_relative_matches(&old, pathspecs);
-        let new_in = current_relative_matches(&new, pathspecs);
+        let old_in = current_relative_matches(&old, pathspecs, projector);
+        let new_in = current_relative_matches(&new, pathspecs, projector);
         match (old_in, new_in) {
             (true, true) => kept.push((old, new)),
             (true, false) => changes.deleted.push(old),
@@ -709,8 +712,12 @@ fn filter_changes_by_pathspec(changes: &mut Changes, pathspecs: &PathspecSet) {
     changes.renamed = kept;
 }
 
-fn current_relative_matches(path: &Path, pathspecs: &PathspecSet) -> bool {
-    pathspecs.matches_path(util::to_workdir_path(path))
+fn current_relative_matches(
+    path: &Path,
+    pathspecs: &PathspecSet,
+    projector: &WorkdirPathProjector,
+) -> bool {
+    pathspecs.matches_path(projector.to_workdir(path))
 }
 
 fn pathspec_error_to_cli(error: PathspecError) -> CliError {
@@ -745,6 +752,7 @@ struct StatusContentSource {
     new_is_worktree: bool,
     objects: rename_detect::ObjectReadBudget,
     worktree: rename_detect::WorktreeReadBudget,
+    workdir: PathBuf,
 }
 
 impl StatusContentSource {
@@ -758,7 +766,7 @@ impl StatusContentSource {
         match blob.evidence {
             BlobEvidence::KnownObjectId { oid } if !from_worktree => self.objects.read_blob(&oid),
             _ if from_worktree => {
-                let abs = util::workdir_to_absolute(path);
+                let abs = self.workdir.join(path);
                 self.worktree.read_worktree_blob(&abs)
             }
             // A worktree-computed OID on the object side, or an Unknown blob:
@@ -791,8 +799,8 @@ impl rename_detect::RenameContentSource for StatusContentSource {
 /// Build one side of a [`rename_detect::RenameSnapshot`] from a change list.
 ///
 /// `paths` are in the change list's own base (repo- or cwd-relative); each is
-/// mapped to a repo-relative key via [`util::to_workdir_path`] so the HEAD/
-/// index lookups and worktree reads are correct from any working directory
+/// mapped to a repo-relative key via `WorkdirPathProjector::to_workdir` so the
+/// HEAD/index lookups and worktree reads are correct from any working directory
 /// (fixing the historical subdirectory bug). The returned map is keyed by the
 /// repo-relative path.
 fn build_rename_side(
@@ -800,6 +808,7 @@ fn build_rename_side(
     side: &RenameBlobSide<'_>,
     worktree_budget: &mut rename_detect::WorktreeReadBudget,
     snapshot_skips: &mut HashMap<rename_detect::SkipReason, u64>,
+    projector: &WorkdirPathProjector,
 ) -> HashMap<PathBuf, rename_detect::BlobRef> {
     use rename_detect::{BlobEvidence, BlobKind, BlobRef};
     // §B.4.1: the empty blob is recognizable by OID alone, so HEAD/index
@@ -810,7 +819,7 @@ fn build_rename_side(
         git_internal::internal::object::blob::Blob::from_content_bytes(Vec::new()).id;
     let mut map = HashMap::new();
     for path in paths {
-        let repo_key = util::to_workdir_path(path);
+        let repo_key = projector.to_workdir(path);
         let blob = match side {
             RenameBlobSide::Known(known) => {
                 let Some((oid, mode)) = known.get(&repo_key).copied() else {
@@ -824,7 +833,7 @@ fn build_rename_side(
                 }
             }
             RenameBlobSide::Worktree => {
-                let abs = util::workdir_to_absolute(&repo_key);
+                let abs = projector.to_absolute(&repo_key);
                 // §B.3.3: this OPTIONAL stat runs under the deadline like
                 // every other worktree read — a hung mount must cost the
                 // rename candidate and a warning, not the whole command.
@@ -1184,6 +1193,7 @@ pub(super) fn detect_renames_with_destinations(
     if changes.deleted.is_empty() || destinations_display.is_empty() {
         return consumed_new;
     }
+    let projector = WorkdirPathProjector::capture();
     let mut worktree_budget = budgets.take_worktree();
     let mut snapshot_skips: HashMap<rename_detect::SkipReason, u64> = HashMap::new();
     let snapshot = rename_detect::RenameSnapshot {
@@ -1192,12 +1202,14 @@ pub(super) fn detect_renames_with_destinations(
             &old_side,
             &mut worktree_budget,
             &mut snapshot_skips,
+            &projector,
         ),
         new_map: build_rename_side(
             destinations_display,
             &RenameBlobSide::Worktree,
             &mut worktree_budget,
             &mut snapshot_skips,
+            &projector,
         ),
     };
     let mut source = StatusContentSource {
@@ -1205,6 +1217,7 @@ pub(super) fn detect_renames_with_destinations(
         new_is_worktree: true,
         objects: budgets.take_objects(),
         worktree: worktree_budget,
+        workdir: projector.workdir().to_path_buf(),
     };
     let narrowed = budgets.narrowed(config);
     let mut outcome = rename_detect::match_pairs(&snapshot, &narrowed, &mut source);
@@ -1233,8 +1246,8 @@ pub(super) fn detect_renames_with_destinations(
     let mut consumed_old: HashSet<PathBuf> = HashSet::new();
     let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
     for m in &outcome.matches {
-        let old_display = util::workdir_to_current(&m.old);
-        let new_display = util::workdir_to_current(&m.new);
+        let old_display = projector.to_current(&m.old);
+        let new_display = projector.to_current(&m.new);
         consumed_old.insert(old_display.clone());
         consumed_new.insert(new_display.clone());
         details.insert(
@@ -1264,6 +1277,7 @@ fn detect_renames_in_changes(
     if changes.deleted.is_empty() || changes.new.is_empty() {
         return;
     }
+    let projector = WorkdirPathProjector::capture();
     // Budgets are CALL-level, not per-side: the staged and unstaged passes
     // draw from the same caps. Constructing them here let one `status` spend
     // 2 × 500k comparisons and 2 × 64 MiB of reads while both sides
@@ -1276,12 +1290,14 @@ fn detect_renames_in_changes(
             &old_side,
             &mut worktree_budget,
             &mut snapshot_skips,
+            &projector,
         ),
         new_map: build_rename_side(
             &changes.new,
             &new_side,
             &mut worktree_budget,
             &mut snapshot_skips,
+            &projector,
         ),
     };
     let mut source = StatusContentSource {
@@ -1289,6 +1305,7 @@ fn detect_renames_in_changes(
         new_is_worktree: matches!(new_side, RenameBlobSide::Worktree),
         objects: budgets.take_objects(),
         worktree: worktree_budget,
+        workdir: projector.workdir().to_path_buf(),
     };
     let narrowed = budgets.narrowed(config);
     let mut outcome = rename_detect::match_pairs(&snapshot, &narrowed, &mut source);
@@ -1315,8 +1332,8 @@ fn detect_renames_in_changes(
     let mut consumed_new: HashSet<PathBuf> = HashSet::new();
     let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
     for m in &outcome.matches {
-        let old_display = util::workdir_to_current(&m.old);
-        let new_display = util::workdir_to_current(&m.new);
+        let old_display = projector.to_current(&m.old);
+        let new_display = projector.to_current(&m.new);
         consumed_old.insert(old_display.clone());
         consumed_new.insert(new_display.clone());
         details.insert(

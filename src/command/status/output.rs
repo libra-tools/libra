@@ -246,44 +246,62 @@ pub(super) async fn render_status_to_writer(
 /// unmerged entries, and ignored paths are converted alongside the staged and
 /// unstaged change sets.
 fn data_with_repo_root_paths(data: &StatusData) -> StatusData {
+    let projector = WorkdirPathProjector::capture();
+
     // Collapsed untracked/ignored directories carry a deliberate trailing
     // `/` marker (see `status_untracked`); path conversion must not eat it,
     // or directories become indistinguishable from files in the output.
-    fn convert(path: &Path) -> PathBuf {
-        with_dir_marker(path, util::to_workdir_path(path))
+    fn convert(path: &Path, projector: &WorkdirPathProjector) -> PathBuf {
+        with_dir_marker(path, projector.to_workdir(path))
     }
-    fn changes(changes: &Changes) -> Changes {
+    fn changes(changes: &Changes, projector: &WorkdirPathProjector) -> Changes {
         Changes {
-            new: changes.new.iter().map(|p| convert(p)).collect(),
-            modified: changes.modified.iter().map(|p| convert(p)).collect(),
-            deleted: changes.deleted.iter().map(|p| convert(p)).collect(),
+            new: changes.new.iter().map(|p| convert(p, projector)).collect(),
+            modified: changes
+                .modified
+                .iter()
+                .map(|p| convert(p, projector))
+                .collect(),
+            deleted: changes
+                .deleted
+                .iter()
+                .map(|p| convert(p, projector))
+                .collect(),
             renamed: changes
                 .renamed
                 .iter()
-                .map(|(from, to)| (convert(from), convert(to)))
+                .map(|(from, to)| (convert(from, projector), convert(to, projector)))
                 .collect(),
         }
     }
-    fn details(details: &RenameDetails) -> RenameDetails {
+    fn details(details: &RenameDetails, projector: &WorkdirPathProjector) -> RenameDetails {
         details
             .iter()
-            .map(|((from, to), value)| ((convert(from), convert(to)), *value))
+            .map(|((from, to), value)| ((convert(from, projector), convert(to, projector)), *value))
             .collect()
     }
     let mut rooted = data.clone();
-    rooted.staged = changes(&data.staged);
-    rooted.unstaged = changes(&data.unstaged);
-    rooted.intent_to_add = data.intent_to_add.iter().map(|p| convert(p)).collect();
+    rooted.staged = changes(&data.staged, &projector);
+    rooted.unstaged = changes(&data.unstaged, &projector);
+    rooted.intent_to_add = data
+        .intent_to_add
+        .iter()
+        .map(|p| convert(p, &projector))
+        .collect();
     // Keep the score/exactness lookup keys aligned with the converted rename
     // pairs, or JSON emission from a subdirectory would miss every detail.
-    rooted.staged_rename_details = details(&data.staged_rename_details);
-    rooted.unstaged_rename_details = details(&data.unstaged_rename_details);
+    rooted.staged_rename_details = details(&data.staged_rename_details, &projector);
+    rooted.unstaged_rename_details = details(&data.unstaged_rename_details, &projector);
     rooted.unmerged = data
         .unmerged
         .iter()
-        .map(|entry| entry.clone().with_path(convert(&entry.path)))
+        .map(|entry| entry.clone().with_path(convert(&entry.path, &projector)))
         .collect();
-    rooted.ignored_files = data.ignored_files.iter().map(|p| convert(p)).collect();
+    rooted.ignored_files = data
+        .ignored_files
+        .iter()
+        .map(|p| convert(p, &projector))
+        .collect();
     rooted
 }
 

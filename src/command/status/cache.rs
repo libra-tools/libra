@@ -986,12 +986,10 @@ pub(super) async fn run_status_cache_mode(
     let head_oid_hash = Head::current_commit_result()
         .await
         .map_err(|error| status_branch_store_error("resolve HEAD commit", error))?;
-    let sort_base = util::cur_dir()
-        .strip_prefix(util::working_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let staged = staged.to_relative();
-    let mut unstaged = unstaged.to_relative();
+    let projector = WorkdirPathProjector::capture();
+    let sort_base = projector.sort_base();
+    let staged = staged.to_relative_with(&projector);
+    let mut unstaged = unstaged.to_relative_with(&projector);
     // WT-06: intent-to-add entries are a worktree-side new file, never a
     // staged addition or a modification of the empty-blob placeholder.
     // Keep them in their own display list like the full-scan path.
@@ -1000,7 +998,7 @@ pub(super) async fn run_status_cache_mode(
         .into_iter()
         .filter(|entry| entry.flags.intent_to_add)
         .filter(|entry| workdir.join(&entry.name).symlink_metadata().is_ok())
-        .map(|entry| util::workdir_to_current(PathBuf::from(&entry.name)))
+        .map(|entry| projector.to_current(Path::new(&entry.name)))
         .collect();
     unstaged
         .modified
