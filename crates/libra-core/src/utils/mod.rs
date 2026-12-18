@@ -39,6 +39,7 @@ pub mod pager;
 pub mod path;
 pub mod path_case;
 pub mod path_ext;
+pub mod path_ntfs;
 pub mod pathspec;
 #[doc(hidden)]
 pub mod preview_object;

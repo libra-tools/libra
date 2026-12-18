@@ -2657,6 +2657,96 @@ pub fn resolve_core_symlinks(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Platform default for `core.protectNTFS`: enabled on Windows and disabled on
+/// other platforms unless explicitly configured.
+pub const fn default_core_protect_ntfs() -> bool {
+    cfg!(windows)
+}
+
+/// Resolve `core.protectNTFS`, honoring CLI `-c` overrides and repository/global
+/// cascading config. Invalid boolean values fail closed.
+pub async fn core_protect_ntfs() -> crate::utils::error::CliResult<bool> {
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    if let Some(entry) = current_cli_config_override_last("core.protectNTFS") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_protect_ntfs(Some(&value)).map_err(CliError::command_usage);
+        }
+    }
+
+    let raw = match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "core.protectNTFS")
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(
+                CliError::fatal(format!("failed to read core.protectNTFS: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid),
+            );
+        }
+    };
+    resolve_core_protect_ntfs(raw.as_deref()).map_err(CliError::command_usage)
+}
+
+/// Pure core of [`core_protect_ntfs`], separated for unit testing without a
+/// repository. The config helpers match section and variable names
+/// case-insensitively, so `core.protectntfs` and `core.protectNTFS` are
+/// equivalent.
+pub fn resolve_core_protect_ntfs(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        Some(value) => parse_git_bool(value)
+            .ok_or_else(|| format!("bad boolean config value '{value}' for 'core.protectntfs'")),
+        None => Ok(default_core_protect_ntfs()),
+    }
+}
+
+/// Platform default for `core.longpaths`: disabled so Windows rejects paths at
+/// `MAX_PATH` unless the user explicitly opts in.
+pub const fn default_core_longpaths() -> bool {
+    false
+}
+
+/// Resolve `core.longpaths`, honoring CLI `-c` overrides and repository/global
+/// cascading config. Invalid boolean values fail closed.
+pub async fn core_longpaths() -> crate::utils::error::CliResult<bool> {
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    if let Some(entry) = current_cli_config_override_last("core.longpaths") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_longpaths(Some(&value)).map_err(CliError::command_usage);
+        }
+    }
+
+    let raw = match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "core.longpaths")
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(
+                CliError::fatal(format!("failed to read core.longpaths: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid),
+            );
+        }
+    };
+    resolve_core_longpaths(raw.as_deref()).map_err(CliError::command_usage)
+}
+
+/// Pure core of [`core_longpaths`], separated for unit testing without a
+/// repository.
+pub fn resolve_core_longpaths(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        Some(value) => parse_git_bool(value)
+            .ok_or_else(|| format!("bad boolean config value '{value}' for 'core.longpaths'")),
+        None => Ok(default_core_longpaths()),
+    }
+}
+
 /// Parse a Git-compatible boolean config value (`git_config_bool` semantics):
 /// `true`/`yes`/`on` (case-insensitive) and any non-zero integer — with an
 /// optional `k`/`m`/`g` unit suffix, as Git's int parser accepts — are true;
@@ -9594,6 +9684,52 @@ mod tests {
         assert_eq!(
             super::resolve_core_symlinks(Some("notabool")),
             Err("bad boolean config value 'notabool' for 'core.symlinks'".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_core_protect_ntfs_default_case_and_invalid() {
+        assert_eq!(super::resolve_core_protect_ntfs(None), Ok(cfg!(windows)));
+        for value in ["true", "TRUE", "Yes", "yes", "on", "1"] {
+            assert_eq!(
+                super::resolve_core_protect_ntfs(Some(value)),
+                Ok(true),
+                "{value}"
+            );
+        }
+        for value in ["false", "FALSE", "No", "no", "off", "0"] {
+            assert_eq!(
+                super::resolve_core_protect_ntfs(Some(value)),
+                Ok(false),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            super::resolve_core_protect_ntfs(Some("notabool")),
+            Err("bad boolean config value 'notabool' for 'core.protectntfs'".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_core_longpaths_default_case_and_invalid() {
+        assert_eq!(super::resolve_core_longpaths(None), Ok(false));
+        for value in ["true", "TRUE", "Yes", "yes", "on", "1"] {
+            assert_eq!(
+                super::resolve_core_longpaths(Some(value)),
+                Ok(true),
+                "{value}"
+            );
+        }
+        for value in ["false", "FALSE", "No", "no", "off", "0"] {
+            assert_eq!(
+                super::resolve_core_longpaths(Some(value)),
+                Ok(false),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            super::resolve_core_longpaths(Some("notabool")),
+            Err("bad boolean config value 'notabool' for 'core.longpaths'".to_string())
         );
     }
 

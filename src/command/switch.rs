@@ -6784,7 +6784,11 @@ pub(crate) async fn guard_target_tree_case(
         .into_iter()
         .map(|(path, _)| crate::utils::util::path_to_string(&path))
         .collect();
-    crate::utils::path_case::guard_tree_case_collisions(&paths).await
+    crate::utils::path_case::guard_tree_case_collisions(&paths).await?;
+    if let Ok(workdir) = crate::utils::util::try_working_dir() {
+        libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &paths).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn restore_to_commit(

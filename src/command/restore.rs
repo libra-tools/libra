@@ -241,6 +241,22 @@ impl From<RestoreError> for CliError {
     }
 }
 
+/// Preserve the actionable policy hint when a typed CLI path guard fails.
+///
+/// `RestoreError::InvalidPathspec` carries only a message, so the first hint
+/// (for example `core.protectNTFS=false` or `core.longpaths=true`) is embedded
+/// in that message rather than silently dropped during conversion.
+fn ntfs_guard_error(err: CliError) -> RestoreError {
+    let mut message = err.message().to_string();
+    if let Some(hint) = err.hints().first()
+        && !hint.as_str().trim().is_empty()
+    {
+        message.push_str("\nHint: ");
+        message.push_str(hint.as_str().trim());
+    }
+    RestoreError::InvalidPathspec(message)
+}
+
 // ── Structured output ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -1633,6 +1649,14 @@ async fn restore_to_commit_inner(
     let sparse_rules = load_sparse_rules_for_restore().await?;
     let (worktree_targets, out_of_cone_paths) =
         partition_restore_targets_for_sparse(&target_blobs, sparse_rules.as_ref(), preserve_paths);
+    let worktree_paths: Vec<String> = worktree_targets
+        .iter()
+        .map(|(path, _)| util::path_to_string(path))
+        .collect();
+    let workdir = util::working_dir();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &worktree_paths)
+        .await
+        .map_err(ntfs_guard_error)?;
     let mut allowed_unmatched = out_of_cone_paths;
     if force {
         allowed_unmatched.extend(unmerged_all.iter().cloned());
@@ -4291,6 +4315,9 @@ async fn restore_target_to_file_typed(
         Some(root) => root.to_path_buf(),
         None => util::try_working_dir().map_err(|_| RestoreError::ReadWorktree)?,
     };
+    libra_core::utils::path_ntfs::guard_single_worktree_path(&workdir, &util::path_to_string(path))
+        .await
+        .map_err(ntfs_guard_error)?;
     #[cfg(any(test, not(unix)))]
     let path_abs = restore_absolute_path(path, destination_root);
 
@@ -4651,6 +4678,14 @@ pub(crate) async fn preflight_worktree_restore_to_commit_with_options(
     let sparse_rules = load_sparse_rules_for_restore().await?;
     let (worktree_targets, out_of_cone_paths) =
         partition_restore_targets_for_sparse(&target_blobs, sparse_rules.as_ref(), preserve_paths);
+    let worktree_paths: Vec<String> = worktree_targets
+        .iter()
+        .map(|(path, _)| util::path_to_string(path))
+        .collect();
+    let workdir = util::working_dir();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &worktree_paths)
+        .await
+        .map_err(ntfs_guard_error)?;
     let target_map = preprocess_blobs(&worktree_targets);
     let index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
     let pathspecs = compile_restore_pathspecs(&[util::working_dir_string()]).await?;
