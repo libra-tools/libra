@@ -123,6 +123,7 @@ pub async fn execute(cmd: LfsCmds) -> CliResult<()> {
 }
 
 pub async fn execute_safe(cmd: LfsCmds, output: &OutputConfig) -> CliResult<()> {
+    crate::command::ensure_lazy_fetch_port_registered();
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     let result = run_lfs(cmd).await?;
     render_lfs_output(&result, output)

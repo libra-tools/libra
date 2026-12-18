@@ -28,8 +28,8 @@ const TARGET_FILES: &[(&str, &str)] = &[
     ("crates/libra-core/src/utils/storage/local.rs", "v0.17.244"),
     ("crates/libra-core/src/utils/storage/tiered.rs", "v0.17.245"),
     ("crates/libra-core/src/utils/path_ext.rs", "v0.17.252"),
-    ("src/git_protocol.rs", "v0.17.242"),
-    ("src/lfs_structs.rs", "v0.17.242"),
+    ("crates/libra-protocol/src/git_protocol.rs", "v0.17.242"),
+    ("crates/libra-protocol/src/lfs_structs.rs", "v0.17.242"),
     ("src/command/reflog.rs", "v0.17.251"),
     ("crates/libra-core/src/internal/reflog.rs", "v0.17.1391"),
 ];

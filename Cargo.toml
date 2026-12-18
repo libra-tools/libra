@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/libra-model", "crates/libra-core", "crates/libra-ai", "crates/libra-gui"]
-default-members = [".", "crates/libra-model", "crates/libra-core", "crates/libra-ai", "crates/libra-gui"]
+members = [".", "crates/libra-model", "crates/libra-core", "crates/libra-ai", "crates/libra-gui", "crates/libra-migrate", "crates/libra-protocol", "crates/libra-cloud"]
+default-members = [".", "crates/libra-model", "crates/libra-core", "crates/libra-ai", "crates/libra-gui", "crates/libra-migrate", "crates/libra-protocol", "crates/libra-cloud"]
 resolver = "3"
 
 [workspace.package]
@@ -23,17 +23,17 @@ readme = "README.md"
 [features]
 default = ["storage-sqlite", "gui"]
 gui = ["dep:libra-gui"]
-storage-sqlite = ["libra-core/storage-sqlite", "libra-ai/storage-sqlite", "libra-gui?/storage-sqlite"]
-storage-redb = ["storage-queue", "dep:redb", "dep:postcard", "dep:crc32c", "libra-core/storage-redb", "libra-ai/storage-redb", "libra-gui?/storage-redb"]
-storage-queue = ["dep:postcard", "dep:crc32c", "libra-core/storage-queue", "libra-ai/storage-queue", "libra-gui?/storage-queue"]
+storage-sqlite = ["libra-core/storage-sqlite", "libra-ai/storage-sqlite", "libra-gui?/storage-sqlite", "libra-migrate/storage-sqlite", "libra-protocol/storage-sqlite", "libra-cloud/storage-sqlite"]
+storage-redb = ["storage-queue", "dep:redb", "dep:postcard", "dep:crc32c", "libra-core/storage-redb", "libra-ai/storage-redb", "libra-gui?/storage-redb", "libra-migrate/storage-redb", "libra-protocol/storage-redb", "libra-cloud/storage-redb"]
+storage-queue = ["dep:postcard", "dep:crc32c", "libra-core/storage-queue", "libra-ai/storage-queue", "libra-gui?/storage-queue", "libra-migrate/storage-queue", "libra-protocol/storage-queue", "libra-cloud/storage-queue"]
 worktree-fuse  = ["libra-core/worktree-fuse"]   # Unix FUSE-backed worktree commands (optional)
 test-network   = []   # L2: tests requiring outbound network but no secrets
 test-live-ai   = []   # L3: tests calling real LLM APIs
-test-live-cloud = []  # L3: tests hitting real D1/R2 endpoints
+test-live-cloud = ["libra-cloud/test-live-cloud"]  # L3: tests hitting real D1/R2 endpoints
 test-live-agent = ["libra-core/test-live-agent", "libra-ai/test-live-agent"] # plan-20260713 live agent gate: real local claude/codex/opencode CLI data (dev machine acceptance; env LIBRA_RUN_LIVE_AGENT_GATE=1)
 test-upgrade   = ["libra-core/test-upgrade"]   # plan-20260714 §A.11: auto-upgrade test hooks (trust-root/endpoint injection; requires LIBRA_TEST=1 at runtime; release workflow must NEVER enable this feature)
 test-bridge-hooks = ["libra-core/test-bridge-hooks", "libra-ai/test-bridge-hooks"] # fault injection for isolated bridge integration tests; never enable in released binaries
-fastcdc        = ["dep:fastcdc", "libra-core/fastcdc"]   # default-OFF FastCDC LFS transport (fastcdc crate; SHA-256 digests)
+fastcdc        = ["dep:fastcdc", "libra-core/fastcdc", "libra-protocol/fastcdc"]   # default-OFF FastCDC LFS transport (fastcdc crate; SHA-256 digests)
 subagent-scaffold = []  # CEX-S2-10 schema-only scaffold (Step 2 sub-agent contracts; gated on CP-4 in production — see docs/development/tracing/agent.md "Step 2 audit closure")
 otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "libra-core/otlp"]  # lore.md 1.7: OTLP trace export (default binary unaffected)
 keyring = ["dep:keyring", "libra-core/keyring"]  # lore.md 2.7: OS-keyring auth backend (release builds enable it; default dev builds unaffected)
@@ -43,6 +43,9 @@ libra-model = { path = "crates/libra-model" }
 libra-core = { path = "crates/libra-core", default-features = false }
 libra-ai = { path = "crates/libra-ai", default-features = false }
 libra-gui = { path = "crates/libra-gui", default-features = false, optional = true }
+libra-migrate = { path = "crates/libra-migrate", default-features = false }
+libra-protocol = { path = "crates/libra-protocol", default-features = false }
+libra-cloud = { path = "crates/libra-cloud", default-features = false }
 uuid = { version = "1.23.1", features = ["v4", "v5", "v7"] }
 git-internal = "=0.10.4"
 anyhow = "1.0.102"
@@ -186,6 +189,7 @@ windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_F
 blake3 = "1.8.7"
 libra-core = { path = "crates/libra-core", default-features = false, features = ["test-support"] }
 libra-ai = { path = "crates/libra-ai", default-features = false, features = ["test-support"] }
+libra-protocol = { path = "crates/libra-protocol", default-features = false, features = ["test-support"] }
 serial_test = { version = "3.4.0", default-features = false, features = ["async"] }
 tokio = { version = "1.52.1", features = [
     "io-util",

@@ -43,7 +43,7 @@ pub(super) fn include_reference(
     args: &LsRemoteArgs,
     patterns: &[CompiledPattern],
 ) -> bool {
-    let refname = reference._ref.as_str();
+    let refname = reference.name();
     if args.refs && (refname == "HEAD" || refname.ends_with("^{}")) {
         return false;
     }

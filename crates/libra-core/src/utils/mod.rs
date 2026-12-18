@@ -63,6 +63,9 @@ pub mod util;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_fs;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod windows_hooks;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_process;

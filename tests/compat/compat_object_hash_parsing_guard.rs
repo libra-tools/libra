@@ -17,7 +17,7 @@ use syn::{File, Item, spanned::Spanned, visit::Visit};
 /// rather than eliminates. Owner cards clear these later (GC-B3-02).
 const WIDTH_OR_THREAD_LOCAL_ALLOWLIST: &[(&str, &str, &str)] = &[
     (
-        "src/internal/protocol/mod.rs",
+        "crates/libra-protocol/src/lib.rs",
         "oid_width_branch",
         "transition: owner B3-07 (protocol capability / wire OID width)",
     ),
@@ -27,7 +27,7 @@ const WIDTH_OR_THREAD_LOCAL_ALLOWLIST: &[(&str, &str, &str)] = &[
         "transition: owner B3-14 (cloud/clone length-inference removal)",
     ),
     (
-        "src/command/cloud.rs",
+        "crates/libra-cloud/src/lib.rs",
         "oid_width_branch",
         "transition: owner B3-14 (cloud length-inference removal)",
     ),

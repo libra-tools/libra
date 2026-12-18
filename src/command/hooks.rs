@@ -595,31 +595,7 @@ pub(crate) enum CaptureErrorSurface {
 /// the consumer gets the same provider singleton from the hook name written
 /// in the envelope. This mapping lives here, in the entry layer, so the
 /// capture runtime never names a provider.
-pub(crate) fn spool_replay_provider(
-    hook_name: &str,
-) -> Option<crate::internal::ai::capture::live_pipeline::SpoolReplayProvider> {
-    use crate::internal::ai::hooks::providers;
-    let provider: &'static dyn crate::internal::ai::hooks::provider::HookProvider = match hook_name
-    {
-        "claude" => providers::claude_provider(),
-        "codex" => providers::codex_provider(),
-        "grok" => providers::grok_provider(),
-        "opencode" => providers::opencode_provider(),
-        "hermes" => providers::hermes::hermes_provider(),
-        "pi" => providers::pi::pi_provider(),
-        _ => return None,
-    };
-    Some(
-        crate::internal::ai::capture::live_pipeline::SpoolReplayProvider {
-            binding:
-                crate::internal::ai::observed_agents::live_capture::LiveCaptureBinding::resolve(
-                    provider,
-                ),
-            provider_kind: provider.provider_name(),
-            provider_source: provider.source_name(),
-        },
-    )
-}
+pub(crate) use libra_ai::hooks::providers::spool_replay_provider;
 
 pub(crate) fn map_capture_ingest_error(
     err: anyhow::Error,

@@ -1,10 +1,8 @@
 //! Storage backend abstraction, dual-store implementations, capture queue, and migration engine.
 
 pub use libra_core::storage::*;
-
 #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
-pub mod migrate;
-
+pub use libra_migrate::storage::migrate;
 #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
 pub use migrate::{
     BoundedSpoolJson, BoundedSpoolText, CAPTURE_SPOOL_CONSUMER_LOCK_FILE,

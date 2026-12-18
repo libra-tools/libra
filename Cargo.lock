@@ -6559,9 +6559,12 @@ dependencies = [
  "libc",
  "libfuse-fs",
  "libra-ai",
+ "libra-cloud",
  "libra-core",
  "libra-gui",
+ "libra-migrate",
  "libra-model",
+ "libra-protocol",
  "libvault",
  "lru-mem",
  "object_store",
@@ -6677,6 +6680,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "libra-cloud"
+version = "0.30.808"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "crc32fast",
+ "flate2",
+ "futures",
+ "futures-util",
+ "git-internal",
+ "hex",
+ "libc",
+ "libra-ai",
+ "libra-core",
+ "libra-protocol",
+ "object_store",
+ "redb",
+ "reqwest 0.13.5",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "libra-core"
 version = "0.30.808"
 dependencies = [
@@ -6782,12 +6823,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "libra-migrate"
+version = "0.30.808"
+dependencies = [
+ "chrono",
+ "futures",
+ "libc",
+ "libra-ai",
+ "libra-core",
+ "redb",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "libra-model"
 version = "0.30.808"
 dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "libra-protocol"
+version = "0.30.808"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "dirs 6.0.0",
+ "futures-util",
+ "git-internal",
+ "hex",
+ "libc",
+ "libra-core",
+ "reqwest 0.13.5",
+ "ring",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha1 0.11.0",
+ "sha2 0.10.9",
+ "shlex",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

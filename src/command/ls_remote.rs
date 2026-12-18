@@ -192,10 +192,12 @@ fn resolve_output_symrefs(
     if !entries.iter().any(|entry| entry.refname == "HEAD") {
         return Vec::new();
     }
-    let remote_head = discovered.iter().find(|reference| reference._ref == "HEAD");
+    let remote_head = discovered
+        .iter()
+        .find(|reference| reference.name() == "HEAD");
     let heads = discovered
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
     resolve_remote_default_branch(capabilities, &heads, remote_head)
@@ -276,7 +278,7 @@ impl From<LsRemoteError> for CliError {
                 {
                     CliError::fatal(failure.to_string())
                         .with_stable_code(StableErrorCode::NetworkUnavailable)
-                        .with_hint(failure.hint())
+                        .with_hint(libra_protocol::root_internal::ssh_connection_failed_hint(failure))
                 }
                 GitError::IOError(source) if is_pkt_line_io_error(source) => {
                     CliError::fatal(error.to_string())
@@ -380,8 +382,8 @@ async fn run_ls_remote(
         .iter()
         .filter(|reference| include_reference(reference, &args, &patterns))
         .map(|reference| LsRemoteEntry {
-            hash: reference._hash.clone(),
-            refname: reference._ref.clone(),
+            hash: reference.hash().to_string(),
+            refname: reference.name().to_string(),
         })
         .collect();
     sort_entries(&mut entries, args.sort.as_deref())?;

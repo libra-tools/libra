@@ -2,7 +2,7 @@
 
 **模板版本:** `v2.16`
 
-**状态:** 实施中（`MEM16-01` `done` / `locally-verified`、`MEM16-02` `done` / `locally-verified`；`MEM16-03..06` `pending` / `unverified`；`DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）**；`DEP-MEM16-02` 独立评审 `pi` `codex/gpt-6.2-sol` R15 `VERDICT: PASS (P0=0, P1=0, P2=0)`，待维护者签核解锁 Phase 2）。
+**状态:** 实施中（`MEM16-01`、`MEM16-02` 已随 PR `#1108` 合入 `main`；`MEM16-03`..`MEM16-05` 均 `done` / `locally-verified`，`MEM16-06` `in-progress`（Acceptance 留空）；`DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）**；`DEP-MEM16-02` = **Go（2026-12-05 14:12 UTC 维护者签核）**；Phase 2 + `MEM16-06` 改动已于 2026-12-17 移植到最新 `upstream/main` `e3eeb0b` 并保留在本地工作树未提交/未推送，当前 `e3eeb0b` 树已完成全工作区 `fmt`/严格 `clippy` 与定向单测验证，16 GiB 全量验收待重新执行与维护者签核后收口）。
 
 **卡 ID 前缀说明:** 使用 `MEM16-`（16 GiB Out-of-the-Box Default Testing），与现有计划无冲突。
 
@@ -77,7 +77,7 @@
 | ID | 依赖对象 | 所有者 | 可用判据 | 失败/超时路径 | 阻塞卡片 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEP-MEM16-01` | 默认 `gui` feature 策略裁决（移出 `default` vs 保留 `default`） | 维护者 | **已裁决（2026-12-04 15:03 UTC）：构型 A（保留 `gui` 在 `default` features）** | 已关闭（无需修改 `Cargo.toml` `default` 与 `release.yml`） | `MEM16-01`、`MEM16-06`（已锁定构型 A 验收口径） |
-| `DEP-MEM16-02` | `MEM16-02` 符号级反边、feature 转发与 `libra-migrate`/CI 契约审计签发【通过 Go】 | 维护者 | **独立评审已通过（2026-12-04 16:01 UTC，`pi` `codex/gpt-6.2-sol` R15 `VERDICT: PASS, P0=0/P1=0/P2=0`）**；审计报告 [`plan-20261204-mem16-audit.md`](plan-20261204-mem16-audit.md) 与 `MEM16-03..05` 回填已完成，待维护者签核解锁 | 若某候选模块解耦成本过高或收益不足，取消或替换对应拆分卡 | `MEM16-03`、`MEM16-04`、`MEM16-05` |
+| `DEP-MEM16-02` | `MEM16-02` 符号级反边、feature 转发与 `libra-migrate`/CI 契约审计签发【通过 Go】 | 维护者 | **已签核 Go（2026-12-05 14:12 UTC）**；`pi` `codex/gpt-6.2-sol` R15 `VERDICT: PASS (P0=0, P1=0, P2=0)`，审计报告 [`plan-20261204-mem16-audit.md`](plan-20261204-mem16-audit.md) 与 `MEM16-03..05` 回填已完成，已解锁 `MEM16-03` | 已关闭 | `MEM16-03`、`MEM16-04`、`MEM16-05` |
 
 ---
 
@@ -149,7 +149,7 @@ flowchart LR
 ---
 
 ### `MEM16-03`: 按审计结果抽离 `crates/libra-migrate`（保持 `[[bin]] libra-migrate` 与 CI 契约等价）
-- **Lifecycle:** `pending` | **Acceptance:** `unverified`
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-05 15:33 UTC 本地实测与独立评审全通过，未提交/未推送，保留在本地分支 `feat/mem16-03-libra-migrate`：双存储冷编 `--jobs 1` `CARGO_INCREMENTAL=0` 实测 `libra-migrate --lib` `maxrss = 3,407,848 KiB = 3.25 GiB`（`<= 4.5 GiB` 达标）、根 `libra --lib` `maxrss = 6,896,600 KiB = 6.58 GiB`；三矩阵 `cargo check --workspace --all-targets`、单独默认 `cargo check/test -p libra-migrate`、`cargo build --bin libra-migrate`、双存储 `nextest list` 1-to-1 `(binary_id, test_name)` 双射（`pre=20532, post=20532, missing=0, extra=0`）、`libra --lib storage::`、`--bin libra-migrate`、`rb29b` AST 守卫、`compat_serial_registry`、`compat_agent_architecture_guard`、`RUSTDOCFLAGS="-D warnings" cargo doc -p libra-ai -p libra-migrate`、`clippy -p libra-migrate -p libra-ai --all-targets -- -D warnings`、`cargo fmt --all --check` 全绿；`libra-migrate --lib` 63/66 通过（含全部 23 项 `--exact` 子进程自调用测试），另 3 项失败已定位为 `main` 上 `05ff286` wave-u `MaintenanceLock::open_lock_file` 新增 `get_shared_mode_for_path` 在无 `config_kv` 表或 `finalized=false` 测试夹具上的既有回归；独立 Herdr `pi`（`codex/gpt-6.2-sol`）R2 复审 `VERDICT: PASS (P0=0, P1=0, P2=0)`）
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/storage/migrate.rs`）
 - **Rollback mode:** `git-revert`（纯内部 crate 边界重构，对外二进制名与行为不变）
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
@@ -173,7 +173,7 @@ flowchart LR
 ---
 
 ### `MEM16-04`: 按审计结果抽离 `crates/libra-protocol`（移出 `src/internal/protocol/**`）
-- **Lifecycle:** `pending` | **Acceptance:** `unverified`
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-05 17:31 UTC 本地实现、4 矩阵双射、全量测试与独立评审全通过，未提交/未推送，保留在本地工作树：4 矩阵 1-to-1 `(binary_id, test_name)` 双射精确守恒——裸默认 `20,288/20,288`、默认+`fastcdc` `20,339/20,339`、纯 `redb` `19,427/19,427`、双存储 `20,532/20,532`（`missing=0, extra=0`）；`libra-protocol --lib` 在 `storage-sqlite,fastcdc` 与 `storage-redb,storage-queue` 双后端全绿、`libra --lib internal::protocol_root_tests::` 11/11 全绿、`compat_extra_production_unwrap_guard`/`compat_serial_registry`/`compat_lfs_client_production_unwrap_guard`/`compat_object_hash_parsing_guard`/`local_client_test` 全绿、`doctest`、`RUSTDOCFLAGS="-D warnings" cargo doc -p libra-protocol`、`clippy -p libra-protocol --all-targets --features storage-sqlite,storage-redb,storage-queue,fastcdc,test-support -- -D warnings`、`cargo fmt --all --check` 全绿；根包 `src/internal/mod.rs` 保持精确公开 API 零新增泄漏与 `LFSClient`/`HttpsClient`/`LocalClient`/`BasicAuth` 包装兼容；独立 Herdr `pi`（`codex/gpt-6.2-sol`）R6 终审 `VERDICT: PASS (P0=0, P1=0, P2=0)`）
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/internal/protocol/**`）
 - **Rollback mode:** `git-revert`
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
@@ -196,20 +196,20 @@ flowchart LR
 ---
 
 ### `MEM16-05`: 按审计结果抽离 `crates/libra-cloud`（移出 `src/command/cloud*`）
-- **Lifecycle:** `pending` | **Acceptance:** `unverified`
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-06 04:15 UTC 本地实现、4 矩阵修订双射、冷编峰值实测、功能/守卫验证与独立评审全通过，未提交/未推送，保留在本地工作树：冷编 `CARGO_INCREMENTAL=0 --jobs 1` 峰值 RSS `libra-cloud --lib` **`2.801 GiB`**（`2,937,404 KiB` ≤ `5.0 GiB` PASS）、根 `libra --lib` **`5.586 GiB`**（`5,856,972 KiB` ≤ `5.6 GiB` PASS，较基线 `6.642 GiB` 降 `1.056 GiB` / `-15.9%`）；4 矩阵精确双射 + 2 项评审回归单测全部 `missing=0, extra=0`——裸默认 `20,288`+1、纯 `redb` `19,427`+2、双存储 `20,532`+2、`test-live-cloud` `20,295`+1；`managed_cloud_{snapshot,sync,restore,delete}`、`agent_capture_migration_test`、`command_test/cloud_test`、`production_index_publish_census`、`redb_concurrent_snapshot_restore_manifest_and_gen_parity`、`callback_preflight_tests`、root Redb 回调单测、`compat_serial_registry`/`compat_agent_architecture_guard`/`compat_object_hash_parsing_guard`、双存储 `syn_ast_per_callsite_storage_wiring_completeness_guard`、`doctest`、`cargo doc -D warnings`、全特征 `clippy -D warnings`、`fmt` 及 Herdr `pi`（`codex/gpt-6.2-sol`）R4 终审 `VERDICT: PASS (P0=0, P1=0, P2=0)` 全通过；注：`libra-cloud --lib` 另有 21 项失败为 `main` `05ff286` `SY-14` SQLite 触发器迁移既有回归，非本卡引入）
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/command/cloud*`）
 - **Rollback mode:** `git-revert`
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
 - **Current evidence:** `src/command/cloud.rs` 与 `src/command/cloud/**` 合计 `51,216` 行（占完整根 `src/` `551,244` 行的 `9.3%`，占剔除 `migrate.rs` 后 `469,357` 源码行——含其他 feature 门控与测试代码近似口径——的 `10.9%`，是剔除 `migrate.rs` 后最大单块）。`MEM16-02` 审计锁定 3 组根包反边：`internal::protocol::namespace`（跨三轴共 8 处：`5 prod + 1 feature_lib + 2 test`，含 `list_all_namespace_refs_with_conn`，由前置 `MEM16-04` 解除）、`command::maintenance::{extend_object_references, parse_object_hash}`（下沉至 `libra-core`）、`command::restore::execute_checked`（单回调 seam）。
 - **Dependencies:** `MEM16-02`, `DEP-MEM16-02`, `MEM16-04`（`cloud/{coverage,metadata,restore}.rs` 直接依赖 `libra_protocol::namespace`）
 - **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-cloud/**`、`crates/libra-core/src/utils/object_ext.rs`（承接 `extend_object_references`/`parse_object_hash`）、`src/command/cloud.rs`、`src/command/cloud/**`、`src/command/{mod,maintenance}.rs`、`tests/storage_concurrency_stress_test.rs`（`EXEMPT_FILES:1000`，与 `MEM16-03` 串行合入）、`tests/agent_capture_migration_test.rs:1014`、`tests/command/restore_test.rs:3376`、`tests/compat/agent_architecture_guard.rs`、`tests/compat/compat_object_hash_parsing_guard.rs`、`tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml`、`tests/INDEX.md`
-- **Docs and compatibility impact:** 根包保留 `src/command/cloud.rs` 薄包装模块（仅按原公开面重导出 `libra_cloud` 的既有公开子模块与符号如 `managed_snapshot`/`managed_sync`/`managed_restore`/`managed_delete`/`agent_capture`，不对外暴露新增的 `WorktreeRestorePort` 跨 crate seam 类型，并在包装入口注入 `crate::command::restore::execute_checked`），确保 CLI 标志、输出、错误码、既有集成测试的 `libra::command::cloud::*` 导入 100% 不变且根包公开 API 零新增泄漏。
+- **Docs and compatibility impact:** 根包保留 `src/command/cloud.rs` 薄包装模块（仅按原公开面重导出 `libra_cloud` 的既有公开子模块与符号如 `managed_snapshot`/`managed_sync`/`managed_restore`/`managed_delete`；原私有模块 `agent_capture` 保持不公开，不对外暴露新增的 `WorktreeRestorePort` 跨 crate seam 类型，并在包装入口注入 `crate::command::restore::execute_checked`），确保 CLI 标志、输出、错误码、既有集成测试的 `libra::command::cloud::*` 导入 100% 不变且根包公开 API 零新增泄漏。
 - **Deliverables:**
   1. 按 `MEM16-02` 审计方案解耦反边并抽离 `crates/libra-cloud`（`publish = false`），`WorktreeRestorePort` 回调在根 `src/command/cloud.rs` 注入 `crate::command::restore::execute_checked`（保持现有警告与输出语义且不重导出该 seam 类型），配齐 `storage-sqlite`/`storage-redb`/`storage-queue`/`test-live-cloud` feature 转发，替换 `cloud.rs:10789` `CARGO_MANIFEST_DIR` 为 workspace root 锚点。
   2. 同步 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml` 与上述全部 5 处固定路径测试守卫。
 - **Acceptance Criteria:**
   - 统一冷编口径实测：默认 features 下根 `libra` 冷编 `maxrss` 较基线 `6.642 GiB`（`cg_peak 8.164 GiB`）实质下降（目标 `<= 5.6 GiB`；若需进一步压至 `<= 4.5 GiB`，按 `MEM16-02` 建议另启 `MEM16-05B` 抽离 `src/command/agent/**`）；所有子 crate 冷编 `maxrss <= 5.0 GiB`。
-  - `(binary_id, test_name)` 1-to-1 双射守恒（覆盖裸默认、纯 `storage-redb,storage-queue`、双存储 `storage-sqlite,storage-redb,storage-queue` 与 `test-live-cloud` 四构型）；strict clippy、rustdoc、doctest、`compat_*` 全绿。
+  - `(binary_id, test_name)` 1-to-1 双射守恒（覆盖裸默认、纯 `storage-redb,storage-queue`、双存储 `storage-sqlite,storage-redb,storage-queue` 与 `test-live-cloud` 四构型），允许显式新增 2 项独立评审要求补齐的回归单测：`libra-cloud` `restore::callback_preflight_tests::run_cloud_restore_with_clients_fail_closed_without_worktree_callback_and_allows_metadata_only`（四构型各 `+1`）与 `libra` `command::cloud::tests::redb_worktree_restore_callback_restores_file_and_index`（Redb 启用构型 `redb`/`dual` 各 `+1`）；strict clippy、rustdoc、doctest、`compat_*` 全绿。
 - **Verification:**
   - 逐 crate 统一口径冷编峰值实测（`cargo test --offline -p libra --lib --no-run --jobs 1` 与 `-p libra-cloud --lib --no-run --jobs 1`）
   - 按受影响构型分别生成拆分前后 `cargo nextest list --offline --workspace` 清单（裸默认、`--no-default-features --features storage-redb,storage-queue`、`--no-default-features --features storage-sqlite,storage-redb,storage-queue` 与 `--features test-live-cloud`），以显式新旧 `(binary_id, test_name)` 映射验证 1-to-1 双射守恒
@@ -219,13 +219,31 @@ flowchart LR
 ---
 
 ### `MEM16-06`: 16 GB 模拟环境端到端全量验收（覆盖 `cargo nextest` 与 `cargo test`）与文档收口
-- **Lifecycle:** `pending` | **Acceptance:** `unverified`
+- **Lifecycle:** `in-progress` | **Acceptance:** （2026-12-06 12:00 UTC 已完成 16 GB cgroup 受控环境资源与编译验证及全工作区 `clippy --all-targets --all-features -D warnings` / `fmt` 检查，保留在本地工作树未提交/未推送；因全量运行 `RUN_RC=100`/`101` 未达构型 A `rc=0` 门槛且尚未完成同环境基线对照与维护者对构型 A 耗时/峰值取舍的签核，保持 `in-progress` 且 Acceptance 留空）
 - **Task type:** `verification/closeout` | **Granularity:** 单一全量验收与文档收口单元
-- **Rollback mode:** `git-revert`（纯文档）
+- **Rollback mode:** `git-revert`（文档 + `src/command/fetch.rs` 5 处 `needless_borrow` 清理）
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
 - **Current evidence:** 基线裸默认 `cargo nextest run --workspace --offline --no-run` 在 `12G/14G/1G` 下 55m+ 换页死锁（`12.57M` 次限流）；Exp A（`jobs=2` + `gui`）耗时 `~24m54s`、`swap=1.000 GiB`；Exp B（`jobs=2` 无 `gui`）耗时 `16m42s`、`swap=0.860 GiB`。
+- **历史实测前后对比表（2026-12-06 测于 `72a2de0` 拆分工作树，构型 A 保留默认 `gui`，`MemoryHigh=12G / MemoryMax=14G / MemorySwapMax=1G`，清空所有手工并发环境变量）：**
+
+| 场景 | 命令口径 | 编译退出码 | 运行退出码 | 编译耗时 | 运行耗时 | `memory.peak` | `memory.swap.peak` | `high` 限流次数 | `oom_kill` | `target` 磁盘 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **原始基线** | 裸默认 `nextest --workspace --offline --no-run`（无 `jobs=2`、无 Phase 2） | 换页死锁 | N/A | 55m+ 中断 | N/A | 12.233 GiB | 1.000 GiB 满载 | 12,570,000 | — | — |
+| **Exp A 基线** | `MEM16-01` 前手工 `jobs=2` + `gui` 编译 | 0 | — | ~24m 54s | — | 12.005 GiB | 1.000 GiB | 高 | 0 | — |
+| **Phase 2 后（实验 1）** | 裸默认 `cargo nextest run --workspace --locked --offline`（`--no-run` 冷编 + `--no-fail-fast --retries 2` 全量运行） | **0** | 100（85/20,289 失败） | 81m 33s（`4,893s` cargo 编译；含 nextest 列表总计 `4,973s` = `82m 53s`） | 140m 02s（`8,402s`） | **12.007 GiB**（`12,892,094,464 B`，`max=0`） | **438.9 MiB**（`460,222,464 B`，较 Exp A **-57.1%**） | **4,884**（较基线 **-2,574×**；运行期 **+0**） | **0** | 30 GiB |
+| **Phase 2 后（实验 2）** | 裸默认 `cargo test --workspace --locked --offline --lib`（`--no-run` 冷编 + `--no-fail-fast` 运行） | **0** | 101 | 35m 45s（`2,145s`） | 7m 42s（`462s`） | **12.004 GiB**（`12,888,678,400 B`，`max=0`） | **314.5 MiB**（`329,768,960 B`，较 Exp A **-69.3%**） | **1,334**（运行期 **+0**） | **0** | 11 GiB |
+
+- **单 crate 冷编峰值对比（`CARGO_INCREMENTAL=0 --jobs 1`，独立临时 `CARGO_TARGET_DIR`）：**
+  - `libra-migrate --lib`（双存储）：**`3.25 GiB`**（`3,407,848 KiB` ≤ `4.5 GiB` PASS）
+  - `libra-cloud --lib`（默认特征）：**`2.801 GiB`**（`2,937,404 KiB` ≤ `5.0 GiB` PASS）
+  - 根 `libra --lib`（默认特征）：`6.642 GiB` → **`5.586 GiB`**（`5,856,972 KiB` ≤ `5.6 GiB` PASS，下降 `1.056 GiB` / `-15.9%`）
+- **运行退出码与失败分布说明（实测如实记录，待基线对照）：**
+  - 实验 1（`RUN_RC=100`，`target/nextest/default/junit.xml` 记录 `20,289` 项测试、`85` 项失败）：按类型分布为 `libra::command_test` 52 项、`SY-14` SQLite 触发器 13 项、`blame` 断言 5 项、`compat_config_defaults_semantics` 5 项、`compat_diff_review_options` 2 项、`libra-core` 2 项、宿主缺少 `sqlite3` CLI 二进制 1 项，以及其余 `compat_*`/`agent_lifecycle_event_test` 5 项。
+  - 实验 2（`RUN_RC=101`）：`libra-protocol --lib`（330/330）、`libra-gui --lib`（117/117）、`libra-model`（1/1）全绿；`libra-ai`/`libra-cloud`/`libra-core` 有进程内失败。
+  - **未验证项与 `e3eeb0b` 移植边界声明：** 尚未在同一宿主环境下对 `05ff286`/`72a2de0` 基线运行全量 `nextest` 对照以逐项证明上述 85 项失败均非 `MEM16` 引入；实验 1 的 `memory.peak`（`12.007 GiB` vs Exp A `12.005 GiB`）与冷编耗时（`81m 33s` vs Exp A `~24m 54s`，注：Exp A 当时触及 25m 看门狗且与 Phase 2 后拆包结构及宿主负载不同）高于 Exp A，具体耗时差异原因留待同口径对照。**2026-12-17 移植到 `upstream/main` `e3eeb0b` 后**，本轮仅执行了全工作区 `fmt`/严格 `clippy` 与定向单测（`libra-protocol`、`libra-cloud`、`libra-migrate` 双后端、`protocol_root_tests`、`command::cloud::tests`、`compat_serial_registry` 及 `maintenance` GC 分类守卫），尚未在 `e3eeb0b` 树上重跑 16 GiB 全量 `nextest`/`cargo test --lib` 验收。需维护者确认构型 A 验收口径与基线对照策略后再决定 `MEM16-06` 收口。
+  - 全工作区 `cargo clippy --offline --workspace --all-targets --all-features -- -D warnings`（清理 `src/command/fetch.rs` 5 处 `needless_borrow` 后）与 `cargo fmt --all --check` 已全绿。
 - **Dependencies:** `MEM16-01`, `DEP-MEM16-01`, `DEP-MEM16-02` 及 `DEP-MEM16-02` 审计最终保留的全部 Phase 2 拆分卡（`MEM16-03`/`MEM16-04`/`MEM16-05` 中未取消项）
-- **Write Set:** `docs/development/plan/plan-20261204-16g-default-test-ergonomics.md`、`docs/development/plan/plan-status.md`、`AGENTS.md`
+- **Write Set:** `docs/development/plan/plan-20261204-16g-default-test-ergonomics.md`、`docs/development/plan/plan-status.md`、`AGENTS.md`、`src/command/fetch.rs`（清理 5 处 `clippy::needless_borrow`）
 - **Docs and compatibility impact:** 回填实测前后对比表，更新 `AGENTS.md` 开发测试指引。
 - **Deliverables:**
   1. 在 `MemoryHigh=12G / MemoryMax=14G / MemorySwapMax=1G` 下**不传任何手工 `--build-jobs` / `--test-threads` 参数**，执行裸默认 `cargo nextest run --workspace --locked --offline --no-fail-fast --retries 2` 全量编译与测试，以及裸默认 `cargo test --workspace --locked --offline --lib` 编译与运行抽验。

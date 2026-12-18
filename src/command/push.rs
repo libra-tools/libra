@@ -707,7 +707,7 @@ impl From<PushError> for CliError {
                 .with_hint(crate::internal::protocol::ssh_client::SSH_PUBLIC_KEY_AUTHENTICATION_HINT),
             PushError::SshConnectionFailed(failure) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
-                .with_hint(failure.hint()),
+                .with_hint(libra_protocol::root_internal::ssh_connection_failed_hint(*failure)),
             PushError::DiscoveryFailed { .. } => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
                 .with_hint("check the remote URL and network connectivity"),
@@ -1074,22 +1074,7 @@ fn encode_push_cert_section(
 // Structured output types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PushRefUpdateKind {
-    Update,
-    Delete,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PushRefUpdate {
-    pub kind: PushRefUpdateKind,
-    pub local_ref: String,
-    pub remote_ref: String,
-    pub old_oid: Option<String>,
-    pub new_oid: String,
-    pub forced: bool,
-}
+pub use libra_protocol::local_push::{PushRefUpdate, PushRefUpdateKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PushUpstreamSet {
@@ -3532,8 +3517,8 @@ async fn set_upstream_from_push_plan(
 
 fn remote_ref_map(refs: &[crate::internal::protocol::DiscRef]) -> HashMap<String, String> {
     refs.iter()
-        .filter(|reference| !reference._ref.ends_with("^{}"))
-        .map(|reference| (reference._ref.clone(), reference._hash.clone()))
+        .filter(|reference| !reference.name().ends_with("^{}"))
+        .map(|reference| (reference.name().to_string(), reference.hash().to_string()))
         .collect()
 }
 
@@ -6446,10 +6431,7 @@ mod test {
     }
 
     fn advertised_ref(name: &str, oid: &str) -> crate::internal::protocol::DiscRef {
-        crate::internal::protocol::DiscRef {
-            _hash: oid.to_string(),
-            _ref: name.to_string(),
-        }
+        libra_protocol::root_internal::new_discovered_reference(oid.to_string(), name.to_string())
     }
 
     fn test_ref_update_plan(remote_ref: &str) -> RefUpdatePlan {

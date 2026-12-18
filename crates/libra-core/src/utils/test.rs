@@ -537,6 +537,27 @@ pub async fn setup_with_new_libra_in_with_object_format(
             Head::update_result_with_conn(&conn, Head::Branch("main".to_string()), None)
                 .await
                 .expect("seed HEAD");
+            {
+                use sea_orm::{ActiveModelTrait, Set};
+
+                use crate::internal::{
+                    branch::{INTENT_BRANCH, TRACES_BRANCH},
+                    model::reference,
+                };
+
+                for branch_name in [INTENT_BRANCH, TRACES_BRANCH] {
+                    reference::ActiveModel {
+                        name: Set(Some(branch_name.to_string())),
+                        kind: Set(reference::ConfigKind::Branch),
+                        commit: Set(None),
+                        remote: Set(None),
+                        ..Default::default()
+                    }
+                    .insert(&conn)
+                    .await
+                    .expect("seed managed branch reference");
+                }
+            }
         }
     }
 

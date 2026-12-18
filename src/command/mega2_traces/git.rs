@@ -70,7 +70,10 @@ pub(crate) async fn open_client(
     .map_err(map_remote_client_init_error)?;
     let client = match client {
         RemoteClient::Ssh(client) => {
-            RemoteClient::Ssh(client.with_literal_repo_path(locator_path.to_string()))
+            RemoteClient::Ssh(libra_protocol::root_internal::ssh_with_literal_repo_path(
+                client,
+                locator_path.to_string(),
+            ))
         }
         RemoteClient::Http(client) => RemoteClient::Http(client),
         _ => {
@@ -85,10 +88,10 @@ pub(crate) async fn open_client(
         CliError::network(format!("cannot configure the traces transport: {message}"))
     })?;
     if let Some(token) = token {
-        BasicAuth::set_auth(BasicAuth {
-            username: "traces".to_string(),
-            password: token.expose().to_string(),
-        })
+        BasicAuth::set_auth(BasicAuth::new(
+            "traces".to_string(),
+            token.expose().to_string(),
+        ))
         .await;
     }
     Ok(client)
