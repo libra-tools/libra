@@ -1012,15 +1012,15 @@ fn source_detached_head_oid(discovery: &DiscoveryResult) -> Option<git_internal:
     {
         return None;
     }
-    let head = discovery.refs.iter().find(|r| r._ref == "HEAD")?;
+    let head = discovery.refs.iter().find(|r| r.name() == "HEAD")?;
     let attached = discovery
         .refs
         .iter()
-        .any(|r| r._ref.starts_with("refs/heads/") && r._hash == head._hash);
+        .any(|r| r.name().starts_with("refs/heads/") && r.hash() == head.hash());
     if attached {
         return None;
     }
-    crate::internal::object_format::parse_repo_oid(&head._hash).ok()
+    crate::internal::object_format::parse_repo_oid(head.hash()).ok()
 }
 
 /// Normalize the command-line `--filter` values into a transfer filter.
@@ -1110,7 +1110,7 @@ fn validate_sparse_oid_filter(
     let refs: Vec<(String, String)> = discovery
         .refs
         .iter()
-        .map(|r| (r._hash.clone(), r._ref.clone()))
+        .map(|r| (r.hash().to_string(), r.name().to_string()))
         .collect();
     crate::internal::protocol::local_client::resolve_sparse_filter_rules(
         &storage,
@@ -1278,7 +1278,7 @@ fn resolve_clone_branch_arg(discovery: &DiscoveryResult, name: &str) -> Option<C
     if discovery
         .refs
         .iter()
-        .any(|reference| reference._ref == branch_ref)
+        .any(|reference| reference.name() == branch_ref)
     {
         return Some(CloneStartPoint::Branch(name.to_string()));
     }
@@ -1286,7 +1286,7 @@ fn resolve_clone_branch_arg(discovery: &DiscoveryResult, name: &str) -> Option<C
     if discovery
         .refs
         .iter()
-        .any(|reference| reference._ref == tag_ref)
+        .any(|reference| reference.name() == tag_ref)
     {
         return Some(CloneStartPoint::Tag(name.to_string()));
     }
@@ -1316,12 +1316,12 @@ fn clone_fetch_branch(
     let remote_head = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == "HEAD")
+        .find(|reference| reference.name() == "HEAD")
         .cloned();
     let ref_heads = discovery
         .refs
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
     fetch::resolve_remote_default_branch(&discovery.capabilities, &ref_heads, remote_head.as_ref())
@@ -1338,21 +1338,21 @@ fn resolve_clone_revision(
     if let Some(reference) = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == revision && !reference._ref.ends_with("^{}"))
+        .find(|reference| reference.name() == revision && !reference.name().ends_with("^{}"))
     {
         let peeled_ref = format!("{revision}^{{}}");
         let target_hex = discovery
             .refs
             .iter()
-            .find(|candidate| candidate._ref == peeled_ref)
-            .map(|candidate| candidate._hash.as_str())
-            .unwrap_or(reference._hash.as_str());
+            .find(|candidate| candidate.name() == peeled_ref)
+            .map(|candidate| candidate.hash())
+            .unwrap_or(reference.hash());
         let oid =
             crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, target_hex)
                 .map_err(|_| CloneError::RevisionNotFound {
                     revision: revision.to_string(),
                 })?;
-        if reference._ref.starts_with("refs/tags/")
+        if reference.name().starts_with("refs/tags/")
             && let fetch::RemoteClient::Local(client) = remote_client
             && let Some(peeled) = client.resolve_commit_oid(&oid, discovery.hash_kind)
         {
@@ -1365,17 +1365,17 @@ fn resolve_clone_revision(
         crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, revision)
     {
         if let Some(reference) = discovery.refs.iter().find(|reference| {
-            !reference._ref.ends_with("^{}") && reference._hash.eq_ignore_ascii_case(revision)
+            !reference.name().ends_with("^{}") && reference.hash().eq_ignore_ascii_case(revision)
         }) {
-            let peeled_ref = format!("{}^{{}}", reference._ref);
+            let peeled_ref = format!("{}^{{}}", reference.name());
             if let Some(peeled) = discovery
                 .refs
                 .iter()
-                .find(|candidate| candidate._ref == peeled_ref)
+                .find(|candidate| candidate.name() == peeled_ref)
                 .and_then(|candidate| {
                     crate::internal::object_format::parse_hex_for_kind(
                         discovery.hash_kind,
-                        &candidate._hash,
+                        candidate.hash(),
                     )
                     .ok()
                 })
@@ -4083,7 +4083,7 @@ async fn clone_into_destination(
     let advertised_head = discovery
         .refs
         .iter()
-        .any(|reference| reference._ref == "HEAD");
+        .any(|reference| reference.name() == "HEAD");
     let start_point = if let Some(branch) = &args.branch {
         resolve_clone_branch_arg(discovery, branch)
             .unwrap_or_else(|| CloneStartPoint::Branch(branch.clone()))
@@ -4387,12 +4387,12 @@ async fn setup_mirror_repository(
     let remote_head = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == "HEAD")
+        .find(|reference| reference.name() == "HEAD")
         .cloned();
     let ref_heads = discovery
         .refs
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
     let default_branch = fetch::resolve_remote_default_branch(
@@ -4407,18 +4407,18 @@ async fn setup_mirror_repository(
         match (remote_head.as_ref(), default_branch) {
             (Some(advertised), Some(name))
                 if ref_heads.iter().any(|reference| {
-                    reference._ref == format!("refs/heads/{name}")
-                        && reference._hash == advertised._hash
+                    reference.name() == format!("refs/heads/{name}")
+                        && reference.hash() == advertised.hash()
                 }) =>
             {
                 Head::Branch(name)
             }
             (Some(advertised), _) => {
-                let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                     .map_err(|error| CloneError::SetupFailed {
                         message: format!(
                             "mirror HEAD '{}' is not a valid object id: {error}",
-                            advertised._hash
+                            advertised.hash()
                         ),
                     })?;
                 Head::Detached(oid)
@@ -4474,12 +4474,12 @@ async fn setup_bare_repository(
     let remote_head = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == "HEAD")
+        .find(|reference| reference.name() == "HEAD")
         .cloned();
     let ref_heads = discovery
         .refs
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
     let default_branch = fetch::resolve_remote_default_branch(
@@ -4581,11 +4581,11 @@ async fn setup_bare_repository(
                             },
                         )
                     } else if let Some(advertised) = remote_head.as_ref() {
-                        let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                        let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                             .map_err(|error| CloneError::SetupFailed {
                                 message: format!(
                                     "bare HEAD '{}' is not a valid object id: {error}",
-                                    advertised._hash
+                                    advertised.hash()
                                 ),
                             })?;
                         (
@@ -4719,11 +4719,11 @@ async fn setup_bare_repository(
                             },
                         )
                     } else if let Some(advertised) = remote_head.as_ref() {
-                        let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                        let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                             .map_err(|error| CloneError::SetupFailed {
                                 message: format!(
                                     "bare HEAD '{}' is not a valid object id: {error}",
-                                    advertised._hash
+                                    advertised.hash()
                                 ),
                             })?;
                         (

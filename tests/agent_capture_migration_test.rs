@@ -1011,7 +1011,7 @@ fn hermes_role_stub_disables_capture_install_and_launch() {
             .all(|warning| !warning.contains("thought-canary"))
     );
 
-    let cloud = include_str!("../src/command/cloud/sync.rs");
+    let cloud = include_str!("../crates/libra-cloud/src/sync.rs");
     let allowlist_at = cloud
         .find("CLOUD_CAPTURE_KIND_ALLOWLIST")
         .expect("cloud allowlist");

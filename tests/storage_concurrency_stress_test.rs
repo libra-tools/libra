@@ -997,7 +997,7 @@ mod rb29b_ast_audit {
         "crates/libra-ai/src/observed_agents/codex_index.rs",
         "crates/libra-ai/src/observed_agents/builtin/hermes.rs",
         "crates/libra-core/src/utils/shared_perm.rs",
-        "src/command/cloud/managed_restore.rs",
+        "crates/libra-cloud/src/managed_restore.rs",
     ];
 
     /// Direct SQLite/SeaORM database opener function names (unqualified or final segment).
@@ -1107,6 +1107,7 @@ mod rb29b_ast_audit {
     fn is_statically_excluded_path(rel: &str) -> bool {
         if rel.starts_with("src/storage/")
             || rel.starts_with("crates/libra-core/src/storage/")
+            || rel.starts_with("crates/libra-migrate/src/")
             || rel == "crates/libra-core/src/internal/db.rs"
             || rel.starts_with("crates/libra-core/src/internal/db/")
             || rel.starts_with("crates/libra-model/src/")

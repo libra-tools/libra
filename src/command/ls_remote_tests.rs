@@ -91,10 +91,10 @@ fn resolve_local_upload_pack_target_enforces_local_url_boundary() {
 }
 
 fn disc_ref(refname: &str) -> DiscRef {
-    DiscRef {
-        _hash: "1111111111111111111111111111111111111111".to_string(),
-        _ref: refname.to_string(),
-    }
+    libra_protocol::root_internal::new_discovered_reference(
+        "1111111111111111111111111111111111111111".to_string(),
+        refname.to_string(),
+    )
 }
 
 fn args_with_filters(heads: bool, tags: bool, refs: bool) -> LsRemoteArgs {
@@ -366,14 +366,8 @@ fn resolve_output_symrefs_derives_local_libra_head_without_capability() {
     let oid = "c".repeat(40);
     let entries = vec![entry(&oid, "HEAD"), entry(&oid, "refs/heads/main")];
     let discovered = vec![
-        DiscRef {
-            _hash: oid.clone(),
-            _ref: "HEAD".to_string(),
-        },
-        DiscRef {
-            _hash: oid,
-            _ref: "refs/heads/main".to_string(),
-        },
+        libra_protocol::root_internal::new_discovered_reference(oid.clone(), "HEAD".to_string()),
+        libra_protocol::root_internal::new_discovered_reference(oid, "refs/heads/main".to_string()),
     ];
     let symrefs = resolve_output_symrefs(&[], &entries, &discovered, true);
     assert_eq!(symrefs.len(), 1);

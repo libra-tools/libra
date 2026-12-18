@@ -302,6 +302,10 @@ static ROOT_LAZY_FETCH_PORT: RootLazyFetchPort = RootLazyFetchPort;
 
 pub(crate) fn ensure_lazy_fetch_port_registered() {
     libra_core::internal::object_io::register_lazy_fetch_port(&ROOT_LAZY_FETCH_PORT);
+    libra_protocol::https_client::register_basic_auth_prompter(|| ask_basic_auth().into_inner());
+    libra_protocol::local_client::register_pack_objects_filter_tracer(
+        crate::utils::trace::emit_pack_objects_filter_trace,
+    );
     crate::command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
 }
 
@@ -323,7 +327,7 @@ pub use libra_core::internal::object_io::{
     get_target_commit, load_object_raw, save_object, save_object_to_storage,
 };
 
-/// Ask for username and password (CLI interaction)
+/// Ask for username and password (CLI interaction).
 fn ask_username_password() -> (String, String) {
     let read_prompt = |prompt: &str| -> String {
         print!("{prompt}");
@@ -367,10 +371,10 @@ fn ask_username_password() -> (String, String) {
     (username, password)
 }
 
-/// same as ask_username_password, but return BasicAuth
+/// Same as `ask_username_password`, returning [`BasicAuth`].
 pub fn ask_basic_auth() -> BasicAuth {
     let (username, password) = ask_username_password();
-    BasicAuth { username, password }
+    BasicAuth::new(username, password)
 }
 
 /// Load the repository/global EOL conversion configuration for the current

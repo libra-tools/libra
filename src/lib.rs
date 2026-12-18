@@ -24,11 +24,10 @@
 pub mod cli;
 pub mod command;
 pub mod common_utils;
-pub mod git_protocol;
 #[cfg(feature = "gui")]
 pub use libra_gui as gui;
+pub use libra_protocol::{git_protocol, lfs_structs};
 pub mod internal;
-pub mod lfs_structs;
 pub mod storage;
 pub mod utils;
 

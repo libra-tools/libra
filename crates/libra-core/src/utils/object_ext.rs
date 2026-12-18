@@ -15,7 +15,9 @@ use git_internal::{
         ObjectTrait,
         blob::Blob,
         commit::Commit,
+        tag::Tag as GitTag,
         tree::{Tree, TreeItem, TreeItemMode},
+        types::ObjectType,
     },
 };
 
@@ -259,6 +261,47 @@ pub fn load_commit_with_storage(storage: &ClientStorage, hash: &ObjectHash) -> i
             "Commit::load({hash}): failed to decode commit bytes: {err:?}"
         ))
     })
+}
+
+/// Parse a repository object hash according to the active repository hash kind.
+pub fn parse_object_hash(hex_str: &str) -> Option<ObjectHash> {
+    crate::internal::object_format::parse_repo_oid(hex_str).ok()
+}
+
+/// Push all direct object references of `oid` onto `stack` during reachability traversal.
+pub fn extend_object_references(
+    oid: ObjectHash,
+    kind: ObjectType,
+    data: &[u8],
+    shallow: bool,
+    stack: &mut Vec<ObjectHash>,
+) -> Result<(), GitError> {
+    match kind {
+        ObjectType::Commit => {
+            let commit = Commit::from_bytes(data, oid)?;
+            stack.push(commit.tree_id);
+            if !shallow {
+                stack.extend(commit.parent_commit_ids);
+            }
+        }
+        ObjectType::Tree => {
+            let tree = Tree::from_bytes(data, oid)?;
+            stack.extend(
+                tree.tree_items
+                    .into_iter()
+                    .filter(|item| item.mode != TreeItemMode::Commit)
+                    .map(|item| item.id),
+            );
+        }
+        ObjectType::Tag => stack.push(GitTag::from_bytes(data, oid)?.object_hash),
+        ObjectType::Blob => {}
+        other => {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "unsupported reachable object type {other}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub trait CommitExt {

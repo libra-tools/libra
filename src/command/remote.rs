@@ -1711,13 +1711,13 @@ async fn discover_remote_refs(
     let ref_heads = discovery
         .refs
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect();
     let remote_head = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == "HEAD")
+        .find(|reference| reference.name() == "HEAD")
         .cloned();
     Ok((ref_heads, discovery.capabilities, remote_head))
 }
@@ -1871,7 +1871,7 @@ fn classify_remote_branches_online(
     let mut out = Vec::new();
     let mut remote_names = HashSet::new();
     for reference in ref_heads {
-        let Some(branch) = reference._ref.strip_prefix("refs/heads/") else {
+        let Some(branch) = reference.name().strip_prefix("refs/heads/") else {
             continue;
         };
         remote_names.insert(branch.to_string());
@@ -1885,7 +1885,7 @@ fn classify_remote_branches_online(
             branch: branch.to_string(),
             status: status.to_string(),
             local_oid,
-            remote_oid: Some(reference._hash.clone()),
+            remote_oid: Some(reference.hash().to_string()),
         });
     }
     for (branch, local_oid) in local_tracking {
@@ -2720,11 +2720,11 @@ mod tests {
 
     #[test]
     fn remote_discovery_preserves_ssh_connection_failure() {
-        use crate::internal::protocol::ssh_client::{
-            SshConnectionFailed, SshConnectionFailureKind,
-        };
+        use crate::internal::protocol::ssh_client::SshConnectionFailureKind;
 
-        let failure = SshConnectionFailed::new(SshConnectionFailureKind::TimedOut);
+        let failure = libra_protocol::root_internal::ssh_connection_failed_new(
+            SshConnectionFailureKind::TimedOut,
+        );
         let cli_err = CliError::from(RemoteError::Discovery {
             remote: "origin".to_string(),
             source: fetch::FetchError::Discovery {
@@ -2736,14 +2736,19 @@ mod tests {
             },
         });
         assert_eq!(cli_err.stable_code(), StableErrorCode::NetworkUnavailable);
-        assert_eq!(cli_err.message(), failure.message());
+        assert_eq!(
+            cli_err.message(),
+            libra_protocol::root_internal::ssh_connection_failed_message(failure)
+        );
         assert_eq!(
             cli_err
                 .hints()
                 .iter()
                 .map(|hint| hint.as_str())
                 .collect::<Vec<_>>(),
-            [failure.hint()]
+            [libra_protocol::root_internal::ssh_connection_failed_hint(
+                failure
+            )]
         );
     }
 

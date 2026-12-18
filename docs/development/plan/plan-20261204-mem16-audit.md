@@ -106,9 +106,9 @@
     - `crate::utils::test::{ChangeDirGuard, ConfigDbFixture, ScopedEnvVar, setup_with_new_libra_in}`（含 `cloud.rs:3676`、`cloud/agent_capture.rs:297, 358` 的 `ConfigDbFixture`）及 `src/command/cloud.rs:10789` 的 `env!("CARGO_MANIFEST_DIR")`（需改为 workspace root 锚点）。
     - `cloud/restore.rs:4668, 4788` 的 `crate::internal::protocol::namespace::list_all_namespace_refs_with_conn`（随 `MEM16-04` 解除）。
 - **对外公共模块与回调注入统一入口（必须保持一致）：**
-  - 现有集成测试（`tests/managed_cloud_{snapshot,sync,restore,delete}.rs`、`tests/agent_cloud_tombstone_test.rs`、`tests/helpers/managed_storage_https_server.rs`、`tests/command/cloud_test.rs`）直接导入 `libra::command::cloud::{managed_snapshot, managed_sync, managed_restore, managed_delete, agent_capture, ...}`。
+  - 现有集成测试（`tests/managed_cloud_{snapshot,sync,restore,delete}.rs`、`tests/agent_cloud_tombstone_test.rs`、`tests/helpers/managed_storage_https_server.rs`、`tests/command/cloud_test.rs`）直接导入 `libra::command::cloud::{managed_snapshot, managed_sync, managed_restore, managed_delete, ...}`（注：`src/command/cloud.rs:49` 的 `mod agent_capture;` 原为私有模块，不对外公开重导出）。
   - 因此根包**保留 `src/command/cloud.rs` 薄包装模块**（而非直接 `pub use libra_cloud as cloud;` 别名）：
-    1. 在 `src/command/cloud.rs` 中**仅重导出原有公开子模块与既有公开符号**（如 `managed_snapshot`, `managed_sync`, `managed_restore`, `managed_delete`, `agent_capture` 等），逐项保留原有可见性，**不重导出新增的跨 crate seam 类型 `WorktreeRestorePort`**，保证外部集成测试的 `libra::command::cloud::*` 路径 100% 不变且根包公开 API 零新增泄漏；
+    1. 在 `src/command/cloud.rs` 中**仅重导出原有公开子模块与既有公开符号**（如 `managed_snapshot`, `managed_sync`, `managed_restore`, `managed_delete` 等；`agent_capture` 原为私有模块，保持不公开），逐项保留原有可见性，**不重导出新增的跨 crate seam 类型 `WorktreeRestorePort`**，保证外部集成测试的 `libra::command::cloud::*` 路径 100% 不变且根包公开 API 零新增泄漏；
     2. 在 `src/command/cloud.rs` 中保留 `execute` / `restore` 包装入口，构造并注入调用 `crate::command::restore::execute_checked` 的 `WorktreeRestorePort` 实现，使 CLI 调用点与公共模块路径完全一致。
 - **受影响固定路径守卫与索引：**
   - `tests/storage_concurrency_stress_test.rs:1000`（`EXEMPT_FILES`: `"src/command/cloud/managed_restore.rs"` → `"crates/libra-cloud/src/managed_restore.rs"`）

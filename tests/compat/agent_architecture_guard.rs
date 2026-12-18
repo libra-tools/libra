@@ -346,9 +346,17 @@ fn private_capture_identity_has_no_source_opener() {
     // `libra.db`; row shapes and the serialized bytes are unchanged.
     // RG-05 review of c66cbac35: the serializer region now formats the
     // ObjectFormatMismatch error. Snapshot and proof bytes are unchanged.
-    let (_, cloud) = parse_rust_source("src/command/cloud/agent_capture.rs");
-    assert!(matches!(&cloud.items[0], syn::Item::Use(item)
-        if matches!(&item.tree, syn::UseTree::Path(path) if path.ident == "super")));
+    // MEM16-05: moved `src/command/cloud/agent_capture.rs` into `crates/libra-cloud/src/agent_capture.rs`,
+    // rewrote `crate::` paths to `libra_ai::`/`libra_core::`, and aligned imports with `StdExternalCrate`.
+    // Snapshot and proof bytes are unchanged.
+    let (_, cloud) = parse_rust_source("crates/libra-cloud/src/agent_capture.rs");
+    assert!(
+        cloud
+            .items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Use(item)
+        if matches!(&item.tree, syn::UseTree::Path(path) if path.ident == "super")))
+    );
     assert!(
         cloud
             .items
@@ -364,11 +372,11 @@ fn private_capture_identity_has_no_source_opener() {
         if item.ident == "AGENT_CAPTURE_LOCAL_PAGE_SIZE"))
     );
     let source =
-        fs::read_to_string(repo_root().join("src/command/cloud/agent_capture.rs")).unwrap();
+        fs::read_to_string(repo_root().join("crates/libra-cloud/src/agent_capture.rs")).unwrap();
     let (prefix, _) = source.split_once("\n#[cfg(test)]\nmod tests").unwrap();
     assert_eq!(
         hex::encode(Sha256::digest(prefix.as_bytes())),
-        "1b477e373f2554623a8e7121896e09ed5a806a2174845750b6ebf903d7b03912",
+        "63b6038beacaa1e47b59be0965b36b000df94c17ba9e2ee721f1650e77147a14",
         "RG-05 cloud proof helper edit requires scope and Claude review"
     );
     let (_, remainder) = source
@@ -377,7 +385,7 @@ fn private_capture_identity_has_no_source_opener() {
     let remainder = format!("const AGENT_CAPTURE_LOCAL_PAGE_SIZE{remainder}");
     assert_eq!(
         hex::encode(Sha256::digest(remainder.as_bytes())),
-        "4934906de5351256d62fb810adde3deb052ba7b8f7d3a727655b8f051f6f7f24",
+        "19b89bd927c9222ff134c7ae03fbcfd5ca77ce0d1ff7b78be9de631ca8fa3c76",
         "RG-05 cloud serializer edit requires scope and Claude review"
     );
 }
@@ -2583,8 +2591,8 @@ fn live_capture_port_and_store_boundaries() {
         resolve_calls,
         [
             "crates/libra-ai/src/capture/test_support.rs::ingest_agent_traces_ingress_outcome_for_test",
+            "crates/libra-ai/src/hooks/providers/mod.rs::spool_replay_provider",
             "crates/libra-ai/src/hooks/runtime.rs::process_hook_event_with_target",
-            "src/command/hooks.rs::spool_replay_provider",
         ],
         "LiveCaptureBinding::resolve is the hook entry's provider lookup (realtime hook, queue replay, and the in-process harness)"
     );
@@ -11259,9 +11267,9 @@ fn reasoning_pending_restore_has_no_reverse_dependency() {
 
 #[test]
 fn reasoning_pending_is_not_cloud_mirrored() {
-    let source = fs::read_to_string(repo_root().join("src/command/cloud/agent_capture.rs"))
+    let source = fs::read_to_string(repo_root().join("crates/libra-cloud/src/agent_capture.rs"))
         .expect("read cloud capture projection");
-    let (_, ast) = parse_rust_source("src/command/cloud/agent_capture.rs");
+    let (_, ast) = parse_rust_source("crates/libra-cloud/src/agent_capture.rs");
     let mut scan = ReasoningPortScan::default();
     syn::visit::Visit::visit_item_fn(
         &mut scan,

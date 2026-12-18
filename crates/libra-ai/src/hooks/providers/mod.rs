@@ -97,6 +97,32 @@ pub fn grok_provider() -> &'static dyn HookProvider {
     &grok::GROK_PROVIDER
 }
 
+/// Resolve a queued spool `hook_name` to its typed `SpoolReplayProvider`
+/// binding for capture queue replay and storage migration (`CQ-05`, `MEM16-03`).
+pub fn spool_replay_provider(
+    hook_name: &str,
+) -> Option<crate::internal::ai::capture::live_pipeline::SpoolReplayProvider> {
+    let provider: &'static dyn HookProvider = match hook_name {
+        "claude" => claude_provider(),
+        "codex" => codex_provider(),
+        "grok" => grok_provider(),
+        "opencode" => opencode_provider(),
+        "hermes" => hermes_provider(),
+        "pi" => pi_provider(),
+        _ => return None,
+    };
+    Some(
+        crate::internal::ai::capture::live_pipeline::SpoolReplayProvider {
+            binding:
+                crate::internal::ai::observed_agents::live_capture::LiveCaptureBinding::resolve(
+                    provider,
+                ),
+            provider_kind: provider.provider_name(),
+            provider_source: provider.source_name(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

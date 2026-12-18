@@ -3311,17 +3311,21 @@ fn resolve_refspec_source<'a>(
         let tag = format!("refs/tags/{}", spec.source);
         let generic = format!("refs/{}", spec.source);
         refs.iter()
-            .find(|reference| reference._ref == branch)
-            .or_else(|| refs.iter().find(|reference| reference._ref == tag))
-            .or_else(|| refs.iter().find(|reference| reference._ref == generic))
+            .find(|reference| reference.name() == branch)
+            .or_else(|| refs.iter().find(|reference| reference.name() == tag))
+            .or_else(|| refs.iter().find(|reference| reference.name() == generic))
             .or_else(|| {
                 refs.iter().find(|reference| {
-                    !reference._ref.ends_with("^{}") && reference._hash == spec.source
+                    !reference.name().ends_with("^{}") && reference.hash() == spec.source
                 })
             })
-            .or_else(|| refs.iter().find(|reference| reference._hash == spec.source))
+            .or_else(|| {
+                refs.iter()
+                    .find(|reference| reference.hash() == spec.source)
+            })
     } else {
-        refs.iter().find(|reference| reference._ref == spec.source)
+        refs.iter()
+            .find(|reference| reference.name() == spec.source)
     }
     .ok_or_else(|| FetchError::RemoteBranchNotFound {
         branch: short_remote_ref(&spec.source).to_string(),
@@ -3329,8 +3333,8 @@ fn resolve_refspec_source<'a>(
     })?;
     let peeled = refs
         .iter()
-        .find(|reference| reference._ref == format!("{}^{{}}", base._ref))
-        .map(|reference| reference._hash.clone());
+        .find(|reference| reference.name() == format!("{}^{{}}", base.name()))
+        .map(|reference| reference.hash().to_string());
     Ok((base, peeled))
 }
 
@@ -3340,7 +3344,7 @@ fn build_single_fetch_ref_plan(
     peeled: Option<String>,
     remote: &str,
 ) -> Result<FetchRefPlan, FetchError> {
-    let is_tag = base._ref.starts_with("refs/tags/");
+    let is_tag = base.name().starts_with("refs/tags/");
     if let Some(mut destination) = spec.destination.clone() {
         if is_tag && spec.destination_was_short {
             let short = destination
@@ -3357,9 +3361,9 @@ fn build_single_fetch_ref_plan(
             });
         }
         let effective_hash = if is_tag && !tag_destination {
-            peeled.clone().unwrap_or_else(|| base._hash.clone())
+            peeled.clone().unwrap_or_else(|| base.hash().to_string())
         } else {
-            base._hash.clone()
+            base.hash().to_string()
         };
         let mut extra_wants = Vec::new();
         if is_tag {
@@ -3368,14 +3372,14 @@ fn build_single_fetch_ref_plan(
                     extra_wants.push(peeled_hash);
                 }
             } else {
-                extra_wants.push(base._hash.clone());
+                extra_wants.push(base.hash().to_string());
             }
         }
         return Ok(FetchRefPlan {
-            reference: DiscRef {
-                _ref: base._ref.clone(),
-                _hash: effective_hash,
-            },
+            reference: libra_protocol::root_internal::new_discovered_reference(
+                effective_hash,
+                base.name().to_string(),
+            ),
             destination,
             force: spec.force,
             extra_wants,
@@ -3390,17 +3394,17 @@ fn build_single_fetch_ref_plan(
     // peeling annotated tags to their commit OID for `FETCH_HEAD` while wanting
     // both the tag object and peeled commit.
     if is_tag {
-        let effective_hash = peeled.clone().unwrap_or_else(|| base._hash.clone());
+        let effective_hash = peeled.clone().unwrap_or_else(|| base.hash().to_string());
         let mut extra_wants = Vec::new();
         if peeled.is_some() {
-            extra_wants.push(base._hash.clone());
+            extra_wants.push(base.hash().to_string());
         }
         return Ok(FetchRefPlan {
-            reference: DiscRef {
-                _ref: base._ref.clone(),
-                _hash: effective_hash,
-            },
-            destination: base._ref.clone(),
+            reference: libra_protocol::root_internal::new_discovered_reference(
+                effective_hash,
+                base.name().to_string(),
+            ),
+            destination: base.name().to_string(),
             force: spec.force,
             extra_wants,
             update_tracking: false,
@@ -3408,7 +3412,7 @@ fn build_single_fetch_ref_plan(
         });
     }
 
-    if let Ok(destination) = default_fetch_destination(remote, &base._ref) {
+    if let Ok(destination) = default_fetch_destination(remote, base.name()) {
         return Ok(FetchRefPlan {
             reference: base.clone(),
             destination,
@@ -3421,7 +3425,7 @@ fn build_single_fetch_ref_plan(
 
     Ok(FetchRefPlan {
         reference: base.clone(),
-        destination: base._ref.clone(),
+        destination: base.name().to_string(),
         force: spec.force,
         extra_wants: Vec::new(),
         update_tracking: false,
@@ -3444,16 +3448,16 @@ fn expand_refspec(
                     reason: "destination wildcard is missing".to_string(),
                 })?;
             for reference in refs {
-                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                if reference.name().ends_with("^{}") || reference.name() == "HEAD" {
                     continue;
                 }
                 if is_mirror_wildcard_refspec(&spec.source, spec_destination)
-                    && reference._ref.starts_with("refs/tags/")
+                    && reference.name().starts_with("refs/tags/")
                 {
                     continue;
                 }
                 if let Some(middle) = reference
-                    ._ref
+                    .name()
                     .strip_prefix(source_prefix)
                     .and_then(|value| value.strip_suffix(source_suffix))
                 {
@@ -3482,19 +3486,19 @@ fn expand_refspec(
             }
         } else {
             for reference in refs {
-                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                if reference.name().ends_with("^{}") || reference.name() == "HEAD" {
                     continue;
                 }
                 if reference
-                    ._ref
+                    .name()
                     .strip_prefix(source_prefix)
                     .and_then(|value| value.strip_suffix(source_suffix))
                     .is_some()
                 {
                     let peeled = refs
                         .iter()
-                        .find(|entry| entry._ref == format!("{}^{{}}", reference._ref))
-                        .map(|entry| entry._hash.clone());
+                        .find(|entry| entry.name() == format!("{}^{{}}", reference.name()))
+                        .map(|entry| entry.hash().to_string());
                     plans.push(build_single_fetch_ref_plan(
                         spec, reference, peeled, remote,
                     )?);
@@ -3516,7 +3520,7 @@ fn expand_refspec(
 
 fn remote_head_only_fetch_plans(remote: &str, refs: &[DiscRef]) -> Vec<FetchRefPlan> {
     refs.iter()
-        .find(|reference| reference._ref == HEAD)
+        .find(|reference| reference.name() == HEAD)
         .cloned()
         .map(|head_ref| {
             vec![FetchRefPlan {
@@ -3564,7 +3568,7 @@ async fn build_fetch_ref_plans(
         }
         refs.iter()
             .filter_map(|reference| {
-                default_fetch_destination(remote, &reference._ref)
+                default_fetch_destination(remote, reference.name())
                     .ok()
                     .map(|destination| FetchRefPlan {
                         reference: reference.clone(),
@@ -3634,7 +3638,7 @@ async fn single_branch_fetch_plans(
             let mut single_refs = vec![source_plan.reference.clone()];
             if let Some(peeled) = refs
                 .iter()
-                .find(|entry| entry._ref == format!("{}^{{}}", source_plan.reference._ref))
+                .find(|entry| entry.name() == format!("{}^{{}}", source_plan.reference.name()))
             {
                 single_refs.push(peeled.clone());
             }
@@ -3670,10 +3674,10 @@ async fn single_branch_fetch_plans(
     })?;
     let mut requested = vec![base.clone()];
     if let Some(peeled_hash) = &peeled {
-        requested.push(DiscRef {
-            _ref: format!("{}^{{}}", base._ref),
-            _hash: peeled_hash.clone(),
-        });
+        requested.push(libra_protocol::root_internal::new_discovered_reference(
+            peeled_hash.clone(),
+            format!("{}^{{}}", base.name()),
+        ));
     }
     let mut plans = Vec::new();
     for spec in &configured {
@@ -3706,7 +3710,7 @@ fn deduplicate_fetch_ref_plans(plans: Vec<FetchRefPlan>) -> Result<Vec<FetchRefP
             })
         {
             let existing = &mut deduplicated[index];
-            if existing.reference._ref == plan.reference._ref {
+            if existing.reference.name() == plan.reference.name() {
                 existing.force |= plan.force;
                 if plan.explicit_destination {
                     // Explicit duplicate `left:b1 left:b1` collapses to one
@@ -3746,7 +3750,7 @@ pub(crate) async fn configured_remote_tracking_branch_names(
     let plans = if specs.is_empty() {
         refs.iter()
             .filter_map(|reference| {
-                default_fetch_destination(remote, &reference._ref)
+                default_fetch_destination(remote, reference.name())
                     .ok()
                     .map(|destination| FetchRefPlan {
                         reference: reference.clone(),
@@ -3774,7 +3778,7 @@ pub(crate) async fn configured_remote_tracking_branch_names(
 
 pub(crate) fn remote_has_branch(refs: &[DiscRef], branch: &str) -> bool {
     let normalized = normalize_branch_ref(branch);
-    refs.iter().any(|reference| reference._ref == normalized)
+    refs.iter().any(|reference| reference.name() == normalized)
 }
 
 pub(crate) fn normalize_remote_url(remote_input: &str, remote_client: &RemoteClient) -> String {
@@ -4224,18 +4228,18 @@ fn append_bundle_autofollow_tag_wants(
     let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
         .iter()
         .filter_map(|r| {
-            r._ref
+            r.name()
                 .strip_suffix("^{}")
                 .filter(|base| base.starts_with("refs/tags/"))
-                .map(|base| (base, r._hash.as_str()))
+                .map(|base| (base, r.hash()))
         })
         .collect();
 
     for r in discovery_refs {
-        if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+        if !r.name().starts_with("refs/tags/") || r.name().ends_with("^{}") {
             continue;
         }
-        let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+        let Some(peeled_hex) = peeled_targets.get(r.name()) else {
             continue;
         };
         let Ok(peeled_oid) =
@@ -4243,14 +4247,14 @@ fn append_bundle_autofollow_tag_wants(
         else {
             continue;
         };
-        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, r.hash())
         else {
             continue;
         };
         if bundle_verification.objects.contains(&peeled_oid)
             && !bundle_verification.objects.contains(&tag_oid)
         {
-            want.push(r._hash.clone());
+            want.push(r.hash().to_string());
         }
     }
     want.sort();
@@ -4379,10 +4383,10 @@ async fn apply_alternates_to_negotiation(
             continue;
         }
         for r in alt_discovery.refs {
-            if r._ref.ends_with("^{}") {
+            if r.name().ends_with("^{}") {
                 continue;
             }
-            let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+            let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, r.hash())
             else {
                 continue;
             };
@@ -4448,17 +4452,17 @@ async fn apply_alternates_to_negotiation(
         let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
             .iter()
             .filter_map(|r| {
-                r._ref
+                r.name()
                     .strip_suffix("^{}")
                     .filter(|base| base.starts_with("refs/tags/"))
-                    .map(|base| (base, r._hash.as_str()))
+                    .map(|base| (base, r.hash()))
             })
             .collect();
         for r in discovery_refs {
-            if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+            if !r.name().starts_with("refs/tags/") || r.name().ends_with("^{}") {
                 continue;
             }
-            let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+            let Some(peeled_hex) = peeled_targets.get(r.name()) else {
                 continue;
             };
             let Ok(peeled_oid) =
@@ -4467,12 +4471,12 @@ async fn apply_alternates_to_negotiation(
                 continue;
             };
             let Ok(tag_oid) =
-                crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+                crate::internal::object_format::parse_hex_for_kind(hash_kind, r.hash())
             else {
                 continue;
             };
             if known_complete.contains(&peeled_oid) && storage.get_object_type(&tag_oid).is_err() {
-                want.push(r._hash.clone());
+                want.push(r.hash().to_string());
             }
         }
         want.sort();
@@ -5229,23 +5233,20 @@ async fn fetch_repository_with_result_internal(
     let remote_head = discovery
         .refs
         .iter()
-        .find(|reference| reference._ref == HEAD)
+        .find(|reference| reference.name() == HEAD)
         .cloned();
     let remote_head_oid = remote_head
         .as_ref()
-        .map(|reference| reference._hash.clone());
+        .map(|reference| reference.hash().to_string());
     let ref_heads = discovery
         .refs
         .iter()
-        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .filter(|reference| reference.name().starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
     let mut ref_plans = if let Some(oid) = direct_oid.clone() {
         vec![FetchRefPlan {
-            reference: DiscRef {
-                _ref: oid.clone(),
-                _hash: oid,
-            },
+            reference: libra_protocol::root_internal::new_discovered_reference(oid.clone(), oid),
             destination: format!("refs/remotes/{}/_revision", remote_config.name),
             force: true,
             extra_wants: Vec::new(),
@@ -5304,7 +5305,7 @@ async fn fetch_repository_with_result_internal(
     let discovered_tags: Vec<DiscRef> = discovery
         .refs
         .iter()
-        .filter(|r| r._ref.starts_with("refs/tags/") && !r._ref.ends_with("^{}"))
+        .filter(|r| r.name().starts_with("refs/tags/") && !r.name().ends_with("^{}"))
         .cloned()
         .collect();
 
@@ -5315,10 +5316,7 @@ async fn fetch_repository_with_result_internal(
         .map(|plan| plan.reference.clone())
         .collect::<Vec<_>>();
     refs.extend(ref_plans.iter().flat_map(|plan| {
-        plan.extra_wants.iter().map(|hash| DiscRef {
-            _ref: String::new(),
-            _hash: hash.clone(),
-        })
+        plan.extra_wants.iter().map(|hash| libra_protocol::root_internal::new_discovered_reference(hash.clone(), String::new()))
     }));
     if tag_mode == TagFetchMode::All {
         refs.extend(
@@ -5326,7 +5324,7 @@ async fn fetch_repository_with_result_internal(
                 .refs
                 .iter()
                 .filter(|reference| {
-                    reference._ref.starts_with("refs/tags/") && !reference._ref.ends_with("^{}")
+                    reference.name().starts_with("refs/tags/") && !reference.name().ends_with("^{}")
                 })
                 .cloned(),
         );
@@ -5363,7 +5361,7 @@ async fn fetch_repository_with_result_internal(
         let mut tag_rejections = Vec::new();
         if tag_mode == TagFetchMode::All {
             for reference in &discovered_tags {
-                let Some(tag_name) = reference._ref.strip_prefix("refs/tags/") else {
+                let Some(tag_name) = reference.name().strip_prefix("refs/tags/") else {
                     continue;
                 };
                 let existing =
@@ -5372,33 +5370,33 @@ async fn fetch_repository_with_result_internal(
                         .map_err(|error| FetchError::UpdateRefs {
                             message: format!(
                                 "failed to inspect existing tag '{}': {error}",
-                                reference._ref
+                                reference.name()
                             ),
                         })?;
                 match existing.and_then(|tag_ref| tag_ref.target) {
                     None => {
                         refs_updated.push(FetchRefUpdate {
-                            remote_ref: reference._ref.clone(),
+                            remote_ref: reference.name().to_string(),
                             old_oid: None,
-                            new_oid: reference._hash.clone(),
+                            new_oid: reference.hash().to_string(),
                             forced: false,
                         });
                     }
-                    Some(ref old) if old == &reference._hash => {}
+                    Some(ref old) if old == reference.hash() => {}
                     Some(old) if force => {
                         refs_updated.push(FetchRefUpdate {
-                            remote_ref: reference._ref.clone(),
+                            remote_ref: reference.name().to_string(),
                             old_oid: Some(old),
-                            new_oid: reference._hash.clone(),
+                            new_oid: reference.hash().to_string(),
                             forced: true,
                         });
                     }
                     Some(old) => {
                         tag_rejections.push(FetchRefRejection {
-                            remote_ref: reference._ref.clone(),
+                            remote_ref: reference.name().to_string(),
                             old_oid: Some(old),
-                            new_oid: reference._hash.clone(),
-                            reason: format!("would clobber existing tag '{}'", reference._ref),
+                            new_oid: reference.hash().to_string(),
+                            reason: format!("would clobber existing tag '{}'", reference.name()),
                         });
                     }
                 }
@@ -5463,7 +5461,7 @@ async fn fetch_repository_with_result_internal(
         let tracked_ref_mappings = ref_plans
             .iter()
             .filter(|plan| plan.update_tracking)
-            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .map(|plan| (plan.reference.name().to_string(), plan.destination.clone()))
             .collect();
         return Ok((
             FetchRepositoryResult {
@@ -5532,7 +5530,7 @@ async fn fetch_repository_with_result_internal(
                     let source_refs: Vec<(String, String)> = discovery
                         .refs
                         .iter()
-                        .map(|r| (r._hash.clone(), r._ref.clone()))
+                        .map(|r| (r.hash().to_string(), r.name().to_string()))
                         .collect();
                     crate::internal::protocol::local_client::populate_sparse_filter_rules_with_storage(
                         &mut parsed_filter,
@@ -5624,7 +5622,7 @@ async fn fetch_repository_with_result_internal(
         let tracked_ref_mappings = ref_plans
             .iter()
             .filter(|plan| plan.update_tracking)
-            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .map(|plan| (plan.reference.name().to_string(), plan.destination.clone()))
             .collect();
         return Ok((
             FetchRepositoryResult {
@@ -5648,7 +5646,7 @@ async fn fetch_repository_with_result_internal(
 
     let mut want = refs
         .iter()
-        .map(|reference| reference._hash.clone())
+        .map(|reference| reference.hash().to_string())
         .collect::<Vec<_>>();
     want.sort();
     want.dedup();
@@ -5939,10 +5937,10 @@ async fn fetch_repository_with_result_internal(
             return Ok(None);
         }
         let Some(mut oid) =
-            crate::internal::object_format::parse_repo_oid(&plan.reference._hash).ok()
+            crate::internal::object_format::parse_repo_oid(plan.reference.hash()).ok()
         else {
             return Err(FetchError::InvalidRefspec {
-                refspec: format!("{}:{}", plan.reference._ref, plan.destination),
+                refspec: format!("{}:{}", plan.reference.name(), plan.destination),
                 reason: "tag source resolved to an unparseable object id".to_string(),
             });
         };
@@ -5952,7 +5950,7 @@ async fn fetch_repository_with_result_internal(
                 Ok(TagObject::Tag(tag_object)) => oid = tag_object.object_hash,
                 Ok(TagObject::Tree(_) | TagObject::Blob(_)) => {
                     return Err(FetchError::InvalidRefspec {
-                        refspec: format!("{}:{}", plan.reference._ref, plan.destination),
+                        refspec: format!("{}:{}", plan.reference.name(), plan.destination),
                         reason: "annotated tag does not peel to a commit".to_string(),
                     });
                 }
@@ -5960,21 +5958,24 @@ async fn fetch_repository_with_result_internal(
                     return Err(FetchError::UpdateRefs {
                         message: format!(
                             "cannot verify peeled target for '{}'",
-                            plan.reference._ref
+                            plan.reference.name()
                         ),
                     });
                 }
             }
         }
         Err(FetchError::InvalidRefspec {
-            refspec: format!("{}:{}", plan.reference._ref, plan.destination),
+            refspec: format!("{}:{}", plan.reference.name(), plan.destination),
             reason: "annotated tag chain is too deep or cyclic".to_string(),
         })
     }
 
     for plan in &mut ref_plans {
         if let Some(peeled_commit) = ensure_tag_plan_targets_commit(plan).await? {
-            plan.reference._hash = peeled_commit;
+            plan.reference = libra_protocol::root_internal::new_discovered_reference(
+                peeled_commit,
+                plan.reference.name().to_string(),
+            );
         }
     }
 
@@ -5994,14 +5995,14 @@ async fn fetch_repository_with_result_internal(
             {
                 continue;
             }
-            if current_head_oid.as_deref() != Some(plan.reference._hash.as_str()) {
+            if current_head_oid.as_deref() != Some(plan.reference.hash()) {
                 let forced =
-                    fetch_update_is_forced(current_head_oid.as_deref(), &plan.reference._hash);
+                    fetch_update_is_forced(current_head_oid.as_deref(), plan.reference.hash());
                 if forced && !force && !plan.force {
                     deferred_checked_out_rejections.push(FetchRefRejection {
                         remote_ref: plan.destination.clone(),
                         old_oid: current_head_oid.clone(),
-                        new_oid: plan.reference._hash.clone(),
+                        new_oid: plan.reference.hash().to_string(),
                         reason: format!(
                             "non-fast-forward update to '{}' requires '+' in the refspec",
                             plan.destination
@@ -6247,12 +6248,12 @@ async fn fetch_repository_with_result_internal(
         ref_plans
             .iter()
             .find(|plan| !plan.update_tracking)
-            .map(|plan| plan.reference._hash.clone())
+            .map(|plan| plan.reference.hash().to_string())
     };
     let tracked_ref_mappings = ref_plans
         .iter()
         .filter(|plan| plan.update_tracking)
-        .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+        .map(|plan| (plan.reference.name().to_string(), plan.destination.clone()))
         .collect();
     let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
     Ok((
@@ -8255,18 +8256,18 @@ async fn compute_fetch_ref_preview(
             rejected.push(FetchRefRejection {
                 remote_ref: plan.destination.clone(),
                 old_oid,
-                new_oid: plan.reference._hash.clone(),
+                new_oid: plan.reference.hash().to_string(),
                 reason: message,
             });
             continue;
         }
-        if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+        if old_oid.as_deref() == Some(plan.reference.hash()) {
             continue;
         }
         let forced = if tag_destination {
             old_oid.is_some()
         } else {
-            fetch_update_force_status(old_oid.as_deref(), &plan.reference._hash).unwrap_or(false)
+            fetch_update_force_status(old_oid.as_deref(), plan.reference.hash()).unwrap_or(false)
         };
         if forced && !force_override && !plan.force {
             let message = if tag_destination {
@@ -8283,7 +8284,7 @@ async fn compute_fetch_ref_preview(
             rejected.push(FetchRefRejection {
                 remote_ref: plan.destination.clone(),
                 old_oid,
-                new_oid: plan.reference._hash.clone(),
+                new_oid: plan.reference.hash().to_string(),
                 reason: message,
             });
             continue;
@@ -8291,7 +8292,7 @@ async fn compute_fetch_ref_preview(
         updates.push(FetchRefUpdate {
             remote_ref: plan.destination.clone(),
             old_oid,
-            new_oid: plan.reference._hash.clone(),
+            new_oid: plan.reference.hash().to_string(),
             forced,
         });
     }
@@ -8428,10 +8429,10 @@ fn build_fetch_head_records(
     let mut records = ref_plans
         .iter()
         .map(|plan| FetchHeadRecord {
-            oid: plan.reference._hash.clone(),
-            source_ref: plan.reference._ref.clone(),
+            oid: plan.reference.hash().to_string(),
+            source_ref: plan.reference.name().to_string(),
             merge_candidate: explicit_refspec
-                || (plan.reference._ref == HEAD && !plan.update_tracking),
+                || (plan.reference.name() == HEAD && !plan.update_tracking),
             wrote_local_ref: plan.update_tracking
                 && (!explicit_refspec || explicit_destination || plan.explicit_destination),
         })
@@ -8444,10 +8445,10 @@ fn build_fetch_head_records(
         records.extend(
             tags_to_persist
                 .iter()
-                .filter(|tag| !existing_sources.contains(&tag._ref))
+                .filter(|tag| !existing_sources.contains(tag.name()))
                 .map(|tag| FetchHeadRecord {
-                    oid: tag._hash.clone(),
-                    source_ref: tag._ref.clone(),
+                    oid: tag.hash().to_string(),
+                    source_ref: tag.name().to_string(),
                     merge_candidate: false,
                     wrote_local_ref: true,
                 }),
@@ -8649,8 +8650,8 @@ pub(crate) fn resolve_remote_default_branch(
     if let Some(remote_head) = remote_head
         && let Some(branch) = ref_heads
             .iter()
-            .find(|r| r._hash == remote_head._hash)
-            .and_then(|r| r._ref.strip_prefix("refs/heads/"))
+            .find(|r| r.hash() == remote_head.hash())
+            .and_then(|r| r.name().strip_prefix("refs/heads/"))
     {
         return Some(branch.to_string());
     }
@@ -8660,10 +8661,10 @@ pub(crate) fn resolve_remote_default_branch(
     }
     ref_heads
         .iter()
-        .find(|r| r._ref == "refs/heads/main")
-        .or_else(|| ref_heads.iter().find(|r| r._ref == "refs/heads/master"))
+        .find(|r| r.name() == "refs/heads/main")
+        .or_else(|| ref_heads.iter().find(|r| r.name() == "refs/heads/master"))
         .or(ref_heads.first())
-        .and_then(|r| r._ref.strip_prefix("refs/heads/"))
+        .and_then(|r| r.name().strip_prefix("refs/heads/"))
         .map(str::to_owned)
 }
 
@@ -8730,11 +8731,11 @@ fn collect_live_prune_destinations(
                 continue;
             };
             for reference in advertised {
-                if reference._ref.ends_with("^{}") || reference._ref == HEAD {
+                if reference.name().ends_with("^{}") || reference.name() == HEAD {
                     continue;
                 }
                 if let Some(middle) = reference
-                    ._ref
+                    .name()
                     .strip_prefix(source_prefix)
                     .and_then(|value| value.strip_suffix(source_suffix))
                 {
@@ -9307,9 +9308,9 @@ async fn prune_after_fetch(
             let live = advertised
                 .iter()
                 .filter(|reference| {
-                    reference._ref.starts_with("refs/") && !reference._ref.ends_with("^{}")
+                    reference.name().starts_with("refs/") && !reference.name().ends_with("^{}")
                 })
-                .map(|reference| reference._ref.clone())
+                .map(|reference| reference.name().to_string())
                 .collect::<HashSet<_>>();
             return prune_stale_mirror_refs(&live, dry_run).await;
         }
@@ -9328,9 +9329,9 @@ async fn prune_after_fetch(
         let live = advertised
             .iter()
             .filter(|reference| {
-                reference._ref.starts_with("refs/") && !reference._ref.ends_with("^{}")
+                reference.name().starts_with("refs/") && !reference.name().ends_with("^{}")
             })
-            .map(|reference| reference._ref.clone())
+            .map(|reference| reference.name().to_string())
             .collect::<HashSet<_>>();
         prune_stale_mirror_refs(&live, dry_run).await
     } else {
@@ -9817,15 +9818,15 @@ async fn update_references(
                                 ),
                             })?
                     };
-                    if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                    if old_oid.as_deref() == Some(plan.reference.hash()) {
                         continue;
                     }
-                    let forced = fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                    let forced = fetch_update_is_forced(old_oid.as_deref(), plan.reference.hash());
                     if forced && !force_override && !plan.force {
                         ref_rejections.push(FetchRefRejection {
                             remote_ref: plan.destination.clone(),
                             old_oid,
-                            new_oid: plan.reference._hash.clone(),
+                            new_oid: plan.reference.hash().to_string(),
                             reason: format!(
                                 "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                                 plan.destination
@@ -9833,11 +9834,12 @@ async fn update_references(
                         });
                         continue;
                     }
-                    staged_generic_oids.insert(storage_name.clone(), plan.reference._hash.clone());
+                    staged_generic_oids
+                        .insert(storage_name.clone(), plan.reference.hash().to_string());
                     prepared_generic.push(PreparedRedbGenericUpdate {
                         full_ref: storage_name,
                         old_oid,
-                        new_oid: plan.reference._hash.clone(),
+                        new_oid: plan.reference.hash().to_string(),
                         forced,
                     });
                     continue;
@@ -9948,18 +9950,18 @@ async fn update_references(
                     ref_rejections.push(FetchRefRejection {
                         remote_ref: plan.destination.clone(),
                         old_oid,
-                        new_oid: plan.reference._hash.clone(),
+                        new_oid: plan.reference.hash().to_string(),
                         reason: message,
                     });
                     continue;
                 }
-                if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                if old_oid.as_deref() == Some(plan.reference.hash()) {
                     continue;
                 }
                 let forced = if tag_destination {
                     old_oid.is_some()
                 } else {
-                    fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash)
+                    fetch_update_is_forced(old_oid.as_deref(), plan.reference.hash())
                 };
                 if forced && !force_override && !plan.force {
                     let message = if tag_destination {
@@ -9976,14 +9978,14 @@ async fn update_references(
                     ref_rejections.push(FetchRefRejection {
                         remote_ref: plan.destination.clone(),
                         old_oid,
-                        new_oid: plan.reference._hash.clone(),
+                        new_oid: plan.reference.hash().to_string(),
                         reason: message,
                     });
                     continue;
                 }
                 let context = ReflogContext {
                     old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
-                    new_oid: plan.reference._hash.clone(),
+                    new_oid: plan.reference.hash().to_string(),
                     action: ReflogAction::Fetch,
                 };
                 let reflog_write =
@@ -9995,7 +9997,7 @@ async fn update_references(
                                 plan.destination
                             ),
                         })?;
-                let new_target = RefTarget::Direct(plan.reference._hash.clone());
+                let new_target = RefTarget::Direct(plan.reference.hash().to_string());
                 staged_targets.insert(key.clone(), Some(new_target.clone()));
                 prepared.push(PreparedRedbRefUpdate {
                     key,
@@ -10005,7 +10007,7 @@ async fn update_references(
                     reflog_write,
                     forced,
                     old_oid,
-                    new_oid: plan.reference._hash.clone(),
+                    new_oid: plan.reference.hash().to_string(),
                 });
             }
 
@@ -10022,11 +10024,11 @@ async fn update_references(
             let mut prepared_tags = Vec::new();
             if let Some(tag_req) = atomic_tags {
                 for tag in tag_req.tags {
-                    if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                    if tag.name().ends_with("^{}") || !tag.name().starts_with("refs/tags/") {
                         continue;
                     }
                     let key = RefKey::Tag {
-                        name: tag._ref.clone(),
+                        name: tag.name().to_string(),
                     };
                     let existing = if let Some(staged) = staged_targets.get(&key) {
                         staged.clone()
@@ -10037,7 +10039,7 @@ async fn update_references(
                             .map_err(|error| FetchError::UpdateRefs {
                                 message: format!(
                                     "failed to inspect existing tag '{}': {error}",
-                                    tag._ref
+                                    tag.name()
                                 ),
                             })?
                     };
@@ -10045,39 +10047,39 @@ async fn update_references(
                         RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
                     });
                     match existing_oid {
-                        Some(ref oid) if oid == &tag._hash => {}
+                        Some(ref oid) if oid == tag.hash() => {}
                         Some(old) if tag_req.force => {
-                            let new_target = RefTarget::Direct(tag._hash.clone());
+                            let new_target = RefTarget::Direct(tag.hash().to_string());
                             staged_targets.insert(key.clone(), Some(new_target));
                             prepared_tags.push(PreparedRedbTagWrite {
                                 key,
-                                remote_ref: tag._ref.clone(),
+                                remote_ref: tag.name().to_string(),
                                 existing,
                                 old_oid: Some(old),
-                                new_oid: tag._hash.clone(),
+                                new_oid: tag.hash().to_string(),
                                 forced: true,
                             });
                         }
                         Some(old) if tag_req.fail_on_conflict => {
                             tag_rejections.push(FetchRefRejection {
-                                remote_ref: tag._ref.clone(),
+                                remote_ref: tag.name().to_string(),
                                 old_oid: Some(old),
-                                new_oid: tag._hash.clone(),
-                                reason: format!("would clobber existing tag '{}'", tag._ref),
+                                new_oid: tag.hash().to_string(),
+                                reason: format!("would clobber existing tag '{}'", tag.name()),
                             });
                         }
                         Some(_) => {
-                            deferred_tag_warnings.push(tag._ref.clone());
+                            deferred_tag_warnings.push(tag.name().to_string());
                         }
                         None => {
-                            let new_target = RefTarget::Direct(tag._hash.clone());
+                            let new_target = RefTarget::Direct(tag.hash().to_string());
                             staged_targets.insert(key.clone(), Some(new_target));
                             prepared_tags.push(PreparedRedbTagWrite {
                                 key,
-                                remote_ref: tag._ref.clone(),
+                                remote_ref: tag.name().to_string(),
                                 existing: None,
                                 old_oid: None,
-                                new_oid: tag._hash.clone(),
+                                new_oid: tag.hash().to_string(),
                                 forced: false,
                             });
                         }
@@ -10101,7 +10103,7 @@ async fn update_references(
             let mapped_branch = remote_default_branch.as_ref().and_then(|branch_name| {
                 let source_ref = format!("refs/heads/{branch_name}");
                 plans.iter().find_map(|plan| {
-                    (plan.update_tracking && plan.reference._ref == source_ref)
+                    (plan.update_tracking && plan.reference.name() == source_ref)
                         .then(|| plan.destination.strip_prefix(&tracking_prefix))
                         .flatten()
                 })
@@ -10435,7 +10437,7 @@ async fn update_references(
                                     })?
                                     .and_then(|row| row.commit)
                             };
-                            if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                            if old_oid.as_deref() == Some(plan.reference.hash()) {
                                 continue;
                             }
                             let forced = old_oid.is_some();
@@ -10443,7 +10445,7 @@ async fn update_references(
                                 ref_rejections.push(FetchRefRejection {
                                     remote_ref: plan.destination.clone(),
                                     old_oid,
-                                    new_oid: plan.reference._hash.clone(),
+                                    new_oid: plan.reference.hash().to_string(),
                                     reason: format!(
                                         "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
                                         plan.destination
@@ -10452,12 +10454,12 @@ async fn update_references(
                                 continue;
                             }
                             staged_tag_oids
-                                .insert(storage_name.clone(), plan.reference._hash.clone());
+                                .insert(storage_name.clone(), plan.reference.hash().to_string());
                             prepared.push(PreparedSqliteRefUpdate::Tag {
                                 storage_name,
                                 destination: plan.destination.clone(),
                                 old_oid,
-                                new_oid: plan.reference._hash.clone(),
+                                new_oid: plan.reference.hash().to_string(),
                                 forced,
                             });
                             continue;
@@ -10482,16 +10484,16 @@ async fn update_references(
                                         })?
                                         .map(|oid| oid.to_string())
                                 };
-                            if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                            if old_oid.as_deref() == Some(plan.reference.hash()) {
                                 continue;
                             }
                             let forced =
-                                fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                                fetch_update_is_forced(old_oid.as_deref(), plan.reference.hash());
                             if forced && !force_override && !plan.force {
                                 ref_rejections.push(FetchRefRejection {
                                     remote_ref: plan.destination.clone(),
                                     old_oid,
-                                    new_oid: plan.reference._hash.clone(),
+                                    new_oid: plan.reference.hash().to_string(),
                                     reason: format!(
                                         "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                                         plan.destination
@@ -10500,11 +10502,11 @@ async fn update_references(
                                 continue;
                             }
                             staged_generic_oids
-                                .insert(storage_name.clone(), plan.reference._hash.clone());
+                                .insert(storage_name.clone(), plan.reference.hash().to_string());
                             prepared.push(PreparedSqliteRefUpdate::Generic {
                                 full_ref: storage_name,
                                 old_oid,
-                                new_oid: plan.reference._hash.clone(),
+                                new_oid: plan.reference.hash().to_string(),
                                 forced,
                             });
                             continue;
@@ -10541,22 +10543,22 @@ async fn update_references(
                             ref_rejections.push(FetchRefRejection {
                                 remote_ref: plan.destination.clone(),
                                 old_oid,
-                                new_oid: plan.reference._hash.clone(),
+                                new_oid: plan.reference.hash().to_string(),
                                 reason: message,
                             });
                             continue;
                         }
-                        if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                        if old_oid.as_deref() == Some(plan.reference.hash()) {
                             continue;
                         }
 
                         let forced =
-                            fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                            fetch_update_is_forced(old_oid.as_deref(), plan.reference.hash());
                         if forced && !force_override && !plan.force {
                             ref_rejections.push(FetchRefRejection {
                                 remote_ref: plan.destination.clone(),
                                 old_oid,
-                                new_oid: plan.reference._hash.clone(),
+                                new_oid: plan.reference.hash().to_string(),
                                 reason: format!(
                                     "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                                     plan.destination
@@ -10566,13 +10568,13 @@ async fn update_references(
                         }
 
                         staged_branch_oids
-                            .insert(branch_stage_key, plan.reference._hash.clone());
+                            .insert(branch_stage_key, plan.reference.hash().to_string());
                         prepared.push(PreparedSqliteRefUpdate::Branch {
                             storage_name,
                             remote_scope,
                             destination: plan.destination.clone(),
                             old_oid,
-                            new_oid: plan.reference._hash.clone(),
+                            new_oid: plan.reference.hash().to_string(),
                             forced,
                         });
                     }
@@ -10589,54 +10591,54 @@ async fn update_references(
                     // mutating any tracking ref, reflog, tag, or remote HEAD row.
                     if let Some(tag_req) = atomic_tags_owned {
                         for tag in &tag_req.tags {
-                            if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                            if tag.name().ends_with("^{}") || !tag.name().starts_with("refs/tags/") {
                                 continue;
                             }
-                            let existing_tag = if let Some(staged) = staged_tag_oids.get(&tag._ref)
+                            let existing_tag = if let Some(staged) = staged_tag_oids.get(tag.name())
                             {
                                 Some(Some(staged.clone()))
                             } else {
                                 ref_model::Entity::find()
-                                    .filter(ref_model::Column::Name.eq(tag._ref.clone()))
+                                    .filter(ref_model::Column::Name.eq(tag.name().to_string()))
                                     .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
                                     .one(txn)
                                     .await
                                     .map_err(|error| FetchError::UpdateRefs {
                                         message: format!(
                                             "failed to inspect existing tag '{}': {error}",
-                                            tag._ref
+                                            tag.name()
                                         ),
                                     })?
                                     .map(|row| row.commit)
                             };
                             match existing_tag {
-                                Some(Some(ref oid)) if oid == &tag._hash => {}
+                                Some(Some(ref oid)) if oid == tag.hash() => {}
                                 Some(old_oid) if tag_req.force => {
-                                    staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                    staged_tag_oids.insert(tag.name().to_string(), tag.hash().to_string());
                                     prepared_tags.push(PreparedSqliteTagWrite {
-                                        remote_ref: tag._ref.clone(),
+                                        remote_ref: tag.name().to_string(),
                                         old_oid,
-                                        new_oid: tag._hash.clone(),
+                                        new_oid: tag.hash().to_string(),
                                         forced: true,
                                     });
                                 }
                                 Some(old_oid) if tag_req.fail_on_conflict => {
                                     tag_rejections.push(FetchRefRejection {
-                                        remote_ref: tag._ref.clone(),
+                                        remote_ref: tag.name().to_string(),
                                         old_oid,
-                                        new_oid: tag._hash.clone(),
-                                        reason: format!("would clobber existing tag '{}'", tag._ref),
+                                        new_oid: tag.hash().to_string(),
+                                        reason: format!("would clobber existing tag '{}'", tag.name()),
                                     });
                                 }
                                 Some(_) => {
-                                    deferred_tag_warnings.push(tag._ref.clone());
+                                    deferred_tag_warnings.push(tag.name().to_string());
                                 }
                                 None => {
-                                    staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                    staged_tag_oids.insert(tag.name().to_string(), tag.hash().to_string());
                                     prepared_tags.push(PreparedSqliteTagWrite {
-                                        remote_ref: tag._ref.clone(),
+                                        remote_ref: tag.name().to_string(),
                                         old_oid: None,
-                                        new_oid: tag._hash.clone(),
+                                        new_oid: tag.hash().to_string(),
                                         forced: false,
                                     });
                                 }
@@ -10818,7 +10820,7 @@ async fn update_references(
                     let mapped_branch = remote_default_branch.as_ref().and_then(|branch_name| {
                         let source_ref = format!("refs/heads/{branch_name}");
                         plans.iter().find_map(|plan| {
-                            (plan.update_tracking && plan.reference._ref == source_ref)
+                            (plan.update_tracking && plan.reference.name() == source_ref)
                                 .then(|| plan.destination.strip_prefix(&tracking_prefix))
                                 .flatten()
                         })
@@ -10988,11 +10990,11 @@ async fn prune_stale_tags(
 ) -> Result<Vec<String>, FetchError> {
     let advertised: HashSet<String> = discovery_refs
         .iter()
-        .filter(|r| r._ref.starts_with("refs/tags/") && !r._ref.ends_with("^{}"))
+        .filter(|r| r.name().starts_with("refs/tags/") && !r.name().ends_with("^{}"))
         .map(|r| {
-            r._ref
+            r.name()
                 .strip_prefix("refs/tags/")
-                .unwrap_or(&r._ref)
+                .unwrap_or(r.name())
                 .to_string()
         })
         .collect();
@@ -11136,7 +11138,7 @@ fn select_autofollow_tags(
 ) -> Result<Vec<DiscRef>, FetchError> {
     let mut parsed = Vec::new();
     for tag in tags {
-        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(&tag._hash) {
+        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(tag.hash()) {
             parsed.push((tag, oid));
         }
     }
@@ -11213,11 +11215,11 @@ async fn persist_fetched_tags(
             let mut staged_targets: std::collections::HashMap<RefKey, Option<RefTarget>> =
                 std::collections::HashMap::new();
             for tag in &tags {
-                if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                if tag.name().ends_with("^{}") || !tag.name().starts_with("refs/tags/") {
                     continue;
                 }
                 let key = RefKey::Tag {
-                    name: tag._ref.clone(),
+                    name: tag.name().to_string(),
                 };
                 let existing = if let Some(staged) = staged_targets.get(&key) {
                     staged.clone()
@@ -11228,7 +11230,7 @@ async fn persist_fetched_tags(
                         .map_err(|error| FetchError::UpdateRefs {
                             message: format!(
                                 "failed to inspect existing tag '{}': {error}",
-                                tag._ref
+                                tag.name()
                             ),
                         })?
                 };
@@ -11236,39 +11238,39 @@ async fn persist_fetched_tags(
                     RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
                 });
                 match existing_oid {
-                    Some(ref oid) if oid == &tag._hash => {}
+                    Some(ref oid) if oid == tag.hash() => {}
                     Some(old) if force => {
-                        let new_target = RefTarget::Direct(tag._hash.clone());
+                        let new_target = RefTarget::Direct(tag.hash().to_string());
                         staged_targets.insert(key.clone(), Some(new_target));
                         prepared.push(PreparedRedbTagWrite {
                             key,
-                            remote_ref: tag._ref.clone(),
+                            remote_ref: tag.name().to_string(),
                             existing,
                             old_oid: Some(old),
-                            new_oid: tag._hash.clone(),
+                            new_oid: tag.hash().to_string(),
                             forced: true,
                         });
                     }
                     Some(old) if fail_on_conflict => {
                         rejected.push(FetchRefRejection {
-                            remote_ref: tag._ref.clone(),
+                            remote_ref: tag.name().to_string(),
                             old_oid: Some(old),
-                            new_oid: tag._hash.clone(),
-                            reason: format!("would clobber existing tag '{}'", tag._ref),
+                            new_oid: tag.hash().to_string(),
+                            reason: format!("would clobber existing tag '{}'", tag.name()),
                         });
                     }
                     Some(_) => {
-                        deferred_warnings.push(tag._ref.clone());
+                        deferred_warnings.push(tag.name().to_string());
                     }
                     None => {
-                        let new_target = RefTarget::Direct(tag._hash.clone());
+                        let new_target = RefTarget::Direct(tag.hash().to_string());
                         staged_targets.insert(key.clone(), Some(new_target));
                         prepared.push(PreparedRedbTagWrite {
                             key,
-                            remote_ref: tag._ref.clone(),
+                            remote_ref: tag.name().to_string(),
                             existing: None,
                             old_oid: None,
-                            new_oid: tag._hash.clone(),
+                            new_oid: tag.hash().to_string(),
                             forced: false,
                         });
                     }
@@ -11353,35 +11355,35 @@ async fn persist_fetched_tags(
                     let mut staged_tag_oids: std::collections::HashMap<String, String> =
                         std::collections::HashMap::new();
                     for tag in &tags {
-                        if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                        if tag.name().ends_with("^{}") || !tag.name().starts_with("refs/tags/") {
                             continue;
                         }
-                        let existing = if let Some(staged) = staged_tag_oids.get(&tag._ref) {
+                        let existing = if let Some(staged) = staged_tag_oids.get(tag.name()) {
                             Some(Some(staged.clone()))
                         } else {
                             ref_model::Entity::find()
-                                .filter(ref_model::Column::Name.eq(tag._ref.clone()))
+                                .filter(ref_model::Column::Name.eq(tag.name().to_string()))
                                 .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
                                 .one(txn)
                                 .await
                                 .map_err(|error| FetchError::UpdateRefs {
                                     message: format!(
                                         "failed to inspect existing tag '{}': {error}",
-                                        tag._ref
+                                        tag.name()
                                     ),
                                 })?
                                 .map(|row| row.commit)
                         };
                         match existing {
-                            Some(Some(ref oid)) if oid == &tag._hash => {
+                            Some(Some(ref oid)) if oid == tag.hash() => {
                                 // Already up to date — nothing to report.
                             }
                             Some(old) if force => {
-                                staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                staged_tag_oids.insert(tag.name().to_string(), tag.hash().to_string());
                                 prepared.push(PreparedSqliteTagWrite {
-                                    remote_ref: tag._ref.clone(),
+                                    remote_ref: tag.name().to_string(),
                                     old_oid: old,
-                                    new_oid: tag._hash.clone(),
+                                    new_oid: tag.hash().to_string(),
                                     forced: true,
                                 });
                             }
@@ -11391,21 +11393,21 @@ async fn persist_fetched_tags(
                                 // tags of this batch have landed (Git parity). An
                                 // auto-follow fetch (no `--tags`) never fails here.
                                 rejected.push(FetchRefRejection {
-                                    remote_ref: tag._ref.clone(),
+                                    remote_ref: tag.name().to_string(),
                                     old_oid: old,
-                                    new_oid: tag._hash.clone(),
-                                    reason: format!("would clobber existing tag '{}'", tag._ref),
+                                    new_oid: tag.hash().to_string(),
+                                    reason: format!("would clobber existing tag '{}'", tag.name()),
                                 });
                             }
                             Some(_) => {
-                                deferred_warnings.push(tag._ref.clone());
+                                deferred_warnings.push(tag.name().to_string());
                             }
                             None => {
-                                staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                staged_tag_oids.insert(tag.name().to_string(), tag.hash().to_string());
                                 prepared.push(PreparedSqliteTagWrite {
-                                    remote_ref: tag._ref.clone(),
+                                    remote_ref: tag.name().to_string(),
                                     old_oid: None,
-                                    new_oid: tag._hash.clone(),
+                                    new_oid: tag.hash().to_string(),
                                     forced: false,
                                 });
                             }
@@ -11850,10 +11852,10 @@ mod tests {
         }
 
         fn tag(hash: &str, name: &str) -> super::DiscRef {
-            super::DiscRef {
-                _hash: hash.to_string(),
-                _ref: name.to_string(),
-            }
+            libra_protocol::root_internal::new_discovered_reference(
+                hash.to_string(),
+                name.to_string(),
+            )
         }
 
         let present = ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[1; 20]);
@@ -11878,7 +11880,7 @@ mod tests {
         )
         .expect("absence still drops the tag");
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0]._ref, "refs/tags/kept");
+        assert_eq!(selected[0].name(), "refs/tags/kept");
 
         let error =
             super::select_autofollow_tags(&storage, vec![tag(&failed.to_string(), "refs/tags/v1")])
@@ -11953,7 +11955,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn pkt_line_header_three_transports_bad_header_net_002() {
-        use crate::internal::protocol::{git_client::tests as git, ssh_client::tests as ssh};
+        use crate::internal::protocol_root_tests::{git_client as git, ssh_client as ssh};
         // Real asynchronous reader loops, followed by the public PacketRead CLI
         // conversion. Actual command discovery is covered by the TCP E2E gate.
         for (header, expected) in pkt13_bad_headers() {
@@ -12060,7 +12062,7 @@ mod tests {
     async fn pkt_line_header_shared_helper_single_source() {
         use crate::{
             git_protocol::{decode_pkt_line_header, read_pkt_line},
-            internal::protocol::{git_client::tests as git, ssh_client::tests as ssh},
+            internal::protocol_root_tests::{git_client as git, ssh_client as ssh},
         };
         for (header, expected) in pkt13_bad_headers() {
             assert_eq!(decode_pkt_line_header(header), Err(expected));
@@ -12452,10 +12454,12 @@ mod tests {
 
     #[test]
     fn resolve_remote_default_branch_prefers_symref_then_oid_then_heuristic() {
-        use super::{DiscRef, resolve_remote_default_branch};
-        let dr = |oid: &str, name: &str| DiscRef {
-            _hash: oid.to_string(),
-            _ref: name.to_string(),
+        use super::resolve_remote_default_branch;
+        let dr = |oid: &str, name: &str| {
+            libra_protocol::root_internal::new_discovered_reference(
+                oid.to_string(),
+                name.to_string(),
+            )
         };
         let heads = vec![
             dr("aaa", "refs/heads/master"),
@@ -12490,10 +12494,11 @@ mod tests {
 
     #[test]
     fn mirror_wildcard_refspec_expands_all_non_tag_refs() {
-        use super::DiscRef;
-        let dr = |oid: &str, name: &str| DiscRef {
-            _hash: oid.to_string(),
-            _ref: name.to_string(),
+        let dr = |oid: &str, name: &str| {
+            libra_protocol::root_internal::new_discovered_reference(
+                oid.to_string(),
+                name.to_string(),
+            )
         };
         let spec =
             super::parse_fetch_refspec("+refs/*:refs/*", "origin").expect("mirror refspec parses");
@@ -12826,16 +12831,14 @@ mod tests {
 
     #[test]
     fn all_refspecs_are_not_merge_candidates() {
-        use super::{
-            DiscRef, FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head,
-        };
+        use super::{FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head};
 
         let plans = vec![
             FetchRefPlan {
-                reference: DiscRef {
-                    _hash: "1".repeat(40),
-                    _ref: "refs/heads/main".to_string(),
-                },
+                reference: libra_protocol::root_internal::new_discovered_reference(
+                    "1".repeat(40),
+                    "refs/heads/main".to_string(),
+                ),
                 destination: "refs/remotes/origin/main".to_string(),
                 force: true,
                 extra_wants: Vec::new(),
@@ -12843,10 +12846,10 @@ mod tests {
                 explicit_destination: false,
             },
             FetchRefPlan {
-                reference: DiscRef {
-                    _hash: "2".repeat(40),
-                    _ref: "refs/heads/dev".to_string(),
-                },
+                reference: libra_protocol::root_internal::new_discovered_reference(
+                    "2".repeat(40),
+                    "refs/heads/dev".to_string(),
+                ),
                 destination: "refs/remotes/origin/dev".to_string(),
                 force: true,
                 extra_wants: Vec::new(),
@@ -12867,25 +12870,23 @@ mod tests {
 
     #[test]
     fn followed_tags_are_excluded_and_explicit_tags_are_not_merge_candidates() {
-        use super::{
-            DiscRef, FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head,
-        };
+        use super::{FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head};
 
         let plans = vec![FetchRefPlan {
-            reference: DiscRef {
-                _hash: "1".repeat(40),
-                _ref: "refs/heads/left".to_string(),
-            },
+            reference: libra_protocol::root_internal::new_discovered_reference(
+                "1".repeat(40),
+                "refs/heads/left".to_string(),
+            ),
             destination: "refs/remotes/origin/left".to_string(),
             force: true,
             extra_wants: Vec::new(),
             update_tracking: false,
             explicit_destination: false,
         }];
-        let tags = vec![DiscRef {
-            _hash: "3".repeat(40),
-            _ref: "refs/tags/v1.0".to_string(),
-        }];
+        let tags = vec![libra_protocol::root_internal::new_discovered_reference(
+            "3".repeat(40),
+            "refs/tags/v1.0".to_string(),
+        )];
 
         // AutoFollow excludes tags from FETCH_HEAD (matching Git / #976).
         let autofollow =
@@ -15203,25 +15204,25 @@ mod tests {
 
         use git_internal::hash::HashKind;
 
-        use crate::{command::bundle::bundle_uri::BundleVerification, internal::protocol::DiscRef};
+        use crate::command::bundle::bundle_uri::BundleVerification;
 
         let commit_hex = "4444444444444444444444444444444444444444";
         let commit_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, commit_hex).unwrap();
         let ref_plans = vec![super::FetchRefPlan {
-            reference: DiscRef {
-                _ref: "refs/heads/topic".to_string(),
-                _hash: commit_hex.to_string(),
-            },
+            reference: libra_protocol::root_internal::new_discovered_reference(
+                commit_hex.to_string(),
+                "refs/heads/topic".to_string(),
+            ),
             destination: "refs/remotes/origin/topic".to_string(),
             force: true,
             extra_wants: Vec::new(),
             update_tracking: true,
             explicit_destination: false,
         }];
-        let tags_to_persist = vec![DiscRef {
-            _ref: "refs/tags/B".to_string(),
-            _hash: commit_hex.to_string(),
-        }];
+        let tags_to_persist = vec![libra_protocol::root_internal::new_discovered_reference(
+            commit_hex.to_string(),
+            "refs/tags/B".to_string(),
+        )];
 
         // Case 1: without bundle verification, transport runs and tail builds FETCH_HEAD records.
         let mut want_with_transport = vec![commit_hex.to_string()];

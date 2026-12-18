@@ -3365,7 +3365,10 @@ fn restore_routes_index_publish() {
 #[test]
 fn production_index_publish_census() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src_root = manifest_dir.join("src");
+    let scan_roots = [
+        manifest_dir.join("src"),
+        manifest_dir.join("crates/libra-cloud/src"),
+    ];
 
     // Pre-existing out-of-scope files tracked for follow-up routing (outside
     // the I1041-04/06/07/08 publisher list in docs/development/plan/issues/1041.md).
@@ -3373,93 +3376,95 @@ fn production_index_publish_census() {
         "src/command/checkout.rs",
         "src/command/clone.rs",
         "src/command/switch.rs",
-        "src/command/cloud/restore.rs",
+        "crates/libra-cloud/src/restore.rs",
     ];
 
     let mut violations = Vec::new();
-    for entry in walkdir::WalkDir::new(&src_root) {
-        let entry = entry.expect("walk src/");
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(manifest_dir)
-            .expect("strip manifest_dir")
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "src/utils/index_tx.rs" || tracked_followups.contains(&rel.as_str()) {
-            continue;
-        }
-
-        let content = std::fs::read_to_string(path).expect("read rs file");
-        let lines: Vec<&str> = content.lines().collect();
-
-        // Find the start of a trailing `#[cfg(test)]` module so test fixtures
-        // are excluded while all production code above it is scanned.
-        let mut prod_end = lines.len();
-        for i in 0..lines.len() {
-            if lines[i].trim() == "#[cfg(test)]"
-                && let Some(next) = lines.get(i + 1)
-                && next.trim_start().starts_with("mod ")
-            {
-                prod_end = i;
-                break;
-            }
-        }
-
-        for (idx, line) in lines[..prod_end].iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
+    for src_root in &scan_roots {
+        for entry in walkdir::WalkDir::new(src_root) {
+            let entry = entry.expect("walk source root");
+            if !entry.file_type().is_file() {
                 continue;
             }
-            let ctx_start = idx.saturating_sub(2);
-            let ctx = lines[ctx_start..=idx].join(" ");
-            let ctx_lower = ctx.to_ascii_lowercase();
-
-            // 1. Direct `Index::save` calls (e.g. `index.save(&index_path)` or `empty.save(&tmp)`).
-            if trimmed.contains(".save(")
-                && !trimmed.contains(".save()")
-                && (ctx_lower.contains("index")
-                    || ctx_lower.contains("idx_file")
-                    || trimmed.contains("empty.save("))
-            {
-                violations.push(format!(
-                    "{rel}:{}: direct index .save(): {trimmed}",
-                    idx + 1
-                ));
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(manifest_dir)
+                .expect("strip manifest_dir")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "src/utils/index_tx.rs" || tracked_followups.contains(&rel.as_str()) {
+                continue;
             }
 
-            // 2. Direct `remove_file` on the repository index (excluding preview
-            //    lock/epoch/journal cleanup and temporary bundle indexes).
-            if trimmed.contains("remove_file(")
-                && (trimmed.contains("index_path")
-                    || trimmed.contains("index_file")
-                    || trimmed.contains("idx_file")
-                    || trimmed.contains("path::index()"))
-                && !trimmed.contains("index_tx::")
-                && !trimmed.contains("temp_index")
-            {
-                violations.push(format!(
-                    "{rel}:{}: direct index remove_file(): {trimmed}",
-                    idx + 1
-                ));
+            let content = std::fs::read_to_string(path).expect("read rs file");
+            let lines: Vec<&str> = content.lines().collect();
+
+            // Find the start of a trailing `#[cfg(test)]` module so test fixtures
+            // are excluded while all production code above it is scanned.
+            let mut prod_end = lines.len();
+            for i in 0..lines.len() {
+                if lines[i].trim() == "#[cfg(test)]"
+                    && let Some(next) = lines.get(i + 1)
+                    && next.trim_start().starts_with("mod ")
+                {
+                    prod_end = i;
+                    break;
+                }
             }
 
-            // 3. Direct `write_atomic` to the repository index.
-            if trimmed.contains("write_atomic(")
-                && (trimmed.contains("index_path")
-                    || trimmed.contains("index_file")
-                    || trimmed.contains("idx_file")
-                    || trimmed.contains("path::index()"))
-            {
-                violations.push(format!(
-                    "{rel}:{}: direct index write_atomic(): {trimmed}",
-                    idx + 1
-                ));
+            for (idx, line) in lines[..prod_end].iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                let ctx_start = idx.saturating_sub(2);
+                let ctx = lines[ctx_start..=idx].join(" ");
+                let ctx_lower = ctx.to_ascii_lowercase();
+
+                // 1. Direct `Index::save` calls (e.g. `index.save(&index_path)` or `empty.save(&tmp)`).
+                if trimmed.contains(".save(")
+                    && !trimmed.contains(".save()")
+                    && (ctx_lower.contains("index")
+                        || ctx_lower.contains("idx_file")
+                        || trimmed.contains("empty.save("))
+                {
+                    violations.push(format!(
+                        "{rel}:{}: direct index .save(): {trimmed}",
+                        idx + 1
+                    ));
+                }
+
+                // 2. Direct `remove_file` on the repository index (excluding preview
+                //    lock/epoch/journal cleanup and temporary bundle indexes).
+                if trimmed.contains("remove_file(")
+                    && (trimmed.contains("index_path")
+                        || trimmed.contains("index_file")
+                        || trimmed.contains("idx_file")
+                        || trimmed.contains("path::index()"))
+                    && !trimmed.contains("index_tx::")
+                    && !trimmed.contains("temp_index")
+                {
+                    violations.push(format!(
+                        "{rel}:{}: direct index remove_file(): {trimmed}",
+                        idx + 1
+                    ));
+                }
+
+                // 3. Direct `write_atomic` to the repository index.
+                if trimmed.contains("write_atomic(")
+                    && (trimmed.contains("index_path")
+                        || trimmed.contains("index_file")
+                        || trimmed.contains("idx_file")
+                        || trimmed.contains("path::index()"))
+                {
+                    violations.push(format!(
+                        "{rel}:{}: direct index write_atomic(): {trimmed}",
+                        idx + 1
+                    ));
+                }
             }
         }
     }

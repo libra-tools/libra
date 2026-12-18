@@ -31,13 +31,7 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use git_internal::{
     hash::{HashKind, ObjectHash},
-    internal::object::{
-        ObjectTrait,
-        commit::Commit,
-        tag::Tag as GitTag,
-        tree::{Tree, TreeItemMode},
-        types::ObjectType,
-    },
+    internal::object::commit::Commit,
 };
 use sea_orm::EntityTrait;
 use serde::Serialize;
@@ -2231,7 +2225,9 @@ fn peel_tag_oid_for_packed_refs(raw_oid: &str) -> Option<String> {
     let mut current = crate::internal::object_format::parse_repo_oid(raw_oid).ok()?;
     let mut peeled = None;
     for _ in 0..64 {
-        let Ok(tag) = crate::command::load_object::<GitTag>(&current) else {
+        let Ok(tag) =
+            crate::command::load_object::<git_internal::internal::object::tag::Tag>(&current)
+        else {
             break;
         };
         current = tag.object_hash;
@@ -6472,40 +6468,7 @@ fn walk_reachable(
 }
 
 /// Append raw Git graph edges. A gitlink belongs to its submodule repository.
-pub(crate) fn extend_object_references(
-    oid: ObjectHash,
-    kind: ObjectType,
-    data: &[u8],
-    shallow: bool,
-    stack: &mut Vec<ObjectHash>,
-) -> Result<(), git_internal::errors::GitError> {
-    match kind {
-        ObjectType::Commit => {
-            let commit = Commit::from_bytes(data, oid)?;
-            stack.push(commit.tree_id);
-            if !shallow {
-                stack.extend(commit.parent_commit_ids);
-            }
-        }
-        ObjectType::Tree => {
-            let tree = Tree::from_bytes(data, oid)?;
-            stack.extend(
-                tree.tree_items
-                    .into_iter()
-                    .filter(|item| item.mode != TreeItemMode::Commit)
-                    .map(|item| item.id),
-            );
-        }
-        ObjectType::Tag => stack.push(GitTag::from_bytes(data, oid)?.object_hash),
-        ObjectType::Blob => {}
-        other => {
-            return Err(git_internal::errors::GitError::InvalidObjectInfo(format!(
-                "unsupported reachable object type {other}"
-            )));
-        }
-    }
-    Ok(())
-}
+pub(crate) use libra_core::utils::object_ext::extend_object_references;
 
 /// Expand a v2 operation view manifest after its blob has been rooted.
 ///
@@ -6604,9 +6567,7 @@ pub(crate) fn list_loose_objects(repo_path: &Path) -> io::Result<Vec<(String, Pa
 ///
 /// Width-based inference (20 → SHA-1 / 32 → SHA-256) is forbidden under
 /// plan-20260907 B3-08 / GC-B3-02 — blake3 OIDs are also 32 bytes.
-pub fn parse_object_hash(hex_str: &str) -> Option<ObjectHash> {
-    crate::internal::object_format::parse_repo_oid(hex_str).ok()
-}
+pub use libra_core::utils::object_ext::parse_object_hash;
 
 /// Remove empty directories under the given path.
 pub(crate) fn cleanup_empty_dirs(dir: &Path) -> io::Result<()> {
@@ -6638,6 +6599,8 @@ fn info_println(output: &OutputConfig, message: &str) {
 
 #[cfg(test)]
 mod tests {
+    use git_internal::internal::object::{tree::Tree, types::ObjectType};
+
     use super::*;
 
     struct ProbeFail;

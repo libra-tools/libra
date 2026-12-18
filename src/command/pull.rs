@@ -1957,7 +1957,7 @@ fn map_fetch_error_to_cli(error: &fetch::FetchError) -> CliError {
         {
             CliError::fatal(failure.to_string())
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
-                .with_hint(failure.hint())
+                .with_hint(libra_protocol::root_internal::ssh_connection_failed_hint(failure))
         }
         fetch::FetchError::FetchObjects { source, .. } if fetch::is_pkt_line_io_error(source) => {
             CliError::fatal(error.to_string())
@@ -2092,7 +2092,7 @@ fn map_fetch_discovery_error(message: String, source: &GitError) -> CliError {
         {
             CliError::fatal(failure.to_string())
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
-                .with_hint(failure.hint())
+                .with_hint(libra_protocol::root_internal::ssh_connection_failed_hint(failure))
         }
         GitError::IOError(error)
             if let Some(config_error) = error.get_ref().and_then(|inner| {
