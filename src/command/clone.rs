@@ -2363,6 +2363,7 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
 
     let canonical_git_dir = git_dir
         .canonicalize()
+        .map(util::normalize_canonical_path)
         .unwrap_or_else(|_| git_dir.to_path_buf());
     let pointer = format!("gitdir: {}\n", canonical_git_dir.display());
     if let Err(error) = fs::write(&storage, pointer) {
@@ -2389,6 +2390,7 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
     // gitdir or via `GIT_DIR` resolve back to the worktree cleanly.
     let canonical_worktree = worktree
         .canonicalize()
+        .map(util::normalize_canonical_path)
         .unwrap_or_else(|_| worktree.to_path_buf());
     if let Err(error) = crate::internal::gitmodules::set_storage_config(
         &canonical_git_dir,

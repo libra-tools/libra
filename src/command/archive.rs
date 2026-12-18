@@ -770,10 +770,18 @@ fn validate_extra_archive_path_bytes(bytes: &[u8], option_name: &str) -> Result<
     }
 
     if path.components().any(|component| {
+        #[cfg(windows)]
+        let unsafe_prefix = matches!(
+            component,
+            Component::Prefix(prefix) if !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        );
+        #[cfg(not(windows))]
+        let unsafe_prefix = matches!(component, Component::Prefix(_));
         matches!(
             component,
-            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_)
-        ) || is_reserved_libra_component_bytes(component.as_os_str().as_encoded_bytes())
+            Component::ParentDir | Component::CurDir | Component::RootDir
+        ) || unsafe_prefix
+            || is_reserved_libra_component_bytes(component.as_os_str().as_encoded_bytes())
     }) {
         return Err(CliError::command_usage(format!(
             "unsafe {option_name} path '{}'",
@@ -3212,7 +3220,7 @@ fn write_custom_tar_filter_archive<W: Write>(
     mtime: i64,
     commit_id: Option<ObjectHash>,
 ) -> CliResult<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let full_cmd = match level {
         Some(lvl) => format!("{command_str} -{lvl}"),
@@ -3221,12 +3229,32 @@ fn write_custom_tar_filter_archive<W: Write>(
 
     #[cfg(unix)]
     let mut cmd = {
+        use std::process::Command;
+
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(&full_cmd);
         c
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     let mut cmd = {
+        use std::os::windows::process::CommandExt as _;
+
+        let mut c =
+            libra_core::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(&full_cmd))
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to spawn archive filter '{filter_name}' ('{full_cmd}'): {error}"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut cmd = {
+        use std::process::Command;
+
         let mut c = Command::new("cmd");
         c.arg("/C").arg(&full_cmd);
         c
@@ -4005,6 +4033,11 @@ async fn execute_external_remote_archive(
             cmd.arg("-p").arg(p.to_string());
         }
         cmd.arg(&user_host).arg(&remote_shell_cmd);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
         return invoke_pkt_line_upload_archive_command(
             cmd,
             &format!("ssh {upload_cmd}"),
@@ -4028,7 +4061,23 @@ async fn execute_external_remote_archive(
                 .arg(&local_path);
             c
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let cmd = {
+            use std::os::windows::process::CommandExt as _;
+
+            let mut c = libra_core::utils::shell_cmd::build_shell_command(
+                exec_cmd,
+                &[local_path.as_os_str().to_os_string()],
+            )
+            .map_err(|error| {
+                CliError::fatal(format!("failed to spawn {exec_cmd}: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            c.creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(not(any(unix, windows)))]
         let cmd = {
             let mut c = Command::new("cmd");
             c.arg("/C").arg(exec_cmd).arg(&local_path);

@@ -1571,6 +1571,7 @@ fn upgrade_list_entries(
     name_only: bool,
     with_origin: bool,
     with_scope: bool,
+    unquoted_origin: bool,
 ) -> CliResult<Vec<ConfigListEntry>> {
     let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
         return Ok(Vec::new());
@@ -1578,7 +1579,7 @@ fn upgrade_list_entries(
     let origin = if with_origin {
         Some(
             upgrade_settings_path()
-                .map(|p| format!("file:{}", quote_origin_path(&p)))
+                .map(|p| format_file_origin(&p, unquoted_origin))
                 .map_err(upgrade_settings_cli_error)?,
         )
     } else {
@@ -3367,7 +3368,13 @@ async fn handle_get(
                                     None
                                 };
                                 let origin_path = (*custom_origin).or(fallback_origin.as_deref());
-                                read_record_prefix_with_path(*s, origin_path, true, false, false)
+                                read_record_prefix_with_path(
+                                    *s,
+                                    origin_path,
+                                    true,
+                                    false,
+                                    cfg!(windows),
+                                )
                             }
                             ResolvedGetOrigin::Command(_) => origin.origin_label(),
                         };
@@ -4178,7 +4185,7 @@ async fn serve_config_file(
     } else if path == "-" {
         "standard input:".to_string()
     } else {
-        format!("file:{}", quote_origin_path(Path::new(path)))
+        format_file_origin(Path::new(path), output.is_json() || null)
     };
     let prefix = format_scope_origin_prefix(
         Some("command"),
@@ -4515,6 +4522,16 @@ fn quote_origin_path(path: &Path) -> String {
     out
 }
 
+fn format_file_origin(path: &Path, unquoted: bool) -> String {
+    #[cfg(windows)]
+    if unquoted {
+        return format!("file:{}", path.display());
+    }
+    #[cfg(not(windows))]
+    let _ = unquoted;
+    format!("file:{}", quote_origin_path(path))
+}
+
 fn read_record_prefix_with_path(
     scope: ConfigScope,
     origin_path: Option<&Path>,
@@ -4522,7 +4539,7 @@ fn read_record_prefix_with_path(
     show_scope: bool,
     null: bool,
 ) -> String {
-    let origin = origin_path.map(|path| format!("file:{}", quote_origin_path(path)));
+    let origin = origin_path.map(|path| format_file_origin(path, null));
     format_scope_origin_prefix(
         Some(scope_name(scope)),
         origin.as_deref(),
@@ -4812,6 +4829,7 @@ async fn handle_list(
         std::slice::from_ref(&scope)
     };
 
+    let unquoted_origin = output.is_json() || null;
     let mut entries = Vec::new();
     for &s in scopes {
         let mut global_not_found_path: Option<String> = None;
@@ -4882,7 +4900,7 @@ async fn handle_list(
                     ""
                 };
                 let origin = if show_origin {
-                    scope_origin_path(s).map(|path| format!("file:{}", quote_origin_path(&path)))
+                    scope_origin_path(s).map(|path| format_file_origin(&path, unquoted_origin))
                 } else {
                     None
                 };
@@ -4911,7 +4929,8 @@ async fn handle_list(
         // `--local`/`--system` list must not render them.
         // ADR-CF-04 item 4: 保留条目：文件承载的 `upgrade.*` 条目放在 global 作用域条目之后。
         if s == ConfigScope::Global && (use_cascade || scope == ConfigScope::Global) {
-            let upgrade_entries = upgrade_list_entries(name_only, show_origin, show_scope)?;
+            let upgrade_entries =
+                upgrade_list_entries(name_only, show_origin, show_scope, unquoted_origin)?;
             if upgrade_entries.is_empty()
                 && let Some(path) = global_not_found_path
             {
@@ -4945,7 +4964,7 @@ async fn handle_list(
             };
             let origin = if show_origin {
                 Some(match &cli_entry.origin_file {
-                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    Some(path) => format_file_origin(path, unquoted_origin),
                     None => "command line:".to_string(),
                 })
             } else {
@@ -6730,8 +6749,14 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
         git_args.push("--no-includes");
     }
 
-    let output = Command::new("git")
-        .args(&git_args)
+    let mut cmd = Command::new("git");
+    cmd.args(&git_args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run `git config`: {e}"))?;
 
@@ -7019,9 +7044,9 @@ impl ResolvedGetOrigin {
 
     fn origin_label(&self) -> String {
         match self {
-            Self::Command(Some(path)) => format!("file:{}", quote_origin_path(path)),
+            Self::Command(Some(path)) => format_file_origin(path, true),
             Self::Command(None) => "command line:".to_string(),
-            Self::Scope(scope) => read_record_prefix(*scope, true, false, false),
+            Self::Scope(scope) => read_record_prefix(*scope, true, false, cfg!(windows)),
         }
     }
 
@@ -7029,7 +7054,7 @@ impl ResolvedGetOrigin {
         match self {
             Self::Command(origin_path) => {
                 let origin_owned = match origin_path {
-                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    Some(path) => format_file_origin(path, null),
                     None => "command line:".to_string(),
                 };
                 format_scope_origin_prefix(

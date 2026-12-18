@@ -1209,8 +1209,8 @@ fn source_repository_storage() -> io::Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let gitdir = gitdir.canonicalize()?;
-    let common = worktree_common_storage(&gitdir)?.canonicalize()?;
+    let gitdir = normalize_canonical_path(gitdir.canonicalize()?);
+    let common = normalize_canonical_path(worktree_common_storage(&gitdir)?.canonicalize()?);
     Ok(vec![gitdir, common])
 }
 
@@ -1248,17 +1248,21 @@ pub fn check_protected_repository_path(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
-        let canon = path.canonicalize().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                ProtectedRepositoryStorage(
-                    "cannot verify LIBRA_PROTECTED_REPO_STORAGE protection boundary".to_owned(),
-                ),
-            )
-        })?;
+        let canon = path
+            .canonicalize()
+            .map(normalize_canonical_path)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    ProtectedRepositoryStorage(
+                        "cannot verify LIBRA_PROTECTED_REPO_STORAGE protection boundary".to_owned(),
+                    ),
+                )
+            })?;
         if canon.join("commondir").exists() {
             let common = worktree_common_storage(&canon)
                 .and_then(|dir| dir.canonicalize())
+                .map(normalize_canonical_path)
                 .map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1301,7 +1305,7 @@ pub fn check_protected_repository_path(path: &Path) -> io::Result<()> {
                 storage.join("private").join("capture.db"),
             ]
             .into_iter()
-            .filter_map(|db| db.canonicalize().ok())
+            .filter_map(|db| db.canonicalize().ok().map(normalize_canonical_path))
             .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
         if inside_storage || same_sqlite_file {
             return Err(io::Error::new(

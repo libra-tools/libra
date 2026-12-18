@@ -6492,6 +6492,7 @@ fn verify_final_restored_invariants(
     }
 
     // Verify all materialized symlinks resolve strictly within staging_target and outside .libra/.git/Agent dirs.
+    #[cfg(unix)]
     if !verified_symlinks.is_empty() {
         let canon_root = fs::canonicalize(staging_target).map_err(|e| {
             ManagedCloudError::IntegrityFailed(format!("canonicalize staging root: {e}"))
@@ -6540,6 +6541,8 @@ fn verify_final_restored_invariants(
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = (staging_target, verified_symlinks);
 
     let kind = parse_hash_kind_str(obj_fmt)?;
     let objects_dir = libra_dir.join("objects");
@@ -8420,6 +8423,7 @@ async fn recover_activate_quarantined_journal_if_present(repo_root: &Path) -> Ma
                 MAX_QUARANTINE_JSON_BYTES,
                 "quarantine activation recovery journal",
             )?;
+            drop(f);
             let mut journal: ActivateQuarantinedJournalV1 =
                 serde_json::from_slice(&raw).map_err(|e| {
                     ManagedCloudError::IntegrityFailed(format!(
@@ -8799,6 +8803,7 @@ pub async fn run_activate_quarantined(
         MAX_QUARANTINE_JSON_BYTES,
         "quarantined controls manifest",
     )?;
+    drop(q_file);
     let manifest: QuarantinedControlsManifest = serde_json::from_slice(&raw).map_err(|e| {
         ManagedCloudError::IntegrityFailed(format!("malformed quarantined controls manifest: {e}"))
     })?;

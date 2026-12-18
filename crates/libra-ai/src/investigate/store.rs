@@ -1247,10 +1247,25 @@ fn acquire_flock(file: &File, run_id: &str) -> io::Result<()> {
     }
 }
 
-/// Non-unix fallback: no OS advisory lock available, so the lock is a
-/// best-effort no-op (single-writer is still enforced by the run's serial
-/// turn loop within a process).
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn acquire_flock(file: &File, run_id: &str) -> io::Result<()> {
+    match crate::utils::windows_fs::try_lock(file) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "investigate run '{run_id}' is already being driven by another process; \
+                 wait for it to finish or check `libra investigate show {run_id}`"
+            ),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Non-Unix/non-Windows fallback: no OS advisory lock available, so the lock
+/// is a best-effort no-op (single-writer is still enforced by the run's
+/// serial turn loop within a process).
+#[cfg(not(any(unix, windows)))]
 fn acquire_flock(_file: &File, _run_id: &str) -> io::Result<()> {
     Ok(())
 }

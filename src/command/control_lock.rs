@@ -1467,12 +1467,34 @@ fn unlock_file(file: &File) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn try_lock_file_exclusive(file: &File) -> std::io::Result<bool> {
+    libra_core::utils::windows_fs::try_lock(file)
+}
+
+#[cfg(windows)]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{Storage::FileSystem::UnlockFileEx, System::IO::OVERLAPPED};
+
+    // SAFETY: the zeroed OVERLAPPED identifies byte 0, matching windows_fs::try_lock.
+    let mut offset: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `offset` stays live for the call and `file` owns a valid handle.
+    let result = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut offset) };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn try_lock_file_exclusive(_file: &File) -> std::io::Result<bool> {
     Ok(true)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn unlock_file(_file: &File) -> std::io::Result<()> {
     Ok(())
 }

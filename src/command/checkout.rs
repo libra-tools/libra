@@ -971,6 +971,11 @@ fn update_submodules_after_checkout<'a>(
                     .env_remove("GIT_INDEX_FILE")
                     .env_remove("GIT_OBJECT_DIRECTORY")
                     .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    cmd.creation_flags(0x0800_0000);
+                }
                 let status = cmd.output().map_err(|err| {
                     CliError::fatal(format!(
                         "failed to invoke git for submodule '{}': {err}",

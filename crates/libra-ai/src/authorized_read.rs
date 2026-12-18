@@ -1063,7 +1063,7 @@ pub(crate) fn normalized_codex_cwd(path: &Path) -> Option<PathBuf> {
             Component::CurDir => {}
             #[cfg(windows)]
             Component::Prefix(prefix) => match prefix.kind() {
-                std::path::Prefix::Disk(drive) => {
+                std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
                     normalized.push(format!("{}:", char::from(drive.to_ascii_uppercase())))
                 }
                 _ => return None,

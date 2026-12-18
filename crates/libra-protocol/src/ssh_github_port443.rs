@@ -40,8 +40,8 @@ Host github.com
 /// to a relative path.
 pub(crate) fn user_ssh_config_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())?;
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
     Some(PathBuf::from(home).join(".ssh").join("config"))
 }
 
@@ -184,6 +184,22 @@ mod tests {
         for other in ["maybe", "ye", "443"] {
             assert_eq!(resolve_answer(other), None, "{other:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn empty_home_falls_back_to_userprofile() {
+        use libra_core::utils::test::ScopedEnvVar;
+
+        let _home = ScopedEnvVar::set("HOME", "");
+        let profile = PathBuf::from(r"C:\Users\Libra Test");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &profile);
+
+        assert_eq!(
+            user_ssh_config_path(),
+            Some(profile.join(".ssh").join("config"))
+        );
     }
 
     #[test]
