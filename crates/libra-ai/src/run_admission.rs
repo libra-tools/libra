@@ -28,11 +28,12 @@
 //! `.admission` starts with a dot and is not a valid run id, so the run stores'
 //! `list_runs()` scans skip it.
 //!
-//! **Platform**: enforcement is Unix-only, matching the run stores' `flock`
-//! `RunLock`. Without a cross-process advisory lock a filesystem semaphore
-//! cannot be made correct, so on non-Unix targets admission is a documented
-//! no-op — every run is admitted (unlimited, as before A0-04) rather than
-//! shipping a racy, un-reclaimable half-semaphore.
+//! **Platform**: enforcement supports Unix (`flock`) and Windows
+//! (`std::fs::File::lock` / `LockFileEx`, with Windows PID + creation-time
+//! stale reclaim), while other platforms remain a documented no-op. Without
+//! a cross-process advisory lock a filesystem semaphore cannot be made
+//! correct, so on those targets admission admits every run (unlimited, as
+//! before A0-04) rather than shipping a racy, un-reclaimable half-semaphore.
 
 use std::{
     io,
@@ -237,7 +238,7 @@ impl AdmissionDirs {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     fn ensure(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.slots)?;
         std::fs::create_dir_all(&self.queue)?;
@@ -251,29 +252,29 @@ impl AdmissionDirs {
 /// ([`QueueTicket::wait_for_slot`]) so this core stays deterministic and
 /// unit-testable by seeding `slots/` and `queue/`.
 pub fn try_admit(runs_root: &Path, max: usize, cap: usize) -> Result<AdmissionOutcome> {
-    // Non-Unix has no cross-process advisory lock (`flock` is Unix-only, like
-    // the run-store `RunLock`), so a filesystem semaphore cannot be made
-    // correct there. Admission is a documented no-op on those platforms —
-    // always admit, matching pre-A0-04 behavior (unlimited runs) rather than
-    // shipping a racy, un-reclaimable half-semaphore. See the module docs.
-    #[cfg(not(unix))]
+    // Other platforms have no cross-process advisory lock, so a filesystem
+    // semaphore cannot be made correct there. Admission is a documented no-op
+    // on those platforms — always admit, matching pre-A0-04 behavior
+    // (unlimited runs) rather than shipping a racy, un-reclaimable
+    // half-semaphore. See the module docs.
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (runs_root, max, cap);
         Ok(AdmissionOutcome::Admitted(RunSlot {
             path: PathBuf::new(),
         }))
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // Normalize `max` once so the decision AND the cached value a queued
         // ticket promotes against agree (a mis-set `0` clamps to `1`).
         let max = max.max(1);
-        try_admit_unix(runs_root, max, cap)
+        try_admit_locked(runs_root, max, cap)
     }
 }
 
-#[cfg(unix)]
-fn try_admit_unix(runs_root: &Path, max: usize, cap: usize) -> Result<AdmissionOutcome> {
+#[cfg(any(unix, windows))]
+fn try_admit_locked(runs_root: &Path, max: usize, cap: usize) -> Result<AdmissionOutcome> {
     let dirs = AdmissionDirs::at(runs_root);
     dirs.ensure().context("create admission directories")?;
     let _lock = AdmissionLock::acquire(&dirs)?;
@@ -341,7 +342,7 @@ pub struct RejectedAdmission {
 
 /// Create a ticket file whose name sorts by creation time and carries the
 /// creating pid (for stale reclaim). Name: `<epoch_nanos>-<pid>-<rand>`.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn create_ticket(dir: &Path) -> Result<PathBuf> {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -351,7 +352,16 @@ fn create_ticket(dir: &Path) -> Result<PathBuf> {
     let rand = fastrand::u64(..);
     let name = format!("{nanos:039}-{pid}-{rand:016x}");
     let path = dir.join(&name);
-    std::fs::write(&path, pid.to_string()).with_context(|| format!("write ticket {path:?}"))?;
+    // Windows tickets carry creation ticks so a reused PID is distinguishable;
+    // legacy plain `<pid>` tickets remain accepted by `reclaim_stale`.
+    #[cfg(windows)]
+    let contents = match windows_process_creation_time(pid) {
+        Some(creation) => format!("{pid}:{creation}"),
+        None => pid.to_string(),
+    };
+    #[cfg(not(windows))]
+    let contents = pid.to_string();
+    std::fs::write(&path, contents).with_context(|| format!("write ticket {path:?}"))?;
     Ok(path)
 }
 
@@ -396,16 +406,53 @@ fn reclaim_stale(dir: &Path) -> Result<()> {
             continue;
         }
         let path = entry.path();
-        let pid = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
-        if let Some(pid) = pid
-            && !process_alive(pid)
+        #[cfg(not(windows))]
         {
-            let _ = std::fs::remove_file(&path);
+            let pid = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if let Some(pid) = pid
+                && !process_alive(pid)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !windows_ticket_is_alive(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
     Ok(())
+}
+
+/// Whether a Windows ticket still names the same live process. Plain `<pid>`
+/// tickets are accepted for backwards compatibility; malformed or unreadable
+/// tickets are left untouched (treated as live), matching Unix's `parse().ok()`.
+#[cfg(windows)]
+fn windows_ticket_is_alive(path: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let contents = contents.trim();
+    let (pid_text, expected_creation) = match contents.split_once(':') {
+        Some((pid_text, creation_text)) => match creation_text.parse::<u64>() {
+            Ok(creation) => (pid_text, Some(creation)),
+            Err(_) => return true,
+        },
+        None => (contents, None),
+    };
+    let pid = match pid_text.parse::<i32>() {
+        Ok(pid) if pid > 0 => pid as u32,
+        Ok(_) => return false,
+        Err(_) => match pid_text.parse::<u32>() {
+            Ok(0) => return false,
+            Ok(pid) => pid,
+            Err(_) => return true,
+        },
+    };
+    windows_process_alive(pid, expected_creation)
 }
 
 fn read_dir_opt(dir: &Path) -> Result<Vec<io::Result<std::fs::DirEntry>>> {
@@ -430,10 +477,117 @@ fn process_alive(pid: i32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn process_alive(_pid: i32) -> bool {
-    // Non-unix: no cheap liveness probe; treat tickets as live (admission is
-    // best-effort on these platforms — documented in agent.md).
+    // Non-Unix/Windows: no cheap liveness probe; treat tickets as live
+    // (admission is a documented no-op on these platforms).
+    true
+}
+
+#[cfg(windows)]
+fn windows_process_creation_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: OpenProcess returns either null or a newly owned query-only
+    // handle; OwnedHandle closes it on every return path.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a non-null handle just returned by OpenProcess.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit_time = creation;
+    let mut kernel_time = creation;
+    let mut user_time = creation;
+    // SAFETY: `handle` is live and all four FILETIME outputs are writable.
+    let queried = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle() as HANDLE,
+            &mut creation,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn windows_process_alive(pid: u32, expected_creation: Option<u64>) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE, STILL_ACTIVE},
+        System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess returns either null or a newly owned query-only
+    // handle; OwnedHandle closes it unconditionally.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return error.raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: `raw` is a non-null handle just returned by OpenProcess.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut creation = zero;
+    let mut exit_time = zero;
+    let mut kernel_time = zero;
+    let mut user_time = zero;
+    // SAFETY: `handle` is live and all four FILETIME outputs are writable.
+    let times_ok = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle() as HANDLE,
+            &mut creation,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    if times_ok == 0 {
+        return true;
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `handle` is live and `exit_code` is writable.
+    let exit_ok = unsafe { GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut exit_code) };
+    if exit_ok == 0 {
+        return true;
+    }
+    let exit_time_ticks =
+        ((exit_time.dwHighDateTime as u64) << 32) | exit_time.dwLowDateTime as u64;
+    if exit_code != STILL_ACTIVE as u32 || exit_time_ticks != 0 {
+        return false;
+    }
+    let actual_creation_ticks =
+        ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+    if let Some(expected_creation) = expected_creation
+        && actual_creation_ticks != expected_creation
+    {
+        return false;
+    }
     true
 }
 
@@ -445,7 +599,7 @@ fn process_alive(_pid: i32) -> bool {
 /// across processes. Released on drop (including process death). Mirrors the
 /// run-store `RunLock` flock pattern.
 struct AdmissionLock {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     file: std::fs::File,
 }
 
@@ -455,8 +609,9 @@ impl AdmissionLock {
             .with_context(|| format!("create admission dir {:?}", dirs.root))?;
         let file = std::fs::OpenOptions::new()
             .create(true)
-            .truncate(false)
+            .read(true)
             .write(true)
+            .truncate(false)
             .open(&dirs.lock)
             .with_context(|| format!("open admission lock {:?}", dirs.lock))?;
         #[cfg(unix)]
@@ -467,6 +622,10 @@ impl AdmissionLock {
             if rc != 0 {
                 return Err(io::Error::last_os_error()).context("flock admission lock");
             }
+        }
+        #[cfg(windows)]
+        {
+            file.lock().context("lock admission lock")?;
         }
         Ok(Self { file })
     }
@@ -480,6 +639,15 @@ impl Drop for AdmissionLock {
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AdmissionLock {
+    fn drop(&mut self) {
+        // Release explicitly before `file` drops; process death also releases
+        // the underlying `LockFileEx` lock when the handle closes.
+        let _ = self.file.unlock();
     }
 }
 
@@ -512,7 +680,7 @@ mod tests {
         assert_eq!(decide(1, 0, 0, 10), AdmissionDecision::Queue);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn try_admit_admits_queues_then_rejects() {
         let dir = tempfile::tempdir().unwrap();
@@ -576,7 +744,7 @@ mod tests {
         assert_eq!(decide(0, 3, 2, 10), AdmissionDecision::Queue);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn queue_ticket_promotes_when_slot_frees() {
         let dir = tempfile::tempdir().unwrap();
@@ -598,5 +766,106 @@ mod tests {
             .await
             .expect("queued ticket promotes once the slot frees");
         drop(promoted);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reclaims_stale_and_reused_pid_tickets_and_keeps_live_plain_pid() {
+        use std::{process::Command, sync::mpsc, thread, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runs_root = dir.path();
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        assert!(child.wait().unwrap().success());
+        drop(child);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while windows_process_alive(dead_pid, Some(1)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!windows_process_alive(dead_pid, Some(1)));
+
+        let dirs = AdmissionDirs::at(runs_root);
+        dirs.ensure().unwrap();
+
+        let cur_pid = std::process::id();
+        let cur_creation =
+            windows_process_creation_time(cur_pid).expect("query current process creation time");
+
+        let dead_zero = dirs.slots.join("seed-zero");
+        let stale_reused = dirs.slots.join("seed-wrong-creation");
+        let live_plain = dirs.slots.join("seed-live-plain");
+        std::fs::write(&dead_zero, "0").unwrap();
+        std::fs::write(
+            &stale_reused,
+            format!("{cur_pid}:{}", cur_creation.wrapping_add(1)),
+        )
+        .unwrap();
+        std::fs::write(&live_plain, cur_pid.to_string()).unwrap();
+
+        // `dead_pid:1` is guaranteed stale: even if Windows immediately reused
+        // the PID, creation tick 1 cannot match its real creation time.
+        let dead_queued = dirs.queue.join("seed-dead-pid");
+        std::fs::write(&dead_queued, format!("{dead_pid}:1")).unwrap();
+
+        let queued = match try_admit(runs_root, 1, 2).unwrap() {
+            AdmissionOutcome::Queued(ticket) => ticket,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+
+        let remaining_slots: Vec<PathBuf> = std::fs::read_dir(&dirs.slots)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(remaining_slots.len(), 1);
+        assert_eq!(remaining_slots[0], live_plain);
+        assert!(!dead_zero.exists());
+        assert!(!stale_reused.exists());
+        assert!(!dead_queued.exists());
+        assert_eq!(
+            std::fs::read_to_string(&queued.path).unwrap(),
+            format!("{cur_pid}:{cur_creation}")
+        );
+        drop(queued);
+
+        let live_creation = dirs.slots.join("seed-live-creation");
+        let malformed = dirs.slots.join("seed-malformed");
+        std::fs::write(&live_creation, format!("{cur_pid}:{cur_creation}")).unwrap();
+        std::fs::write(&malformed, "not-a-pid").unwrap();
+        reclaim_stale(&dirs.slots).unwrap();
+        assert!(live_creation.exists());
+        assert!(malformed.exists());
+        assert!(live_plain.exists());
+
+        let held = AdmissionLock::acquire(&dirs).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let thread_root = runs_root.to_path_buf();
+        let thread = thread::spawn(move || {
+            let thread_dirs = AdmissionDirs::at(&thread_root);
+            started_tx.send(()).unwrap();
+            let _lock = AdmissionLock::acquire(&thread_dirs).unwrap();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second admission locker starts");
+        assert!(
+            matches!(
+                acquired_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "second AdmissionLock::acquire must block while the first is held"
+        );
+        drop(held);
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second admission locker acquires after the first drops");
+        thread.join().unwrap();
     }
 }
