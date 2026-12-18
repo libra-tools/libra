@@ -666,6 +666,9 @@ fn alloc_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, Tool
             unsafe {
                 libc::raise(libc::SIGKILL);
             }
+            #[cfg(windows)]
+            std::process::exit(0xC000_0017u32 as i32);
+            #[cfg(not(windows))]
             return Err(ToolInvokeError::internal(
                 "allocation exceeded the read worker memory limit",
             ));
@@ -676,6 +679,9 @@ fn alloc_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, Tool
             unsafe {
                 libc::raise(libc::SIGKILL);
             }
+            #[cfg(windows)]
+            std::process::exit(0xC000_0017u32 as i32);
+            #[cfg(not(windows))]
             return Err(ToolInvokeError::internal(
                 "allocation exceeded the read worker memory limit",
             ));

@@ -4128,7 +4128,51 @@ fn stdout_pipe_closed() -> bool {
     ready > 0 && probe.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn stdout_pipe_closed() -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, GetLastError, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, WriteFile},
+    };
+
+    let stdout = std::io::stdout();
+    let handle = stdout.as_raw_handle();
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+
+    // SAFETY: `handle` is stdout's live process handle and `GetFileType` only
+    // inspects it.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return false;
+    }
+
+    let mut written = 0u32;
+    // SAFETY: `handle` is a live pipe handle, the write length is zero so the
+    // null buffer is never dereferenced, and `written` plus the null overlapped
+    // pointer are valid for a synchronous `WriteFile` call.
+    let wrote = unsafe {
+        WriteFile(
+            handle,
+            std::ptr::null(),
+            0,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if wrote != 0 {
+        return false;
+    }
+
+    // SAFETY: `GetLastError` only reads the calling thread's last-error value,
+    // which still belongs to the immediately preceding `WriteFile` call.
+    let error = unsafe { GetLastError() };
+    error == ERROR_NO_DATA || error == ERROR_BROKEN_PIPE
+}
+
+#[cfg(not(any(unix, windows)))]
 fn stdout_pipe_closed() -> bool {
     false
 }
