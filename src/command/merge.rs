@@ -1,6 +1,7 @@
 //! Merge command orchestration that resolves base/target commits, performs recursive merge, stages results, and updates refs or surfaces conflicts.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
@@ -3433,12 +3434,12 @@ async fn run_octopus_merge_with_autostash(
         } if options.dry_run => {
             let conflicted_paths = conflicts
                 .iter()
-                .map(|(path, _)| path.display().to_string())
+                .map(|(path, _)| display_repo_path(path))
                 .collect();
             let conflict_kinds = conflicts
                 .iter()
                 .map(|(path, kind)| ConflictReport {
-                    path: path.display().to_string(),
+                    path: display_repo_path(path),
                     kind: conflict_kind_name(kind).to_string(),
                     original_path: None,
                 })
@@ -3465,7 +3466,7 @@ async fn run_octopus_merge_with_autostash(
                 target,
                 paths: conflicts
                     .iter()
-                    .map(|(path, _)| path.display().to_string())
+                    .map(|(path, _)| display_repo_path(path))
                     .collect::<Vec<_>>()
                     .join(", "),
             });
@@ -5459,7 +5460,7 @@ async fn perform_three_way_merge(
         }
         let conflicted_paths: Vec<String> = placements
             .iter()
-            .map(|(path, _, _)| path.display().to_string())
+            .map(|(path, _, _)| display_repo_path(path))
             .collect();
         let conflict_kinds = conflict_reports(&placements);
         let would_conflict = !conflicted_paths.is_empty();
@@ -5575,7 +5576,7 @@ async fn perform_three_way_merge(
         }
         let paths = placements
             .iter()
-            .map(|(path, _, _)| path.display().to_string())
+            .map(|(path, _, _)| display_repo_path(path))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(PullMergeError::Conflicts {
@@ -6068,9 +6069,17 @@ fn rename_marker_labels(
             _ => continue,
         };
         let entry = GitConflictLabels {
-            ours: format!("{}:{}", marker_labels.ours, ours_path.display()),
-            base: format!("{}:{}", marker_labels.base, decision.old.display()),
-            theirs: format!("{}:{}", marker_labels.theirs, theirs_path.display()),
+            ours: format!("{}:{}", marker_labels.ours, display_repo_path(ours_path)),
+            base: format!(
+                "{}:{}",
+                marker_labels.base,
+                display_repo_path(&decision.old)
+            ),
+            theirs: format!(
+                "{}:{}",
+                marker_labels.theirs,
+                display_repo_path(theirs_path)
+            ),
         };
         labels.insert(decision.new.clone(), entry.clone());
         for (target, _, original) in placements {
@@ -6082,6 +6091,16 @@ fn rename_marker_labels(
     labels
 }
 
+fn add_blob_index_entry_normalized(
+    index: &mut Index,
+    path: &Path,
+    item: MergeTreeEntry,
+    stage: u8,
+) -> Result<(), PullMergeError> {
+    let key = normalized_path_to_index_key(path)?;
+    add_blob_index_entry(index, Path::new(key.as_ref()), item, stage)
+}
+
 fn add_sparse_blob_index_entry(
     index: &mut Index,
     path: &Path,
@@ -6090,7 +6109,7 @@ fn add_sparse_blob_index_entry(
     skip_worktree: bool,
 ) -> Result<(), PullMergeError> {
     if !skip_worktree {
-        return add_blob_index_entry(index, path, item, stage);
+        return add_blob_index_entry_normalized(index, path, item, stage);
     }
     let size = if item.mode == TreeItemMode::Commit {
         0
@@ -6103,7 +6122,7 @@ fn add_sparse_blob_index_entry(
             .unwrap_or(0)
     };
     let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
-        path_to_index_key(path)?.to_string(),
+        normalized_path_to_index_key(path)?.into_owned(),
         item.hash,
         size,
     );
@@ -6137,6 +6156,10 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
     let placements = input.placements;
     let squash_pair = input.squash.then_some((input.ours, input.theirs));
     let conflict_paths: Vec<PathBuf> = placements.iter().map(|(path, _, _)| path.clone()).collect();
+    let conflict_display_paths: Vec<PathBuf> = conflict_paths
+        .iter()
+        .map(|path| PathBuf::from(display_repo_path(path)))
+        .collect();
     let paths_to_write: Vec<PathBuf> = worktree_paths_to_write(&input.merged_items)
         .into_iter()
         .filter(|path| is_in_cone(path))
@@ -6158,9 +6181,9 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         .tracked_files()
         .into_iter()
         .filter(|path| {
-            let currently_skip = path_to_index_key(path)
+            let currently_skip = normalized_path_to_index_key(path)
                 .ok()
-                .and_then(|key| current_index.get(key, 0))
+                .and_then(|key| current_index.get(key.as_ref(), 0))
                 .is_some_and(|entry| entry.flags.skip_worktree);
             !currently_skip
                 && !conflict_set.contains(path)
@@ -6201,7 +6224,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
     let mut index = Index::new();
     for (path, entry) in &input.merged_items {
         let skip_wt = !is_in_cone(path);
-        if let Some(existing) = current_index.get(path_to_index_key(path)?, 0)
+        if let Some(existing) = current_index.get(normalized_path_to_index_key(path)?.as_ref(), 0)
             && existing.hash == entry.hash
             && existing.mode == tree_item_mode_to_index_mode(entry.mode)?
         {
@@ -6237,11 +6260,11 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         if let ConflictKind::DirectorySplit { content } = kind {
             // Git records the addition as fully resolved (stage 0) while the
             // directory-level decision keeps the merge itself unclean.
-            add_blob_index_entry(&mut index, path, *content, 0)?;
+            add_blob_index_entry_normalized(&mut index, path, *content, 0)?;
             continue;
         }
         if let ConflictKind::RenameSourceOnly { entry } = kind {
-            add_blob_index_entry(&mut index, path, *entry, 1)?;
+            add_blob_index_entry_normalized(&mut index, path, *entry, 1)?;
             continue;
         }
         if let ConflictKind::FileDirectory {
@@ -6253,21 +6276,21 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         } = kind
         {
             if let Some(cc) = content_conflict {
-                add_blob_index_entry(&mut index, path, cc.base, 1)?;
-                add_blob_index_entry(&mut index, path, cc.ours, 2)?;
-                add_blob_index_entry(&mut index, path, cc.theirs, 3)?;
+                add_blob_index_entry_normalized(&mut index, path, cc.base, 1)?;
+                add_blob_index_entry_normalized(&mut index, path, cc.ours, 2)?;
+                add_blob_index_entry_normalized(&mut index, path, cc.theirs, 3)?;
             } else {
                 // Git's stage layout for the moved file (`merge-ort.c:4100-4198`):
                 // the file's own side carries it, the base's FILE (if any) is
                 // stage 1, and every directory-side stage is zeroed — absent here.
                 if let Some(base_file) = base_file {
-                    add_blob_index_entry(&mut index, path, *base_file, 1)?;
+                    add_blob_index_entry_normalized(&mut index, path, *base_file, 1)?;
                 }
                 let stage = match file_side {
                     MergeSide::Ours => 2,
                     MergeSide::Theirs => 3,
                 };
-                add_blob_index_entry(&mut index, path, *file, stage)?;
+                add_blob_index_entry_normalized(&mut index, path, *file, stage)?;
             }
             continue;
         }
@@ -6281,13 +6304,13 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
                 .filter(|entry| entry.mode != TreeItemMode::Tree)
         };
         if let Some(entry) = stage_entry(&input.base_items) {
-            add_blob_index_entry(&mut index, path, entry, 1)?;
+            add_blob_index_entry_normalized(&mut index, path, entry, 1)?;
         }
         if let Some(entry) = stage_entry(&input.our_items) {
-            add_blob_index_entry(&mut index, path, entry, 2)?;
+            add_blob_index_entry_normalized(&mut index, path, entry, 2)?;
         }
         if let Some(entry) = stage_entry(&input.their_items) {
-            add_blob_index_entry(&mut index, path, entry, 3)?;
+            add_blob_index_entry_normalized(&mut index, path, entry, 3)?;
         }
     }
 
@@ -6308,11 +6331,11 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         rerere_autoupdate: input.rerere_autoupdate,
         conflicted_paths: conflict_paths
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| display_repo_path(path))
             .collect(),
         message: Some(append_conflict_comments_with_options(
             &input.message,
-            &conflict_paths,
+            &conflict_display_paths,
             input.comment_char,
             input.use_scissors,
         )),
@@ -6372,7 +6395,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         // Unchanged relative to HEAD/index stage 0 (and already materialized):
         // skip rewriting so unrelated local worktree edits and file mtimes
         // survive conflicted merges.
-        if let Some(current) = current_index.get(path_to_index_key(path)?, 0)
+        if let Some(current) = current_index.get(normalized_path_to_index_key(path)?.as_ref(), 0)
             && !current.flags.skip_worktree
             && current.hash == entry.hash
             && current.mode == tree_item_mode_to_index_mode(entry.mode)?
@@ -6425,7 +6448,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         record_squash_message_for_targets(
             ours,
             &[theirs],
-            &conflict_paths,
+            &conflict_display_paths,
             input.comment_char,
             input.use_scissors,
         )?;
@@ -6736,7 +6759,10 @@ async fn restore_pre_merge_state(
     let workdir = util::working_dir();
     for conflicted in &state.conflicted_paths {
         let relative = PathBuf::from(conflicted);
-        if restored.get(path_to_index_key(&relative)?, 0).is_some() {
+        if restored
+            .get(normalized_path_to_index_key(&relative)?.as_ref(), 0)
+            .is_some()
+        {
             continue;
         }
         let full = workdir.join(&relative);
@@ -7582,7 +7608,7 @@ impl std::fmt::Display for GitlinkNotSupported {
             f,
             "{} would have to merge the submodule (gitlink) entry '{}': Libra does not support submodules",
             self.operation,
-            self.path.display()
+            display_repo_path(&self.path)
         )
     }
 }
@@ -7716,8 +7742,10 @@ pub(crate) fn tree_gitlink_entries(tree: &Tree) -> std::io::Result<GitlinkEntrie
 pub(crate) fn index_gitlink_entries(index: &Index) -> GitlinkEntries {
     let mut gitlinks = GitlinkEntries::new();
     for path in index.tracked_files() {
-        let Some(key) = path.to_str() else { continue };
-        if let Some(entry) = index.get(key, 0)
+        let Ok(key) = normalized_path_to_index_key(&path) else {
+            continue;
+        };
+        if let Some(entry) = index.get(key.as_ref(), 0)
             && entry.mode & 0o170000 == 0o160000
         {
             gitlinks.insert(path.clone(), entry.hash);
@@ -12025,9 +12053,9 @@ fn conflict_reports(
     placements
         .iter()
         .map(|(path, kind, original)| ConflictReport {
-            path: path.display().to_string(),
+            path: display_repo_path(path),
             kind: conflict_kind_name(kind).to_string(),
-            original_path: original.as_ref().map(|p| p.display().to_string()),
+            original_path: original.as_ref().map(|p| display_repo_path(p)),
         })
         .collect()
 }
@@ -12047,7 +12075,7 @@ fn announce_clean_auto_merges(auto_merged_paths: &BTreeSet<PathBuf>, output: &Ou
         return;
     }
     for path in auto_merged_paths {
-        info_println!(output, "Auto-merging {}", path.display());
+        info_println!(output, "Auto-merging {}", display_repo_path(path));
     }
 }
 
@@ -12094,7 +12122,7 @@ fn announce_merge_conflicts(
     for (target, kind, original) in ordered {
         while let Some(&clean_path) = clean_iter.peek() {
             if clean_path <= target.as_path() {
-                info_println!(output, "Auto-merging {}", clean_path.display());
+                info_println!(output, "Auto-merging {}", display_repo_path(clean_path));
                 clean_iter.next();
             } else {
                 break;
@@ -12106,9 +12134,9 @@ fn announce_merge_conflicts(
             info_println!(
                 output,
                 "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
-                original.display(),
+                display_repo_path(original),
                 df_branch_label(file_side, upstream),
-                target.display()
+                display_repo_path(target)
             );
             if matches!(
                 kind,
@@ -12117,16 +12145,16 @@ fn announce_merge_conflicts(
                     ..
                 }
             ) {
-                info_println!(output, "Auto-merging {}", target.display());
+                info_println!(output, "Auto-merging {}", display_repo_path(target));
                 info_println!(
                     output,
                     "CONFLICT (content): Merge conflict in {}",
-                    target.display()
+                    display_repo_path(target)
                 );
                 continue;
             }
             if auto_merged_df_paths.contains(original.as_path()) {
-                info_println!(output, "Auto-merging {}", target.display());
+                info_println!(output, "Auto-merging {}", display_repo_path(target));
             }
             if rename_delete_dests.contains(original.as_path()) {
                 // `announce_rename_notices` already emitted `CONFLICT (rename/delete)`
@@ -12154,7 +12182,7 @@ fn announce_merge_conflicts(
             info_println!(
                 output,
                 "CONFLICT (modify/delete): {target} deleted in {deleted_in} and modified in {modified_in}.  Version {modified_in} of {target} left in tree.",
-                target = target.display()
+                target = display_repo_path(target)
             );
             continue;
         }
@@ -12165,7 +12193,7 @@ fn announce_merge_conflicts(
                 info_println!(
                     output,
                     "CONFLICT (modify/delete): {path} deleted in {upstream} and modified in HEAD.  Version HEAD of {path} left in tree.",
-                    path = target.display()
+                    path = display_repo_path(target)
                 );
                 continue;
             }
@@ -12175,7 +12203,7 @@ fn announce_merge_conflicts(
                 info_println!(
                     output,
                     "CONFLICT (modify/delete): {path} deleted in HEAD and modified in {upstream}.  Version {upstream} of {path} left in tree.",
-                    path = target.display()
+                    path = display_repo_path(target)
                 );
                 continue;
             }
@@ -12184,15 +12212,15 @@ fn announce_merge_conflicts(
         let Some(label) = human_content_conflict_label(kind) else {
             continue;
         };
-        info_println!(output, "Auto-merging {}", target.display());
+        info_println!(output, "Auto-merging {}", display_repo_path(target));
         info_println!(
             output,
             "CONFLICT ({label}): Merge conflict in {}",
-            target.display()
+            display_repo_path(target)
         );
     }
     for clean_path in clean_iter {
-        info_println!(output, "Auto-merging {}", clean_path.display());
+        info_println!(output, "Auto-merging {}", display_repo_path(clean_path));
     }
     if squash {
         info_println!(output, "Squash commit -- not updating HEAD");
@@ -12258,7 +12286,7 @@ async fn ensure_no_staged_changes_before_merge(
         .into_iter()
         .chain(staged.modified)
         .chain(staged.deleted)
-        .map(|path| path.display().to_string())
+        .map(|path| display_repo_path(&path))
         .collect();
     paths.sort();
     paths.dedup();
@@ -12295,7 +12323,10 @@ fn ensure_no_overlapping_unstaged(
                 || conflict_set.contains(path.as_path())
                 || merged_items.get(path).is_some_and(|entry| {
                     index
-                        .get(path_to_index_key(path).unwrap_or(""), 0)
+                        .get(
+                            normalized_path_to_index_key(path).as_deref().unwrap_or(""),
+                            0,
+                        )
                         .is_none_or(|current| {
                             current.hash != entry.hash
                                 || current.mode
@@ -12311,7 +12342,7 @@ fn ensure_no_overlapping_unstaged(
     Err(PullMergeError::DirtyOverlap {
         paths: overlap
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| display_repo_path(path))
             .collect::<Vec<_>>()
             .join("\n  "),
         strategy: strategy.map(ToString::to_string),
@@ -12390,7 +12421,10 @@ fn ensure_no_overlapping_unstaged_incremental(
             continue;
         }
         let merged_entry = merged_entry_at_incremental(source, merged_items, &path)?;
-        let current = index.get(path_to_index_key(&path).unwrap_or(""), 0);
+        let current = index.get(
+            normalized_path_to_index_key(&path).as_deref().unwrap_or(""),
+            0,
+        );
         let touches = match (current, merged_entry) {
             (_, None) => true,
             (None, Some(_)) => true,
@@ -12417,9 +12451,9 @@ fn ensure_no_overlapping_unstaged_incremental(
             if dir.as_os_str().is_empty() {
                 break;
             }
-            let dir_removed_as_symlink = path_to_index_key(dir)
+            let dir_removed_as_symlink = normalized_path_to_index_key(dir)
                 .ok()
-                .and_then(|key| index.get(key, 0))
+                .and_then(|key| index.get(key.as_ref(), 0))
                 .is_some_and(|entry| (entry.mode & 0o170000) == 0o120000)
                 && merged_entry_at_incremental(source, merged_items, dir)?.is_none();
             if !dir_removed_as_symlink
@@ -12428,8 +12462,8 @@ fn ensure_no_overlapping_unstaged_incremental(
             {
                 return Err(PullMergeError::WorkdirReset(format!(
                     "refusing to touch '{}' through the symbolic link '{}'",
-                    path.display(),
-                    dir.display()
+                    display_repo_path(path),
+                    display_repo_path(dir)
                 )));
             }
             current = dir.parent();
@@ -12438,7 +12472,7 @@ fn ensure_no_overlapping_unstaged_incremental(
     Err(PullMergeError::DirtyOverlap {
         paths: overlap
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| display_repo_path(path))
             .collect::<Vec<_>>()
             .join("\n  "),
         strategy: strategy.map(ToString::to_string),
@@ -12772,7 +12806,7 @@ async fn perform_incremental_three_way_merge(
         report_incremental_walk_stats();
         let conflicted_paths: Vec<String> = placements
             .iter()
-            .map(|(path, _, _)| path.display().to_string())
+            .map(|(path, _, _)| display_repo_path(path))
             .collect();
         let conflict_kinds = conflict_reports(&placements);
         let would_conflict = !conflicted_paths.is_empty();
@@ -12941,7 +12975,7 @@ async fn perform_incremental_three_way_merge(
         }
         let paths = placements
             .iter()
-            .map(|(path, _, _)| path.display().to_string())
+            .map(|(path, _, _)| display_repo_path(path))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(PullMergeError::Conflicts {
@@ -13331,7 +13365,7 @@ fn tree_leaves(
 /// Conflict-marker files keep the executable bit of the unmerged index entry
 /// (stage 2, else stage 3/0): mode-aware materialization per ADR-FM-02/03.
 fn worktree_conflict_executable(path: &Path) -> bool {
-    let Some(name) = path.to_str() else {
+    let Ok(name) = normalized_path_to_index_key(path) else {
         return false;
     };
     Index::load(crate::utils::path::index())
@@ -13339,7 +13373,7 @@ fn worktree_conflict_executable(path: &Path) -> bool {
         .and_then(|index| {
             [2u8, 3, 0]
                 .iter()
-                .find_map(|stage| index.get(name, *stage))
+                .find_map(|stage| index.get(name.as_ref(), *stage))
                 .map(|entry| entry.mode & 0o111 != 0)
         })
         .unwrap_or(false)
@@ -13383,7 +13417,7 @@ fn worktree_conflict_executable(path: &Path) -> bool {
 fn index_tree_items(index: &Index) -> Result<HashMap<PathBuf, MergeTreeEntry>, PullMergeError> {
     let mut items = HashMap::new();
     for path in index.tracked_files() {
-        if let Some(entry) = index.get(path_to_index_key(&path)?, 0) {
+        if let Some(entry) = index.get(normalized_path_to_index_key(&path)?.as_ref(), 0) {
             items.insert(
                 path,
                 MergeTreeEntry {
@@ -13547,7 +13581,7 @@ async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), Pul
 /// Whether `path` is recorded in `index` as a gitlink (`160000`) at stage 0.
 fn is_gitlink_index_path(index: &Index, path: &Path) -> Result<bool, PullMergeError> {
     Ok(index
-        .get(path_to_index_key(path)?, 0)
+        .get(normalized_path_to_index_key(path)?.as_ref(), 0)
         .is_some_and(|entry| entry.mode & 0o170000 == 0o160000))
 }
 
@@ -13599,6 +13633,14 @@ fn path_to_index_key(path: &Path) -> Result<&str, PullMergeError> {
     path.to_str().ok_or_else(|| {
         PullMergeError::IndexSave(format!("path is not valid UTF-8: {}", path.display()))
     })
+}
+
+fn normalized_path_to_index_key(path: &Path) -> Result<Cow<'_, str>, PullMergeError> {
+    path_to_index_key(path).map(crate::utils::index_path::normalize)
+}
+
+fn display_repo_path(path: &Path) -> String {
+    crate::utils::index_path::normalize(path.to_string_lossy().as_ref()).into_owned()
 }
 
 fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> Result<u32, PullMergeError> {
@@ -14381,6 +14423,31 @@ mod refine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn normalized_path_to_index_key_uses_forward_slashes() {
+        assert!(
+            matches!(
+                normalized_path_to_index_key(Path::new(r"sub\keep.txt")),
+                Ok(std::borrow::Cow::Owned(ref key)) if key.as_str() == "sub/keep.txt"
+            ),
+            "Windows path separators must be normalized to '/'"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gitlink_not_supported_formats_repository_path_with_forward_slashes() {
+        assert_eq!(
+            GitlinkNotSupported {
+                operation: "merge",
+                path: PathBuf::from(r"deps\vendor\lib"),
+            }
+            .to_string(),
+            "merge would have to merge the submodule (gitlink) entry 'deps/vendor/lib': Libra does not support submodules"
+        );
+    }
 
     #[cfg(windows)]
     #[test]
