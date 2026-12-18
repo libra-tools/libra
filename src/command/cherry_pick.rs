@@ -2414,6 +2414,24 @@ fn render_cherry_pick_output(result: &CherryPickOutput, output: &OutputConfig) -
 
 // ── Internal logic ───────────────────────────────────────────────────
 
+/// Open the pinned worktree root, honoring `core.symlinks` on Windows so Git
+/// `120000` entries materialize as regular files by default there.
+fn open_pinned_worktree_root(
+    workdir: &Path,
+    storage_dir: &Path,
+    symlinks_enabled: bool,
+) -> Result<PinnedWorktreeRoot, CherryPickSingleError> {
+    #[cfg(windows)]
+    {
+        PinnedWorktreeRoot::open_for_repo_with_symlinks(workdir, storage_dir, symlinks_enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = symlinks_enabled;
+        PinnedWorktreeRoot::open_for_repo(workdir, storage_dir)
+    }
+}
+
 async fn cherry_pick_single_commit(
     commit_id: &ObjectHash,
     args: &CherryPickArgs,
@@ -2423,6 +2441,15 @@ async fn cherry_pick_single_commit(
 ) -> Result<PickOutcome, CherryPickSingleError> {
     let commit_to_pick: Commit =
         load_object(commit_id).map_err(|e| CherryPickSingleError::LoadObject(e.to_string()))?;
+
+    #[cfg(windows)]
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!("failed to read core.symlinks: {e}"))
+        })?;
+    #[cfg(not(windows))]
+    let symlinks_enabled = false;
 
     let parent_count = commit_to_pick.parent_commit_ids.len();
     let short = short_display_hash(&commit_id.to_string()).to_string();
@@ -2492,7 +2519,7 @@ async fn cherry_pick_single_commit(
             return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
         }
         let workdir = util::working_dir();
-        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let root = open_pinned_worktree_root(&workdir, &util::storage_path(), symlinks_enabled)?;
         let delta = CherryPickWorktreeDelta::compute(&current_index, &target_index, &[])?;
         ensure_no_untracked_overwrite(&root, &current_index, &target_index, &delta)?;
         ensure_no_dirty_ff_overwrite(&root, &head_index, &current_index, &target_index)?;
@@ -2914,7 +2941,7 @@ async fn cherry_pick_single_commit(
             })
             .collect::<Result<Vec<_>, CherryPickSingleError>>()?;
         let workdir = util::working_dir();
-        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let root = open_pinned_worktree_root(&workdir, &util::storage_path(), symlinks_enabled)?;
         let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &conflict_paths)?;
         ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
         ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
@@ -2989,7 +3016,7 @@ async fn cherry_pick_single_commit(
 
     if args.no_commit {
         let workdir = util::working_dir();
-        let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+        let root = open_pinned_worktree_root(&workdir, &util::storage_path(), symlinks_enabled)?;
         let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &[])?;
         ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
         ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
@@ -3058,7 +3085,7 @@ async fn cherry_pick_single_commit(
     }
 
     let workdir = util::working_dir();
-    let root = PinnedWorktreeRoot::open_for_repo(&workdir, &util::storage_path())?;
+    let root = open_pinned_worktree_root(&workdir, &util::storage_path(), symlinks_enabled)?;
     let delta = CherryPickWorktreeDelta::compute(&current_index, &index, &[])?;
     ensure_no_untracked_overwrite(&root, &current_index, &index, &delta)?;
     ensure_no_dirty_tracked_overwrite(&current_index, &delta)?;
@@ -3706,6 +3733,13 @@ fn validate_safe_worktree_path(path: &Path) -> Result<(), CherryPickSingleError>
                         path.display()
                     )));
                 }
+                #[cfg(windows)]
+                crate::utils::windows_fs::validate_component(name).map_err(|e| {
+                    CherryPickSingleError::UnsafePath(format!(
+                        "'{}' contains a Windows-invalid component: {e}",
+                        path.display()
+                    ))
+                })?;
             }
             std::path::Component::Prefix(_)
             | std::path::Component::RootDir
@@ -3742,6 +3776,20 @@ fn validate_tree_entry_name(name: &str) -> Result<(), CherryPickSingleError> {
     validate_safe_worktree_path(Path::new(name))
 }
 
+/// Join a validated relative prefix and one child name using `/`, the canonical
+/// worktree-relative form used by index and tree paths on every platform.
+#[cfg(windows)]
+fn join_worktree_rel_path(prefix: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        let mut joined = prefix.as_os_str().to_os_string();
+        joined.push("/");
+        joined.push(name);
+        PathBuf::from(joined)
+    }
+}
+
 /// Iteratively flatten `tree` to its leaf entries, validating EVERY tree entry
 /// name and assembled relative path before returning.
 fn flatten_validated_tree(
@@ -3758,6 +3806,9 @@ fn flatten_validated_tree(
         }
         for item in current.tree_items.iter().rev() {
             validate_tree_entry_name(&item.name)?;
+            #[cfg(windows)]
+            let rel_path = join_worktree_rel_path(&prefix, std::ffi::OsStr::new(&item.name));
+            #[cfg(not(windows))]
             let rel_path = if prefix.as_os_str().is_empty() {
                 PathBuf::from(&item.name)
             } else {
@@ -4030,14 +4081,23 @@ fn strict_ancestors(rel_path: &Path) -> Vec<PathBuf> {
         return ancestors;
     }
     for comp in &comps[..comps.len() - 1] {
-        cur.push(comp.as_os_str());
+        #[cfg(windows)]
+        {
+            // Index/tree paths use `/`; `PathBuf::push` would inject `\` on
+            // Windows, which `validate_safe_worktree_path` rejects.
+            cur = join_worktree_rel_path(&cur, comp.as_os_str());
+        }
+        #[cfg(not(windows))]
+        {
+            cur.push(comp.as_os_str());
+        }
         ancestors.push(cur.clone());
     }
     ancestors
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(all(not(unix), not(windows)), allow(dead_code))]
 enum PinnedEntryKind {
     Missing,
     Directory,
@@ -4060,7 +4120,7 @@ enum DirWalkOutcome {
     SymlinkAncestor(PathBuf),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static PINNED_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(unix)]
@@ -4117,6 +4177,99 @@ enum QuarantinedVerifyOutcome {
     },
 }
 
+#[cfg(windows)]
+struct WindowsPinnedParent {
+    /// Directory handles from the worktree root down to (excluding) `dir`.
+    /// Retaining every ancestor without `FILE_SHARE_DELETE` prevents any
+    /// component from being renamed, deleted, or swapped for a junction while
+    /// child operations run.
+    _ancestors: Vec<fs::File>,
+    /// Pinned immediate parent directory. Opened with
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE` (never `FILE_SHARE_DELETE`) so
+    /// handle-relative child create/rename/delete operations succeed while the
+    /// directory itself cannot be renamed or removed.
+    dir: fs::File,
+}
+
+#[cfg(windows)]
+enum WindowsDirWalkOutcome {
+    Found(WindowsPinnedParent),
+    Missing,
+    NotDirectory,
+    SymlinkAncestor(PathBuf),
+}
+
+#[cfg(windows)]
+enum WindowsEnsureOutcome {
+    Found(WindowsPinnedParent),
+    Blocked { path: PathBuf, reparse: bool },
+}
+
+#[cfg(windows)]
+struct PinnedWindowsTempCleanup<'a> {
+    parent: &'a fs::File,
+    name: std::ffi::OsString,
+    identity: Option<(u64, u64)>,
+    directory: bool,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for PinnedWindowsTempCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        use crate::utils::windows_fs;
+        match self.identity {
+            Some(identity) => {
+                let _ =
+                    windows_fs::remove_entry_at(self.parent, &self.name, identity, self.directory);
+            }
+            None => {
+                if let Ok(entry) = windows_fs::inspect_entry_at(self.parent, &self.name) {
+                    let _ = windows_fs::remove_entry_at(
+                        self.parent,
+                        &self.name,
+                        entry.identity,
+                        entry.directory,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_is_sharing_conflict(err: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(windows)]
+fn windows_is_reparse_access_error(err: &io::Error) -> bool {
+    // `ERROR_CANT_ACCESS_FILE` from an `OBJ_DONT_REPARSE` open means the entry
+    // is now a reparse point (or otherwise not the expected disk entry).
+    const ERROR_CANT_ACCESS_FILE: i32 = 1920;
+    err.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE)
+}
+
+#[cfg(windows)]
+fn windows_entry_matches_expectation_kind(
+    entry: &crate::utils::windows_fs::EntryIdentity,
+    expectation: &AppliedPathExpectation,
+) -> bool {
+    match expectation {
+        AppliedPathExpectation::Removed => false,
+        AppliedPathExpectation::RegularFile { .. } => !entry.directory && !entry.reparse_point,
+        AppliedPathExpectation::Symlink { .. } => entry.reparse_point,
+    }
+}
+
 /// Pinned worktree root handle.
 ///
 /// On Unix, holds an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` file descriptor for
@@ -4125,18 +4278,30 @@ enum QuarantinedVerifyOutcome {
 /// symlink write (`symlinkat` + `renameat`), and unlink (`unlinkat`) stays
 /// anchored to the worktree root and cannot follow symlinked ancestors.
 ///
+/// On Windows, holds an uncached mutable directory handle (`FILE_SHARE_READ |
+/// FILE_SHARE_WRITE`, never `FILE_SHARE_DELETE`) obtained through
+/// `windows_fs::open_mutable_tree`, which rejects reparse-point roots and
+/// ancestors. Every walk, create, replace, and remove stays handle-relative to
+/// the pinned parent and never follows a symlink or junction. The handle is not
+/// cached thread-locally, so dropping the root immediately releases the root
+/// directory for `worktree remove` and temporary-directory cleanup.
+///
 /// On Linux, also holds a pinned `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` file
 /// descriptor for the same-filesystem quarantine directory
 /// (`.libra/cherry-pick-quarantine/`) so retired regular files retain
 /// `st_nlink == 1` instead of being unlinked into `nlink == 0`.
 ///
-/// On non-Unix platforms (where handle-relative no-follow `openat`/`renameat`
-/// semantics are unavailable), every opening and mutating operation fails
-/// closed with `io::ErrorKind::Unsupported` instead of falling back to
-/// check-then-use path operations.
+/// On platforms without Unix `openat` or Windows handle-relative support, every
+/// opening and mutating operation fails closed with
+/// `io::ErrorKind::Unsupported` instead of falling back to check-then-use path
+/// operations.
 struct PinnedWorktreeRoot {
     #[cfg(unix)]
     root_fd: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    root_dir: fs::File,
+    #[cfg(windows)]
+    symlinks_enabled: bool,
     #[cfg(target_os = "linux")]
     quarantine_dir_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(all(test, target_os = "linux"))]
@@ -4144,7 +4309,7 @@ struct PinnedWorktreeRoot {
 }
 
 impl PinnedWorktreeRoot {
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     fn non_unix_unsupported() -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -4242,6 +4407,28 @@ impl PinnedWorktreeRoot {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid quarantine name"))
     }
 
+    #[cfg(windows)]
+    fn open_for_repo_with_symlinks(
+        workdir: &Path,
+        storage_dir: &Path,
+        symlinks_enabled: bool,
+    ) -> Result<Self, CherryPickSingleError> {
+        // Windows removes verified entries directly under the pinned parent
+        // (no cross-filesystem Linux quarantine directory), so `storage_dir`
+        // is not touched here.
+        let _ = storage_dir;
+        let root_dir = crate::utils::windows_fs::open_mutable_tree(workdir).map_err(|e| {
+            CherryPickSingleError::SaveFailed(format!(
+                "failed to open worktree root '{}': {e}",
+                workdir.display()
+            ))
+        })?;
+        Ok(Self {
+            root_dir,
+            symlinks_enabled,
+        })
+    }
+
     fn open_for_repo(workdir: &Path, storage_dir: &Path) -> Result<Self, CherryPickSingleError> {
         #[cfg(unix)]
         {
@@ -4271,7 +4458,15 @@ impl PinnedWorktreeRoot {
                 _test_quarantine_dir: None,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self::open_for_repo_with_symlinks(
+                workdir,
+                storage_dir,
+                crate::internal::config::default_core_symlinks(),
+            )
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (workdir, storage_dir);
             Err(CherryPickSingleError::SaveFailed(
@@ -4319,7 +4514,20 @@ impl PinnedWorktreeRoot {
                 _test_quarantine_dir,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let root_dir = crate::utils::windows_fs::open_mutable_tree(workdir).map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!(
+                    "failed to open worktree root '{}': {e}",
+                    workdir.display()
+                ))
+            })?;
+            Ok(Self {
+                root_dir,
+                symlinks_enabled: crate::internal::config::default_core_symlinks(),
+            })
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = workdir;
             Err(CherryPickSingleError::SaveFailed(
@@ -4333,6 +4541,768 @@ impl PinnedWorktreeRoot {
         self._test_quarantine_dir
             .as_ref()
             .map(|d| d.path().join("cherry-pick-quarantine"))
+    }
+
+    #[cfg(windows)]
+    fn classify_windows_dir_missing(
+        parent: &fs::File,
+        comp: &std::ffi::OsStr,
+        cur_rel: &Path,
+        err: io::Error,
+    ) -> io::Result<WindowsDirWalkOutcome> {
+        use crate::utils::windows_fs;
+
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(WindowsDirWalkOutcome::Missing);
+        }
+        match windows_fs::inspect_entry_at(parent, comp) {
+            Ok(entry) if entry.reparse_point => Ok(WindowsDirWalkOutcome::SymlinkAncestor(
+                cur_rel.to_path_buf(),
+            )),
+            Ok(entry) if !entry.directory => Ok(WindowsDirWalkOutcome::NotDirectory),
+            Ok(_) => Err(err),
+            Err(inspect_err) if inspect_err.kind() == io::ErrorKind::NotFound => {
+                Ok(WindowsDirWalkOutcome::Missing)
+            }
+            Err(_) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    fn walk_existing_dir_windows(
+        &self,
+        parents: &[std::ffi::OsString],
+    ) -> io::Result<WindowsDirWalkOutcome> {
+        use crate::utils::windows_fs;
+
+        let mut ancestors = Vec::with_capacity(parents.len());
+        let mut cur = self.root_dir.try_clone()?;
+        let mut cur_rel = PathBuf::new();
+        for comp in parents {
+            cur_rel = join_worktree_rel_path(&cur_rel, comp);
+            match windows_fs::open_mutable_at(&cur, comp) {
+                Ok(next) => {
+                    ancestors.push(cur);
+                    cur = next;
+                }
+                Err(err) => return Self::classify_windows_dir_missing(&cur, comp, &cur_rel, err),
+            }
+        }
+        Ok(WindowsDirWalkOutcome::Found(WindowsPinnedParent {
+            _ancestors: ancestors,
+            dir: cur,
+        }))
+    }
+
+    #[cfg(windows)]
+    fn ensure_parent_dir_windows_inner(
+        &self,
+        parents: &[std::ffi::OsString],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<WindowsEnsureOutcome> {
+        use crate::utils::windows_fs;
+
+        let mut ancestors = Vec::with_capacity(parents.len());
+        let mut cur = self.root_dir.try_clone()?;
+        let mut cur_rel = PathBuf::new();
+        for comp in parents {
+            cur_rel = join_worktree_rel_path(&cur_rel, comp);
+            let mut next: Option<fs::File> = None;
+            for _ in 0..8 {
+                match windows_fs::open_mutable_at(&cur, comp) {
+                    Ok(dir) => {
+                        next = Some(dir);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return match windows_fs::inspect_entry_at(&cur, comp) {
+                            Ok(entry) if entry.reparse_point => Ok(WindowsEnsureOutcome::Blocked {
+                                path: cur_rel.clone(),
+                                reparse: true,
+                            }),
+                            Ok(entry) if !entry.directory => Ok(WindowsEnsureOutcome::Blocked {
+                                path: cur_rel.clone(),
+                                reparse: false,
+                            }),
+                            _ => Err(err),
+                        };
+                    }
+                }
+
+                match windows_fs::create_mutable_directory_at(&cur, comp) {
+                    Ok(dir) => {
+                        if !preexisting_dirs.contains(&cur_rel) && !created_dirs.contains(&cur_rel)
+                        {
+                            created_dirs.push(cur_rel.clone());
+                        }
+                        next = Some(dir);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return match windows_fs::inspect_entry_at(&cur, comp) {
+                            Ok(entry) if entry.reparse_point => Ok(WindowsEnsureOutcome::Blocked {
+                                path: cur_rel.clone(),
+                                reparse: true,
+                            }),
+                            Ok(entry) if !entry.directory => Ok(WindowsEnsureOutcome::Blocked {
+                                path: cur_rel.clone(),
+                                reparse: false,
+                            }),
+                            _ => Err(err),
+                        };
+                    }
+                }
+            }
+            let Some(next) = next else {
+                return Err(io::Error::other(format!(
+                    "directory '{}' kept changing while preparing parent directories",
+                    cur_rel.display()
+                )));
+            };
+            ancestors.push(cur);
+            cur = next;
+        }
+        Ok(WindowsEnsureOutcome::Found(WindowsPinnedParent {
+            _ancestors: ancestors,
+            dir: cur,
+        }))
+    }
+
+    #[cfg(windows)]
+    fn ensure_parent_dir_windows(
+        &self,
+        parents: &[std::ffi::OsString],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<WindowsPinnedParent> {
+        match self.ensure_parent_dir_windows_inner(parents, preexisting_dirs, created_dirs)? {
+            WindowsEnsureOutcome::Found(parent) => Ok(parent),
+            WindowsEnsureOutcome::Blocked { path, reparse } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                if reparse {
+                    format!(
+                        "refusing to traverse symbolic link ancestor '{}'",
+                        path.display()
+                    )
+                } else {
+                    format!("'{}' is not a directory", path.display())
+                },
+            )),
+        }
+    }
+
+    #[cfg(windows)]
+    fn ensure_parent_dir_for_restore_windows(
+        &self,
+        parents: &[std::ffi::OsString],
+        preexisting_dirs: &HashSet<PathBuf>,
+        created_dirs: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<WindowsPinnedParent>> {
+        match self.ensure_parent_dir_windows_inner(parents, preexisting_dirs, created_dirs)? {
+            WindowsEnsureOutcome::Found(parent) => Ok(Some(parent)),
+            WindowsEnsureOutcome::Blocked { .. } => Ok(None),
+        }
+    }
+
+    #[cfg(windows)]
+    fn split_windows_components(
+        rel_path: &Path,
+    ) -> io::Result<(Vec<std::ffi::OsString>, std::ffi::OsString)> {
+        use crate::utils::windows_fs;
+
+        validate_safe_worktree_path(rel_path).map_err(|e| match e {
+            CherryPickSingleError::UnsafePath(msg) => {
+                io::Error::new(io::ErrorKind::InvalidInput, msg)
+            }
+            other => io::Error::new(io::ErrorKind::InvalidInput, format!("{other:?}")),
+        })?;
+        let mut comps = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(os) => {
+                    windows_fs::validate_component(os)?;
+                    comps.push(os.to_os_string());
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsafe non-normal path component",
+                    ));
+                }
+            }
+        }
+        let Some(leaf) = comps.pop() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relative path",
+            ));
+        };
+        Ok((comps, leaf))
+    }
+
+    #[cfg(windows)]
+    fn stage_temp_file_windows(
+        parent: &fs::File,
+        reader: &mut impl io::Read,
+        exact_permissions: Option<&fs::Permissions>,
+    ) -> io::Result<(std::ffi::OsString, (u64, u64))> {
+        use std::{io::Write as _, sync::atomic::Ordering};
+
+        use crate::utils::windows_fs;
+
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::ffi::OsString::from(format!(".libra-cp-{pid}-{seq}"));
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent,
+                name: candidate.clone(),
+                identity: None,
+                directory: false,
+                armed: false,
+            };
+            let mut file = match windows_fs::create_new_file_at(parent, &candidate) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            cleanup.armed = true;
+            let identity = windows_fs::identity(&file)?;
+            cleanup.identity = Some(identity);
+            io::copy(reader, &mut file)?;
+            file.flush()?;
+            if let Some(permissions) = exact_permissions {
+                file.set_permissions(permissions.clone())?;
+            }
+            drop(file);
+            cleanup.armed = false;
+            return Ok((candidate, identity));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary filename attempts in worktree directory",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn stage_temp_symlink_windows(
+        parent: &fs::File,
+        target: &[u8],
+    ) -> io::Result<(std::ffi::OsString, (u64, u64), bool)> {
+        use std::sync::atomic::Ordering;
+
+        use crate::utils::windows_fs;
+
+        if target.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symlink target contains NUL",
+            ));
+        }
+        let target_str = std::str::from_utf8(target).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows symbolic link target is not valid UTF-8",
+            )
+        })?;
+        let target_path = Path::new(target_str);
+        let parent_path = windows_fs::handle_path(parent)?;
+        let target_for_type = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            parent_path.join(target_path)
+        };
+        let create_dir_link = target_for_type.is_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::ffi::OsString::from(format!(".libra-cplnk-{pid}-{seq}"));
+            let link_path = parent_path.join(&candidate);
+            let created = if create_dir_link {
+                std::os::windows::fs::symlink_dir(target_path, &link_path)
+            } else {
+                std::os::windows::fs::symlink_file(target_path, &link_path)
+            };
+            match created {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent,
+                name: candidate.clone(),
+                identity: None,
+                directory: create_dir_link,
+                armed: true,
+            };
+            let entry = windows_fs::inspect_entry_at(parent, &candidate)?;
+            cleanup.identity = Some(entry.identity);
+            cleanup.directory = entry.directory;
+            if !entry.reparse_point {
+                return Err(io::Error::other(
+                    "newly created symlink did not carry a reparse point",
+                ));
+            }
+            cleanup.armed = false;
+            return Ok((candidate, entry.identity, entry.directory));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary symlink filename attempts",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn verify_entry_matches_expectation_windows(
+        &self,
+        parent: &fs::File,
+        leaf: &std::ffi::OsStr,
+        rel_path: &Path,
+        expectation: &AppliedPathExpectation,
+    ) -> io::Result<bool> {
+        use crate::utils::windows_fs;
+
+        let entry = match windows_fs::inspect_entry_at(parent, leaf) {
+            Ok(entry) => entry,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(matches!(expectation, AppliedPathExpectation::Removed));
+            }
+            Err(err)
+                if windows_is_sharing_conflict(&err) || windows_is_reparse_access_error(&err) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        match expectation {
+            AppliedPathExpectation::Removed => Ok(false),
+            AppliedPathExpectation::RegularFile {
+                sha256,
+                len,
+                applied_identity,
+            } => {
+                if entry.directory || entry.reparse_point {
+                    return Ok(false);
+                }
+                if let Some(expected_id) = applied_identity
+                    && entry.identity != *expected_id
+                {
+                    return Ok(false);
+                }
+                let mut file = match windows_fs::open_at(parent, leaf, false) {
+                    Ok(file) => file,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::NotADirectory
+                                | io::ErrorKind::InvalidData
+                                | io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err)
+                        if windows_is_sharing_conflict(&err)
+                            || windows_is_reparse_access_error(&err) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if windows_fs::identity(&file)? != entry.identity {
+                    return Ok(false);
+                }
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.len() != *len {
+                    return Ok(false);
+                }
+                let open_len = meta.len();
+                match Self::hash_regular_file_fd_bounded(&mut file, open_len, *len)? {
+                    Some(cur_sha) => Ok(cur_sha == *sha256),
+                    None => Ok(false),
+                }
+            }
+            AppliedPathExpectation::Symlink {
+                target,
+                applied_identity,
+            } => {
+                if !entry.reparse_point {
+                    return Ok(false);
+                }
+                if let Some(expected_id) = applied_identity
+                    && entry.identity != *expected_id
+                {
+                    return Ok(false);
+                }
+                let target_bytes =
+                    match crate::utils::beneath::read_symlink_beneath(&self.root_dir, rel_path) {
+                        Ok(bytes) => bytes,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::NotFound
+                                    | io::ErrorKind::NotADirectory
+                                    | io::ErrorKind::InvalidInput
+                                    | io::ErrorKind::InvalidData
+                            ) =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(err) if windows_is_reparse_access_error(&err) => return Ok(false),
+                        Err(err) => return Err(err),
+                    };
+                let after = match windows_fs::inspect_entry_at(parent, leaf) {
+                    Ok(after) => after,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if !after.reparse_point || after.identity != entry.identity {
+                    return Ok(false);
+                }
+                Ok(symlink_target_pathbuf(&target_bytes) == *target)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn publish_noreplace_windows(
+        parent: &fs::File,
+        leaf: &std::ffi::OsStr,
+        temp_name: &std::ffi::OsStr,
+        temp_identity: (u64, u64),
+        temp_is_symlink: bool,
+    ) -> io::Result<bool> {
+        use crate::utils::windows_fs;
+
+        match windows_fs::inspect_entry_at(parent, leaf) {
+            Ok(_) => return Ok(false),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        let result = if temp_is_symlink {
+            windows_fs::rename_entry_beneath_parents(parent, temp_name, parent, leaf, false)
+        } else {
+            windows_fs::rename_file_at(parent, temp_name, temp_identity, parent, leaf)
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    fn move_to_quarantine_windows(
+        parent: &fs::File,
+        leaf: &std::ffi::OsStr,
+        entry: &crate::utils::windows_fs::EntryIdentity,
+    ) -> io::Result<(std::ffi::OsString, crate::utils::windows_fs::EntryIdentity)> {
+        use std::sync::atomic::Ordering;
+
+        use crate::utils::windows_fs;
+
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::ffi::OsString::from(format!(".libra-cp-q-{pid}-{seq}"));
+            let moved = if entry.reparse_point {
+                windows_fs::rename_entry_beneath_parents(parent, leaf, parent, &candidate, false)
+            } else {
+                windows_fs::rename_file_at(parent, leaf, entry.identity, parent, &candidate)
+            };
+            match moved {
+                Ok(()) => {
+                    return match windows_fs::inspect_entry_at(parent, &candidate) {
+                        Ok(moved_entry) => Ok((candidate, moved_entry)),
+                        Err(err) => {
+                            let restore = if entry.reparse_point {
+                                windows_fs::rename_entry_beneath_parents(
+                                    parent, &candidate, parent, leaf, false,
+                                )
+                            } else {
+                                windows_fs::rename_file_at(
+                                    parent,
+                                    &candidate,
+                                    entry.identity,
+                                    parent,
+                                    leaf,
+                                )
+                            };
+                            Err(match restore {
+                                Ok(()) => io::Error::other(format!(
+                                    "failed to inspect quarantined entry '{}': {err}",
+                                    candidate.to_string_lossy()
+                                )),
+                                Err(restore_err) => io::Error::other(format!(
+                                    "failed to inspect quarantined entry '{}': {err}; original preserved there because restore failed: {restore_err}",
+                                    candidate.to_string_lossy()
+                                )),
+                            })
+                        }
+                    };
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted quarantine filename attempts in worktree directory",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn restore_quarantined_windows(
+        parent: &fs::File,
+        quarantine_name: &std::ffi::OsStr,
+        q_entry: &crate::utils::windows_fs::EntryIdentity,
+        leaf: &std::ffi::OsStr,
+    ) -> io::Result<()> {
+        use crate::utils::windows_fs;
+
+        if q_entry.reparse_point {
+            windows_fs::rename_entry_beneath_parents(parent, quarantine_name, parent, leaf, false)
+        } else {
+            windows_fs::rename_file_at(parent, quarantine_name, q_entry.identity, parent, leaf)
+        }
+    }
+
+    #[cfg(windows)]
+    fn remove_quarantined_windows(
+        parent: &fs::File,
+        quarantine_name: &std::ffi::OsStr,
+        q_entry: &crate::utils::windows_fs::EntryIdentity,
+    ) -> io::Result<()> {
+        crate::utils::windows_fs::remove_entry_at(
+            parent,
+            quarantine_name,
+            q_entry.identity,
+            q_entry.directory,
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn replace_entry_windows(
+        &self,
+        parent: &fs::File,
+        leaf: &std::ffi::OsStr,
+        rel_path: &Path,
+        temp_name: &std::ffi::OsStr,
+        temp_identity: (u64, u64),
+        temp_is_symlink: bool,
+        expectation: Option<&AppliedPathExpectation>,
+    ) -> io::Result<bool> {
+        use crate::utils::windows_fs;
+
+        let existing = match expectation {
+            Some(expected) => {
+                if !self
+                    .verify_entry_matches_expectation_windows(parent, leaf, rel_path, expected)?
+                {
+                    return Ok(false);
+                }
+                match windows_fs::inspect_entry_at(parent, leaf) {
+                    Ok(entry) if windows_entry_matches_expectation_kind(&entry, expected) => {
+                        Some(entry)
+                    }
+                    Ok(_) => return Ok(false),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            None => match windows_fs::inspect_entry_at(parent, leaf) {
+                Ok(entry) => {
+                    if entry.directory && !entry.reparse_point {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("'{}' is a directory", rel_path.display()),
+                        ));
+                    }
+                    Some(entry)
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            },
+        };
+
+        let Some(entry) = existing else {
+            return match Self::publish_noreplace_windows(
+                parent,
+                leaf,
+                temp_name,
+                temp_identity,
+                temp_is_symlink,
+            ) {
+                Ok(true) => Ok(true),
+                Ok(false) if expectation.is_some() => Ok(false),
+                Ok(false) => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("'{}' already exists", rel_path.display()),
+                )),
+                Err(err) => Err(err),
+            };
+        };
+
+        let (quarantine_name, q_entry) =
+            match Self::move_to_quarantine_windows(parent, leaf, &entry) {
+                Ok(pair) => pair,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::AlreadyExists
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(err)
+                    if windows_is_sharing_conflict(&err)
+                        || windows_is_reparse_access_error(&err) =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+
+        let quarantine_rel = match rel_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                join_worktree_rel_path(parent, &quarantine_name)
+            }
+            _ => PathBuf::from(&quarantine_name),
+        };
+        let moved_identity_ok = q_entry.identity == entry.identity
+            && q_entry.reparse_point == entry.reparse_point
+            && q_entry.directory == entry.directory;
+        let content_ok = if moved_identity_ok {
+            match expectation {
+                Some(expected) => match self.verify_entry_matches_expectation_windows(
+                    parent,
+                    &quarantine_name,
+                    &quarantine_rel,
+                    expected,
+                ) {
+                    Ok(matches) => matches,
+                    Err(err) => {
+                        let restore = Self::restore_quarantined_windows(
+                            parent,
+                            &quarantine_name,
+                            &q_entry,
+                            leaf,
+                        );
+                        return match restore {
+                            Ok(()) => Err(err),
+                            Err(restore_err) => Err(io::Error::other(format!(
+                                "failed to verify quarantined entry '{}' for '{}': {err}; restore failed: {restore_err}",
+                                quarantine_name.to_string_lossy(),
+                                rel_path.display()
+                            ))),
+                        };
+                    }
+                },
+                None => true,
+            }
+        } else {
+            false
+        };
+
+        if !content_ok {
+            let restore =
+                Self::restore_quarantined_windows(parent, &quarantine_name, &q_entry, leaf);
+            return match restore {
+                Ok(()) => Ok(false),
+                Err(restore_err) => Err(io::Error::other(format!(
+                    "concurrent modification at '{}' was moved to '{}' but could not be restored: {restore_err}",
+                    rel_path.display(),
+                    quarantine_name.to_string_lossy()
+                ))),
+            };
+        }
+
+        match Self::publish_noreplace_windows(
+            parent,
+            leaf,
+            temp_name,
+            temp_identity,
+            temp_is_symlink,
+        ) {
+            Ok(true) => {
+                match Self::remove_quarantined_windows(parent, &quarantine_name, &q_entry) {
+                    Ok(()) => Ok(true),
+                    Err(err) => Err(io::Error::other(format!(
+                        "replaced '{}' but failed to remove quarantined original '{}': {err}",
+                        rel_path.display(),
+                        quarantine_name.to_string_lossy()
+                    ))),
+                }
+            }
+            Ok(false) => {
+                let restore =
+                    Self::restore_quarantined_windows(parent, &quarantine_name, &q_entry, leaf);
+                match restore {
+                    Ok(()) => Ok(false),
+                    Err(restore_err) => Err(io::Error::other(format!(
+                        "concurrent creation at '{}' prevented replacement; original preserved at '{}' (restore failed: {restore_err})",
+                        rel_path.display(),
+                        quarantine_name.to_string_lossy()
+                    ))),
+                }
+            }
+            Err(err) => {
+                let restore =
+                    Self::restore_quarantined_windows(parent, &quarantine_name, &q_entry, leaf);
+                match restore {
+                    Ok(()) => Err(err),
+                    Err(restore_err) => Err(io::Error::other(format!(
+                        "failed to publish replacement for '{}': {err}; original preserved at '{}' (restore failed: {restore_err})",
+                        rel_path.display(),
+                        quarantine_name.to_string_lossy()
+                    ))),
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -4605,7 +5575,84 @@ impl PinnedWorktreeRoot {
                 Err(err) => Err(err),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_fs;
+
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Ok(PinnedEntryKind::Missing);
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let entry = match windows_fs::inspect_entry_at(&parent.dir, &leaf) {
+                Ok(entry) => entry,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(PinnedEntryKind::Missing);
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    return Ok(PinnedEntryKind::Other);
+                }
+                Err(err) => return Err(err),
+            };
+            if entry.reparse_point {
+                return Ok(PinnedEntryKind::Symlink);
+            }
+            if entry.directory {
+                return Ok(PinnedEntryKind::Directory);
+            }
+            let file = match windows_fs::open_at(&parent.dir, &leaf, false) {
+                Ok(file) => file,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(PinnedEntryKind::Missing);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    return Ok(PinnedEntryKind::Other);
+                }
+                Err(err) => return Err(err),
+            };
+            if windows_fs::identity(&file)? != entry.identity {
+                return Err(io::Error::other(format!(
+                    "'{}' changed concurrently during inspection",
+                    rel_path.display()
+                )));
+            }
+            let meta = file.metadata()?;
+            if meta.is_file() {
+                Ok(PinnedEntryKind::RegularFile {
+                    permissions: meta.permissions(),
+                    len: meta.len(),
+                })
+            } else {
+                Ok(PinnedEntryKind::Other)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = rel_path;
             Err(Self::non_unix_unsupported())
@@ -4672,7 +5719,12 @@ impl PinnedWorktreeRoot {
             };
             Self::readlink_in_dir(parent_fd.as_raw_fd(), &leaf)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (target, _identity) = self.readlink_with_identity_nofollow(rel_path)?;
+            Ok(target)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = rel_path;
             Err(Self::non_unix_unsupported())
@@ -4726,7 +5778,47 @@ impl PinnedWorktreeRoot {
             }
             Ok((target, stat_identity(&st_after)))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_fs;
+
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "symlink path not found",
+                    ));
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let entry = windows_fs::inspect_entry_at(&parent.dir, &leaf)?;
+            if !entry.reparse_point {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{}' is not a symbolic link", rel_path.display()),
+                ));
+            }
+            let target = crate::utils::beneath::read_symlink_beneath(&self.root_dir, rel_path)?;
+            let after = windows_fs::inspect_entry_at(&parent.dir, &leaf)?;
+            if !after.reparse_point || after.identity != entry.identity {
+                return Err(io::Error::other(format!(
+                    "symlink '{}' changed concurrently during snapshot",
+                    rel_path.display()
+                )));
+            }
+            Ok((symlink_target_pathbuf(&target), Some(after.identity)))
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = rel_path;
             Err(Self::non_unix_unsupported())
@@ -4806,13 +5898,71 @@ impl PinnedWorktreeRoot {
         )
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn open_regular_readonly(&self, rel_path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        use crate::utils::windows_fs;
+
+        let (parents, leaf) = Self::split_windows_components(rel_path)?;
+        let parent = match self.walk_existing_dir_windows(&parents)? {
+            WindowsDirWalkOutcome::Found(parent) => parent,
+            WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+            }
+            WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to traverse symbolic link ancestor '{}'",
+                        anc.display()
+                    ),
+                ));
+            }
+        };
+        let entry = match windows_fs::inspect_entry_at(&parent.dir, &leaf) {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+            }
+            Err(err) => return Err(err),
+        };
+        if entry.reparse_point || entry.directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' is not a regular file", rel_path.display()),
+            ));
+        }
+        let file = windows_fs::open_at(&parent.dir, &leaf, false).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::new(io::ErrorKind::NotFound, "file not found")
+            } else if err.kind() == io::ErrorKind::InvalidData {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{}' is not a regular file", rel_path.display()),
+                )
+            } else {
+                err
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || windows_fs::identity(&file)? != entry.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "'{}' changed before it could be read as a regular file",
+                    rel_path.display()
+                ),
+            ));
+        }
+        Ok((file, meta))
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     fn open_regular_readonly(&self, rel_path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
         let _ = rel_path;
         Err(Self::non_unix_unsupported())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn hash_regular_file_fd_bounded(
         file: &mut fs::File,
         st_len: u64,
@@ -5085,7 +6235,19 @@ impl PinnedWorktreeRoot {
                 created_dirs,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let mut cursor = io::Cursor::new(content);
+            self.write_file_from_reader_atomic(
+                rel_path,
+                &mut cursor,
+                executable,
+                None,
+                preexisting_dirs,
+                created_dirs,
+            )
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (
                 rel_path,
@@ -5144,7 +6306,40 @@ impl PinnedWorktreeRoot {
             cleanup.armed = false;
             Ok(identity)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = executable;
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent =
+                self.ensure_parent_dir_windows(&parents, preexisting_dirs, created_dirs)?;
+            let (temp_name, temp_identity) =
+                Self::stage_temp_file_windows(&parent.dir, reader, exact_permissions)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: false,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                false,
+                None,
+            )? {
+                cleanup.armed = false;
+                Ok(Some(temp_identity))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("'{}' could not be replaced", rel_path.display()),
+                ))
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (
                 rel_path,
@@ -5193,7 +6388,39 @@ impl PinnedWorktreeRoot {
             cleanup.armed = false;
             Ok(identity)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent =
+                self.ensure_parent_dir_windows(&parents, preexisting_dirs, created_dirs)?;
+            let (temp_name, temp_identity, temp_is_dir) =
+                Self::stage_temp_symlink_windows(&parent.dir, target)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: temp_is_dir,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                true,
+                None,
+            )? {
+                cleanup.armed = false;
+                Ok(Some(temp_identity))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("'{}' could not be replaced", rel_path.display()),
+                ))
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, target, preexisting_dirs, created_dirs);
             Err(Self::non_unix_unsupported())
@@ -5269,7 +6496,36 @@ impl PinnedWorktreeRoot {
             let _ = &mut cleanup;
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = executable;
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent =
+                self.ensure_parent_dir_windows(&parents, preexisting_dirs, created_dirs)?;
+            let mut cursor = io::Cursor::new(content);
+            let (temp_name, temp_identity) =
+                Self::stage_temp_file_windows(&parent.dir, &mut cursor, None)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: false,
+                armed: true,
+            };
+            if Self::publish_noreplace_windows(
+                &parent.dir,
+                &leaf,
+                &temp_name,
+                temp_identity,
+                false,
+            )? {
+                cleanup.armed = false;
+                Ok(ConditionalApplyWriteResult::Applied(Some(temp_identity)))
+            } else {
+                Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (
                 rel_path,
@@ -5319,7 +6575,29 @@ impl PinnedWorktreeRoot {
             }
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent =
+                self.ensure_parent_dir_windows(&parents, preexisting_dirs, created_dirs)?;
+            let (temp_name, temp_identity, temp_is_dir) =
+                Self::stage_temp_symlink_windows(&parent.dir, target)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: temp_is_dir,
+                armed: true,
+            };
+            if Self::publish_noreplace_windows(&parent.dir, &leaf, &temp_name, temp_identity, true)?
+            {
+                cleanup.armed = false;
+                Ok(ConditionalApplyWriteResult::Applied(Some(temp_identity)))
+            } else {
+                Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, target, preexisting_dirs, created_dirs);
             Err(Self::non_unix_unsupported())
@@ -5382,7 +6660,51 @@ impl PinnedWorktreeRoot {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = executable;
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let mut cursor = io::Cursor::new(content);
+            let (temp_name, temp_identity) =
+                Self::stage_temp_file_windows(&parent.dir, &mut cursor, None)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: false,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                false,
+                Some(pre_expectation),
+            )? {
+                cleanup.armed = false;
+                Ok(ConditionalApplyWriteResult::Applied(Some(temp_identity)))
+            } else {
+                Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, content, executable, pre_expectation);
             Err(Self::non_unix_unsupported())
@@ -5440,7 +6762,49 @@ impl PinnedWorktreeRoot {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Ok(ConditionalApplyWriteResult::ConcurrentConflict);
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let (temp_name, temp_identity, temp_is_dir) =
+                Self::stage_temp_symlink_windows(&parent.dir, target)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: temp_is_dir,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                true,
+                Some(pre_expectation),
+            )? {
+                cleanup.armed = false;
+                Ok(ConditionalApplyWriteResult::Applied(Some(temp_identity)))
+            } else {
+                Ok(ConditionalApplyWriteResult::ConcurrentConflict)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, target, pre_expectation);
             Err(Self::non_unix_unsupported())
@@ -5598,7 +6962,41 @@ impl PinnedWorktreeRoot {
             let _ = &mut cleanup;
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = executable;
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let Some(parent) = self.ensure_parent_dir_for_restore_windows(
+                &parents,
+                preexisting_dirs,
+                created_dirs,
+            )?
+            else {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            };
+            let (temp_name, temp_identity) =
+                Self::stage_temp_file_windows(&parent.dir, reader, exact_permissions)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: false,
+                armed: true,
+            };
+            if Self::publish_noreplace_windows(
+                &parent.dir,
+                &leaf,
+                &temp_name,
+                temp_identity,
+                false,
+            )? {
+                cleanup.armed = false;
+                Ok(AtomicRollbackResult::Reverted)
+            } else {
+                Ok(AtomicRollbackResult::PreservedConcurrent)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (
                 rel_path,
@@ -5647,7 +7045,35 @@ impl PinnedWorktreeRoot {
             }
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let Some(parent) = self.ensure_parent_dir_for_restore_windows(
+                &parents,
+                preexisting_dirs,
+                created_dirs,
+            )?
+            else {
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            };
+            let (temp_name, temp_identity, temp_is_dir) =
+                Self::stage_temp_symlink_windows(&parent.dir, target)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: temp_is_dir,
+                armed: true,
+            };
+            if Self::publish_noreplace_windows(&parent.dir, &leaf, &temp_name, temp_identity, true)?
+            {
+                cleanup.armed = false;
+                Ok(AtomicRollbackResult::Reverted)
+            } else {
+                Ok(AtomicRollbackResult::PreservedConcurrent)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, target, preexisting_dirs, created_dirs);
             Err(Self::non_unix_unsupported())
@@ -6071,7 +7497,43 @@ impl PinnedWorktreeRoot {
                 expectation,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = executable;
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing
+                | WindowsDirWalkOutcome::NotDirectory
+                | WindowsDirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            let (temp_name, temp_identity) =
+                Self::stage_temp_file_windows(&parent.dir, reader, exact_permissions)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: false,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                false,
+                Some(expectation),
+            )? {
+                cleanup.armed = false;
+                Ok(AtomicRollbackResult::Reverted)
+            } else {
+                Ok(AtomicRollbackResult::PreservedConcurrent)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, reader, executable, exact_permissions, expectation);
             Err(Self::non_unix_unsupported())
@@ -6115,7 +7577,42 @@ impl PinnedWorktreeRoot {
                 expectation,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing
+                | WindowsDirWalkOutcome::NotDirectory
+                | WindowsDirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            let (temp_name, temp_identity, temp_is_dir) =
+                Self::stage_temp_symlink_windows(&parent.dir, target)?;
+            let mut cleanup = PinnedWindowsTempCleanup {
+                parent: &parent.dir,
+                name: temp_name.clone(),
+                identity: Some(temp_identity),
+                directory: temp_is_dir,
+                armed: true,
+            };
+            if self.replace_entry_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                &temp_name,
+                temp_identity,
+                true,
+                Some(expectation),
+            )? {
+                cleanup.armed = false;
+                Ok(AtomicRollbackResult::Reverted)
+            } else {
+                Ok(AtomicRollbackResult::PreservedConcurrent)
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, target, expectation);
             Err(Self::non_unix_unsupported())
@@ -6283,7 +7780,90 @@ impl PinnedWorktreeRoot {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_fs;
+
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing => {
+                    return Ok(if allow_already_missing {
+                        AtomicRollbackResult::Reverted
+                    } else {
+                        AtomicRollbackResult::PreservedConcurrent
+                    });
+                }
+                WindowsDirWalkOutcome::NotDirectory | WindowsDirWalkOutcome::SymlinkAncestor(_) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+            };
+            if !self.verify_entry_matches_expectation_windows(
+                &parent.dir,
+                &leaf,
+                rel_path,
+                expectation,
+            )? {
+                // A missing entry during rollback (`allow_already_missing`) is
+                // already in the desired state, mirroring the Unix quarantine
+                // rename's `NotFound` path. Otherwise an existing entry simply
+                // no longer matches the expectation and must be preserved.
+                if matches!(
+                    windows_fs::inspect_entry_at(&parent.dir, &leaf),
+                    Err(ref err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        )
+                ) {
+                    return Ok(if allow_already_missing {
+                        AtomicRollbackResult::Reverted
+                    } else {
+                        AtomicRollbackResult::PreservedConcurrent
+                    });
+                }
+                return Ok(AtomicRollbackResult::PreservedConcurrent);
+            }
+            let entry = match windows_fs::inspect_entry_at(&parent.dir, &leaf) {
+                Ok(entry) if windows_entry_matches_expectation_kind(&entry, expectation) => entry,
+                Ok(_) => return Ok(AtomicRollbackResult::PreservedConcurrent),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(if allow_already_missing {
+                        AtomicRollbackResult::Reverted
+                    } else {
+                        AtomicRollbackResult::PreservedConcurrent
+                    });
+                }
+                Err(err) if windows_is_sharing_conflict(&err) => {
+                    return Ok(AtomicRollbackResult::PreservedConcurrent);
+                }
+                Err(err) => return Err(err),
+            };
+            match windows_fs::remove_entry_at(&parent.dir, &leaf, entry.identity, entry.directory) {
+                Ok(()) => Ok(AtomicRollbackResult::Reverted),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::InvalidData
+                            | io::ErrorKind::DirectoryNotEmpty
+                    ) || windows_is_sharing_conflict(&err) =>
+                {
+                    if err.kind() == io::ErrorKind::NotFound && allow_already_missing {
+                        Ok(AtomicRollbackResult::Reverted)
+                    } else {
+                        Ok(AtomicRollbackResult::PreservedConcurrent)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, expectation, allow_already_missing);
             Err(Self::non_unix_unsupported())
@@ -6322,7 +7902,32 @@ impl PinnedWorktreeRoot {
             };
             Self::verify_dir_entry_matches_expectation(parent_fd.as_raw_fd(), &leaf, expectation)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if matches!(expectation, AppliedPathExpectation::Removed) {
+                if !matches!(self.inspect_nofollow(rel_path)?, PinnedEntryKind::Missing) {
+                    return Ok(false);
+                }
+                for anc in strict_ancestors(rel_path) {
+                    match self.inspect_nofollow(&anc)? {
+                        PinnedEntryKind::Directory | PinnedEntryKind::Missing => {}
+                        PinnedEntryKind::RegularFile { .. }
+                        | PinnedEntryKind::Symlink
+                        | PinnedEntryKind::Other => return Ok(false),
+                    }
+                }
+                return Ok(true);
+            }
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing
+                | WindowsDirWalkOutcome::NotDirectory
+                | WindowsDirWalkOutcome::SymlinkAncestor(_) => return Ok(false),
+            };
+            self.verify_entry_matches_expectation_windows(&parent.dir, &leaf, rel_path, expectation)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = (rel_path, expectation);
             Err(Self::non_unix_unsupported())
@@ -6359,7 +7964,51 @@ impl PinnedWorktreeRoot {
             }
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_fs;
+
+            let (parents, leaf) = Self::split_windows_components(rel_path)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Ok(false);
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink through symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let entry = match windows_fs::inspect_entry_at(&parent.dir, &leaf) {
+                Ok(entry) => entry,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            if entry.directory && !entry.reparse_point {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{}' is a directory", rel_path.display()),
+                ));
+            }
+            match windows_fs::remove_entry_at(&parent.dir, &leaf, entry.identity, entry.directory) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = rel_path;
             Err(Self::non_unix_unsupported())
@@ -6400,7 +8049,57 @@ impl PinnedWorktreeRoot {
             }
             Err(err)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::utils::windows_fs;
+
+            let (parents, leaf) = Self::split_windows_components(rel_dir)?;
+            let parent = match self.walk_existing_dir_windows(&parents)? {
+                WindowsDirWalkOutcome::Found(parent) => parent,
+                WindowsDirWalkOutcome::Missing | WindowsDirWalkOutcome::NotDirectory => {
+                    return Ok(false);
+                }
+                WindowsDirWalkOutcome::SymlinkAncestor(anc) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to remove directory through symbolic link ancestor '{}'",
+                            anc.display()
+                        ),
+                    ));
+                }
+            };
+            let entry = match windows_fs::inspect_entry_at(&parent.dir, &leaf) {
+                Ok(entry) => entry,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            if entry.reparse_point || !entry.directory {
+                return Ok(false);
+            }
+            match windows_fs::remove_entry_at(&parent.dir, &leaf, entry.identity, true) {
+                Ok(()) => Ok(true),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::InvalidData
+                            | io::ErrorKind::DirectoryNotEmpty
+                    ) || err.raw_os_error() == Some(145) =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = rel_dir;
             Err(Self::non_unix_unsupported())
@@ -6643,7 +8342,7 @@ enum AtomicRollbackResult {
 enum ConditionalApplyWriteResult {
     /// Entry was atomically created (`noreplace`) or swapped (`RENAME_EXCHANGE`)
     /// after verifying the pre-apply snapshot expectation; carries the newly
-    /// installed `(st_dev, st_ino)` identity.
+    /// installed `(st_dev, st_ino)` / `(volume_serial, file_index)` identity.
     Applied(Option<(u64, u64)>),
     /// Concurrent creation (`EEXIST`) or concurrent modification/replacement
     /// detected; concurrent user state was preserved intact with zero data loss.
@@ -6713,8 +8412,9 @@ fn verify_published_index_hash(
 
 /// Exact post-apply state recorded for every worktree path actually mutated
 /// during cherry-pick application, so rollback only reverts writes that still
-/// match what cherry-pick itself produced (both kernel `(st_dev, st_ino)` and
-/// content/target) and preserves concurrent user edits.
+/// match what cherry-pick itself produced (both kernel `(st_dev, st_ino)` /
+/// Windows `(volume_serial, file_index)` identity and content/target) and
+/// preserves concurrent user edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AppliedPathExpectation {
     Removed,
@@ -7133,7 +8833,17 @@ impl CherryPickWorktreeSnapshot {
                                 rel_path.display()
                             ))
                         })?;
-                        (f, meta.len(), meta.permissions(), None)
+                        #[cfg(windows)]
+                        let pre_identity =
+                            Some(crate::utils::windows_fs::identity(&f).map_err(|e| {
+                                CherryPickSingleError::SaveFailed(format!(
+                                    "failed to identify file '{}' for snapshot: {e}",
+                                    rel_path.display()
+                                ))
+                            })?);
+                        #[cfg(all(not(unix), not(windows)))]
+                        let pre_identity = None;
+                        (f, meta.len(), meta.permissions(), pre_identity)
                     };
 
                     let can_try_inline = declared_len <= SNAPSHOT_INLINE_FILE_LIMIT
@@ -8519,7 +10229,11 @@ fn reset_workdir_tracked_only(
             continue;
         }
         let blob = git_internal::internal::object::blob::Blob::load(&entry.hash)?;
-        if entry.mode & 0o170000 == 0o120000 {
+        #[cfg(windows)]
+        let write_as_symlink = entry.mode & 0o170000 == 0o120000 && root.symlinks_enabled;
+        #[cfg(not(windows))]
+        let write_as_symlink = entry.mode & 0o170000 == 0o120000;
+        if write_as_symlink {
             apply_conditional_write_symlink(
                 root,
                 rel_path,
@@ -8529,11 +10243,15 @@ fn reset_workdir_tracked_only(
                 applied_expectations,
             )?;
         } else {
+            #[cfg(windows)]
+            let executable = entry.mode & 0o170000 != 0o120000 && entry.mode & 0o111 != 0;
+            #[cfg(not(windows))]
+            let executable = entry.mode & 0o111 != 0;
             apply_conditional_write_file(
                 root,
                 rel_path,
                 &blob.data,
-                entry.mode & 0o111 != 0,
+                executable,
                 snapshot,
                 created_dirs,
                 applied_expectations,
@@ -8835,7 +10553,12 @@ fn ensure_no_dirty_ff_overwrite(
             }
             Ok(kind) => {
                 let blob = Blob::load(&cur_entry.hash)?;
-                if cur_entry.mode & 0o170000 == 0o120000 {
+                let is_symlink_mode = cur_entry.mode & 0o170000 == 0o120000;
+                #[cfg(windows)]
+                let check_as_symlink = is_symlink_mode && root.symlinks_enabled;
+                #[cfg(not(windows))]
+                let check_as_symlink = is_symlink_mode;
+                if check_as_symlink {
                     if !matches!(kind, PinnedEntryKind::Symlink) {
                         return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
                     }
@@ -10181,6 +11904,9 @@ impl CherryPickState {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use serial_test::serial;
+
     use super::*;
 
     /// Pin the `Display` format for every variant of [`CherryPickError`].
@@ -10974,7 +12700,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     #[test]
     fn pinned_worktree_root_fails_closed_on_non_unix() {
         let workdir = tempfile::tempdir().expect("workdir");
@@ -10989,6 +12715,507 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_worktree_root_windows_primitives() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let pre = HashSet::new();
+        let mut created = Vec::new();
+
+        // Worktree-relative index paths are `/`-separated even on Windows.
+        // Missing nested parents must be created and recorded in canonical
+        // `/`-separated form so rollback can remove them later.
+        let first = root
+            .write_file_atomic_noreplace(
+                Path::new("nested/dir/leaf.txt"),
+                b"one",
+                false,
+                &pre,
+                &mut created,
+            )
+            .expect("create nested leaf");
+        let ConditionalApplyWriteResult::Applied(applied_identity) = first else {
+            panic!("nested file creation must apply");
+        };
+        assert_eq!(
+            fs::read(workdir.path().join("nested").join("dir").join("leaf.txt"))
+                .expect("read nested leaf"),
+            b"one"
+        );
+        assert!(created.contains(&PathBuf::from("nested")));
+        assert!(created.contains(&PathBuf::from("nested/dir")));
+
+        // Existing target must produce ConcurrentConflict without changing bytes.
+        let conflict = root
+            .write_file_atomic_noreplace(
+                Path::new("nested/dir/leaf.txt"),
+                b"two",
+                false,
+                &pre,
+                &mut created,
+            )
+            .expect("noreplace existing returns outcome");
+        assert_eq!(
+            conflict,
+            ConditionalApplyWriteResult::ConcurrentConflict,
+            "existing target must not be overwritten"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("nested").join("dir").join("leaf.txt"))
+                .expect("read unchanged leaf"),
+            b"one"
+        );
+
+        // Inspection reports the actual kind/size without following reparse points.
+        match root
+            .inspect_nofollow(Path::new("nested/dir/leaf.txt"))
+            .expect("inspect leaf")
+        {
+            PinnedEntryKind::RegularFile { len, .. } => assert_eq!(len, 3),
+            other => panic!("expected regular file, got {other:?}"),
+        }
+        assert!(matches!(
+            root.inspect_nofollow(Path::new("nested/dir"))
+                .expect("inspect dir"),
+            PinnedEntryKind::Directory
+        ));
+        assert!(matches!(
+            root.inspect_nofollow(Path::new("missing/path"))
+                .expect("inspect missing"),
+            PinnedEntryKind::Missing
+        ));
+
+        // Conditional replacement applies when expected identity and content match.
+        let pre_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"one"),
+            len: 3,
+            applied_identity,
+        };
+        let replaced = root
+            .exchange_write_file_conditional(
+                Path::new("nested/dir/leaf.txt"),
+                b"three",
+                false,
+                &pre_exp,
+            )
+            .expect("conditional replace matching file");
+        let ConditionalApplyWriteResult::Applied(replaced_identity) = replaced else {
+            panic!("matching conditional replace must apply");
+        };
+        assert!(replaced_identity.is_some());
+        assert_eq!(
+            fs::read(workdir.path().join("nested").join("dir").join("leaf.txt"))
+                .expect("read replaced leaf"),
+            b"three"
+        );
+
+        // A concurrent edit makes the expectation stale: replacement must return
+        // ConcurrentConflict and preserve the user's bytes untouched.
+        fs::write(
+            workdir.path().join("nested").join("dir").join("leaf.txt"),
+            b"user-edited",
+        )
+        .expect("simulate concurrent edit");
+        let stale_exp = AppliedPathExpectation::RegularFile {
+            sha256: hash_bytes_sha256(b"three"),
+            len: 5,
+            applied_identity: replaced_identity,
+        };
+        let conflict = root
+            .exchange_write_file_conditional(
+                Path::new("nested/dir/leaf.txt"),
+                b"four",
+                false,
+                &stale_exp,
+            )
+            .expect("conditional replace detects concurrent edit");
+        assert_eq!(
+            conflict,
+            ConditionalApplyWriteResult::ConcurrentConflict,
+            "stale expectation must not overwrite user edit"
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("nested").join("dir").join("leaf.txt"))
+                .expect("read preserved user edit"),
+            b"user-edited"
+        );
+
+        // Test-only unconditional atomic writer replaces existing files.
+        assert!(
+            root.write_file_atomic(
+                Path::new("unconditional.txt"),
+                b"v1",
+                false,
+                &pre,
+                &mut created,
+            )
+            .expect("write unconditional v1")
+            .is_some()
+        );
+        assert!(
+            root.write_file_atomic(
+                Path::new("unconditional.txt"),
+                b"v2",
+                false,
+                &pre,
+                &mut created,
+            )
+            .expect("write unconditional v2")
+            .is_some()
+        );
+        assert_eq!(
+            fs::read(workdir.path().join("unconditional.txt")).expect("read unconditional"),
+            b"v2"
+        );
+
+        // Unlink and prune empty ancestors work on `/`-separated internal paths.
+        assert!(
+            root.unlink_file(Path::new("nested/dir/leaf.txt"))
+                .expect("unlink leaf")
+        );
+        assert!(
+            !root
+                .unlink_file(Path::new("nested/dir/leaf.txt"))
+                .expect("unlink missing leaf")
+        );
+        root.prune_empty_ancestors(Path::new("nested/dir/leaf.txt"));
+        assert!(!workdir.path().join("nested").join("dir").exists());
+        assert!(!workdir.path().join("nested").exists());
+
+        // remove_dir_if_empty removes only empty ordinary directories.
+        fs::create_dir(workdir.path().join("empty_dir")).expect("mkdir empty_dir");
+        assert!(
+            root.remove_dir_if_empty(Path::new("empty_dir"))
+                .expect("remove empty dir")
+        );
+        assert!(!workdir.path().join("empty_dir").exists());
+        assert!(
+            !root
+                .remove_dir_if_empty(Path::new("empty_dir"))
+                .expect("remove missing dir")
+        );
+
+        // No stray staging/quarantine entries remain in the worktree.
+        for entry in fs::read_dir(workdir.path()).expect("read workdir") {
+            let name = entry.expect("workdir entry").file_name();
+            let text = name.to_string_lossy();
+            assert!(
+                !text.starts_with(".libra-cp"),
+                "stray temp/quarantine entry left behind: {text}"
+            );
+        }
+
+        drop(root);
+        workdir.close().expect("cleanup workdir");
+    }
+
+    #[cfg(windows)]
+    fn create_windows_directory_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_worktree_root_windows_rejects_junction_root_and_ancestor() {
+        // 1. A junction used as the worktree root is rejected.
+        let root_parent = tempfile::tempdir().expect("root parent");
+        let target = root_parent.path().join("target");
+        fs::create_dir(&target).expect("mkdir target");
+        let junction_root = root_parent.path().join("junction-root");
+        create_windows_directory_junction(&junction_root, &target);
+        let err = PinnedWorktreeRoot::open(&junction_root)
+            .err()
+            .expect("junction root must be rejected");
+        assert!(
+            matches!(err, CherryPickSingleError::SaveFailed(ref msg) if !msg.is_empty()),
+            "unexpected junction-root error: {err:?}"
+        );
+        fs::remove_dir(&junction_root).expect("remove junction root");
+        root_parent.close().expect("cleanup root parent");
+
+        // 2. A junction at an intermediate parent component must fail closed
+        //    without traversing or mutating anything outside the worktree.
+        let workdir = tempfile::tempdir().expect("workdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"outside-original").expect("write outside");
+        let junction = workdir.path().join("escape");
+        create_windows_directory_junction(&junction, outside.path());
+
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let pre = HashSet::new();
+        let mut created = Vec::new();
+        let err = root
+            .write_file_atomic_noreplace(
+                Path::new("escape/secret.txt"),
+                b"pwned",
+                false,
+                &pre,
+                &mut created,
+            )
+            .err()
+            .expect("write through junction ancestor must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&outside_file).expect("outside intact after write attempt"),
+            b"outside-original"
+        );
+        let err = root
+            .unlink_file(Path::new("escape/secret.txt"))
+            .err()
+            .expect("unlink through junction ancestor must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&outside_file).expect("outside intact after unlink attempt"),
+            b"outside-original"
+        );
+
+        drop(root);
+        fs::remove_dir(&junction).expect("remove junction");
+        workdir.close().expect("cleanup workdir");
+        outside.close().expect("cleanup outside");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_worktree_root_windows_symlink_roundtrip_when_privileged() {
+        let workdir = tempfile::tempdir().expect("workdir");
+        let root = PinnedWorktreeRoot::open(workdir.path()).expect("open root");
+        let pre = HashSet::new();
+        let mut created = Vec::new();
+        match root.write_symlink_atomic(Path::new("link"), b"target.txt", &pre, &mut created) {
+            Ok(Some(_)) => {
+                assert!(matches!(
+                    root.inspect_nofollow(Path::new("link"))
+                        .expect("inspect symlink"),
+                    PinnedEntryKind::Symlink
+                ));
+                assert_eq!(
+                    root.readlink_nofollow(Path::new("link"))
+                        .expect("readlink symlink"),
+                    PathBuf::from("target.txt")
+                );
+                assert!(root.unlink_file(Path::new("link")).expect("unlink symlink"));
+            }
+            Ok(None) => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                // Creating symlinks needs Developer Mode or
+                // SeCreateSymbolicLinkPrivilege; skip when unavailable.
+            }
+            Err(err) => panic!("unexpected symlink creation error: {err}"),
+        }
+        drop(root);
+        workdir.close().expect("cleanup workdir");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn cherry_pick_windows_subdirectory_add_modify_delete_end_to_end() {
+        use crate::{
+            command::{
+                add::{AddArgs, execute_safe as add_safe},
+                commit::{CommitArgs, execute_safe as commit_safe},
+                switch::{SwitchArgs, execute_safe as switch_safe},
+            },
+            internal::head::Head,
+            utils::{
+                output::OutputConfig,
+                test::{ChangeDirGuard, setup_with_new_libra_in},
+            },
+        };
+
+        let repo = tempfile::tempdir().expect("repo");
+        setup_with_new_libra_in(repo.path()).await;
+        let _guard = ChangeDirGuard::new(repo.path());
+        let output = OutputConfig::default();
+
+        let sub = repo.path().join("sub");
+        fs::create_dir(&sub).expect("mkdir sub");
+        fs::write(sub.join("base.txt"), b"base\n").expect("write base");
+        add_safe(
+            AddArgs {
+                pathspec: vec!["sub/base.txt".to_string()],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("add base");
+        commit_safe(
+            CommitArgs {
+                message: Some("base commit".to_string()),
+                no_verify: true,
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit base");
+
+        let switch_args = |branch: Option<&str>, create: Option<&str>| SwitchArgs {
+            branch: branch.map(str::to_string),
+            create: create.map(str::to_string),
+            force_create: None,
+            orphan: None,
+            detach: false,
+            track: None,
+            no_track: false,
+            force: false,
+            ignore_other_worktrees: false,
+            guess: false,
+            no_guess: false,
+            no_progress: false,
+        };
+
+        switch_safe(switch_args(None, Some("topic")), &output)
+            .await
+            .expect("switch -c topic");
+
+        fs::write(sub.join("added.txt"), b"added\n").expect("write added");
+        add_safe(
+            AddArgs {
+                pathspec: vec!["sub/added.txt".to_string()],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("add added");
+        commit_safe(
+            CommitArgs {
+                message: Some("add sub/added.txt".to_string()),
+                no_verify: true,
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit add");
+        let add_oid = Head::current_commit()
+            .await
+            .expect("add commit oid")
+            .to_string();
+
+        fs::write(sub.join("base.txt"), b"modified\n").expect("modify base");
+        add_safe(
+            AddArgs {
+                pathspec: vec!["sub/base.txt".to_string()],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("add modify");
+        commit_safe(
+            CommitArgs {
+                message: Some("modify sub/base.txt".to_string()),
+                no_verify: true,
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit modify");
+        let modify_oid = Head::current_commit()
+            .await
+            .expect("modify commit oid")
+            .to_string();
+
+        fs::remove_file(sub.join("base.txt")).expect("remove base");
+        fs::remove_file(sub.join("added.txt")).expect("remove added");
+        add_safe(
+            AddArgs {
+                all: true,
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("stage deletions");
+        commit_safe(
+            CommitArgs {
+                message: Some("delete sub files".to_string()),
+                no_verify: true,
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit delete");
+        let delete_oid = Head::current_commit()
+            .await
+            .expect("delete commit oid")
+            .to_string();
+
+        switch_safe(switch_args(Some("main"), None), &output)
+            .await
+            .expect("switch main");
+
+        execute_safe(
+            CherryPickArgs {
+                commits: vec![add_oid],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("cherry-pick add");
+        assert_eq!(
+            fs::read(sub.join("added.txt")).expect("read added after pick"),
+            b"added\n"
+        );
+        assert_eq!(
+            fs::read(sub.join("base.txt")).expect("read base after add pick"),
+            b"base\n"
+        );
+
+        execute_safe(
+            CherryPickArgs {
+                commits: vec![modify_oid],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("cherry-pick modify");
+        assert_eq!(
+            fs::read(sub.join("base.txt")).expect("read modified base"),
+            b"modified\n"
+        );
+
+        execute_safe(
+            CherryPickArgs {
+                commits: vec![delete_oid],
+                ..Default::default()
+            },
+            &output,
+        )
+        .await
+        .expect("cherry-pick delete");
+        assert!(!sub.join("base.txt").exists());
+        assert!(!sub.join("added.txt").exists());
+        assert!(
+            !sub.exists(),
+            "empty subdirectory must be pruned after the deleting pick"
+        );
+
+        drop(_guard);
+        crate::utils::beneath::clear_cached_root();
     }
 
     #[test]

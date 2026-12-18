@@ -803,6 +803,24 @@ pub fn ensure_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
     }
 }
 
+/// Exclusively create an ordinary child directory strictly relative to `parent`,
+/// failing with `AlreadyExists` if any entry already exists. Unlike
+/// [`exclusive_create_mutable_directory_at`], this inherits the parent ACL and
+/// is suitable for regular worktree directories. The returned handle permits
+/// child creation/rename/delete (`FILE_SHARE_READ | FILE_SHARE_WRITE`) while
+/// denying rename or deletion of the new directory itself.
+pub fn create_mutable_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_relative(
+        parent,
+        name,
+        true,
+        GENERIC_READ,
+        FILE_CREATE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        null(),
+    )
+}
+
 /// Identity of the directory entry itself, including a junction or symlink.
 /// Reparse entries may be unlinked, but must never be traversed as directories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
