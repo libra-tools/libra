@@ -1597,6 +1597,7 @@ fn plm08_repack_cruft_quiet_writes_valid_mtimes_and_expires_unreachable() {
 
 #[test]
 fn plm08_repack_write_bitmap_index_verifies_with_git_test_bitmap() {
+    const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
     let repo = repo_with_history();
     let p = repo.path();
     assert_cli_success(
@@ -1648,13 +1649,20 @@ fn plm08_repack_write_bitmap_index_verifies_with_git_test_bitmap() {
 
     // Verify with real `/usr/bin/git rev-list --use-bitmap-index --test-bitmap HEAD`
     // in an isolated temp git repo populated with Libra's generated pack/idx/bitmap.
-    if Path::new("/usr/bin/git").exists() {
+    #[cfg(windows)]
+    let git_available = std::process::Command::new(GIT_BIN)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(not(windows))]
+    let git_available = Path::new(GIT_BIN).exists();
+    if git_available {
         let head_out = run_libra_command(&["rev-parse", "HEAD"], p);
         assert_cli_success(&head_out, "rev-parse HEAD");
         let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
 
         let git_dir = tempdir().expect("git verify tempdir");
-        let init = std::process::Command::new("/usr/bin/git")
+        let init = std::process::Command::new(GIT_BIN)
             .args(["init", "-q", "--bare"])
             .current_dir(git_dir.path())
             .output()
@@ -1674,7 +1682,7 @@ fn plm08_repack_write_bitmap_index_verifies_with_git_test_bitmap() {
         .expect("write refs/heads/main");
         fs::write(git_dir.path().join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
 
-        let test_bm = std::process::Command::new("/usr/bin/git")
+        let test_bm = std::process::Command::new(GIT_BIN)
             .args(["rev-list", "--use-bitmap-index", "--test-bitmap", "HEAD"])
             .current_dir(git_dir.path())
             .output()

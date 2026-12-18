@@ -2358,6 +2358,10 @@ fn run_git_command_with_stdin_and_env(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    );
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

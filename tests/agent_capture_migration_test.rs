@@ -1679,7 +1679,8 @@ async fn pi_role_stub_refuses_every_read_and_install() {
         pi_role_changed_files(before, &repo.files())
             .into_iter()
             .filter(|path| {
-                path != "repo/object-index-repair-locks/object-index-repair-generation.lock"
+                path.replace('\\', "/")
+                    != "repo/object-index-repair-locks/object-index-repair-generation.lock"
             })
             .collect::<Vec<_>>()
     };

@@ -2301,8 +2301,13 @@ fn gic06_shell_alias_trace_redacts_body_secrets_and_enforces_0600_on_existing_si
     let repo = root.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
-    let alias_body = "!true -H 'Authorization: Bearer SECRET_BEARER' --token SECRET_TOK \
-         API_KEY=SECRET_ENV https://u:URL_PASS@example.com/r.git?token=Q_TOK";
+    let alias_body = if cfg!(windows) {
+        "!rem -H 'Authorization: Bearer SECRET_BEARER' --token SECRET_TOK \
+         API_KEY=SECRET_ENV https://u:URL_PASS@example.com/r.git?token=Q_TOK"
+    } else {
+        "!true -H 'Authorization: Bearer SECRET_BEARER' --token SECRET_TOK \
+         API_KEY=SECRET_ENV https://u:URL_PASS@example.com/r.git?token=Q_TOK"
+    };
     let seed = run(
         &["config", "--local", "alias.secretprobe", alias_body],
         &repo,

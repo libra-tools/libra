@@ -30,11 +30,13 @@ fn run_libra_with_stdin(args: &[&str], cwd: &Path, stdin_bytes: &[u8]) -> Output
 }
 
 fn run_git_with_stdin(args: &[&str], cwd: &Path, stdin_bytes: &[u8]) -> Output {
-    let mut child = Command::new("/usr/bin/git")
+    const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+    const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut child = Command::new(GIT_BIN)
         .args(args)
         .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", DEV_NULL)
+        .env("GIT_CONFIG_SYSTEM", DEV_NULL)
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", "tester@example.com")
         .env("GIT_COMMITTER_NAME", "Tester")

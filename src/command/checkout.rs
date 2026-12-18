@@ -9036,17 +9036,45 @@ mod tests {
         create_and_switch_new_branch("other", None, None, &OutputConfig::default())
             .await
             .expect("create and switch to other");
-        std::fs::write("Foo.txt", "upper\n").expect("write Foo.txt");
-        std::fs::write("foo.txt", "lower\n").expect("write foo.txt");
-        add::execute_safe(
-            add::AddArgs {
-                pathspec: vec!["Foo.txt".to_string(), "foo.txt".to_string()],
-                ..Default::default()
-            },
-            &OutputConfig::default(),
-        )
-        .await
-        .expect("stage colliding files");
+        #[cfg(windows)]
+        {
+            use git_internal::internal::{
+                index::{Index, IndexEntry},
+                object::blob::Blob,
+            };
+
+            let upper = Blob::from_content("upper\n");
+            let lower = Blob::from_content("lower\n");
+            crate::command::save_object(&upper, &upper.id).expect("save Foo.txt blob");
+            crate::command::save_object(&lower, &lower.id).expect("save foo.txt blob");
+            let index_path = crate::utils::path::index();
+            let mut index = Index::load(&index_path).expect("load colliding index");
+            let mut upper_entry =
+                IndexEntry::new_from_blob("Foo.txt".to_string(), upper.id, upper.data.len() as u32);
+            let mut lower_entry =
+                IndexEntry::new_from_blob("foo.txt".to_string(), lower.id, lower.data.len() as u32);
+            // These index-only paths are intentionally absent from the NTFS
+            // worktree; skip-worktree keeps the subsequent switch clean.
+            upper_entry.flags.skip_worktree = true;
+            lower_entry.flags.skip_worktree = true;
+            index.add(upper_entry);
+            index.add(lower_entry);
+            index.save(&index_path).expect("save colliding index");
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write("Foo.txt", "upper\n").expect("write Foo.txt");
+            std::fs::write("foo.txt", "lower\n").expect("write foo.txt");
+            add::execute_safe(
+                add::AddArgs {
+                    pathspec: vec!["Foo.txt".to_string(), "foo.txt".to_string()],
+                    ..Default::default()
+                },
+                &OutputConfig::default(),
+            )
+            .await
+            .expect("stage colliding files");
+        }
         commit::execute_safe(
             commit::CommitArgs {
                 message: Some("add case-colliding files".to_string()),

@@ -2868,31 +2868,37 @@ async fn r2_unicode_casefold_forbidden_colons_benign_names_and_4mib_quarantine_c
         "excluded .gitmoduleſ/.gitattributeſ must not poison quarantine manifest"
     );
 
-    // 2. Colon (`:`) in worktree filename MUST fail closed on export with SOURCE_UNSUPPORTED.
-    let colon_file = repo.join("ads:stream.txt");
-    if fs::write(&colon_file, b"blocked").is_ok() {
-        let err = build_staged_managed_snapshot(
-            &ManagedSnapshotArgs {
-                output: None,
-                capture_mode: CaptureMode::Lock,
-                external_writes_stopped: true,
-                atomic_source: None,
-                profile: ManagedProfile::RepositoryV1,
-                chunk_size: 64 * 1024,
-                repo: Some(repo.clone()),
-                verify_only: true,
-                quarantine_local_controls: false,
-            },
-            false,
-        )
-        .await
-        .err()
-        .expect("colon in worktree filename must fail closed");
-        assert!(
-            matches!(err, ManagedCloudError::SourceUnsupported(ref m) if m.contains("colon")),
-            "expected SOURCE_UNSUPPORTED for colon filename, got: {err:?}"
-        );
-        fs::remove_file(&colon_file).expect("remove colon file");
+    // 2. Colon (`:`) in worktree filename MUST fail closed on export with
+    //    SOURCE_UNSUPPORTED. On NTFS, `ads:stream.txt` silently creates an
+    //    Alternate Data Stream on file `ads` rather than a filename containing
+    //    `:`, so this check applies only to filesystems that allow `:` in names.
+    #[cfg(not(windows))]
+    {
+        let colon_file = repo.join("ads:stream.txt");
+        if fs::write(&colon_file, b"blocked").is_ok() {
+            let err = build_staged_managed_snapshot(
+                &ManagedSnapshotArgs {
+                    output: None,
+                    capture_mode: CaptureMode::Lock,
+                    external_writes_stopped: true,
+                    atomic_source: None,
+                    profile: ManagedProfile::RepositoryV1,
+                    chunk_size: 64 * 1024,
+                    repo: Some(repo.clone()),
+                    verify_only: true,
+                    quarantine_local_controls: false,
+                },
+                false,
+            )
+            .await
+            .err()
+            .expect("colon in worktree filename must fail closed");
+            assert!(
+                matches!(err, ManagedCloudError::SourceUnsupported(ref m) if m.contains("colon")),
+                "expected SOURCE_UNSUPPORTED for colon filename, got: {err:?}"
+            );
+            fs::remove_file(&colon_file).expect("remove colon file");
+        }
     }
 
     // 3. Quarantine manifest exceeding 4 MiB MUST fail closed on export with SOURCE_UNSUPPORTED.

@@ -4988,11 +4988,13 @@ fn diff_files_no_patch_clears_all_prior_formats_before_patch() {
 #[test]
 fn diff_tree_combined_all_paths_and_funny_names_t4038() {
     let run_git = |cwd: &std::path::Path, args: &[&str]| -> std::process::Output {
-        std::process::Command::new("/usr/bin/git")
+        const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+        const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        std::process::Command::new(GIT_BIN)
             .args(args)
             .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", DEV_NULL)
+            .env("GIT_CONFIG_SYSTEM", DEV_NULL)
             .env("GIT_AUTHOR_NAME", "Tester")
             .env("GIT_AUTHOR_EMAIL", "tester@example.com")
             .env("GIT_COMMITTER_NAME", "Tester")
@@ -5361,11 +5363,13 @@ fn diff_tree_combined_patch_stat_and_name_formats_match_git() {
     use std::process::Command;
 
     let run_git = |cwd: &std::path::Path, args: &[&str]| -> Output {
-        Command::new("/usr/bin/git")
+        const GIT_BIN: &str = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+        const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        Command::new(GIT_BIN)
             .args(args)
             .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", DEV_NULL)
+            .env("GIT_CONFIG_SYSTEM", DEV_NULL)
             .env("GIT_AUTHOR_NAME", "Tester")
             .env("GIT_AUTHOR_EMAIL", "tester@example.com")
             .env("GIT_COMMITTER_NAME", "Tester")

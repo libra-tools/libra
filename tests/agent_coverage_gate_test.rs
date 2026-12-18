@@ -21,7 +21,7 @@
 
 #[cfg(feature = "storage-sqlite")]
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
@@ -49,6 +49,33 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, Value as
 use serde_json::{Value, json};
 #[cfg(feature = "storage-sqlite")]
 use tempfile::TempDir;
+
+#[cfg(feature = "storage-sqlite")]
+fn sqlite_url(path: &Path, query: Option<&str>) -> String {
+    #[cfg(windows)]
+    let normalized = {
+        let text = path.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = text.strip_prefix("//?/") {
+            if rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC/"))
+            {
+                format!("//{}", &rest[4..])
+            } else {
+                rest.to_string()
+            }
+        } else {
+            text
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = path.display().to_string();
+    match query {
+        Some(q) => format!("sqlite://{normalized}?{q}"),
+        None => format!("sqlite://{normalized}"),
+    }
+}
 
 #[cfg(feature = "storage-sqlite")]
 struct HookRepo {
@@ -236,7 +263,7 @@ impl HookRepo {
     }
 
     async fn db(&self) -> DatabaseConnection {
-        let url = format!("sqlite://{}?mode=ro", self.catalog_path().display());
+        let url = sqlite_url(&self.catalog_path(), Some("mode=ro"));
         Database::connect(url).await.expect("open capture catalog")
     }
 
@@ -246,10 +273,7 @@ impl HookRepo {
             || sql.contains("object_index")
             || sql.contains("FROM reference")
         {
-            let url = format!(
-                "sqlite://{}?mode=ro",
-                self.repo.join(".libra").join("libra.db").display()
-            );
+            let url = sqlite_url(&self.repo.join(".libra").join("libra.db"), Some("mode=ro"));
             Database::connect(url).await.expect("open libra.db")
         } else {
             self.db().await
@@ -345,7 +369,7 @@ fn cov2_v1_claim_and_legacy_literals_stay_valid() {
 async fn cov2_identity_v2_lifecycle_erasure_and_gc_exclusion() {
     let repo = HookRepo::init();
     let db_path = repo.repo.join(".libra/libra.db");
-    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+    let conn = Database::connect(sqlite_url(&db_path, Some("mode=rw")))
         .await
         .expect("open writable repository DB");
     let backend = conn.get_database_backend();
@@ -390,10 +414,44 @@ async fn cov2_identity_v2_lifecycle_erasure_and_gc_exclusion() {
         .to_string();
     let loose_path = |oid: &str| store.join("objects").join(&oid[..2]).join(&oid[2..]);
     for oid in [&v1_oid, &v2_oid] {
-        std::fs::File::open(loose_path(oid))
-            .expect("open private GC control")
-            .set_modified(UNIX_EPOCH + Duration::from_secs(1))
-            .expect("age private GC control");
+        #[cfg(windows)]
+        {
+            let path = loose_path(oid);
+            let was_readonly = std::fs::metadata(&path)
+                .expect("stat private GC control")
+                .permissions()
+                .readonly();
+            if was_readonly {
+                let mut perms = std::fs::metadata(&path)
+                    .expect("stat private GC control")
+                    .permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&path, perms).expect("clear read-only private GC control");
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open private GC control");
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1))
+                .expect("age private GC control");
+            drop(file);
+            if was_readonly {
+                let mut perms = std::fs::metadata(&path)
+                    .expect("stat private GC control")
+                    .permissions();
+                perms.set_readonly(true);
+                std::fs::set_permissions(&path, perms)
+                    .expect("restore read-only private GC control");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::File::open(loose_path(oid))
+                .expect("open private GC control")
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+                .expect("age private GC control");
+        }
     }
     for (key, oid) in [("identity-v1", &v1_oid), ("identity-v2", &v2_oid)] {
         MetadataKv::set_with_conn(
@@ -500,7 +558,7 @@ async fn cov2_identity_v2_lifecycle_erasure_and_gc_exclusion() {
         "GC must not delete or rewrite either map"
     );
 
-    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+    let conn = Database::connect(sqlite_url(&db_path, Some("mode=rw")))
         .await
         .expect("open DB for local erasure");
     let history = HistoryManager::new_with_ref(
@@ -710,7 +768,7 @@ async fn coverage_gate_inflight_only_fails_visibly() {
         describe(&start)
     );
 
-    let url = format!("sqlite://{}?mode=rw", repo.catalog_path().display());
+    let url = sqlite_url(&repo.catalog_path(), Some("mode=rw"));
     let conn = Database::connect(url).await.expect("open rw");
     let inserted = conn
         .execute_raw(Statement::from_sql_and_values(
@@ -774,7 +832,7 @@ async fn live_writer_preempts_reserved_import_and_fences_stale_owner() {
         describe(&start)
     );
 
-    let url = format!("sqlite://{}?mode=rw", repo.catalog_path().display());
+    let url = sqlite_url(&repo.catalog_path(), Some("mode=rw"));
     let conn = Database::connect(url).await.expect("open rw");
     let inserted = conn
         .execute_raw(Statement::from_sql_and_values(
@@ -834,7 +892,7 @@ async fn coverage_gate_db_error_does_not_append() {
     // unavailability). The next gated write must fail CLOSED — error out,
     // no ungated append.
     {
-        let url = format!("sqlite://{}?mode=rw", repo.catalog_path().display());
+        let url = sqlite_url(&repo.catalog_path(), Some("mode=rw"));
         let conn = Database::connect(url).await.expect("open rw");
         conn.execute_raw(Statement::from_string(
             conn.get_database_backend(),

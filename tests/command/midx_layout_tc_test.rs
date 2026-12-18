@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 const MIDX_PROGRESS_OID_LINE: &str = "Verifying OID order in multi-pack-index";
 const MIDX_PROGRESS_OFFSET_LINE: &str = "Verifying object offsets";
+const DEV_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MidxTcCase {
@@ -75,6 +76,16 @@ fn resolve_git_control_binary() -> PathBuf {
             return p;
         }
     }
+    #[cfg(windows)]
+    {
+        if Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return PathBuf::from("git");
+        }
+    }
     let system_git = PathBuf::from("/usr/bin/git");
     assert!(
         system_git.is_file(),
@@ -88,7 +99,7 @@ fn run_bin(bin: &Path, args: &[&str], cwd: &Path) -> Result<Output, String> {
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", DEV_NULL);
     cmd.output()
         .map_err(|err| format!("failed to spawn '{}' {:?}: {err}", bin.display(), args))
 }
@@ -103,7 +114,7 @@ fn run_bin_with_stdin(
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", DEV_NULL)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
