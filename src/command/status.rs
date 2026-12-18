@@ -19,6 +19,7 @@ use git_internal::{
         },
     },
 };
+use libra_core::internal::status_types::WorkdirPathProjector;
 use serde::Serialize;
 
 use super::{
@@ -520,9 +521,10 @@ pub(crate) fn build_status_json_bounded(
     }
 
     let needs_root_convert = !data.sort_base.as_os_str().is_empty();
+    let projector = needs_root_convert.then(WorkdirPathProjector::capture);
     let to_root = |path: &Path| -> PathBuf {
-        if needs_root_convert {
-            with_dir_marker(path, util::to_workdir_path(path))
+        if let Some(projector) = projector.as_ref() {
+            with_dir_marker(path, projector.to_workdir(path))
         } else {
             path.to_path_buf()
         }
@@ -1144,8 +1146,8 @@ enum ReconcileDirOutcome {
     },
 }
 
-fn display_dir_marker(rel: &Path) -> PathBuf {
-    let display = util::workdir_to_current(rel);
+fn display_dir_marker(rel: &Path, projector: &WorkdirPathProjector) -> PathBuf {
+    let display = projector.to_current(rel);
     if display.as_os_str().as_encoded_bytes().ends_with(b"/") {
         display
     } else {
@@ -1339,6 +1341,7 @@ fn collect_untracked_under_indexed_dir_bounded(
         Ok(Ok(false)) => {}
     }
 
+    let projector = WorkdirPathProjector::from_parts(workdir.to_path_buf(), util::cur_dir());
     let mut out = Vec::new();
     let mut pending = vec![root_rel.to_path_buf()];
 
@@ -1478,7 +1481,7 @@ fn collect_untracked_under_indexed_dir_bounded(
                                         budget_exhausted: true,
                                     };
                                 }
-                                out.push(display_dir_marker(&rel));
+                                out.push(display_dir_marker(&rel, &projector));
                             }
                             continue;
                         }
@@ -1526,7 +1529,7 @@ fn collect_untracked_under_indexed_dir_bounded(
                                     budget_exhausted: true,
                                 };
                             }
-                            out.push(display_dir_marker(&rel));
+                            out.push(display_dir_marker(&rel, &projector));
                             continue;
                         }
                         Ok(Ok(false)) => {}
@@ -1542,7 +1545,7 @@ fn collect_untracked_under_indexed_dir_bounded(
                                     budget_exhausted: true,
                                 };
                             }
-                            out.push(display_dir_marker(&rel));
+                            out.push(display_dir_marker(&rel, &projector));
                         }
                         ReconcileDirVisibility::Empty => {}
                         ReconcileDirVisibility::Blocked { path, reason } => {
@@ -1569,7 +1572,7 @@ fn collect_untracked_under_indexed_dir_bounded(
                         budget_exhausted: true,
                     };
                 }
-                out.push(util::workdir_to_current(&rel));
+                out.push(projector.to_current(&rel));
             }
         }
     }
@@ -1820,9 +1823,10 @@ fn filter_assume_valid_worktree_changes(data: &mut StatusData) {
     if assume_valid_workdir.is_empty() {
         return;
     }
+    let projector = WorkdirPathProjector::capture();
     let assume_valid_display: HashSet<PathBuf> = assume_valid_workdir
         .iter()
-        .map(util::workdir_to_current)
+        .map(|path| projector.to_current(path))
         .collect();
 
     data.unstaged
@@ -1875,6 +1879,7 @@ fn reconcile_enotdir_replaced_blocked_paths(
         return;
     };
 
+    let projector = WorkdirPathProjector::from_parts(workdir.clone(), util::cur_dir());
     let mut reconciled_warnings: HashSet<String> = HashSet::new();
     let mut reconciled_any = false;
     let mut kept_blocked = Vec::with_capacity(data.io_blocked.len());
@@ -1893,7 +1898,7 @@ fn reconcile_enotdir_replaced_blocked_paths(
                 && !entry.flags.assume_valid
                 && entry.mode & 0o170000 != 0o160000
             {
-                let display_path = util::workdir_to_current(&event.path);
+                let display_path = projector.to_current(&event.path);
                 if !data.unstaged.deleted.contains(&display_path) {
                     data.unstaged.deleted.push(display_path);
                 }

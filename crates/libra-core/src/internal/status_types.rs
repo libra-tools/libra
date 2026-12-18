@@ -10,8 +10,100 @@ use git_internal::{
     hash::ObjectHash,
     internal::{index::Index, object::tree::TreeItemMode},
 };
+use path_absolutize::Absolutize;
 
 use crate::utils::util;
+
+/// Snapshot of the repository worktree and process cwd for lexical status path projection.
+///
+/// Capturing once avoids repeated repository/ancestor discovery while preserving the lexical
+/// semantics of `util::workdir_to_current`, `util::to_workdir_path`, and
+/// `util::workdir_to_absolute`.
+#[derive(Debug, Clone)]
+pub struct WorkdirPathProjector {
+    workdir: PathBuf,
+    cwd: PathBuf,
+    cwd_inside_workdir: bool,
+    current_base_abs: PathBuf,
+    workdir_abs: PathBuf,
+}
+
+fn absolutize_from(path: &Path, cwd: &Path) -> PathBuf {
+    match path.absolutize_from(cwd) {
+        Ok(absolutized) => absolutized.into_owned(),
+        Err(_) => cwd.join(path),
+    }
+}
+
+impl WorkdirPathProjector {
+    pub fn capture() -> Self {
+        Self::from_parts(util::working_dir(), util::cur_dir())
+    }
+
+    pub fn from_parts(workdir: PathBuf, cwd: PathBuf) -> Self {
+        let workdir_abs = util::normalize_path_for_comparison(&absolutize_from(&workdir, &cwd));
+        let cwd_abs = util::normalize_path_for_comparison(&absolutize_from(&cwd, &cwd));
+        let cwd_inside_workdir = cwd_abs.starts_with(&workdir_abs);
+        let current_base_abs = if cwd_inside_workdir {
+            cwd_abs
+        } else {
+            workdir_abs.clone()
+        };
+        Self {
+            workdir,
+            cwd,
+            cwd_inside_workdir,
+            current_base_abs,
+            workdir_abs,
+        }
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn sort_base(&self) -> PathBuf {
+        self.cwd
+            .strip_prefix(&self.workdir)
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    pub fn to_absolute(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.workdir.join(path.as_ref())
+    }
+
+    pub fn to_current(&self, path: impl AsRef<Path>) -> PathBuf {
+        let joined = self.workdir.join(path.as_ref());
+        let path_abs = util::normalize_path_for_comparison(&absolutize_from(&joined, &self.cwd));
+        match pathdiff::diff_paths(&path_abs, &self.current_base_abs) {
+            Some(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
+            Some(relative) => relative,
+            None => util::to_relative(
+                &joined,
+                if self.cwd_inside_workdir {
+                    &self.cwd
+                } else {
+                    &self.workdir
+                },
+            ),
+        }
+    }
+
+    pub fn to_workdir(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path_abs =
+            util::normalize_path_for_comparison(&absolutize_from(path.as_ref(), &self.cwd));
+        match pathdiff::diff_paths(&path_abs, &self.workdir_abs) {
+            Some(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
+            Some(relative) => relative,
+            None => util::to_relative(path.as_ref(), &self.workdir),
+        }
+    }
+}
 
 /// Flattened HEAD tree snapshot shared between status observation and bridge VCS ports.
 #[derive(Debug, Clone)]
@@ -39,13 +131,22 @@ impl Changes {
 
     /// to relative path(to cur_dir)
     pub fn to_relative(&self) -> Changes {
+        if self.is_empty() {
+            self.clone()
+        } else {
+            self.to_relative_with(&WorkdirPathProjector::capture())
+        }
+    }
+
+    /// to relative path(to cur_dir) using a pre-captured path projector
+    pub fn to_relative_with(&self, projector: &WorkdirPathProjector) -> Changes {
         let mut change = self.clone();
         [&mut change.new, &mut change.modified, &mut change.deleted]
             .into_iter()
             .for_each(|paths| {
                 *paths = paths
                     .iter()
-                    .map(|path| normalize_status_path(util::workdir_to_current(path)))
+                    .map(|path| normalize_status_path(projector.to_current(path)))
                     .collect();
             });
         change.renamed = change
@@ -53,8 +154,8 @@ impl Changes {
             .into_iter()
             .map(|(old, new)| {
                 (
-                    normalize_status_path(util::workdir_to_current(&old)),
-                    normalize_status_path(util::workdir_to_current(&new)),
+                    normalize_status_path(projector.to_current(&old)),
+                    normalize_status_path(projector.to_current(&new)),
                 )
             })
             .collect();
@@ -335,5 +436,111 @@ mod tests {
     fn quote_pathname_bytes_keeps_literal_backslash_outside_windows() {
         let path = Path::new(r"sub\dir\a.txt");
         assert_eq!(quote_pathname_bytes(path, false), br#""sub\\dir\\a.txt""#);
+    }
+
+    fn synthetic_workdir() -> PathBuf {
+        #[cfg(windows)]
+        let root = PathBuf::from(r"C:\Repo");
+        #[cfg(not(windows))]
+        let root = PathBuf::from("/repo");
+        root
+    }
+
+    #[test]
+    fn projector_at_workdir_root_projects_relative_paths() {
+        let root = synthetic_workdir();
+        let projector = WorkdirPathProjector::from_parts(root.clone(), root);
+
+        assert_eq!(projector.to_current(""), PathBuf::from("."));
+        assert_eq!(projector.to_current("."), PathBuf::from("."));
+        assert_eq!(projector.to_current("a/b.txt"), PathBuf::from("a/b.txt"));
+        assert_eq!(projector.to_current("dir/"), PathBuf::from("dir"));
+        assert_eq!(projector.to_workdir(""), PathBuf::from("."));
+        assert_eq!(projector.to_workdir("."), PathBuf::from("."));
+        assert_eq!(projector.to_workdir("a/b.txt"), PathBuf::from("a/b.txt"));
+    }
+
+    #[test]
+    fn projector_from_nested_cwd_projects_in_both_directions() {
+        let workdir = synthetic_workdir();
+        let cwd = workdir.join("a");
+        let projector = WorkdirPathProjector::from_parts(workdir, cwd);
+
+        assert_eq!(projector.to_current("a/b.txt"), PathBuf::from("b.txt"));
+        assert_eq!(
+            projector.to_current("root.txt"),
+            PathBuf::from("../root.txt")
+        );
+        assert_eq!(
+            projector.to_workdir("../root.txt"),
+            PathBuf::from("root.txt")
+        );
+        assert_eq!(projector.sort_base(), PathBuf::from("a"));
+    }
+
+    #[test]
+    fn projector_keeps_external_worktree_paths_workdir_relative() {
+        let base = synthetic_workdir();
+        let workdir = base.join("worktree");
+        let cwd = base.join("elsewhere");
+        let projector = WorkdirPathProjector::from_parts(workdir, cwd);
+
+        assert_eq!(
+            projector.to_current("sub/file.txt"),
+            PathBuf::from("sub/file.txt")
+        );
+        assert_eq!(projector.sort_base(), PathBuf::new());
+    }
+
+    #[test]
+    fn changes_to_relative_with_projects_every_change_kind() {
+        let workdir = synthetic_workdir();
+        let cwd = workdir.join("sub");
+        let projector = WorkdirPathProjector::from_parts(workdir, cwd);
+        let changes = Changes {
+            new: vec![PathBuf::from("sub/new.txt")],
+            modified: vec![PathBuf::from("root-mod.txt")],
+            deleted: vec![PathBuf::from("sub/deleted.txt")],
+            renamed: vec![(
+                PathBuf::from("root-old.txt"),
+                PathBuf::from("sub/new-name.txt"),
+            )],
+        };
+
+        let projected = changes.to_relative_with(&projector);
+        assert_eq!(projected.new[0].to_string_lossy(), "new.txt");
+        assert_eq!(projected.modified[0].to_string_lossy(), "../root-mod.txt");
+        assert_eq!(projected.deleted[0].to_string_lossy(), "deleted.txt");
+        assert_eq!(projected.renamed[0].0.to_string_lossy(), "../root-old.txt");
+        assert_eq!(projected.renamed[0].1.to_string_lossy(), "new-name.txt");
+
+        let empty = Changes::default().to_relative_with(&projector);
+        assert!(empty.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn projector_normalizes_verbatim_prefix_and_drive_case() {
+        let projector = WorkdirPathProjector::from_parts(
+            PathBuf::from(r"\\?\C:\Repo"),
+            PathBuf::from(r"c:\Repo\sub"),
+        );
+
+        assert_eq!(
+            projector.to_current(r"sub\file.txt"),
+            PathBuf::from("file.txt")
+        );
+        assert_eq!(
+            projector.to_current("file.txt"),
+            PathBuf::from(r"..\file.txt")
+        );
+        assert_eq!(
+            projector.to_workdir("file.txt"),
+            PathBuf::from(r"sub\file.txt")
+        );
+        assert_eq!(
+            projector.to_workdir(r"..\root.txt"),
+            PathBuf::from("root.txt")
+        );
     }
 }
