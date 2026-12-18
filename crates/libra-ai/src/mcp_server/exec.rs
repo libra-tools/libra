@@ -406,7 +406,22 @@ fn exited_for_memory_limit(status: &ExitStatus) -> bool {
             Some(libc::SIGKILL | libc::SIGSEGV | libc::SIGABRT | libc::SIGBUS)
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        matches!(
+            status.code().map(|code| code as u32),
+            Some(
+                0xC000_0017
+                    | 0xC000_012D
+                    | 0xC000_00FD
+                    | 0x4000_0015
+                    | 0xC000_0409
+                    | 0xC000_0374
+                    | 0xC000_0005
+            )
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = status;
         false
@@ -861,6 +876,23 @@ fn write_worker_error(
 mod tests {
     #[cfg(feature = "storage-redb")]
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_for_memory_limit_matches_windows_oom_and_abort_codes() {
+        use std::os::windows::process::ExitStatusExt;
+
+        for code in [0xC000_0017_u32, 0xC000_012D, 0x4000_0015, 0xC000_0409] {
+            assert!(super::exited_for_memory_limit(
+                &std::process::ExitStatus::from_raw(code)
+            ));
+        }
+        for code in [0_u32, 1, 128] {
+            assert!(!super::exited_for_memory_limit(
+                &std::process::ExitStatus::from_raw(code)
+            ));
+        }
+    }
 
     #[cfg(feature = "storage-redb")]
     struct CwdGuard(std::path::PathBuf);
