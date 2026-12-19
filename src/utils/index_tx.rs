@@ -910,11 +910,12 @@ pub fn load_index_nofollow_bounded(index_file: &Path) -> Result<Index, SafeIndex
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
         let mut file = match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(index_file)
         {
             Ok(file) => file,
@@ -926,6 +927,9 @@ pub fn load_index_nofollow_bounded(index_file: &Path) -> Result<Index, SafeIndex
             .map_err(|err| SafeIndexLoadError::Io(err.to_string()))?;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(SafeIndexLoadError::Symlink);
+        }
+        if !meta.is_file() {
+            return Err(SafeIndexLoadError::NotRegularFile);
         }
         load_index_from_open_file_bounded(&mut file)
     }

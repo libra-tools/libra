@@ -624,7 +624,33 @@ fn repair_lock_holder_is_live(pid: u32) -> bool {
         let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
         result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE},
+            System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle are queried with
+        // limited rights; the returned handle is always closed.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_ACCESS_DENIED as i32);
+            }
+            let mut exit_code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -6739,6 +6765,13 @@ mod tests {
         let pack_path = pack_dir.join(format!("client-storage-{label}-{unique}.pack"));
         fs::write(&pack_path, pack_bytes)?;
         Ok((dir, objects_dir, pack_path))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repair_lock_holder_liveness_recognizes_current_process() {
+        assert!(super::repair_lock_holder_is_live(std::process::id()));
+        assert!(!super::repair_lock_holder_is_live(0));
     }
 
     #[test]

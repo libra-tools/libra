@@ -401,19 +401,58 @@ fn session_scope_matches(session: &serde_json::Map<String, Value>, scope: &Herme
     cwd_inside_repo(Path::new(cwd), &scope.repo_root)
 }
 
+#[cfg(windows)]
+fn normalize_windows_repo_cwd(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => return None,
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                    normalized.push(format!("{}:", char::from(drive.to_ascii_uppercase())));
+                }
+                _ => return None,
+            },
+            Component::Normal(name) => {
+                normalized.push(name.to_string_lossy().to_ascii_lowercase());
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(crate::utils::util::normalize_path_for_comparison(
+        &normalized,
+    ))
+}
+
 fn cwd_inside_repo(cwd: &Path, repo_root: &Path) -> bool {
-    if !cwd.is_absolute() || !repo_root.is_absolute() {
-        return false;
+    #[cfg(windows)]
+    {
+        let Some(cwd) = normalize_windows_repo_cwd(cwd) else {
+            return false;
+        };
+        let Some(repo_root) = normalize_windows_repo_cwd(repo_root) else {
+            return false;
+        };
+        cwd == repo_root || cwd.starts_with(&repo_root)
     }
-    if cwd.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir | Component::CurDir | Component::Prefix(_)
-        )
-    }) {
-        return false;
+    #[cfg(not(windows))]
+    {
+        if !cwd.is_absolute() || !repo_root.is_absolute() {
+            return false;
+        }
+        if cwd.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        }) {
+            return false;
+        }
+        cwd == repo_root || cwd.starts_with(repo_root)
     }
-    cwd == repo_root || cwd.starts_with(repo_root)
 }
 
 fn flag(value: Option<&Value>) -> bool {

@@ -7087,7 +7087,10 @@ async fn install_target_entry_noreplace(
                             cur_abs.display()
                         ))
                     })?;
-                    created_parent_dirs.push(cur_rel.to_string_lossy().into_owned());
+                    created_parent_dirs.push(
+                        crate::utils::index_path::normalize(&cur_rel.to_string_lossy())
+                            .into_owned(),
+                    );
                 }
                 Err(e) => {
                     return Err(ResetError::WorktreeRestore(format!(
@@ -9211,11 +9214,12 @@ fn open_index_file_nofollow(index_file: &Path) -> Result<Option<fs::File>, Reset
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
         let file = match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(index_file)
         {
             Ok(file) => file,
@@ -9227,6 +9231,11 @@ fn open_index_file_nofollow(index_file: &Path) -> Result<Option<fs::File>, Reset
             .map_err(|err| ResetError::IndexLoad(err.to_string()))?;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(ResetError::SymlinkIndexUnsupported);
+        }
+        if !meta.is_file() {
+            return Err(ResetError::IndexLoad(
+                "index path is not a regular file".to_string(),
+            ));
         }
         Ok(Some(file))
     }

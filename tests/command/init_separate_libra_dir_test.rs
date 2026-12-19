@@ -62,7 +62,8 @@ fn init_separate_git_dir_creates_pointer_and_core_worktree() {
     );
 
     let pointer = fs::read_to_string(repo.join(".libra")).unwrap();
-    let canonical_storage = fs::canonicalize(&storage).unwrap();
+    let canonical_storage =
+        libra::utils::util::normalize_canonical_path(fs::canonicalize(&storage).unwrap());
     assert_eq!(
         pointer.trim(),
         format!("gitdir: {}", canonical_storage.display()),
@@ -73,7 +74,8 @@ fn init_separate_git_dir_creates_pointer_and_core_worktree() {
     assert_cli_success(&run_libra_command(&["status"], &repo), "status in worktree");
     let wt_out = run_libra_command(&["config", "--get", "core.worktree"], &storage);
     assert_cli_success(&wt_out, "read core.worktree from separate git dir");
-    let canonical_repo = fs::canonicalize(&repo).unwrap();
+    let canonical_repo =
+        libra::utils::util::normalize_canonical_path(fs::canonicalize(&repo).unwrap());
     assert_eq!(
         String::from_utf8_lossy(&wt_out.stdout).trim(),
         canonical_repo.to_string_lossy()
@@ -91,7 +93,8 @@ fn init_separate_git_dir_creates_pointer_and_core_worktree() {
         temp_root.path(),
     );
     assert_cli_success(&relocate, "reinit --separate-git-dir relocates storage");
-    let canonical_storage2 = fs::canonicalize(&storage2).unwrap();
+    let canonical_storage2 =
+        libra::utils::util::normalize_canonical_path(fs::canonicalize(&storage2).unwrap());
     assert_eq!(
         fs::read_to_string(repo.join(".libra")).unwrap().trim(),
         format!("gitdir: {}", canonical_storage2.display())
@@ -111,7 +114,9 @@ fn legacy_separate_layout_repo_is_no_longer_detected() {
     let workdir = temp_root.path().join("legacy-worktree");
     fs::create_dir_all(&workdir).unwrap();
 
-    let storage_dir = storage_holder.join(".libra").canonicalize().unwrap();
+    let storage_dir = libra::utils::util::normalize_canonical_path(
+        storage_holder.join(".libra").canonicalize().unwrap(),
+    );
     fs::write(
         workdir.join(".libra"),
         format!("gitdir: {}\n", storage_dir.display()),
@@ -244,7 +249,8 @@ fn cfp07_clone_separate_git_dir_persists_core_worktree_and_resolves_paths() {
     // SQLite and pure-Redb and resolves cleanly via `util::resolve_configured_worktree`.
     let wt_out = run_libra_command(&["config", "--get", "core.worktree"], &git_dir);
     assert_cli_success(&wt_out, "config --get core.worktree");
-    let expected_work = fs::canonicalize(&work).unwrap();
+    let expected_work =
+        libra::utils::util::normalize_canonical_path(fs::canonicalize(&work).unwrap());
     assert_eq!(
         String::from_utf8_lossy(&wt_out.stdout).trim(),
         expected_work.to_string_lossy()

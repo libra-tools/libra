@@ -496,7 +496,7 @@ async fn write_show_bytes(bytes: &[u8], output: &OutputConfig) -> CliResult<()> 
 
     // Raw non-UTF-8 blob bytes: write verbatim without lossy conversion or
     // placeholder text (`t/t4030-diff-textconv.sh#13`, LSD-06).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if should_page_raw_show_bytes(output) {
         let resolved = crate::utils::pager::resolve_pager_command().await?;
         if !resolved.is_empty() && resolved != "cat" {
@@ -507,7 +507,7 @@ async fn write_show_bytes(bytes: &[u8], output: &OutputConfig) -> CliResult<()> 
     write_raw_bytes_to_stdout(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn should_page_raw_show_bytes(output: &OutputConfig) -> bool {
     if !output.pager || output.is_json() {
         return false;
@@ -528,53 +528,62 @@ fn should_page_raw_show_bytes(output: &OutputConfig) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn write_raw_bytes_to_pager(command_str: &str, bytes: &[u8]) -> CliResult<()> {
-    use std::{
-        io::Write as _,
-        process::{Command, Stdio},
+    use std::{io::Write as _, process::Stdio};
+
+    #[cfg(unix)]
+    let mut cmd = {
+        use std::process::Command;
+
+        let needs_shell = command_str.chars().any(|ch| {
+            matches!(
+                ch,
+                ' ' | '\t'
+                    | '\n'
+                    | '\r'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '$'
+                    | '`'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '*'
+                    | '?'
+                    | '['
+                    | '#'
+                    | '~'
+                    | '='
+                    | '%'
+            )
+        });
+        let mut cmd = if needs_shell {
+            let mut sh = Command::new("/bin/sh");
+            sh.arg("-c").arg(command_str);
+            sh
+        } else {
+            Command::new(command_str)
+        };
+        if std::env::var_os("LESS").is_none() {
+            cmd.env("LESS", crate::utils::pager::DEFAULT_LESS_ENV);
+        }
+        if std::env::var_os("LV").is_none() {
+            cmd.env("LV", crate::utils::pager::DEFAULT_LV_ENV);
+        }
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = match crate::utils::pager::build_pager_command(command_str) {
+        Ok(cmd) => cmd,
+        Err(_) => return write_raw_bytes_to_stdout(bytes),
     };
 
-    let needs_shell = command_str.chars().any(|ch| {
-        matches!(
-            ch,
-            ' ' | '\t'
-                | '\n'
-                | '\r'
-                | '|'
-                | '&'
-                | ';'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '$'
-                | '`'
-                | '\\'
-                | '"'
-                | '\''
-                | '*'
-                | '?'
-                | '['
-                | '#'
-                | '~'
-                | '='
-                | '%'
-        )
-    });
-    let mut cmd = if needs_shell {
-        let mut sh = Command::new("/bin/sh");
-        sh.arg("-c").arg(command_str);
-        sh
-    } else {
-        Command::new(command_str)
-    };
-    if std::env::var_os("LESS").is_none() {
-        cmd.env("LESS", crate::utils::pager::DEFAULT_LESS_ENV);
-    }
-    if std::env::var_os("LV").is_none() {
-        cmd.env("LV", crate::utils::pager::DEFAULT_LV_ENV);
-    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
     let mut child = match cmd.spawn() {
         Ok(child) => child,

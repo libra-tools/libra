@@ -4419,10 +4419,17 @@ async fn validate_import_storage_and_scope_until(
         }
     }
     let expected_database = storage_root.join(util::DATABASE);
-    if database_file
-        .as_ref()
-        .is_none_or(|file| Path::new(file) != expected_database)
-    {
+    if database_file.as_ref().is_none_or(|file| {
+        #[cfg(windows)]
+        {
+            util::normalize_path_for_comparison(Path::new(file))
+                != util::normalize_path_for_comparison(&expected_database)
+        }
+        #[cfg(not(windows))]
+        {
+            Path::new(file) != expected_database
+        }
+    }) {
         bail!(
             "explicit import database and storage root differ; pass the database's absolute .libra directory"
         );

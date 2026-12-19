@@ -251,6 +251,104 @@ fn prepare_windows_command_body(command: &str) -> Result<String> {
     Ok(normalized)
 }
 
+#[cfg(windows)]
+fn windows_shebang_command(command: &str, args: &[OsString]) -> Result<Option<Command>> {
+    use std::io::Read as _;
+
+    let normalized = normalize_windows_command_text(command);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let (exe, rest) = if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        let quote = if trimmed.starts_with('"') { '"' } else { '\'' };
+        let Some(relative_end) = trimmed[1..].find(quote) else {
+            return Ok(None);
+        };
+        let end = 1 + relative_end;
+        let rest = &trimmed[end + 1..];
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_ascii_whitespace())
+        {
+            return Ok(None);
+        }
+        (&trimmed[1..end], rest)
+    } else if std::path::Path::new(trimmed).is_file() {
+        (trimmed, "")
+    } else if let Some(ws) = trimmed.find(|ch: char| ch.is_ascii_whitespace()) {
+        (&trimmed[..ws], &trimmed[ws..])
+    } else {
+        (trimmed, "")
+    };
+
+    if exe.is_empty() {
+        return Ok(None);
+    }
+    let exe_path = std::path::Path::new(exe);
+    if !exe_path.is_file() {
+        return Ok(None);
+    }
+    let is_native_command = exe_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "exe" | "cmd" | "bat" | "com"
+            )
+        });
+    if is_native_command {
+        return Ok(None);
+    }
+    if rest.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | '<' | '>' | '^' | ';' | '%' | '(' | ')' | '`' | '$' | '\r' | '\n'
+        )
+    }) {
+        return Ok(None);
+    }
+
+    let Ok(file) = std::fs::File::open(exe_path) else {
+        return Ok(None);
+    };
+    let mut header = Vec::with_capacity(512);
+    if file.take(512).read_to_end(&mut header).is_err() {
+        return Ok(None);
+    }
+    if crate::utils::windows_hooks::parse_windows_shebang(&header).is_none() {
+        return Ok(None);
+    }
+
+    let inline = rest.trim();
+    let mut all_args = if inline.is_empty() {
+        Vec::new()
+    } else {
+        match crate::utils::command_line::split_windows_command_line(inline) {
+            Ok(args) => args,
+            Err(_) => return Ok(None),
+        }
+    };
+    for arg in args {
+        let Ok(normalized) = normalize_windows_argument(arg) else {
+            return Ok(None);
+        };
+        all_args.push(normalized);
+    }
+
+    match crate::utils::windows_hooks::windows_hook_command(exe_path, &all_args) {
+        Ok(plan) => {
+            let mut cmd = Command::new(&plan.program);
+            plan.configure_std_command(&mut cmd);
+            Ok(Some(cmd))
+        }
+        Err(message) => Err(anyhow!(message)),
+    }
+}
+
 /// Build a `Command` that runs `command` through the platform shell and
 /// appends `args` without interpolating them into shell source.
 pub fn build_shell_command(command: &str, args: &[OsString]) -> Result<Command> {
@@ -295,6 +393,9 @@ pub fn build_shell_command(command: &str, args: &[OsString]) -> Result<Command> 
         }
         if let Some(noop) = windows_noop_command(command) {
             return Ok(noop);
+        }
+        if let Some(shebang_cmd) = windows_shebang_command(command, args)? {
+            return Ok(shebang_cmd);
         }
         let body = prepare_windows_command_body(command)?;
         let full = format_windows_shell_command(&body, args)?;
@@ -471,6 +572,39 @@ mod tests {
             .expect("format path"),
             r#"editor.exe "C:\a b\message.txt""#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shebang_command_detects_scripts_and_defers_shell_syntax() {
+        let directory = tempfile::tempdir().expect("create tempdir");
+        let script = directory.path().join("editor.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 7\n").expect("write shebang script");
+        let script_text = script.to_string_lossy().into_owned();
+
+        match windows_shebang_command(&script_text, &[OsString::from("file.txt")]) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("shebang script should be detected"),
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .contains("requires shebang interpreter 'sh'"),
+                "unexpected shebang error: {error}"
+            ),
+        }
+
+        assert!(matches!(
+            windows_shebang_command(&format!("{script_text} & echo hi"), &[]),
+            Ok(None)
+        ));
+
+        let batch = directory.path().join("editor.cmd");
+        std::fs::write(&batch, "#!/bin/sh\n").expect("write batch script");
+        let batch_text = batch.to_string_lossy().into_owned();
+        assert!(matches!(
+            windows_shebang_command(&batch_text, &[]),
+            Ok(None)
+        ));
     }
 
     #[test]

@@ -1098,10 +1098,14 @@ fn resolve_prefix_target(raw_prefix: Option<&str>, workdir: &Path) -> CliResult<
     #[cfg(not(windows))]
     let raw_norm = raw.to_string();
     let raw_path = Path::new(raw);
+    #[cfg(windows)]
+    let is_rooted = raw_path.is_absolute() || raw_path.has_root();
+    #[cfg(not(windows))]
+    let is_rooted = raw_path.is_absolute();
 
     // If relative and stays within `workdir`, pin `workdir` as root so every
     // component created by `--prefix` goes through `beneath` no-follow checks.
-    if !raw_path.is_absolute() {
+    if !is_rooted {
         let mut depth: isize = 0;
         let mut escaped = false;
         let mut clean_parts: Vec<&str> = Vec::new();
@@ -1153,7 +1157,7 @@ fn resolve_prefix_target(raw_prefix: Option<&str>, workdir: &Path) -> CliResult<
     let norm_work = lexical_normalize(workdir);
     let work_comps: Vec<Component<'_>> = norm_work.components().collect();
 
-    if !raw_path.is_absolute() {
+    if !is_rooted {
         // Escaping relative prefix (e.g. `../out/` or `../alias/objects/`):
         // anchor on the shared existing ancestor of `workdir` and walk every
         // subsequent component through `beneath` (`O_NOFOLLOW`).

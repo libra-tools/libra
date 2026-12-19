@@ -594,46 +594,42 @@ impl Iterator for PinnedReadDir {
     type Item = Result<PinnedDirEntry>;
     fn next(&mut self) -> Option<Self::Item> {
         use std::os::windows::fs::MetadataExt;
-        loop {
-            let entry = match self.entries.next()? {
-                Ok(entry) => entry,
-                Err(error) => {
-                    return Some(Err(error).context("enumerate Windows provider entry"));
-                }
-            };
-            #[cfg(test)]
-            type_lookup_hook::run(&entry.file_name());
-            let metadata = match std::fs::symlink_metadata(entry.path()) {
-                Ok(metadata) => metadata,
-                Err(error)
-                    if self.report_vanished && error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Some(Ok(PinnedDirEntry {
-                        file_name: entry.file_name(),
-                        file_type: PinnedEntryType::Vanished,
-                    }));
-                }
-                Err(error) => {
-                    return Some(Err(error).context("inspect Windows provider entry"));
-                }
-            };
-            let file_type = if metadata.file_attributes()
-                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-            {
-                PinnedEntryType::Symlink
-            } else if metadata.is_file() {
-                PinnedEntryType::File
-            } else if metadata.is_dir() {
-                PinnedEntryType::Directory
-            } else {
-                PinnedEntryType::Other
-            };
-            return Some(Ok(PinnedDirEntry {
-                file_name: entry.file_name(),
-                file_type,
-            }));
-        }
+        let entry = match self.entries.next()? {
+            Ok(entry) => entry,
+            Err(error) => {
+                return Some(Err(error).context("enumerate Windows provider entry"));
+            }
+        };
+        #[cfg(test)]
+        type_lookup_hook::run(&entry.file_name());
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if self.report_vanished && error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Ok(PinnedDirEntry {
+                    file_name: entry.file_name(),
+                    file_type: PinnedEntryType::Vanished,
+                }));
+            }
+            Err(error) => {
+                return Some(Err(error).context("inspect Windows provider entry"));
+            }
+        };
+        let file_type = if metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            PinnedEntryType::Symlink
+        } else if metadata.is_file() {
+            PinnedEntryType::File
+        } else if metadata.is_dir() {
+            PinnedEntryType::Directory
+        } else {
+            PinnedEntryType::Other
+        };
+        Some(Ok(PinnedDirEntry {
+            file_name: entry.file_name(),
+            file_type,
+        }))
     }
 }
 

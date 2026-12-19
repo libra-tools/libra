@@ -554,13 +554,30 @@ pub async fn init_redb_repository_storage(
     let private_dir = common_storage.join(PRIVATE_SUBDIR);
     fs::create_dir_all(&redb_dir)
         .map_err(|err| StorageBackendError::io("create .libra/redb directory", err))?;
-    fs::create_dir_all(&private_dir)
-        .map_err(|err| StorageBackendError::io("create .libra/private directory", err))?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|err| StorageBackendError::io("chmod 0700 .libra/private", err))?;
+        if let Err(err) = crate::utils::windows_fs::create_private_directory(&private_dir) {
+            let valid_existing_dir = err.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&private_dir)
+                    .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir());
+            if !valid_existing_dir {
+                return Err(StorageBackendError::io(
+                    "create .libra/private directory",
+                    err,
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(&private_dir)
+            .map_err(|err| StorageBackendError::io("create .libra/private directory", err))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700))
+                .map_err(|err| StorageBackendError::io("chmod 0700 .libra/private", err))?;
+        }
     }
 
     let generation = INITIAL_STORAGE_GENERATION;

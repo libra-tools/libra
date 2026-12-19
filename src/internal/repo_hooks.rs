@@ -328,17 +328,26 @@ fn read_core_hooks_path_sync() -> Result<Option<String>, RepoHookError> {
 }
 
 fn expand_hooks_path(raw: &str, repo_root: &Path) -> PathBuf {
-    if raw == "~" || raw.starts_with("~/") {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        if let Some(home) = home
-            && !home.is_empty()
-        {
+    #[cfg(windows)]
+    let is_tilde = raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\");
+    #[cfg(not(windows))]
+    let is_tilde = raw == "~" || raw.starts_with("~/");
+    if is_tilde {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+        if let Some(home) = home {
             let home_path = PathBuf::from(home);
-            return if raw == "~" {
-                home_path
-            } else {
-                home_path.join(raw.trim_start_matches("~/"))
-            };
+            if raw == "~" {
+                return home_path;
+            }
+            #[cfg(windows)]
+            let relative = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+            #[cfg(not(windows))]
+            let relative = raw.strip_prefix("~/");
+            if let Some(relative) = relative {
+                return home_path.join(relative);
+            }
         }
     }
     let candidate = PathBuf::from(raw);
@@ -1121,6 +1130,26 @@ pub(crate) use libra_core::utils::windows_hooks::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn expand_hooks_path_accepts_windows_tilde_and_empty_home_falls_back() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _home = ScopedEnvVar::set("HOME", "");
+        let profile = PathBuf::from(r"C:\Users\Libra Test");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &profile);
+
+        assert_eq!(
+            expand_hooks_path(r"~\hooks", Path::new(r"C:\repo")),
+            profile.join("hooks")
+        );
+        assert_eq!(
+            expand_hooks_path("~/hooks", Path::new(r"C:\repo")),
+            profile.join("hooks")
+        );
+    }
 
     #[test]
     fn hook_names_are_git_shaped_and_stable() {

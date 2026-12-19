@@ -158,6 +158,11 @@ pub(crate) async fn edit_message_with_options(
         detail: error.to_string(),
     })?;
     if options.suppress_output {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
     }

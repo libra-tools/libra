@@ -226,6 +226,7 @@ fn open_browser(url: &str) -> std::io::Result<bool> {
         // the explicit empty title. Pass the already-escaped URL via raw_arg
         // so std does not wrap the quotes a second time on Windows.
         cmd.arg("/C").arg("start").arg("").raw_arg(url_arg);
+        cmd.creation_flags(0x0800_0000);
         cmd.spawn()?;
     }
     #[cfg(target_os = "macos")]

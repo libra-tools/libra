@@ -839,15 +839,46 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
         }
         return Ok(());
     }
-    fs::create_dir(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot create capture database directory '.libra/private': {error}"),
-        )
-    })?;
-    set_private_dir_mode(path)
+    #[cfg(windows)]
+    {
+        if let Err(error) = crate::utils::windows_fs::create_private_directory(path) {
+            if error.kind() == ErrorKind::AlreadyExists
+                && let Ok(metadata) = fs::symlink_metadata(path)
+            {
+                if metadata.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "capture database directory '.libra/private' is a symlink; remove it and retry",
+                    ));
+                }
+                if !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "capture database path '.libra/private' is not a directory",
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot create capture database directory '.libra/private': {error}"),
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot create capture database directory '.libra/private': {error}"),
+            )
+        })?;
+        set_private_dir_mode(path)?;
+    }
+    Ok(())
 }
 
+#[cfg(not(windows))]
 fn set_private_dir_mode(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

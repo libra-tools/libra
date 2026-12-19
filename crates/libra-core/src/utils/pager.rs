@@ -314,7 +314,7 @@ fn build_pager_command(command_str: &str) -> Command {
 /// The configured command line is split with MSVCRT/`CommandLineToArgvW`
 /// rules, then the executable is resolved through `PATH` and `PATHEXT`.
 #[cfg(windows)]
-fn build_pager_command(command_str: &str) -> CliResult<Command> {
+pub fn build_pager_command(command_str: &str) -> CliResult<Command> {
     let parts = crate::utils::command_line::split_windows_command_line(command_str)
         .map_err(|error| pager_spawn_error(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
     let Some((program, args)) = parts.split_first() else {

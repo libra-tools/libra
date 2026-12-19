@@ -26,7 +26,11 @@ pub fn is_anonymous_repository_spec(spec: &str) -> bool {
         return true;
     }
     let path = Path::new(spec);
-    path.is_absolute()
+    #[cfg(windows)]
+    let is_rooted = path.is_absolute() || path.has_root();
+    #[cfg(not(windows))]
+    let is_rooted = path.is_absolute();
+    is_rooted
         || spec.starts_with("./")
         || spec.starts_with("../")
         || spec.starts_with(".\\")

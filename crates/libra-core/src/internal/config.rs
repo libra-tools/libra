@@ -7505,14 +7505,19 @@ fn candidate_git_layout_global_config_files() -> Vec<PathBuf> {
         }
         return vec![PathBuf::from(override_global)];
     }
+    #[cfg(windows)]
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
     let mut files = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        files.push(home.join(".gitconfig"));
+    if let Some(home) = home.as_deref() {
+        files.push(PathBuf::from(home).join(".gitconfig"));
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         files.push(PathBuf::from(xdg).join("git").join("config"));
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    } else if let Some(home) = home.as_deref() {
         files.push(
             PathBuf::from(home)
                 .join(".config")

@@ -1199,7 +1199,10 @@ async fn run_init_internal(
                 }
             } else if !target_dir.join(ROOT_DIR).exists() {
                 fs::create_dir_all(&target_dir)?;
-                let canonical_sep = new_sep.canonicalize().unwrap_or_else(|_| new_sep.clone());
+                let canonical_sep = new_sep
+                    .canonicalize()
+                    .map(crate::utils::util::normalize_canonical_path)
+                    .unwrap_or_else(|_| new_sep.clone());
                 fs::write(
                     target_dir.join(ROOT_DIR),
                     format!("gitdir: {}\n", canonical_sep.display()),
@@ -1216,6 +1219,7 @@ async fn run_init_internal(
         let reinit_worktree = separate_git_dir_path.as_ref().map(|_| {
             target_dir
                 .canonicalize()
+                .map(crate::utils::util::normalize_canonical_path)
                 .unwrap_or_else(|_| target_dir.clone())
                 .to_string_lossy()
                 .into_owned()
@@ -1553,6 +1557,7 @@ async fn run_init_internal(
         let core_worktree = separate_git_dir_path.as_ref().map(|_| {
             target_dir
                 .canonicalize()
+                .map(crate::utils::util::normalize_canonical_path)
                 .unwrap_or_else(|_| target_dir.clone())
                 .to_string_lossy()
                 .into_owned()
@@ -1669,7 +1674,10 @@ async fn run_init_internal(
         };
 
         if separate_git_dir_path.is_some() {
-            let canonical_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone());
+            let canonical_root = root_dir
+                .canonicalize()
+                .map(crate::utils::util::normalize_canonical_path)
+                .unwrap_or_else(|_| root_dir.clone());
             fs::write(
                 target_dir.join(ROOT_DIR),
                 format!("gitdir: {}\n", canonical_root.display()),
@@ -2803,6 +2811,7 @@ async fn relocate_existing_storage_for_init(
     }
     let canonical_new = new_storage
         .canonicalize()
+        .map(crate::utils::util::normalize_canonical_path)
         .unwrap_or_else(|_| new_storage.to_path_buf());
     fs::write(
         worktree.join(ROOT_DIR),
