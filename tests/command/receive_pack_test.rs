@@ -32,12 +32,13 @@ use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
 fn run_libra_with_stdin_bytes(cwd: &Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
     let home = cwd.join(".libra-receive-pack-test-home");
     fs::create_dir_all(&home).expect("create isolated home");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(cwd).env_clear();
+    super::apply_windows_runtime_env(&mut command);
+    let mut child = command
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global-config.db"))
         .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system-config.db"))

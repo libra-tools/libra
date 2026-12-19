@@ -8460,10 +8460,10 @@ fn i1048_run_receive_pack(
     use std::io::Write;
     let home = cwd.join(".libra-i1048-rp-home");
     std::fs::create_dir_all(&home).expect("create isolated home");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(cwd).env_clear();
+    super::apply_windows_runtime_env(&mut command);
+    let mut child = command
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
