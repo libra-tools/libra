@@ -3427,7 +3427,7 @@ fn lookup_tree_entry(
 > {
     use git_internal::internal::object::tree::TreeItemMode;
 
-    let normalized = repo_path.to_string_lossy().replace('\\', "/");
+    let normalized = crate::utils::index_path::normalize(&repo_path.to_string_lossy()).into_owned();
     let mut components: Vec<&str> = Vec::new();
     for part in normalized.split('/') {
         if part.is_empty() || part == "." {
@@ -6555,6 +6555,14 @@ fn record_commit_diff_error(slot: &Rc<RefCell<Option<CliError>>>, error: CliErro
     }
 }
 
+fn normalize_commit_blobs(mut blobs: Vec<(PathBuf, ObjectHash)>) -> Vec<(PathBuf, ObjectHash)> {
+    for (path, _) in &mut blobs {
+        let normalized = crate::command::diff::normalize_repo_path(path.as_path());
+        *path = normalized;
+    }
+    blobs
+}
+
 fn build_commit_diff_items(
     old_blobs: Vec<(PathBuf, ObjectHash)>,
     new_blobs: Vec<(PathBuf, ObjectHash)>,
@@ -6562,18 +6570,23 @@ fn build_commit_diff_items(
 ) -> Result<Vec<git_internal::diff::DiffItem>, CliError> {
     let load_error = Rc::new(RefCell::new(None::<CliError>));
     let load_error_for_read = Rc::clone(&load_error);
-    let diffs = Diff::diff(
-        old_blobs,
-        new_blobs,
-        paths.into_iter().collect(),
-        move |_file, hash| match load_commit_blob_content(hash) {
-            Ok(blob) => blob,
-            Err(error) => {
-                record_commit_diff_error(&load_error_for_read, error);
-                Vec::new()
-            }
-        },
-    );
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|path| crate::command::diff::normalize_repo_path(&path))
+        .collect();
+    let diffs =
+        Diff::diff(
+            old_blobs,
+            new_blobs,
+            paths,
+            move |_file, hash| match load_commit_blob_content(hash) {
+                Ok(blob) => blob,
+                Err(error) => {
+                    record_commit_diff_error(&load_error_for_read, error);
+                    Vec::new()
+                }
+            },
+        );
     if let Some(error) = load_error.borrow_mut().take() {
         return Err(error);
     }
@@ -6823,7 +6836,7 @@ async fn compute_commit_stat_filtered(
 ) -> Result<Vec<FileStat>, CliError> {
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
-    let new_blobs: Vec<(PathBuf, ObjectHash)> = tree.get_plain_items()?;
+    let new_blobs = normalize_commit_blobs(tree.get_plain_items()?);
 
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
@@ -6831,7 +6844,7 @@ async fn compute_commit_stat_filtered(
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
-        parent_tree.get_plain_items()?
+        normalize_commit_blobs(parent_tree.get_plain_items()?)
     } else {
         Vec::new()
     };
@@ -6884,14 +6897,14 @@ async fn compute_commit_dirstat_filtered(
 ) -> Result<String, CliError> {
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
-    let new_blobs: Vec<(PathBuf, ObjectHash)> = tree.get_plain_items()?;
+    let new_blobs = normalize_commit_blobs(tree.get_plain_items()?);
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
     {
         let parent_commit = load_commit_decoded_safe(&parent)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
-        parent_tree.get_plain_items()?
+        normalize_commit_blobs(parent_tree.get_plain_items()?)
     } else {
         Vec::new()
     };
@@ -8451,7 +8464,7 @@ fn repo_relative_pathspec_for_diff(path: &Path) -> String {
             .to_string_lossy()
             .into_owned()
     } else {
-        let normalized = path.to_string_lossy().replace('\\', "/");
+        let normalized = crate::utils::index_path::normalize(&path.to_string_lossy()).into_owned();
         format!(":(top,literal){normalized}")
     }
 }
@@ -8680,7 +8693,7 @@ pub(crate) async fn generate_diff_with_options(
     // new_blobs from commit tree
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| log_repo_corrupt_error(format!("failed to load tree object: {e}")))?;
-    let new_blobs: Vec<(PathBuf, ObjectHash)> = tree.get_plain_items()?;
+    let new_blobs = normalize_commit_blobs(tree.get_plain_items()?);
 
     // old_blobs from first parent if exists
     let old_blobs: Vec<(PathBuf, ObjectHash)> = if let Some(parent) = first_history_parent(commit)?
@@ -8689,7 +8702,7 @@ pub(crate) async fn generate_diff_with_options(
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent commit: {e}")))?;
         let parent_tree = load_object::<Tree>(&parent_commit.tree_id)
             .map_err(|e| log_repo_corrupt_error(format!("failed to load parent tree: {e}")))?;
-        parent_tree.get_plain_items()?
+        normalize_commit_blobs(parent_tree.get_plain_items()?)
     } else {
         Vec::new()
     };

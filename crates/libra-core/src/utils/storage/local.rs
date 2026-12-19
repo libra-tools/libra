@@ -40,6 +40,52 @@ const MAX_TYPE_PROBE_COMPRESSED_HEADER: u64 = 4096;
 const PACK_INSTALL_WAIT: Duration = Duration::from_secs(30);
 const PACK_INSTALL_POLL: Duration = Duration::from_millis(20);
 
+/// Return true only when `path` is a regular loose object whose decompressed
+/// bytes exactly match `full_content` (including the Git object header).
+fn loose_object_matches(path: &Path, full_content: &[u8]) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut decoder = flate2::read::ZlibDecoder::new(io::BufReader::new(file));
+    let mut existing = Vec::with_capacity(full_content.len());
+    let limit = (full_content.len() as u64).saturating_add(1);
+    if io::Read::take(&mut decoder, limit)
+        .read_to_end(&mut existing)
+        .is_err()
+    {
+        return false;
+    }
+    existing == full_content
+}
+
+#[cfg(windows)]
+fn wait_for_matching_loose_object(path: &Path, full_content: &[u8]) -> bool {
+    const ATTEMPTS: usize = 6;
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    for attempt in 0..ATTEMPTS {
+        if loose_object_matches(path, full_content) {
+            return true;
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(RETRY_DELAY);
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_loose_object_replace_contention(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5) | Some(32))
+}
+
 #[derive(Default)]
 struct TypeProbeState {
     visiting_offsets: HashSet<(PathBuf, u64)>,
@@ -2709,18 +2755,7 @@ impl Storage for LocalStorage {
             // identical bytes). Corrupt or mismatched files (e.g. during
             // `TieredStorage::heal`) must still be replaced atomically.
             let already_valid = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => std::fs::File::open(&path)
-                    .ok()
-                    .and_then(|file| {
-                        let mut decoder = flate2::read::ZlibDecoder::new(io::BufReader::new(file));
-                        let mut existing = Vec::with_capacity(full_content.len());
-                        let limit = (full_content.len() as u64).saturating_add(1);
-                        io::Read::take(&mut decoder, limit)
-                            .read_to_end(&mut existing)
-                            .ok()
-                            .map(|_| existing == full_content)
-                    })
-                    .unwrap_or(false),
+                Ok(metadata) if metadata.is_file() => loose_object_matches(&path, &full_content),
                 Ok(_) => {
                     return Err(GitError::IOError(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
@@ -2746,11 +2781,29 @@ impl Storage for LocalStorage {
                 // reconcile would then read as corrupt). fsync only when
                 // `--sync-data` is requested (§0.5) — the default keeps object writes
                 // fast while still crash-atomic.
-                crate::utils::atomic_write::write_atomic(
+                let write_result = crate::utils::atomic_write::write_atomic(
                     &path,
                     &Self::compress_zlib(&full_content)?,
                     crate::utils::atomic_write::sync_data_enabled(),
-                )?;
+                );
+                if let Err(error) = write_result {
+                    // On Windows a concurrent identical put may lose the atomic
+                    // replace while another writer is publishing the same
+                    // content-addressed object (os error 5/32 while the target
+                    // is briefly locked or mid-rename). Only tolerate the error
+                    // once the destination verifies byte-for-byte; a missing or
+                    // corrupt object, or a real ACL denial, still propagates.
+                    #[cfg(windows)]
+                    if !(is_loose_object_replace_contention(&error)
+                        && wait_for_matching_loose_object(&path, &full_content))
+                    {
+                        return Err(GitError::IOError(error));
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Err(GitError::IOError(error));
+                    }
+                }
             }
             path.to_str().map(str::to_owned).ok_or_else(|| {
                 GitError::InvalidArgument(format!(
@@ -3872,6 +3925,82 @@ mod tests {
             entries.len(),
             1,
             "shard should hold only the final object (no stray temp), got: {entries:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(hash_kind)]
+    async fn concurrent_identical_put_of_large_loose_object_succeeds() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let dir = tempfile::tempdir().expect("temporary object store");
+        let storage = LocalStorage::try_new(dir.path().to_path_buf()).expect("storage");
+        let payload = Arc::new(vec![0x5a_u8; 256 * 1024]);
+        let hash = ObjectHash::from_type_and_data(ObjectType::Blob, payload.as_slice());
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let storage = storage.clone();
+            let payload = Arc::clone(&payload);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let _ = barrier.wait().await;
+                storage
+                    .put(&hash, payload.as_slice(), ObjectType::Blob)
+                    .await
+            }));
+        }
+        for handle in handles {
+            let path = handle
+                .await
+                .expect("concurrent put task")
+                .expect("concurrent identical put must succeed");
+            assert!(Path::new(&path).is_file(), "missing loose object: {path}");
+        }
+        let (got, obj_type) = storage.get(&hash).await.expect("read concurrent object");
+        assert_eq!(obj_type, ObjectType::Blob);
+        assert_eq!(got.as_slice(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(hash_kind)]
+    async fn put_heals_mismatched_loose_object_and_rejects_non_regular_target() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let dir = tempfile::tempdir().expect("temporary object store");
+        let storage = LocalStorage::try_new(dir.path().to_path_buf()).expect("storage");
+
+        let payload = b"healed loose object";
+        let hash = ObjectHash::from_type_and_data(ObjectType::Blob, payload);
+        let path = storage.get_obj_path(&hash);
+        fs::create_dir_all(path.parent().expect("object shard")).expect("create shard");
+        fs::write(&path, b"not a zlib stream").expect("write corrupt loose object");
+        let mut full = format!("blob {}\0", payload.len()).into_bytes();
+        full.extend_from_slice(payload);
+        assert!(!loose_object_matches(&path, &full));
+
+        storage
+            .put(&hash, payload, ObjectType::Blob)
+            .await
+            .expect("put must heal a corrupt loose object");
+        assert!(loose_object_matches(&path, &full));
+        let (got, obj_type) = storage.get(&hash).await.expect("read healed object");
+        assert_eq!(obj_type, ObjectType::Blob);
+        assert_eq!(got.as_slice(), &payload[..]);
+
+        let blocked_payload = b"non-regular destination";
+        let blocked_hash = ObjectHash::from_type_and_data(ObjectType::Blob, blocked_payload);
+        let blocked_path = storage.get_obj_path(&blocked_hash);
+        fs::create_dir_all(&blocked_path).expect("create non-regular object path");
+        let error = storage
+            .put(&blocked_hash, blocked_payload, ObjectType::Blob)
+            .await
+            .expect_err("non-regular object path must fail");
+        assert!(
+            matches!(
+                &error,
+                GitError::IOError(io_err) if io_err.kind() == io::ErrorKind::AlreadyExists
+            ),
+            "unexpected error: {error}"
         );
     }
 

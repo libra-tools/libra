@@ -87,8 +87,9 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
         let (blobs, modes) = get_treeish_entries(rev).await?;
         let mut map: HashMap<String, (u32, ObjectHash)> = HashMap::with_capacity(blobs.len());
         for (path, oid) in blobs {
+            let path = normalize_repo_path(&path);
             let mode = modes.get(&path).copied().unwrap_or(0o100644);
-            let path_str = path.to_string_lossy().replace('\\', "/");
+            let path_str = normalize_repo_path_string(&path);
             all_paths.insert(path_str.clone());
             map.insert(path_str, (mode, oid));
         }
@@ -1500,7 +1501,7 @@ pub(crate) fn get_worktree_diff_files(index: &Index) -> Result<Vec<PathBuf>, Dif
                 .and_then(|name| index.get(name, 0))
                 .is_some_and(|entry| entry.mode == 0o160000);
             if !meta.is_dir() || is_gitlink {
-                files.push(file);
+                files.push(normalize_repo_path(&file));
             }
         }
     }
@@ -1532,7 +1533,7 @@ pub(crate) fn get_index_side(
     let mut blobs = Vec::new();
     let mut modes = HashMap::new();
     for entry in entries {
-        let path = PathBuf::from(&entry.name);
+        let path = normalize_repo_path(&PathBuf::from(&entry.name));
         blobs.push((path.clone(), entry.hash));
         modes.insert(path, entry.mode);
     }
@@ -1716,7 +1717,7 @@ pub(crate) fn collect_tree_entries(
     modes: &mut HashMap<PathBuf, u32>,
 ) -> Result<(), DiffError> {
     for item in &tree.tree_items {
-        let item_path = prefix.join(&item.name);
+        let item_path = normalize_repo_path(&prefix.join(&item.name));
         match item.mode {
             TreeItemMode::Tree => {
                 let subtree =
@@ -2531,7 +2532,7 @@ fn apply_copy_detection(
             if cheap_set.contains(path) {
                 continue;
             }
-            let path_str = path.to_string_lossy();
+            let path_str = normalize_repo_path_string(path);
             if let Some(strip) = relative_strip
                 && !path_str.starts_with(strip)
             {
@@ -2726,7 +2727,7 @@ fn apply_copy_detection(
         };
 
     for (src_pb, dst_idx, score) in matched_copies {
-        let old_path = src_pb.to_string_lossy().into_owned();
+        let old_path = normalize_repo_path_string(&src_pb);
         let new_path = files[dst_idx].path.clone();
         let percent = score / 600;
         let old_content = load_matched_pair_blob(&src_pb, first_map)?;
@@ -3137,6 +3138,7 @@ fn insert_bounded_pair(
     mode: u32,
     is_second: bool,
 ) {
+    let path = normalize_repo_path(&path);
     if let Some(pair) = pairs.get_mut(&path) {
         if is_second {
             pair.new_hash = Some(hash);
@@ -3179,7 +3181,7 @@ fn populate_loaded_tree_into_pairs(
     pairs: &mut std::collections::BTreeMap<PathBuf, BoundedPair>,
 ) -> Result<(), DiffError> {
     for item in &tree.tree_items {
-        let item_path = prefix.join(&item.name);
+        let item_path = normalize_repo_path(&prefix.join(&item.name));
         match item.mode {
             TreeItemMode::Tree => {
                 populate_tree_into_pairs(&item.id, &item_path, is_second, pathspecs, pairs)?;
@@ -3236,7 +3238,7 @@ fn populate_index_into_pairs(
         if exclude_skip_worktree && (entry.flags.skip_worktree || entry.flags.assume_valid) {
             continue;
         }
-        let path = PathBuf::from(&entry.name);
+        let path = normalize_repo_path(&PathBuf::from(&entry.name));
         if !pathspecs.is_empty() && !pathspecs.matches_path(&path) {
             continue;
         }
@@ -3264,7 +3266,7 @@ fn populate_worktree_into_pairs(
         if entry.flags.skip_worktree || entry.flags.assume_valid {
             continue;
         }
-        let path = PathBuf::from(&entry.name);
+        let path = normalize_repo_path(&PathBuf::from(&entry.name));
         if !pathspecs.is_empty() && !pathspecs.matches_path(&path) {
             continue;
         }
@@ -3560,7 +3562,7 @@ pub(crate) async fn run_diff_bounded(
                     Some(nm),
                 ),
                 NextItem::HeadOnly(path, oh, om) => (
-                    std::borrow::Cow::Owned(path.to_string_lossy().into_owned()),
+                    std::borrow::Cow::Owned(normalize_repo_path_string(&path)),
                     Some(oh),
                     Some(om),
                     None,
@@ -3574,7 +3576,7 @@ pub(crate) async fn run_diff_bounded(
                 continue;
             }
 
-            let display_path = path_cow.into_owned();
+            let display_path = crate::utils::index_path::normalize(&path_cow).into_owned();
             let status = match (old_hash.is_some(), new_hash.is_some()) {
                 (false, true) => "added",
                 (true, false) => "deleted",
@@ -3981,7 +3983,7 @@ pub(crate) async fn run_diff_bounded(
             continue;
         }
 
-        let display_path = path.to_string_lossy().into_owned();
+        let display_path = normalize_repo_path_string(&path);
         let status = match (old_hash.is_some(), new_hash.is_some()) {
             (false, true) => "added",
             (true, false) => "deleted",
@@ -4396,5 +4398,68 @@ mod copy_budget_tests {
             PreviewReadDisposition::NotCached
         );
         assert!(!budget.rejected_hashes.contains(&hash3));
+    }
+}
+
+#[cfg(test)]
+mod path_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn subdirectory_diff_paths_use_forward_slashes() {
+        let native_path = Path::new("y").join("c");
+        let normalized_path = normalize_repo_path(&native_path);
+        assert_eq!(normalized_path, PathBuf::from("y/c"));
+
+        let old_content = b"line\n";
+        let new_content = b"line\nmore\n";
+        let old_hash = ObjectHash::from_type_and_data(ObjectType::Blob, old_content);
+        let new_hash = ObjectHash::from_type_and_data(ObjectType::Blob, new_content);
+        let items = Diff::diff(
+            vec![(normalized_path.clone(), old_hash)],
+            vec![(normalized_path, new_hash)],
+            Vec::new(),
+            |_path, hash| {
+                if *hash == old_hash {
+                    old_content.to_vec()
+                } else {
+                    new_content.to_vec()
+                }
+            },
+        );
+        assert_eq!(items.len(), 1);
+
+        let mut file = parse_diff_item(&items[0]);
+        assert_eq!(file.path, "y/c");
+        assert!(
+            file.raw_diff.contains("diff --git a/y/c b/y/c"),
+            "{}",
+            file.raw_diff
+        );
+        assert!(file.raw_diff.contains("--- a/y/c"), "{}", file.raw_diff);
+        assert!(file.raw_diff.contains("+++ b/y/c"), "{}", file.raw_diff);
+        assert!(!file.raw_diff.contains('\\'), "{}", file.raw_diff);
+
+        // Match format-patch's summary/stat rendering for the same entry.
+        file.status = "added".to_string();
+        file.old_mode = None;
+        file.new_mode = Some(0o100644);
+        let output = DiffOutput {
+            old_ref: "HEAD~1".to_string(),
+            new_ref: "HEAD".to_string(),
+            files: vec![file],
+            total_insertions: 1,
+            total_deletions: 0,
+            files_changed: 1,
+            files_omitted: 0,
+            external_diff_applied: false,
+            binary_patch: false,
+        };
+        let stat = format_diff_stat_output(&output);
+        let summary = format_diff_summary(&output);
+        assert!(stat.contains("y/c | 1 +"), "{stat}");
+        assert!(summary.contains("create mode 100644 y/c"), "{summary}");
+        assert!(!stat.contains("y\\c"), "{stat}");
+        assert!(!summary.contains("y\\c"), "{summary}");
     }
 }

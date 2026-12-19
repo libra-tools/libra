@@ -56,6 +56,27 @@ use crate::{
     },
 };
 
+/// Normalize a repository-relative path to the index's `/`-separated spelling.
+///
+/// On Windows this converts native separators introduced by `Path::join` and
+/// `Path::display`; on Unix it preserves literal backslashes in file names.
+pub(crate) fn normalize_repo_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        PathBuf::from(crate::utils::index_path::normalize(&raw).into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Normalize a repository-relative path into a display/index string.
+pub(crate) fn normalize_repo_path_string(path: &Path) -> String {
+    crate::utils::index_path::normalize(&path.to_string_lossy()).into_owned()
+}
+
 const DIFF_EXAMPLES: &str = "\
 EXAMPLES:
     libra diff                              Compare index against the working tree
@@ -11686,7 +11707,7 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
     let (insertions, deletions) = count_hunk_line_changes(&data);
 
     DiffFileStat {
-        path: item.path.clone(),
+        path: normalize_repo_path_string(Path::new(&item.path)),
         status: status.to_string(),
         insertions,
         deletions,
