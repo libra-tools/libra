@@ -2081,6 +2081,7 @@ impl SshClient {
         let deadline = tokio::time::Instant::now() + SSH_READ_ERROR_REAP_TIMEOUT;
         let status_deadline =
             (tokio::time::Instant::now() + SSH_HEADER_EOF_STATUS_TIMEOUT).min(deadline);
+        let mut killed_by_us = false;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
@@ -2095,6 +2096,7 @@ impl SshClient {
                             "unable to stop the SSH discovery process".to_string(),
                         )
                     })?;
+                    killed_by_us = true;
                     break;
                 }
                 Ok(None) => tokio::time::sleep(Duration::from_millis(1)).await,
@@ -2105,8 +2107,9 @@ impl SshClient {
             .collect_output(deadline, 0)
             .await
             .map_err(|e| GitError::NetworkError(format!("SSH wait failed: {e}")))?;
-        // If the process was not killed by signal and exited non-zero, surface diagnostics.
-        if !output.status.success() && output.status.code().is_some() {
+        // If the process was not killed by us and exited non-zero, surface diagnostics.
+        // On Windows, `TerminateProcess` yields `Some(1)` rather than `None`.
+        if !killed_by_us && !output.status.success() && output.status.code().is_some() {
             return Err(GitError::NetworkError(format!(
                 "SSH discovery command failed: {}",
                 describe_process_output(&output)

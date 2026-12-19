@@ -507,6 +507,11 @@ impl DirGuard {
 impl Drop for DirGuard {
     fn drop(&mut self) {
         let _ = env::set_current_dir(&self.old_dir);
+        #[cfg(windows)]
+        {
+            crate::utils::beneath::clear_cached_root();
+            crate::command::status_io_worker::shutdown_idle_helpers();
+        }
     }
 }
 

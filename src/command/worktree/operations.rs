@@ -2645,6 +2645,14 @@ impl RegisteredDirectoryGuard {
     }
 }
 
+#[cfg(windows)]
+impl Drop for RegisteredDirectoryGuard {
+    fn drop(&mut self) {
+        self.directory.take();
+        crate::utils::beneath::clear_cached_root();
+    }
+}
+
 fn rename_pinned_worktree(
     guard: &mut RegisteredDirectoryGuard,
     destination: &Path,

@@ -2082,7 +2082,27 @@ mod auto_maint_helpers {
             }
             std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, WAIT_TIMEOUT},
+                System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            };
+
+            // SAFETY: `OpenProcess` takes no pointers and returns null when the
+            // process does not exist or cannot be opened; on success we wait with a
+            // zero timeout and always close the handle before returning.
+            unsafe {
+                let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let status = WaitForSingleObject(handle, 0);
+                CloseHandle(handle);
+                status == WAIT_TIMEOUT
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             false
