@@ -136,10 +136,15 @@ pub struct WorktreeIo {
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(windows))]
+type WorkerStdout = ChildStdout;
+#[cfg(windows)]
+type WorkerStdout = WindowsWorkerStdout;
+
 struct WorkerProc {
     child: Child,
     stdin: ChildStdin,
-    stdout: ChildStdout,
+    stdout: WorkerStdout,
 }
 
 struct Pool {
@@ -527,22 +532,33 @@ fn spawn_worker(
     }
     let mut child = command.spawn().map_err(ExecutorError::WorkerUnavailable)?;
     let Some(stdin) = child.stdin.take() else {
-        let stdout = child.stdout.take();
-        retire_spawned_child(child, None, stdout);
+        drop(child.stdout.take());
+        retire_spawned_child(child, None, None);
         return Err(ExecutorError::WorkerUnavailable(io::Error::other(
             "status io worker missing stdin",
         )));
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(raw_stdout) = child.stdout.take() else {
         retire_spawned_child(child, Some(stdin), None);
         return Err(ExecutorError::WorkerUnavailable(io::Error::other(
             "status io worker missing stdout",
         )));
     };
+    #[cfg(not(windows))]
+    let mut stdout = raw_stdout;
+    #[cfg(not(windows))]
     if let Err(error) = set_stdout_nonblocking(&stdout) {
         retire_spawned_child(child, Some(stdin), Some(stdout));
         return Err(ExecutorError::WorkerUnavailable(error));
     }
+    #[cfg(windows)]
+    let mut stdout = match WindowsWorkerStdout::from_child(raw_stdout) {
+        Ok(stdout) => stdout,
+        Err(error) => {
+            retire_spawned_child(child, Some(stdin), None);
+            return Err(ExecutorError::WorkerUnavailable(error));
+        }
+    };
     let ready = match read_worker_frame(&mut stdout, deadline, cancel_token) {
         Ok(event) => event,
         Err(error) => {
@@ -605,7 +621,7 @@ fn reap_child_async(child: Child) {
     });
 }
 
-fn retire_spawned_child(mut child: Child, stdin: Option<ChildStdin>, stdout: Option<ChildStdout>) {
+fn retire_spawned_child(mut child: Child, stdin: Option<ChildStdin>, stdout: Option<WorkerStdout>) {
     // Close both pipe ends before signalling the child, then leave all wait
     // work to the independent reaper. If thread creation is exhausted,
     // dropping Child is still preferable to blocking this dispatcher; the
@@ -817,23 +833,213 @@ fn recycle_worker(pool: &Pool, worker: WorkerProc) {
  * for the in-process test/library fallback.
  */
 
+#[cfg(windows)]
+struct HandleSlotGuard {
+    slot: Arc<Mutex<Option<usize>>>,
+}
+
+#[cfg(windows)]
+impl Drop for HandleSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+#[cfg(windows)]
+struct WindowsWorkerStdout {
+    rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    buf: Vec<u8>,
+    pos: usize,
+    terminal: Option<Option<(io::ErrorKind, String)>>,
+    closed: Arc<AtomicBool>,
+    handle_slot: Arc<Mutex<Option<usize>>>,
+    #[cfg(test)]
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WindowsWorkerStdout {
+    fn from_child(stdout: ChildStdout) -> io::Result<Self> {
+        Self::from_reader(stdout)
+    }
+
+    fn from_reader<R>(reader: R) -> io::Result<Self>
+    where
+        R: Read + Send + std::os::windows::io::AsRawHandle + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
+        let handle_slot = Arc::new(Mutex::new(Some(
+            <R as std::os::windows::io::AsRawHandle>::as_raw_handle(&reader) as usize,
+        )));
+        let closed = Arc::new(AtomicBool::new(false));
+        let thread_closed = Arc::clone(&closed);
+        let thread_handle_slot = Arc::clone(&handle_slot);
+        let reader_thread = std::thread::Builder::new()
+            .name("libra-status-io-reader".to_string())
+            .spawn(move || {
+                let mut reader = reader;
+                let _handle_slot_guard = HandleSlotGuard {
+                    slot: thread_handle_slot,
+                };
+                let mut scratch = vec![0u8; 64 * 1024];
+                loop {
+                    if thread_closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match reader.read(&mut scratch) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(Ok(scratch[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            if !thread_closed.load(Ordering::Acquire) {
+                                let _ = tx.send(Err(error));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })?;
+        #[cfg(not(test))]
+        drop(reader_thread);
+        Ok(Self {
+            rx: Some(rx),
+            buf: Vec::new(),
+            pos: 0,
+            terminal: None,
+            closed,
+            handle_slot,
+            #[cfg(test)]
+            reader_thread: Some(reader_thread),
+        })
+    }
+
+    fn read_exact_bounded(
+        &mut self,
+        dest: &mut [u8],
+        deadline: Instant,
+        cancel_token: &CancellationToken,
+    ) -> io::Result<()> {
+        let mut offset = 0usize;
+        while offset < dest.len() {
+            if cancel_token.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "worktree I/O request cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "status io worker frame timeout",
+                ));
+            }
+            if self.pos < self.buf.len() {
+                let available = (self.buf.len() - self.pos).min(dest.len() - offset);
+                dest[offset..offset + available]
+                    .copy_from_slice(&self.buf[self.pos..self.pos + available]);
+                self.pos += available;
+                offset += available;
+                continue;
+            }
+            if let Some(terminal) = &self.terminal {
+                match terminal {
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "status io worker frame ended before its payload",
+                        ));
+                    }
+                    Some((kind, message)) => {
+                        return Err(io::Error::new(*kind, message.clone()));
+                    }
+                }
+            }
+            let recv_result = self
+                .rx
+                .as_ref()
+                .map(|rx| rx.recv_timeout(remaining.min(CANCEL_POLL_INTERVAL)));
+            let Some(recv_result) = recv_result else {
+                self.terminal = Some(None);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "status io worker frame ended before its payload",
+                ));
+            };
+            match recv_result {
+                Ok(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.terminal = Some(Some((error.kind(), error.to_string())));
+                    return Err(error);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.terminal = Some(None);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "status io worker frame ended before its payload",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn take_reader_thread(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.reader_thread.take()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsWorkerStdout {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        drop(self.rx.take());
+        let guard = self
+            .handle_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(raw) = *guard {
+            // SAFETY: `raw` remains open while `guard` holds the slot lock,
+            // because the reader clears the slot before closing its handle;
+            // `CancelIoEx` only requests asynchronous cancellation.
+            unsafe {
+                windows_sys::Win32::System::IO::CancelIoEx(
+                    raw as windows_sys::Win32::Foundation::HANDLE,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
 #[cfg(unix)]
 type StdoutWaitHandle = std::os::fd::RawFd;
-#[cfg(windows)]
-type StdoutWaitHandle = windows_sys::Win32::Foundation::HANDLE;
+#[cfg(not(windows))]
 #[cfg(not(any(unix, windows)))]
 type StdoutWaitHandle = ();
 
+#[cfg(not(windows))]
 fn stdout_wait_handle(stdout: &ChildStdout) -> StdoutWaitHandle {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         stdout.as_raw_fd()
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        stdout.as_raw_handle() as StdoutWaitHandle
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -842,6 +1048,7 @@ fn stdout_wait_handle(stdout: &ChildStdout) -> StdoutWaitHandle {
     }
 }
 
+#[cfg(not(windows))]
 fn set_stdout_nonblocking(stdout: &ChildStdout) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -859,12 +1066,6 @@ fn set_stdout_nonblocking(stdout: &ChildStdout) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(windows)]
-    {
-        // PeekNamedPipe below prevents blocking reads on anonymous pipes.
-        let _ = stdout;
-        Ok(())
-    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = stdout;
@@ -872,6 +1073,7 @@ fn set_stdout_nonblocking(stdout: &ChildStdout) -> io::Result<()> {
     }
 }
 
+#[cfg(not(windows))]
 fn wait_stdout_readable(
     handle: StdoutWaitHandle,
     timeout: Duration,
@@ -929,61 +1131,6 @@ fn wait_stdout_readable(
             pollfd.revents = 0;
         }
     }
-    #[cfg(windows)]
-    {
-        // Anonymous pipe handles are not waitable synchronization objects;
-        // `WaitForSingleObject` returns WAIT_FAILED. PeekNamedPipe reports
-        // pending bytes (or ERROR_BROKEN_PIPE on EOF).
-        use windows_sys::Win32::{
-            Foundation::{ERROR_BROKEN_PIPE, HANDLE},
-            System::Pipes::PeekNamedPipe,
-        };
-        const POLL_SLICE: Duration = Duration::from_millis(5);
-        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "status io worker timeout",
-            ));
-        };
-        let handle = handle as HANDLE;
-        loop {
-            if cancel_token.is_cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "worktree I/O request cancelled",
-                ));
-            }
-            let mut avail: u32 = 0;
-            let ok = unsafe {
-                PeekNamedPipe(
-                    handle,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut avail,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                    return Ok(());
-                }
-                return Err(error);
-            }
-            if avail > 0 {
-                return Ok(());
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "status io worker timeout",
-                ));
-            }
-            std::thread::sleep(POLL_SLICE.min(deadline.saturating_duration_since(now)));
-        }
-    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (timeout, cancel_token);
@@ -991,6 +1138,7 @@ fn wait_stdout_readable(
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn read_exact_bounded<R, F>(
     reader: &mut R,
     buffer: &mut [u8],
@@ -1045,25 +1193,13 @@ fn classify_frame_error(error: io::Error, cancel_token: &CancellationToken) -> E
     }
 }
 
-fn read_frame_bounded<R, F>(
-    reader: &mut R,
+fn read_frame_with(
     deadline: Instant,
     cancel_token: &CancellationToken,
-    wait_readable: F,
-) -> Result<IoEvent, ExecutorError>
-where
-    R: Read,
-    F: FnMut(Duration, &CancellationToken) -> io::Result<()>,
-{
+    mut read_exact: impl FnMut(&mut [u8], Instant, &CancellationToken) -> io::Result<()>,
+) -> Result<IoEvent, ExecutorError> {
     let mut len_buf = [0u8; 4];
-    let mut wait_readable = wait_readable;
-    if let Err(error) = read_exact_bounded(
-        reader,
-        &mut len_buf,
-        deadline,
-        cancel_token,
-        &mut wait_readable,
-    ) {
+    if let Err(error) = read_exact(&mut len_buf, deadline, cancel_token) {
         return Err(classify_frame_error(error, cancel_token));
     }
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -1074,38 +1210,20 @@ where
         )));
     }
     let mut payload = vec![0u8; len];
-    if let Err(error) = read_exact_bounded(
-        reader,
-        &mut payload,
-        deadline,
-        cancel_token,
-        &mut wait_readable,
-    ) {
+    if let Err(error) = read_exact(&mut payload, deadline, cancel_token) {
         return Err(classify_frame_error(error, cancel_token));
     }
     serde_json::from_slice(&payload)
         .map_err(|error| ExecutorError::Protocol(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
-fn read_raw_frame_bounded<R, F>(
-    reader: &mut R,
+fn read_raw_frame_with(
     deadline: Instant,
     cancel_token: &CancellationToken,
-    wait_readable: F,
-) -> Result<Vec<u8>, ExecutorError>
-where
-    R: Read,
-    F: FnMut(Duration, &CancellationToken) -> io::Result<()>,
-{
+    mut read_exact: impl FnMut(&mut [u8], Instant, &CancellationToken) -> io::Result<()>,
+) -> Result<Vec<u8>, ExecutorError> {
     let mut len_buf = [0u8; 4];
-    let mut wait_readable = wait_readable;
-    if let Err(error) = read_exact_bounded(
-        reader,
-        &mut len_buf,
-        deadline,
-        cancel_token,
-        &mut wait_readable,
-    ) {
+    if let Err(error) = read_exact(&mut len_buf, deadline, cancel_token) {
         return Err(classify_frame_error(error, cancel_token));
     }
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -1116,38 +1234,102 @@ where
         )));
     }
     let mut payload = vec![0u8; len];
-    if let Err(error) = read_exact_bounded(
-        reader,
-        &mut payload,
-        deadline,
-        cancel_token,
-        &mut wait_readable,
-    ) {
+    if let Err(error) = read_exact(&mut payload, deadline, cancel_token) {
         return Err(classify_frame_error(error, cancel_token));
     }
     Ok(payload)
 }
 
+#[cfg(any(not(windows), test))]
+fn read_frame_bounded<R, F>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel_token: &CancellationToken,
+    mut wait_readable: F,
+) -> Result<IoEvent, ExecutorError>
+where
+    R: Read,
+    F: FnMut(Duration, &CancellationToken) -> io::Result<()>,
+{
+    read_frame_with(
+        deadline,
+        cancel_token,
+        |buffer, frame_deadline, frame_cancel| {
+            read_exact_bounded(
+                reader,
+                buffer,
+                frame_deadline,
+                frame_cancel,
+                &mut wait_readable,
+            )
+        },
+    )
+}
+
+#[cfg(any(not(windows), test))]
+fn read_raw_frame_bounded<R, F>(
+    reader: &mut R,
+    deadline: Instant,
+    cancel_token: &CancellationToken,
+    mut wait_readable: F,
+) -> Result<Vec<u8>, ExecutorError>
+where
+    R: Read,
+    F: FnMut(Duration, &CancellationToken) -> io::Result<()>,
+{
+    read_raw_frame_with(
+        deadline,
+        cancel_token,
+        |buffer, frame_deadline, frame_cancel| {
+            read_exact_bounded(
+                reader,
+                buffer,
+                frame_deadline,
+                frame_cancel,
+                &mut wait_readable,
+            )
+        },
+    )
+}
+
 fn read_worker_frame(
-    stdout: &mut ChildStdout,
+    stdout: &mut WorkerStdout,
     deadline: Instant,
     cancel_token: &CancellationToken,
 ) -> Result<IoEvent, ExecutorError> {
-    let handle = stdout_wait_handle(stdout);
-    read_frame_bounded(stdout, deadline, cancel_token, |timeout, cancel| {
-        wait_stdout_readable(handle, timeout, cancel)
-    })
+    #[cfg(not(windows))]
+    {
+        let handle = stdout_wait_handle(stdout);
+        read_frame_bounded(stdout, deadline, cancel_token, |timeout, cancel| {
+            wait_stdout_readable(handle, timeout, cancel)
+        })
+    }
+    #[cfg(windows)]
+    {
+        read_frame_with(deadline, cancel_token, |buf, deadline, cancel| {
+            stdout.read_exact_bounded(buf, deadline, cancel)
+        })
+    }
 }
 
 fn read_worker_raw_frame(
-    stdout: &mut ChildStdout,
+    stdout: &mut WorkerStdout,
     deadline: Instant,
     cancel_token: &CancellationToken,
 ) -> Result<Vec<u8>, ExecutorError> {
-    let handle = stdout_wait_handle(stdout);
-    read_raw_frame_bounded(stdout, deadline, cancel_token, |timeout, cancel| {
-        wait_stdout_readable(handle, timeout, cancel)
-    })
+    #[cfg(not(windows))]
+    {
+        let handle = stdout_wait_handle(stdout);
+        read_raw_frame_bounded(stdout, deadline, cancel_token, |timeout, cancel| {
+            wait_stdout_readable(handle, timeout, cancel)
+        })
+    }
+    #[cfg(windows)]
+    {
+        read_raw_frame_with(deadline, cancel_token, |buf, deadline, cancel| {
+            stdout.read_exact_bounded(buf, deadline, cancel)
+        })
+    }
 }
 
 struct DriveResult {
@@ -1822,5 +2004,155 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(matches!(second, Ok(events) if !events.is_empty()));
+    }
+
+    #[cfg(windows)]
+    fn windows_anonymous_pipe() -> (std::fs::File, std::fs::File) {
+        use std::{fs::File, os::windows::io::FromRawHandle};
+
+        use windows_sys::Win32::{Foundation::HANDLE, System::Pipes::CreatePipe};
+
+        let mut read_handle: HANDLE = std::ptr::null_mut();
+        let mut write_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `CreatePipe` initializes both handles on success; a null
+        // security descriptor creates a non-inheritable anonymous pipe.
+        let created =
+            unsafe { CreatePipe(&mut read_handle, &mut write_handle, std::ptr::null(), 0) };
+        assert_ne!(
+            created,
+            0,
+            "CreatePipe failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: the pipe handles are newly created and owned by the returned
+        // File values, so each handle is closed exactly once on drop.
+        let read = unsafe { File::from_raw_handle(read_handle) };
+        // SAFETY: same ownership as the read handle above.
+        let write = unsafe { File::from_raw_handle(write_handle) };
+        (read, write)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_stdout_round_trips_many_frames_without_timer_stall() {
+        use std::io::Write;
+
+        let (request_read, request_write) = windows_anonymous_pipe();
+        let (response_read, response_write) = windows_anonymous_pipe();
+        let frame = frame_wire(&IoEvent::Ready);
+        let writer = std::thread::spawn(move || {
+            let mut request_read = request_read;
+            let mut response_write = response_write;
+            let mut ping = [0u8; 1];
+            for index in 0..200u8 {
+                request_read
+                    .read_exact(&mut ping)
+                    .expect("ping for next response");
+                assert_eq!(ping[0], index, "ping ordering");
+                response_write
+                    .write_all(&frame[..4])
+                    .expect("frame length write");
+                response_write
+                    .write_all(&frame[4..])
+                    .expect("frame payload write");
+                response_write.flush().expect("frame flush");
+            }
+        });
+
+        let mut stdout = WindowsWorkerStdout::from_reader(response_read).expect("pipe reader");
+        let mut request_write = request_write;
+        let cancel_token = CancellationToken::new();
+        let started = Instant::now();
+        for index in 0..200u8 {
+            request_write.write_all(&[index]).expect("ping write");
+            let event = read_worker_frame(
+                &mut stdout,
+                Instant::now() + Duration::from_secs(2),
+                &cancel_token,
+            )
+            .expect("framed response");
+            assert!(matches!(event, IoEvent::Ready));
+        }
+        let elapsed = started.elapsed();
+        writer.join().expect("writer thread");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "200 frames took {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worker_stdout_honors_deadline_cancel_eof_and_drop() {
+        let (response_read, response_write) = windows_anonymous_pipe();
+        let mut stdout = WindowsWorkerStdout::from_reader(response_read).expect("pipe reader");
+        let result = read_worker_frame(
+            &mut stdout,
+            Instant::now() + Duration::from_millis(50),
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(&result, Err(ExecutorError::DeadlineExpired)),
+            "expected deadline expiration, got {result:?}"
+        );
+        drop(stdout);
+        drop(response_write);
+
+        let (response_read, response_write) = windows_anonymous_pipe();
+        let mut stdout = WindowsWorkerStdout::from_reader(response_read).expect("pipe reader");
+        let token = CancellationToken::new();
+        let cancel_token = token.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            cancel_token.cancel();
+        });
+        let started = Instant::now();
+        let result =
+            read_worker_frame(&mut stdout, Instant::now() + Duration::from_secs(5), &token);
+        cancel_thread.join().expect("cancellation thread");
+        assert!(
+            matches!(&result, Err(ExecutorError::Cancelled)),
+            "expected cancellation, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation waited for the request deadline"
+        );
+        drop(stdout);
+        drop(response_write);
+
+        let (response_read, response_write) = windows_anonymous_pipe();
+        let mut stdout = WindowsWorkerStdout::from_reader(response_read).expect("pipe reader");
+        drop(response_write);
+        let result = read_worker_frame(
+            &mut stdout,
+            Instant::now() + Duration::from_secs(1),
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(ExecutorError::Protocol(error))
+                    if error.kind() == io::ErrorKind::UnexpectedEof
+            ),
+            "expected EOF protocol error, got {result:?}"
+        );
+        drop(stdout);
+
+        let (response_read, response_write) = windows_anonymous_pipe();
+        let mut stdout = WindowsWorkerStdout::from_reader(response_read).expect("pipe reader");
+        let reader_thread = stdout.take_reader_thread().expect("reader thread handle");
+        // Let the reader enter ReadFile so Drop must cancel the blocked I/O.
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        drop(stdout);
+        reader_thread
+            .join()
+            .expect("reader thread exits after WindowsWorkerStdout drop");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reader thread did not stop promptly after drop"
+        );
+        drop(response_write);
     }
 }
