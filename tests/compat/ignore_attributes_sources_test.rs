@@ -204,6 +204,8 @@ fn attributes_sources_feed_check_attr_lfs_diff_and_archive() {
     fixture.write("word.upper", "alpha\n");
     fixture.write("secret.txt", "do not archive\n");
     fixture.write("public.txt", "archive me\n");
+    // `tr` is a POSIX utility, so configure the textconv driver only on Unix.
+    #[cfg(unix)]
     fixture.success(
         &fixture.repo,
         &["config", "set", "diff.upper.textconv", "tr a-z A-Z <"],
@@ -219,12 +221,16 @@ fn attributes_sources_feed_check_attr_lfs_diff_and_archive() {
         "LFS listing should use .gitattributes filter=lfs:\n{lfs}"
     );
 
-    fixture.write("word.upper", "bravo\n");
-    let diff = fixture.stdout(&fixture.repo, &["diff", "--", "word.upper"]);
-    assert!(
-        diff.contains("-ALPHA") && diff.contains("+BRAVO"),
-        "diff --textconv should use .gitattributes diff driver:\n{diff}"
-    );
+    // `tr` is a POSIX utility, so the upper-case textconv check is Unix-only.
+    #[cfg(unix)]
+    {
+        fixture.write("word.upper", "bravo\n");
+        let diff = fixture.stdout(&fixture.repo, &["diff", "--", "word.upper"]);
+        assert!(
+            diff.contains("-ALPHA") && diff.contains("+BRAVO"),
+            "diff --textconv should use .gitattributes diff driver:\n{diff}"
+        );
+    }
 
     fixture.write(".gitattributes", "*.bin filter=lfs\n*.upper diff=upper\n");
     let archive_path = fixture.repo.join("out.tar");

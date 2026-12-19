@@ -134,7 +134,10 @@ fn large_stdout_commands_exit_quietly_when_downstream_closes() {
     fixture.init_repo();
     fixture.commit_base();
 
+    #[cfg(not(windows))]
     let huge_format = format!("{}%(refname)", "x".repeat(64 * 1024));
+    #[cfg(windows)]
+    let huge_format = format!("{}%(refname)", "x".repeat(16 * 1024));
     let cases: Vec<Vec<String>> = vec![
         vec!["log".into(), "--oneline".into()],
         vec!["diff".into()],

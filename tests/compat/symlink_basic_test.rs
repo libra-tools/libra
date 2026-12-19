@@ -415,6 +415,24 @@ fn symlink_checkout_reports_platform_diagnostic() {
     );
     fixture.commit_all("add symlink");
 
+    fixture.success(
+        &fixture.repo,
+        &["restore", "--source", "HEAD", "--worktree", "link"],
+    );
+    let link = fixture.repo.join("link");
+    let metadata = fs::symlink_metadata(&link).expect("stat materialized symlink placeholder");
+    assert!(
+        !metadata.file_type().is_symlink(),
+        "core.symlinks=false must materialize symlink entries as regular files"
+    );
+    assert_eq!(
+        fs::read(&link).expect("read materialized symlink placeholder"),
+        b"target.txt"
+    );
+
+    fs::remove_file(&link).expect("remove materialized symlink placeholder");
+    fixture.success(&fixture.repo, &["config", "set", "core.symlinks", "true"]);
+
     let output = fixture.run(
         &fixture.repo,
         &["restore", "--source", "HEAD", "--worktree", "link"],

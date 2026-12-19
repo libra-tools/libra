@@ -275,10 +275,12 @@ fn help_documents_the_minimal_stdin_contract() {
         .expect("run mailinfo help");
     assert_success(&output);
     let stdout = String::from_utf8(output.stdout).expect("help is utf8");
-    assert!(
-        stdout.contains("Usage: libra mailinfo [OPTIONS] <MSG> <PATCH>"),
-        "{stdout}"
-    );
+    let expected_usage = if cfg!(windows) {
+        "Usage: libra.exe mailinfo [OPTIONS] <MSG> <PATCH>"
+    } else {
+        "Usage: libra mailinfo [OPTIONS] <MSG> <PATCH>"
+    };
+    assert!(stdout.contains(expected_usage), "{stdout}");
     assert!(stdout.contains("EXAMPLES:"), "{stdout}");
     assert!(
         stdout.contains("beginning at the `---` separator"),

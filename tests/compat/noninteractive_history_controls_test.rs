@@ -320,6 +320,8 @@ fn rebase_autostash_toggle_is_last_wins() {
     );
 }
 
+// POSIX printf is unavailable with the fixture's cleared PATH on Windows.
+#[cfg(unix)]
 #[test]
 fn rebase_exec_runs_after_each_replayed_commit_and_preserves_history() {
     let fixture = CliFixture::new();
@@ -338,6 +340,8 @@ fn rebase_exec_runs_after_each_replayed_commit_and_preserves_history() {
     assert_eq!(fixture.oid(&repo, "HEAD~2"), main_tip);
 }
 
+// POSIX printf/test are unavailable with the fixture's cleared PATH on Windows.
+#[cfg(unix)]
 #[test]
 fn rebase_exec_failure_stops_and_continue_retries_the_command() {
     let fixture = CliFixture::new();
@@ -838,6 +842,8 @@ fn revert_strategy_option_is_hunk_level_and_last_wins() {
     assert!(!repo.join(".libra/revert-state.json").exists());
 }
 
+// POSIX sh/printf are unavailable with the fixture's cleared PATH on Windows.
+#[cfg(unix)]
 #[test]
 fn revert_cleanup_survives_conflict_continue() {
     let fixture = CliFixture::new();

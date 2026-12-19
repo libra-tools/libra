@@ -111,10 +111,17 @@ fn init_libra_with_format(repo: &Path, object_format: Option<&str>) {
 fn seed_libra_repo(repo: &Path) -> (String, String) {
     init_libra(repo);
     fs::write(repo.join("space name.txt"), "space\n").expect("write spaced path");
+    #[cfg(unix)]
     fs::write(repo.join("tab\tname.txt"), "tab\n").expect("write tab path");
+    #[cfg(unix)]
     success(
         &run_libra(repo, &["add", "space name.txt", "tab\tname.txt"]),
         "stage quoted paths",
+    );
+    #[cfg(not(unix))]
+    success(
+        &run_libra(repo, &["add", "space name.txt"]),
+        "stage spaced path",
     );
     success(
         &run_libra(repo, &["commit", "-m", "base", "--no-verify"]),
@@ -162,6 +169,7 @@ fn libra_all_export_round_trips_refs_tags_notes_ranges_and_quoted_paths() {
     assert!(stream.contains("commit refs/notes/commits"), "{stream}");
     assert!(stream.contains("N :"), "{stream}");
     assert!(stream.contains("\"space name.txt\""), "{stream}");
+    #[cfg(unix)]
     assert!(stream.contains("\"tab\\tname.txt\""), "{stream}");
 
     let target = tempdir().expect("target repo");
