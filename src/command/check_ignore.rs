@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use crate::utils::{
     error::{CliError, CliResult, StableErrorCode},
+    index_path,
     output::{OutputConfig, emit_json_data},
     path, util,
 };
@@ -291,15 +292,16 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// Render the ignore source path relative to the worktree root when it lives
-/// inside it (so output reads `sub/.gitignore`, not an absolute path).
+/// inside it (so output reads `sub/.gitignore`, not an absolute path), using
+/// Git-style `/` separators on Windows.
 fn display_source(source: &Path, workdir: &Path) -> String {
     let source = util::normalize_path_for_comparison(source);
     let workdir = util::normalize_path_for_comparison(workdir);
-    source
+    let rendered = source
         .strip_prefix(&workdir)
         .unwrap_or(&source)
-        .to_string_lossy()
-        .into_owned()
+        .to_string_lossy();
+    index_path::normalize(&rendered).into_owned()
 }
 
 async fn resolve_quote_path() -> CliResult<bool> {
@@ -658,6 +660,21 @@ fn clone_entry(entry: &CheckIgnoreEntry) -> CheckIgnoreEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_source_uses_forward_slashes_and_strips_workdir() {
+        #[cfg(windows)]
+        let (workdir, source) = (
+            Path::new(r"\\?\C:\Repo"),
+            Path::new(r"c:\Repo\.git\info\exclude"),
+        );
+        #[cfg(not(windows))]
+        let (workdir, source) = (Path::new("/repo"), Path::new("/repo/.git/info/exclude"));
+
+        let rendered = display_source(source, workdir);
+        assert_eq!(rendered, ".git/info/exclude");
+        assert_eq!(quote_c_style(&rendered, true), ".git/info/exclude");
+    }
 
     #[test]
     fn unquote_c_style_decodes_valid_utf8_and_escapes() {

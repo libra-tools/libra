@@ -175,9 +175,7 @@ pub async fn execute_safe(args: CleanArgs, output: &OutputConfig) -> CliResult<(
         let workdir = util::working_dir();
         let cwd = std::env::current_dir().unwrap_or_else(|_| workdir.clone());
         for path in &clean_output.removed {
-            let display = pathdiff::diff_paths(workdir.join(path), &cwd)
-                .map(|relative| relative.display().to_string())
-                .unwrap_or_else(|| path.clone());
+            let display = format_clean_display_path(&workdir, &cwd, path);
             if clean_output.dry_run {
                 println!("Would remove {display}");
             } else {
@@ -187,6 +185,16 @@ pub async fn execute_safe(args: CleanArgs, output: &OutputConfig) -> CliResult<(
     }
 
     Ok(())
+}
+
+/// Format a worktree-relative clean candidate relative to `cwd`, using Git-style
+/// `/` separators on Windows.
+fn format_clean_display_path(workdir: &Path, cwd: &Path, path: &str) -> String {
+    let workdir = util::normalize_path_for_comparison(workdir);
+    let cwd = util::normalize_path_for_comparison(cwd);
+    pathdiff::diff_paths(workdir.join(path), &cwd)
+        .map(|relative| index_path::normalize(&relative.to_string_lossy()).into_owned())
+        .unwrap_or_else(|| index_path::normalize(path).into_owned())
 }
 
 async fn run_clean(
@@ -373,7 +381,7 @@ async fn run_clean(
             dry_run: true,
             removed: untracked
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|path| index_path::normalize(&path.to_string_lossy()).into_owned())
                 .collect(),
         });
     }
@@ -392,7 +400,7 @@ async fn run_clean(
             args.directories,
         )?;
         if was_removed {
-            removed.push(path.display().to_string());
+            removed.push(index_path::normalize(&path.to_string_lossy()).into_owned());
         }
     }
     Ok(CleanOutput {
@@ -1223,8 +1231,48 @@ fn clean_cli_error(error: CleanError) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CleanError, clean_cli_error};
+    use std::path::Path;
+
+    use super::{CleanError, clean_cli_error, format_clean_display_path};
     use crate::utils::error::StableErrorCode;
+
+    #[test]
+    fn format_clean_display_path_normalizes_separators() {
+        #[cfg(windows)]
+        let (workdir, cwd) = (Path::new(r"C:\repo"), Path::new(r"C:\repo\src"));
+        #[cfg(not(windows))]
+        let (workdir, cwd) = (Path::new("/repo"), Path::new("/repo/src"));
+
+        assert_eq!(
+            format_clean_display_path(workdir, workdir, "docs/tmp.log"),
+            "docs/tmp.log"
+        );
+        assert_eq!(
+            format_clean_display_path(workdir, cwd, "root.log"),
+            "../root.log"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn format_clean_display_path_handles_windows_prefix_and_drive_case() {
+        assert_eq!(
+            format_clean_display_path(
+                Path::new(r"\\?\C:\Repo"),
+                Path::new(r"c:\Repo\src"),
+                "root.log",
+            ),
+            "../root.log"
+        );
+        assert_eq!(
+            format_clean_display_path(
+                Path::new("relative-workdir"),
+                Path::new(r"C:\Repo"),
+                r"docs\tmp.log",
+            ),
+            "docs/tmp.log"
+        );
+    }
 
     #[test]
     fn resolve_workdir_cli_error_keeps_context() {
