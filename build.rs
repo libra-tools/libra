@@ -20,6 +20,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // When `gui` is enabled on Windows, `gpui-pre-platform` unconditionally
+    // activates `gpui-pre/windows-manifest`, which embeds its own RT_MANIFEST
+    // (#1) via `embed-resource` (`gpui.lib`). Passing `/MANIFEST:EMBED`
+    // alongside `gpui.lib` causes MSVC `CVTRES` to fail with `CVT1100`.
+    // Windows release builds replace `#1` post-link with the unified
+    // `packaging/windows/libra.exe.manifest` via Windows SDK `mt.exe`.
+    if env::var_os("CARGO_FEATURE_GUI").is_some() {
+        return Ok(());
+    }
+
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
