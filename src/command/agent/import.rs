@@ -906,11 +906,21 @@ fn codex_session_id_is_safe_path_component(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
+/// Hermes v1.0.2 local session ids are `local-` plus 64 hex digits (70
+/// characters). Hook admission, the reader and the exporter share this
+/// 128-character grammar.
+fn hermes_session_id_is_safe_path_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
 fn session_id_is_valid_for_kind(value: &str, kind: AgentKind) -> bool {
     match kind {
-        AgentKind::Codex | AgentKind::OpenCode | AgentKind::Hermes => {
-            codex_session_id_is_safe_path_component(value)
-        }
+        AgentKind::Codex | AgentKind::OpenCode => codex_session_id_is_safe_path_component(value),
+        AgentKind::Hermes => hermes_session_id_is_safe_path_component(value),
         AgentKind::ClaudeCode => claude_session_id_is_safe_path_component(value),
         AgentKind::Pi => pi_session_id_is_valid(value),
         _ => false,
@@ -938,9 +948,10 @@ fn validate_session_id_for_kind(value: &str, kind: AgentKind) -> CliResult<()> {
         Ok(())
     } else {
         let expected = match kind {
-            AgentKind::Codex | AgentKind::OpenCode | AgentKind::Hermes => {
+            AgentKind::Codex | AgentKind::OpenCode => {
                 "alphanumeric/dash/underscore, at most 64 characters"
             }
+            AgentKind::Hermes => "alphanumeric/dash/underscore, at most 128 characters",
             AgentKind::ClaudeCode => "alphanumeric/dot/dash/underscore, at most 128 characters",
             AgentKind::Pi => {
                 "alphanumeric/dot/dash/underscore, starting and ending alphanumeric, at most 128 characters"
@@ -3752,7 +3763,7 @@ async fn prepare_candidate_bounded(
                 // The native MAC above covers the entire received projection,
                 // including this optional extension. Only now may it move.
                 let coverage_runtime = match (candidate.kind, projection.coverage_runtime.take()) {
-                    (AgentKind::OpenCode, Some(dto)) => {
+                    (AgentKind::OpenCode | AgentKind::ClaudeCode, Some(dto)) => {
                         let (turns, classifier_rejected, source_partial) =
                             decode_redacted_import_runtime(
                                 dto,
@@ -4080,12 +4091,27 @@ fn index_catalog_reason(end: Instant) -> &'static str {
 }
 
 fn index_import_unavailable(reason: &'static str) -> CliError {
-    CliError::fatal("Codex index backfill is unavailable; supply a closed, consistent backup for this worktree and retry")
+    // Another backup of the same database fails the same way, so do not ask
+    // for one when the migration history itself is the problem.
+    let message = if reason
+        == codex_index::IndexUnavailableReason::MigrationUnsupported.reason_key()
+    {
+        "Codex index backup has a migration history this Libra build does not support; upgrade Libra, or import sessions without the index using `libra agent import --agent codex --all`"
+    } else {
+        "Codex index backfill is unavailable; supply a closed, consistent backup for this worktree and retry"
+    };
+    CliError::fatal(message)
         .with_stable_code(StableErrorCode::AgentImportPartialBatch)
-        .with_detail("reason_key",reason)
+        .with_detail("reason_key", reason)
 }
 
 fn index_import_read_error(error: &anyhow::Error, end: Instant) -> CliError {
+    // A refused migration history is final. Report it even when a later,
+    // retryable failure such as an exhausted budget wraps it.
+    let unsupported = codex_index::IndexUnavailableReason::MigrationUnsupported;
+    if error.downcast_ref::<codex_index::IndexUnavailableReason>() == Some(&unsupported) {
+        return index_import_unavailable(unsupported.reason_key());
+    }
     let reason = error
         .downcast_ref::<provider_index_io::ReconciliationReadFailure>()
         .map(|reason| reason.reason_key())
@@ -4585,27 +4611,50 @@ async fn execute_redb_import(
         return emit_json_data("agent_import", &payload, output);
     }
     if !output.quiet {
-        println!(
-            "Imported {} session(s), skipped {} session(s), {} turn checkpoint(s), {} subagent checkpoint(s); next cursor: {}",
-            payload.results.len(),
-            payload.skipped.len(),
-            payload
-                .results
-                .iter()
-                .map(|result| result.summary.checkpoints_written)
-                .sum::<usize>(),
-            payload
-                .results
-                .iter()
-                .map(|result| result.subagent_checkpoints_written)
-                .sum::<usize>(),
-            payload
-                .next_cursor
-                .map(|cursor| cursor.to_string())
-                .unwrap_or_else(|| "none".to_string())
-        );
+        print_import_human_summary(&payload);
     }
     Ok(())
+}
+
+fn print_import_human_summary(payload: &BatchOutput) {
+    let imported_sessions = payload
+        .results
+        .iter()
+        .filter(|result| {
+            result.summary.checkpoints_written > 0 || result.subagent_checkpoints_written > 0
+        })
+        .count();
+    let covered_sessions = payload.results.len().saturating_sub(imported_sessions);
+    let turn_checkpoints: usize = payload
+        .results
+        .iter()
+        .map(|result| result.summary.checkpoints_written)
+        .sum();
+    let subagent_checkpoints: usize = payload
+        .results
+        .iter()
+        .map(|result| result.subagent_checkpoints_written)
+        .sum();
+    let covered_turns: usize = payload
+        .results
+        .iter()
+        .map(|result| result.summary.skipped_covered)
+        .sum();
+    let cursor = payload
+        .next_cursor
+        .map(|cursor| cursor.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    if covered_sessions > 0 || covered_turns > 0 {
+        println!(
+            "Imported {imported_sessions} session(s) ({covered_sessions} already covered, {covered_turns} skipped turn(s)), skipped {} session(s), {turn_checkpoints} turn checkpoint(s), {subagent_checkpoints} subagent checkpoint(s); next cursor: {cursor}",
+            payload.skipped.len(),
+        );
+    } else {
+        println!(
+            "Imported {imported_sessions} session(s), skipped {} session(s), {turn_checkpoints} turn checkpoint(s), {subagent_checkpoints} subagent checkpoint(s); next cursor: {cursor}",
+            payload.skipped.len(),
+        );
+    }
 }
 
 pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<()> {
@@ -5303,25 +5352,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
         return emit_json_data("agent_import", &payload, output);
     }
     if !output.quiet {
-        println!(
-            "Imported {} session(s), skipped {} session(s), {} turn checkpoint(s), {} subagent checkpoint(s); next cursor: {}",
-            payload.results.len(),
-            payload.skipped.len(),
-            payload
-                .results
-                .iter()
-                .map(|result| result.summary.checkpoints_written)
-                .sum::<usize>(),
-            payload
-                .results
-                .iter()
-                .map(|result| result.subagent_checkpoints_written)
-                .sum::<usize>(),
-            payload
-                .next_cursor
-                .map(|cursor| cursor.to_string())
-                .unwrap_or_else(|| "none".to_string())
-        );
+        print_import_human_summary(&payload);
     }
     if !output.quiet && !payload.existing.is_empty() {
         println!(
@@ -6099,6 +6130,39 @@ mod tests {
     }
 
     #[test]
+    fn index_migration_refusal_keeps_its_reason_and_advice() {
+        let refused = || {
+            anyhow::Error::new(codex_index::IndexUnavailableReason::MigrationUnsupported)
+                .context("index migration is unsupported or failed")
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        for error in [
+            refused(),
+            refused().context(provider_index_io::ReconciliationReadFailure::Budget),
+        ] {
+            let error = index_import_read_error(&error, end);
+            assert_eq!(
+                error.stable_code(),
+                StableErrorCode::AgentImportPartialBatch
+            );
+            let json: serde_json::Value = serde_json::from_str(&error.render_json()).unwrap();
+            assert_eq!(json["details"]["reason_key"], "migration_unsupported");
+            let message = json["message"].as_str().unwrap();
+            assert!(message.contains("upgrade Libra"), "{message}");
+            assert!(!message.contains("supply a closed"), "{message}");
+        }
+        let unreadable = index_import_read_error(&anyhow::anyhow!("unreadable"), end);
+        let json: serde_json::Value = serde_json::from_str(&unreadable.render_json()).unwrap();
+        assert_eq!(json["details"]["reason_key"], "backup_unreadable");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("supply a closed")
+        );
+    }
+
+    #[test]
     fn source_commitment_failure_preserves_deadline_classification() {
         let future = Instant::now() + Duration::from_secs(10);
         let typed_deadline =
@@ -6387,6 +6451,14 @@ mod tests {
         assert!(session_id_is_valid_for_kind(
             "legacy.identifier",
             AgentKind::ClaudeCode
+        ));
+        assert!(session_id_is_valid_for_kind(
+            &format!("local-{}", "a".repeat(64)),
+            AgentKind::Hermes
+        ));
+        assert!(!session_id_is_valid_for_kind(
+            &"a".repeat(129),
+            AgentKind::Hermes
         ));
     }
 

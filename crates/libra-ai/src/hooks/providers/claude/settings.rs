@@ -133,7 +133,7 @@ pub(super) fn install_claude_hooks(options: &ProviderInstallOptions) -> Result<(
     let binary_path = resolve_hook_binary_path(options.binary_path.as_deref())?;
     let timeout = options.timeout_secs.unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS);
     let settings_path = claude_settings_path()?;
-    install_claude_hooks_at(&settings_path, &binary_path, timeout)
+    install_claude_hooks_at_with_quiet(&settings_path, &binary_path, timeout, options.quiet)
 }
 
 /// Install/refresh the Libra-owned entries at an explicit settings path.
@@ -141,7 +141,17 @@ pub(super) fn install_claude_hooks(options: &ProviderInstallOptions) -> Result<(
 /// Keeping the mutation behind this path-oriented boundary lets tests exercise
 /// the same installer flow with precise provider timeout values without
 /// changing the process working directory.
+#[cfg_attr(not(test), allow(dead_code))]
 fn install_claude_hooks_at(settings_path: &Path, binary_path: &str, timeout: u64) -> Result<()> {
+    install_claude_hooks_at_with_quiet(settings_path, binary_path, timeout, false)
+}
+
+fn install_claude_hooks_at_with_quiet(
+    settings_path: &Path,
+    binary_path: &str,
+    timeout: u64,
+    quiet: bool,
+) -> Result<()> {
     reject_unsafe_claude_settings(settings_path)?;
     let capture_budget_millis = capture_budget_millis_for_host_timeout(timeout)?;
     let mut settings = load_claude_settings(settings_path)?;
@@ -149,11 +159,13 @@ fn install_claude_hooks_at(settings_path: &Path, binary_path: &str, timeout: u64
 
     if changed {
         write_json_settings(settings_path, &settings, "Claude")?;
-        println!(
-            "Installed Claude hook forwarding at {}",
-            settings_path.display()
-        );
-    } else {
+        if !quiet {
+            println!(
+                "Installed Claude hook forwarding at {}",
+                settings_path.display()
+            );
+        }
+    } else if !quiet {
         println!(
             "Claude hook forwarding is already up to date at {}",
             settings_path.display()
@@ -163,13 +175,19 @@ fn install_claude_hooks_at(settings_path: &Path, binary_path: &str, timeout: u64
 }
 
 pub(super) fn uninstall_claude_hooks() -> Result<()> {
+    uninstall_claude_hooks_with_options(false)
+}
+
+pub(super) fn uninstall_claude_hooks_with_options(quiet: bool) -> Result<()> {
     let settings_path = claude_settings_path()?;
     match std::fs::symlink_metadata(&settings_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            println!(
-                "Claude hook settings not found at {}",
-                settings_path.display()
-            );
+            if !quiet {
+                println!(
+                    "Claude hook settings not found at {}",
+                    settings_path.display()
+                );
+            }
             return Ok(());
         }
         _ => {}
@@ -180,11 +198,13 @@ pub(super) fn uninstall_claude_hooks() -> Result<()> {
     let changed = remove_libra_claude_hooks(&mut settings);
     if changed {
         write_json_settings(&settings_path, &settings, "Claude")?;
-        println!(
-            "Removed Claude hook forwarding at {}",
-            settings_path.display()
-        );
-    } else {
+        if !quiet {
+            println!(
+                "Removed Claude hook forwarding at {}",
+                settings_path.display()
+            );
+        }
+    } else if !quiet {
         println!(
             "No Libra-managed Claude hooks found at {}",
             settings_path.display()

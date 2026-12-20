@@ -715,6 +715,13 @@ async fn reserve_reasoning_coverage(
         Some(candidate) => ReasoningCoverageInput::native(candidate),
         None => ReasoningCoverageInput::ordinary(&reader),
     };
+    // Readable Claude thinking selects coverage schema 2. The automatic
+    // reservation stamps schema 1 and then rejects that typed turn, so
+    // the checkpoint write never keeps the ordinary transcript.
+    let has_v2 = turns.iter().any(|turn| {
+        crate::internal::ai::observed_agents::select_coverage_schema(turn)
+            == crate::internal::ai::observed_agents::CoverageSchemaVersion::V2
+    });
     let outcome = match deadline {
         Some(deadline) => {
             let execution = match source_channel {
@@ -722,13 +729,7 @@ async fn reserve_reasoning_coverage(
                 "export" => CaptureReservationExecution::export(deadline),
                 _ => bail!("unsupported reasoning coverage channel"),
             };
-            // Readable Claude thinking selects coverage schema 2. The automatic
-            // reservation stamps schema 1 and then rejects that typed turn, so
-            // the checkpoint write never keeps the ordinary transcript.
-            if turns.iter().any(|turn| {
-                crate::internal::ai::observed_agents::select_coverage_schema(turn)
-                    == crate::internal::ai::observed_agents::CoverageSchemaVersion::V2
-            }) {
+            if has_v2 {
                 coverage_gate::reserve_runtime_turn_claims_with_reasoning(
                     conn, scope, session_id, turns, owner, now_ms, execution, input, false,
                 )
@@ -741,17 +742,32 @@ async fn reserve_reasoning_coverage(
             }
         }
         None => {
-            coverage_gate::reserve_turn_claims_with_reasoning_no_deadline(
-                conn,
-                scope,
-                session_id,
-                turns,
-                owner,
-                now_ms,
-                source_channel,
-                input,
-            )
-            .await
+            if has_v2 {
+                coverage_gate::reserve_runtime_turn_claims_with_reasoning_no_deadline(
+                    conn,
+                    scope,
+                    session_id,
+                    turns,
+                    owner,
+                    now_ms,
+                    source_channel,
+                    input,
+                    false,
+                )
+                .await
+            } else {
+                coverage_gate::reserve_turn_claims_with_reasoning_no_deadline(
+                    conn,
+                    scope,
+                    session_id,
+                    turns,
+                    owner,
+                    now_ms,
+                    source_channel,
+                    input,
+                )
+                .await
+            }
         }
     }?;
     Ok((outcome, candidate))
@@ -2596,7 +2612,8 @@ pub(super) async fn run_checkpoint_stage<P: LiveExportLeasePort>(
         // Build metadata.json (external schema v2 — v1 fields plus `model`;
         // strictly additive so v1 readers keep working). `model` mirrors the
         // E4-entire tolerance: taken from the triggering lifecycle event when
-        // present, else the literal "unknown".
+        // present, then from the redacted transcript extraction, else the
+        // literal "unknown".
         // Child source persistence above intentionally operates on the
         // securely discovered native bytes. Parent extraction must not:
         // consume each child into the snapshot service and expose only typed
@@ -2693,7 +2710,7 @@ pub(super) async fn run_checkpoint_stage<P: LiveExportLeasePort>(
             "scope": "committed",
             "provider_session_id": envelope.session_id,
             "working_dir": envelope.cwd,
-            "model": checkpoint_model_field(event.model.as_ref()),
+            "model": checkpoint_model_field(event.model.as_ref(), &extraction_value),
             "redaction_report": report_value,
             "created_at": now,
             "extraction": extraction_value,
@@ -4106,17 +4123,30 @@ pub(super) fn build_extraction_metadata(
     )
 }
 
-fn checkpoint_model_field(model: Option<&serde_json::Value>) -> String {
+/// The checkpoint's `model`: the lifecycle event's, else the one extracted
+/// from the redacted transcript, else "unknown". Generic capture drops the
+/// event's provider-supplied model, so the transcript is the usual source.
+fn checkpoint_model_field(
+    event_model: Option<&serde_json::Value>,
+    extraction: &serde_json::Value,
+) -> String {
+    event_model
+        .and_then(model_name)
+        .or_else(|| extraction.get("model").and_then(model_name))
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// A non-blank model name in its string form or in a provider model object.
+fn model_name(model: &serde_json::Value) -> Option<&str> {
     match model {
-        Some(serde_json::Value::String(name)) if !name.trim().is_empty() => name.clone(),
-        Some(serde_json::Value::Object(obj)) => ["id", "model", "name", "display_name"]
+        serde_json::Value::String(name) => Some(name.as_str()),
+        serde_json::Value::Object(obj) => ["id", "model", "name", "display_name"]
             .iter()
-            .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_str))
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| "unknown".to_string()),
-        _ => "unknown".to_string(),
+            .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_str)),
+        _ => None,
     }
+    .filter(|name| !name.trim().is_empty())
 }
 
 /// Merge a [`RedactionReport`](crate::internal::ai::observed_agents::RedactionReport)
@@ -4439,6 +4469,30 @@ pub(crate) mod tests {
         AgentKind, AgentSessionCtx, live_capture::scoped_test_snapshot_adapter,
         reasoning::carrier_test_support as fixture,
     };
+
+    #[test]
+    fn checkpoint_model_prefers_event_then_extraction_then_unknown() {
+        let extracted = serde_json::json!({"model": "transcript-model"});
+        let without_model = serde_json::json!({"partial": true});
+        for (event, extraction, expected) in [
+            (
+                Some(serde_json::json!("event-model")),
+                &extracted,
+                "event-model",
+            ),
+            (
+                Some(serde_json::json!({"id": "event-id"})),
+                &extracted,
+                "event-id",
+            ),
+            (None, &extracted, "transcript-model"),
+            (Some(serde_json::json!(" ")), &extracted, "transcript-model"),
+            (None, &without_model, "unknown"),
+            (Some(serde_json::json!({})), &without_model, "unknown"),
+        ] {
+            assert_eq!(checkpoint_model_field(event.as_ref(), extraction), expected);
+        }
+    }
 
     struct TestHomeScope(Option<std::ffi::OsString>);
     impl TestHomeScope {

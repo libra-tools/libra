@@ -964,11 +964,16 @@ pub(crate) async fn persist_agent_traces_command_with_capture(
     )
     .await?;
     let now = chrono::Utc::now().timestamp();
+    let reducer_occurred_at = if event.kind == LifecycleEventKind::TurnEnd {
+        event.timestamp.timestamp().min(now)
+    } else {
+        now
+    };
     let action_plan = reduce_lifecycle(LifecycleReducerInput {
         current,
         event_kind: event.kind,
         event_id,
-        occurred_at: now,
+        occurred_at: reducer_occurred_at,
         deadline: None,
     })
     .context("reduce agent capture lifecycle action")?;
@@ -1532,11 +1537,16 @@ async fn ingest_agent_traces_payload_with_scope(
     }
     let preexisting_durable_terminal = current_capture_state
         .is_some_and(|state| state.phase == CapturePhase::Stopped && state.stopped_at.is_some());
+    let reducer_occurred_at = if event.kind == LifecycleEventKind::TurnEnd {
+        event.timestamp.timestamp().min(now)
+    } else {
+        now
+    };
     let action_plan = reduce_lifecycle(LifecycleReducerInput {
         current: current_capture_state,
         event_kind: event.kind,
         event_id,
-        occurred_at: now,
+        occurred_at: reducer_occurred_at,
         deadline: lifecycle_deadline_seconds,
     })
     .context("reduce agent capture lifecycle action")?;

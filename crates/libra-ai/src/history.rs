@@ -1793,7 +1793,59 @@ fn claude_legacy_revision_identity(
     })
 }
 
+/// Whether the session's coverage-v2 revisions already bind every turn with
+/// readable thinking in this transcript.
+///
+/// Capture writes such a revision as it stores the thinking, so a checkpoint
+/// with one is not a legacy checkpoint. The revision can belong to a sibling
+/// checkpoint: each Claude checkpoint stores the whole session so far, but a
+/// turn is claimed only once. The match is therefore by turn key and content
+/// digest, recomputed as capture computes them.
+async fn claude_thinking_has_v2_coverage(
+    conn: &impl ConnectionTrait,
+    session_id: &str,
+    ordinary_bytes: &[u8],
+) -> Result<bool> {
+    use crate::internal::ai::observed_agents::coverage::{
+        CoverageSchemaVersion, normalize_claude_transcript, redact_turns, select_coverage_schema,
+    };
+
+    let mut turns = normalize_claude_transcript(ordinary_bytes);
+    redact_turns(&mut turns);
+    turns.retain(|turn| select_coverage_schema(turn) == CoverageSchemaVersion::V2);
+    if turns.is_empty() {
+        // Only opaque fields are present; v2 turns do not describe those.
+        return Ok(false);
+    }
+    let mut covered = std::collections::HashSet::new();
+    for row in conn
+        .query_all_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT logical_turn_key, coverage_digest FROM agent_coverage_revision
+             WHERE session_id = ? AND coverage_schema_version = 2",
+            [session_id.to_string().into()],
+        ))
+        .await
+        .context("read the Claude session's coverage-v2 revisions")?
+    {
+        covered.insert((
+            row.try_get_by::<String, _>("logical_turn_key")
+                .context("read the turn key of a Claude coverage-v2 revision")?,
+            row.try_get_by::<String, _>("coverage_digest")
+                .context("read the digest of a Claude coverage-v2 revision")?,
+        ));
+    }
+    Ok(turns.into_iter().all(|turn| {
+        let digest = turn.digest_hex();
+        covered.contains(&(turn.logical_turn_key, digest))
+    }))
+}
+
 /// Whether doctor should append or finish the claim for this content.
+///
+/// False when the transcript has no thinking data, when an earlier repair
+/// already bound this content, or when capture itself recorded the thinking
+/// as coverage v2.
 pub async fn claude_legacy_revision_needs_repair(
     conn: &impl ConnectionTrait,
     session_id: &str,
@@ -1839,7 +1891,10 @@ pub async fn claude_legacy_revision_needs_repair(
         ))
         .await
         .context("read the Claude legacy reasoning revision claim")?;
-    Ok(revision.is_none() || claim.is_none())
+    if revision.is_some() && claim.is_some() {
+        return Ok(false);
+    }
+    Ok(!claude_thinking_has_v2_coverage(conn, session_id, ordinary_bytes).await?)
 }
 
 /// Read-only eligibility for a catalog-bound legacy Codex checkpoint.
@@ -8252,6 +8307,103 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::internal::ai::traces::ReasoningArtifactParam;
+
+    /// A Claude checkpoint needs the legacy revision only until something
+    /// binds its thinking: the repair itself, or capture's own v2 revision,
+    /// which may belong to another checkpoint of the session.
+    #[tokio::test]
+    async fn claude_legacy_repair_skips_covered_checkpoints() {
+        use crate::internal::ai::observed_agents::coverage::normalize_claude_transcript;
+
+        const SESSION: &str = "claude__legacy-repair";
+        let root = tempdir().expect("repository root");
+        let repo = root.path().join(".libra");
+        fs::create_dir_all(repo.join("objects")).expect("create object store");
+        let conn = crate::internal::db::create_database(
+            repo.join("libra.db").to_str().expect("UTF-8 database path"),
+        )
+        .await
+        .expect("create repository catalog");
+        let execute = async |sql: &str, values: Vec<sea_orm::Value>| {
+            conn.execute_raw(Statement::from_sql_and_values(
+                conn.get_database_backend(),
+                sql,
+                values,
+            ))
+            .await
+            .expect("seed catalog row");
+        };
+        execute(
+            "INSERT INTO agent_session (session_id, agent_kind, provider_session_id,
+                 state, working_dir, started_at, last_event_at)
+             VALUES (?, 'claude_code', 'legacy-repair', 'active', '/repo', 1, 1)",
+            vec![SESSION.into()],
+        )
+        .await;
+        for checkpoint in ["checkpoint-repaired", "checkpoint-live"] {
+            execute(
+                "INSERT INTO agent_checkpoint (checkpoint_id, session_id, scope,
+                     tree_oid, metadata_blob_oid, traces_commit, created_at)
+                 VALUES (?, ?, 'committed', ?, ?, ?, 1)",
+                vec![
+                    checkpoint.into(),
+                    SESSION.into(),
+                    "a".repeat(40).into(),
+                    "a".repeat(40).into(),
+                    "a".repeat(40).into(),
+                ],
+            )
+            .await;
+        }
+        let transcript = |thinking: &str| {
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"user","uuid":"turn-1",
+                    "message":{"role":"user","content":"hi"}}),
+                serde_json::json!({"type":"assistant","uuid":"a1",
+                    "message":{"role":"assistant","content":[
+                        {"type":"thinking","thinking":thinking,"signature":"opaque"}]}}),
+            )
+        };
+        let needs = async |checkpoint: &str, bytes: &str| {
+            claude_legacy_revision_needs_repair(&conn, SESSION, checkpoint, bytes.as_bytes())
+                .await
+                .expect("inspect legacy revision")
+        };
+
+        // The repair binds the exact content and then has nothing left to do.
+        let legacy = transcript("legacy thought");
+        assert!(needs("checkpoint-repaired", &legacy).await);
+        let history = HistoryManager::for_traces(
+            Arc::new(LocalStorage::try_new(repo.join("objects")).expect("open object store")),
+            repo.clone(),
+            Arc::new(conn.clone()),
+        );
+        let repaired = history
+            .repair_claude_legacy_reasoning_revision("checkpoint-repaired", legacy.as_bytes())
+            .await
+            .expect("repair the legacy checkpoint");
+        assert!(repaired.inserted);
+        assert!(!needs("checkpoint-repaired", &legacy).await);
+
+        // Capture's v2 revision also covers a sibling checkpoint.
+        let live = transcript("live thought");
+        assert!(needs("checkpoint-live", &live).await);
+        let digest = normalize_claude_transcript(live.as_bytes())[0].digest_hex();
+        execute(
+            "INSERT INTO agent_coverage_revision (session_id, logical_turn_key,
+                 coverage_schema_version, revision, checkpoint_id, coverage_digest,
+                 completeness, source_channel, created_at)
+             VALUES (?, 'turn-1', 2, 1, 'checkpoint-sibling', ?, 'complete', 'live', 1)",
+            vec![SESSION.into(), digest.into()],
+        )
+        .await;
+        assert!(!needs("checkpoint-live", &live).await);
+        assert!(
+            needs("checkpoint-live", &transcript("other thought")).await,
+            "a revision of different content does not cover this checkpoint"
+        );
+    }
 
     #[cfg(all(unix, feature = "test-live-agent"))]
     #[tokio::test]

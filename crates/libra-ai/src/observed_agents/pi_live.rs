@@ -91,14 +91,19 @@ impl PiSessionSourceRead {
     }
 }
 
-/// Build the default Pi session directory for `cwd` under the first
-/// configured provider root (`~/.pi`): `<root>/agent/sessions/--<cwd>--`
+/// Build the default Pi session directory for `cwd` under:
+/// 1. `PI_CODING_AGENT_SESSION_DIR` (flat directory containing `.jsonl` files),
+/// 2. `$PI_CODING_AGENT_DIR/sessions/--<encoded-cwd>--`, or
+/// 3. `<root>/agent/sessions/--<encoded-cwd>--` under the default `.pi` root,
+///
 /// where the leading separator is dropped and `/`, `\` and `:` become `-`
 /// (Pi `session-manager.ts:589-595`).
 pub fn default_pi_session_directory(cwd: &Path) -> Option<std::path::PathBuf> {
-    let root = super::transcript_source::configured_provider_roots(super::agent_for(AgentKind::Pi))
-        .into_iter()
-        .next()?;
+    if let Some(session_dir) =
+        super::transcript_source::env_provider_dir("PI_CODING_AGENT_SESSION_DIR")
+    {
+        return Some(session_dir);
+    }
     let cwd = cwd.to_str()?;
     let trimmed = cwd.trim_start_matches(['/', '\\']);
     let encoded: String = trimmed
@@ -108,6 +113,12 @@ pub fn default_pi_session_directory(cwd: &Path) -> Option<std::path::PathBuf> {
             other => other,
         })
         .collect();
+    if let Some(agent_dir) = super::transcript_source::env_provider_dir("PI_CODING_AGENT_DIR") {
+        return Some(agent_dir.join("sessions").join(format!("--{encoded}--")));
+    }
+    let root = super::transcript_source::configured_provider_roots(super::agent_for(AgentKind::Pi))
+        .into_iter()
+        .next()?;
     Some(
         root.join("agent")
             .join("sessions")
@@ -473,5 +484,141 @@ pub mod pi_live_counters {
 
     pub fn opened_count() -> u64 {
         OPENED.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PiEnvGuard {
+        vars: [(&'static str, Option<std::ffi::OsString>); 3],
+    }
+
+    impl PiEnvGuard {
+        fn clear(home: &Path) -> Self {
+            let vars = [
+                ("LIBRA_TEST_HOME", std::env::var_os("LIBRA_TEST_HOME")),
+                (
+                    "PI_CODING_AGENT_DIR",
+                    std::env::var_os("PI_CODING_AGENT_DIR"),
+                ),
+                (
+                    "PI_CODING_AGENT_SESSION_DIR",
+                    std::env::var_os("PI_CODING_AGENT_SESSION_DIR"),
+                ),
+            ];
+            // SAFETY: test-only env mutation guarded by #[serial(env)].
+            unsafe {
+                std::env::set_var("LIBRA_TEST_HOME", home);
+                std::env::remove_var("PI_CODING_AGENT_DIR");
+                std::env::remove_var("PI_CODING_AGENT_SESSION_DIR");
+            }
+            Self { vars }
+        }
+    }
+
+    impl Drop for PiEnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.vars {
+                // SAFETY: restore saved test env inside #[serial(env)].
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn pi_env_dir_overrides_resolve_and_reject_traversal() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = PiEnvGuard::clear(home.path());
+        let cwd = Path::new("/tmp/repo-pi");
+
+        let default_dir = default_pi_session_directory(cwd).expect("default resolves");
+        assert!(
+            default_dir.ends_with(".pi/agent/sessions/--tmp-repo-pi--"),
+            "unexpected default: {default_dir:?}"
+        );
+
+        // `PI_CODING_AGENT_DIR` stores sessions directly at `<dir>/sessions/--<encoded>--`.
+        let agent_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_DIR", agent_dir.path()) };
+        let expected_agent_sessions = agent_dir.path().join("sessions").join("--tmp-repo-pi--");
+        assert_eq!(
+            default_pi_session_directory(cwd),
+            Some(expected_agent_sessions.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&expected_agent_sessions).unwrap();
+            let sid = "019d0000-0000-7000-8000-000000000001";
+            let payload = format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/repo-pi\"}}\n"
+            );
+            std::fs::write(
+                expected_agent_sessions.join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+                &payload,
+            )
+            .unwrap();
+            let ctrl = pi_source_control_for_test(
+                &expected_agent_sessions,
+                sid,
+                cwd,
+                PiDiscoveryLimits::default(),
+                5_000,
+            );
+            let (status, bytes) = select_pi_session_source_for_test(&ctrl, 64 * 1024);
+            assert_eq!(status, pi_source_status::COMPLETE);
+            assert_eq!(bytes, payload.as_bytes());
+        }
+
+        // `PI_CODING_AGENT_SESSION_DIR` overrides to flat `.jsonl` files directly in `<dir>`.
+        let session_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_SESSION_DIR", session_dir.path()) };
+        assert_eq!(
+            default_pi_session_directory(cwd),
+            Some(session_dir.path().to_path_buf())
+        );
+
+        #[cfg(unix)]
+        {
+            let sid = "019d0000-0000-7000-8000-000000000002";
+            let payload = format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/repo-pi\"}}\n"
+            );
+            std::fs::write(
+                session_dir
+                    .path()
+                    .join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+                &payload,
+            )
+            .unwrap();
+            let ctrl = pi_source_control_for_test(
+                session_dir.path(),
+                sid,
+                cwd,
+                PiDiscoveryLimits::default(),
+                5_000,
+            );
+            let (status, bytes) = select_pi_session_source_for_test(&ctrl, 64 * 1024);
+            assert_eq!(status, pi_source_status::COMPLETE);
+            assert_eq!(bytes, payload.as_bytes());
+        }
+
+        // Relative or `..` env values are ignored rather than trusted.
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe {
+            std::env::set_var("PI_CODING_AGENT_SESSION_DIR", "relative/pi-sessions");
+            std::env::set_var("PI_CODING_AGENT_DIR", "/tmp/../escape/pi-agent");
+        }
+        assert_eq!(default_pi_session_directory(cwd), Some(default_dir));
     }
 }

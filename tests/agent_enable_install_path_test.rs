@@ -1659,3 +1659,52 @@ fn og02_config_snapshot(root: &std::path::Path) -> Vec<(PathBuf, u64, Vec<u8>)> 
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
 }
+
+#[test]
+fn enable_and_disable_json_emit_strict_single_json_without_plain_text_prefix() {
+    let repo = HookRepo::init();
+    let codex_home = repo.home.join("codex-home");
+    std::fs::create_dir_all(&codex_home).expect("create isolated codex home");
+    let codex_home_str = codex_home.to_string_lossy().into_owned();
+
+    for agent in ["claude-code", "codex", "opencode"] {
+        let envs: Vec<(&str, &str)> = if agent == "codex" {
+            vec![("CODEX_HOME", codex_home_str.as_str())]
+        } else {
+            Vec::new()
+        };
+
+        // First enable, idempotent second enable, disable, and idempotent second disable
+        // must all emit strictly parseable JSON on stdout and zero noise on stderr.
+        for (action, expected_command, expected_status) in [
+            ("enable", "agent_enable", "enabled"),
+            ("enable", "agent_enable", "enabled"),
+            ("disable", "agent_disable", "disabled"),
+            ("disable", "agent_disable", "cleaned"),
+        ] {
+            let out = repo.run(&["agent", action, "--agent", agent, "--json"], None, &envs);
+            assert!(
+                out.status.success(),
+                "{agent} {action} --json failed: {}",
+                describe(&out)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "{agent} {action} --json must keep stderr empty, got: {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+                panic!(
+                    "{agent} {action} --json stdout was not strict single-document JSON ({err}): {:?}",
+                    String::from_utf8_lossy(&out.stdout)
+                )
+            });
+            assert_eq!(parsed["command"], json!(expected_command));
+            assert_eq!(parsed["data"]["agents"][0]["agent"], json!(agent));
+            assert_eq!(
+                parsed["data"]["agents"][0]["status"],
+                json!(expected_status)
+            );
+        }
+    }
+}

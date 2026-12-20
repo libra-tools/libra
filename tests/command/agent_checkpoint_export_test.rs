@@ -521,6 +521,8 @@ async fn metadata_only_checkpoint_export_warns_that_nothing_was_captured() {
         )) && stderr.contains("export_bridge"),
         "{stderr}"
     );
+    let strict_target = repo.path().join("capture-strict.json");
+    let strict_target_arg = strict_target.to_str().unwrap();
     let strict = run_libra_command(
         &[
             "--exit-code-on-warning",
@@ -529,7 +531,7 @@ async fn metadata_only_checkpoint_export_warns_that_nothing_was_captured() {
             "export",
             &id,
             "-o",
-            target_arg,
+            strict_target_arg,
         ],
         repo.path(),
     );
@@ -1528,4 +1530,102 @@ async fn reasoning_export_without_private_permission_primitive_fails_closed() {
         (rows[0].0.as_str(), rows[0].1),
         ("reasoning_artifact_export", 0)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transcript_export_enforces_0600_noclobber_symlink_refusal_force_and_effective_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempfile::tempdir().expect("export hardening repo");
+    init_repo_via_cli(repo.path());
+    let id = seed_checkpoint_with_secret(repo.path()).await;
+
+    let dest = repo.path().join("exported.jsonl");
+    let dest_str = dest.to_str().unwrap();
+    let first = run_libra_command(
+        &[
+            "--json",
+            "agent",
+            "checkpoint",
+            "export",
+            &id,
+            "--allow-raw",
+            "--raw",
+            "-o",
+            dest_str,
+        ],
+        repo.path(),
+    );
+    assert!(
+        first.status.success(),
+        "initial raw -o export failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["data"]["effective_mode"], "redacted_only");
+
+    // Second write to existing path without --force fails closed (no-clobber).
+    std::fs::write(&dest, b"sentinel-preserve").unwrap();
+    let clobber = run_libra_command(
+        &["agent", "checkpoint", "export", &id, "-o", dest_str],
+        repo.path(),
+    );
+    assert!(!clobber.status.success());
+    let clobber_stderr = String::from_utf8_lossy(&clobber.stderr);
+    assert!(clobber_stderr.contains("LBR-IO-002"), "{clobber_stderr}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"sentinel-preserve");
+
+    // With --force, regular destination is overwritten atomically and stays 0600.
+    let forced = run_libra_command(
+        &[
+            "--json",
+            "agent",
+            "checkpoint",
+            "export",
+            &id,
+            "--force",
+            "-o",
+            dest_str,
+        ],
+        repo.path(),
+    );
+    assert!(
+        forced.status.success(),
+        "forced export failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(forced_json["data"]["effective_mode"], "redacted");
+    assert_ne!(std::fs::read(&dest).unwrap(), b"sentinel-preserve");
+
+    // Symlink destination is refused even with --force.
+    let target = repo.path().join("target.txt");
+    std::fs::write(&target, b"untouched").unwrap();
+    let link = repo.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let symlink_export = run_libra_command(
+        &[
+            "agent",
+            "checkpoint",
+            "export",
+            &id,
+            "--force",
+            "-o",
+            link.to_str().unwrap(),
+        ],
+        repo.path(),
+    );
+    assert!(!symlink_export.status.success());
+    let sym_stderr = String::from_utf8_lossy(&symlink_export.stderr);
+    assert!(sym_stderr.contains("LBR-IO-002"), "{sym_stderr}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }

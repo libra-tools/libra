@@ -134,23 +134,261 @@ async fn derive_tool_calls(
     args: SessionDeriveToolCallsArgs,
     output: &OutputConfig,
 ) -> CliResult<()> {
+    use std::collections::BTreeMap;
+
     use crate::{
-        internal::ai::{observed_agents::derive_tool_call_records, session::SessionStore},
-        utils::util,
+        internal::ai::{
+            observed_agents::{
+                AgentKind, TRANSCRIPT_READ_HARD_CAP_BYTES, derive_tool_call_records,
+                derive_tool_call_records_from_turns, is_safe_turn_projection_transcript,
+                normalize_checkpoint_transcript_turns,
+            },
+            session::SessionStore,
+        },
+        utils::{error::StableErrorCode, util},
     };
 
-    // Load the SessionState directly from the agent capture's SessionStore
-    // (Phase 3.4 partition: `<libra_dir>/sessions/agent/<session_id>/`).
     let repo_path = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
-    let store = SessionStore::from_storage_path_with_subdir(&repo_path, "agent");
-    let session = store.load(&args.session_id).map_err(|e| {
-        CliError::fatal(format!(
-            "failed to load SessionStore JSONL for '{}': {e}. \
-             Was the session captured by the hook runtime under sessions/agent/?",
-            args.session_id
-        ))
-    })?;
-    let records = derive_tool_call_records(&session);
+
+    struct CaptureSessionTarget {
+        kind: AgentKind,
+        provider_session_id: String,
+        working_dir: String,
+        /// `(checkpoint_id, tree_oid, scope)` ordered chronologically.
+        checkpoints: Vec<(String, String, String)>,
+    }
+
+    let capture_target: Option<CaptureSessionTarget> =
+        match crate::storage::runtime::detect_repo_backend(&repo_path).map_err(CliError::from)? {
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    match crate::storage::runtime::open_capture_store_read_only(&repo_path).await {
+                        Ok(capture) => {
+                            if let Some(session_rec) = capture
+                                .get_session(&args.session_id)
+                                .await
+                                .map_err(CliError::from)?
+                            {
+                                let mut cps = capture
+                                    .list_checkpoints_by_session(&args.session_id)
+                                    .await
+                                    .map_err(CliError::from)?;
+                                cps.sort_by(|left, right| {
+                                    left.created_at
+                                        .cmp(&right.created_at)
+                                        .then_with(|| left.checkpoint_id.cmp(&right.checkpoint_id))
+                                });
+                                let kind = AgentKind::from_db_str(session_rec.agent_kind.as_str())
+                                    .ok_or_else(|| {
+                                        CliError::fatal(format!(
+                                            "captured session '{}' has unsupported agent_kind '{}'",
+                                            super::graph::safe_display(&args.session_id),
+                                            super::graph::safe_display(
+                                                session_rec.agent_kind.as_str()
+                                            )
+                                        ))
+                                    })?;
+                                Some(CaptureSessionTarget {
+                                    kind,
+                                    provider_session_id: session_rec.provider_session_id,
+                                    working_dir: session_rec.working_dir,
+                                    checkpoints: cps
+                                        .into_iter()
+                                        .map(|cp| {
+                                            (
+                                                cp.checkpoint_id,
+                                                cp.tree_oid,
+                                                cp.scope.as_str().to_string(),
+                                            )
+                                        })
+                                        .collect(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        Err(err) if is_capture_store_missing(&err) => None,
+                        Err(err) => return Err(CliError::from(err)),
+                    }
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    return Err(
+                        crate::storage::error::StorageBackendError::UnsupportedBackend {
+                            requested: "redb".to_string(),
+                            detail: "this Libra binary was compiled without `storage-redb`"
+                                .to_string(),
+                        }
+                        .into_cli_error(),
+                    );
+                }
+            }
+            StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    let conn = open_sqlite_capture_for_query(&repo_path, true).await?;
+                    if !table_exists(&conn, "agent_session").await? {
+                        None
+                    } else {
+                        let backend = conn.get_database_backend();
+                        let row = conn
+                            .query_one_raw(Statement::from_sql_and_values(
+                                backend,
+                                "SELECT agent_kind, provider_session_id, working_dir \
+                                 FROM agent_session WHERE session_id = ? LIMIT 1",
+                                [args.session_id.clone().into()],
+                            ))
+                            .await
+                            .map_err(|e| {
+                                CliError::fatal(format!("failed to query agent_session: {e}"))
+                            })?;
+                        if let Some(row) = row {
+                            let agent_kind_raw: String = row
+                                .try_get_by("agent_kind")
+                                .map_err(|e| CliError::fatal(format!("decode agent_kind: {e}")))?;
+                            let provider_session_id: String =
+                                row.try_get_by("provider_session_id").unwrap_or_default();
+                            let working_dir: String =
+                                row.try_get_by("working_dir").unwrap_or_default();
+                            let kind =
+                                AgentKind::from_db_str(&agent_kind_raw).ok_or_else(|| {
+                                    CliError::fatal(format!(
+                                        "captured session '{}' has unsupported agent_kind '{}'",
+                                        super::graph::safe_display(&args.session_id),
+                                        super::graph::safe_display(&agent_kind_raw)
+                                    ))
+                                })?;
+                            let cp_rows = if table_exists(&conn, "agent_checkpoint").await? {
+                                conn.query_all_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "SELECT checkpoint_id, tree_oid, scope \
+                                     FROM agent_checkpoint \
+                                     WHERE session_id = ? \
+                                     ORDER BY created_at ASC, checkpoint_id ASC",
+                                    [args.session_id.clone().into()],
+                                ))
+                                .await
+                                .map_err(|e| {
+                                    CliError::fatal(format!(
+                                        "failed to query agent_checkpoint: {e}"
+                                    ))
+                                })?
+                            } else {
+                                Vec::new()
+                            };
+                            let checkpoints = cp_rows
+                                .into_iter()
+                                .filter_map(|cp| {
+                                    Some((
+                                        cp.try_get_by::<String, _>("checkpoint_id").ok()?,
+                                        cp.try_get_by::<String, _>("tree_oid").ok()?,
+                                        cp.try_get_by::<String, _>("scope").ok()?,
+                                    ))
+                                })
+                                .collect();
+                            Some(CaptureSessionTarget {
+                                kind,
+                                provider_session_id,
+                                working_dir,
+                                checkpoints,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    return Err(
+                        crate::storage::error::StorageBackendError::UnsupportedBackend {
+                            requested: "sqlite".to_string(),
+                            detail: "this Libra binary was compiled without `storage-sqlite`"
+                                .to_string(),
+                        }
+                        .into_cli_error(),
+                    );
+                }
+            }
+        };
+
+    let records = if let Some(target) = capture_target {
+        let cap = TRANSCRIPT_READ_HARD_CAP_BYTES;
+        let committed: Vec<_> = target
+            .checkpoints
+            .iter()
+            .filter(|(_, _, scope)| scope == "committed")
+            .collect();
+        let ordered = if committed.is_empty() {
+            target.checkpoints.iter().collect::<Vec<_>>()
+        } else {
+            committed
+        };
+
+        let mut loaded = Vec::with_capacity(ordered.len());
+        for (checkpoint_id, tree_oid, _) in ordered {
+            match super::checkpoint::load_checkpoint_transcript_bytes_from_storage(
+                &repo_path,
+                checkpoint_id,
+                tree_oid,
+                cap,
+            ) {
+                Ok((bytes, _truncated)) if !bytes.is_empty() => loaded.push(bytes),
+                _ => {}
+            }
+        }
+
+        if loaded.is_empty() {
+            Vec::new()
+        } else if loaded
+            .iter()
+            .any(|bytes| is_safe_turn_projection_transcript(bytes))
+        {
+            // Imported sessions persist one turn per checkpoint as a
+            // `safe_turn_projection` line. Merge across all checkpoints in
+            // order so repeated coverage revisions overwrite stale versions
+            // without duplicating tool calls.
+            let mut merged: BTreeMap<(usize, String), _> = BTreeMap::new();
+            for bytes in &loaded {
+                for turn in normalize_checkpoint_transcript_turns(
+                    target.kind,
+                    &target.provider_session_id,
+                    &target.working_dir,
+                    bytes,
+                ) {
+                    merged.insert((turn.ordinal, turn.logical_turn_key.clone()), turn);
+                }
+            }
+            let turns: Vec<_> = merged.into_values().collect();
+            derive_tool_call_records_from_turns(&turns)
+        } else if let Some(latest_bytes) = loaded.last() {
+            // Live hook captures store cumulative transcripts; parsing the
+            // latest non-empty checkpoint yields the full session tool trail
+            // without duplicating earlier turns.
+            let turns = normalize_checkpoint_transcript_turns(
+                target.kind,
+                &target.provider_session_id,
+                &target.working_dir,
+                latest_bytes,
+            );
+            derive_tool_call_records_from_turns(&turns)
+        } else {
+            Vec::new()
+        }
+    } else {
+        // Backward compatibility for legacy `AiIntent` sessions stored under
+        // `.libra/sessions/agent/<session_id>/`.
+        let store = SessionStore::from_storage_path_with_subdir(&repo_path, "agent");
+        let session = store.load(&args.session_id).map_err(|_| {
+            CliError::fatal(format!(
+                "captured agent session '{}' is unknown",
+                super::graph::safe_display(&args.session_id)
+            ))
+            .with_stable_code(StableErrorCode::AgentGraphSessionUnknown)
+            .with_hint("run `libra agent session list` and pass its exact session_id.")
+        })?;
+        derive_tool_call_records(&session)
+    };
 
     if output.is_json() {
         return emit_json_data(
@@ -331,6 +569,7 @@ fn extract_transcript_from_capture_identity(
             "failed to create transcript output directory '{}': {e}",
             output_parent.display()
         ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
     })?;
     // Stage beside the requested destination and publish with no-clobber
     // semantics. Opening the destination with `File::create` would truncate
@@ -342,6 +581,7 @@ fn extract_transcript_from_capture_identity(
             "failed to stage transcript output in '{}': {e}",
             output_parent.display()
         ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
     })?;
     // Keep this raw-copy exception inside the same hard read cap as capture
     // ingestion. Reading one byte past the cap makes an oversize source fail
@@ -356,18 +596,21 @@ fn extract_transcript_from_capture_identity(
             "failed to stage verified transcript source for '{}': {e}",
             output.display()
         ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
     })?;
     if bytes > TRANSCRIPT_READ_HARD_CAP_BYTES {
         return Err(CliError::fatal(format!(
             "verified provider transcript exceeds the {} MiB extraction limit; no output was published",
             TRANSCRIPT_READ_HARD_CAP_BYTES / (1024 * 1024)
-        )));
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed));
     }
     output_file.flush().map_err(|e| {
         CliError::fatal(format!(
             "failed to flush transcript output '{}': {e}",
             output.display()
         ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
     })?;
     output_file.persist_noclobber(&output).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -375,12 +618,14 @@ fn extract_transcript_from_capture_identity(
                 "refusing to overwrite existing transcript output '{}'; choose a new path",
                 output.display()
             ))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
         } else {
             CliError::fatal(format!(
                 "failed to publish transcript output '{}': {}",
                 output.display(),
                 error.error
             ))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
         }
     })?;
     Ok(TranscriptExtraction {
@@ -740,7 +985,10 @@ pub async fn query_session_show_data(
                         Err(err) if is_capture_store_missing(&err) => {
                             return Err(CliError::fatal(format!(
                                 "no captured session matches id '{session_id}'"
-                            )));
+                            ))
+                            .with_stable_code(
+                                crate::utils::error::StableErrorCode::AgentGraphSessionUnknown,
+                            ));
                         }
                         Err(err) => return Err(CliError::from(err)),
                     };
@@ -750,6 +998,9 @@ pub async fn query_session_show_data(
                     .map_err(CliError::from)?
                     .ok_or_else(|| {
                         CliError::fatal(format!("no captured session matches id '{session_id}'"))
+                            .with_stable_code(
+                                crate::utils::error::StableErrorCode::AgentGraphSessionUnknown,
+                            )
                     })?;
                 let capture_diag = capture_diagnostic_from_metadata(&rec.metadata_json);
                 let payload = SessionRow {
@@ -793,7 +1044,10 @@ pub async fn query_session_show_data(
                 if !table_exists(&conn, "agent_session").await? {
                     return Err(CliError::fatal(format!(
                         "no captured session matches '{session_id}': agent_session table not yet present (run `libra init`?)"
-                    )));
+                    ))
+                    .with_stable_code(
+                        crate::utils::error::StableErrorCode::AgentGraphSessionUnknown,
+                    ));
                 }
 
                 let stmt = Statement::from_sql_and_values(
@@ -910,7 +1164,10 @@ pub async fn query_session_show_data(
                     }
                     None => Err(CliError::fatal(format!(
                         "no captured session matches id '{session_id}'"
-                    ))),
+                    ))
+                    .with_stable_code(
+                        crate::utils::error::StableErrorCode::AgentGraphSessionUnknown,
+                    )),
                 }
             }
             #[cfg(not(feature = "storage-sqlite"))]
@@ -1385,7 +1642,10 @@ async fn mutate_session_state_with_store(
         .get_session(session_id)
         .await
         .map_err(CliError::from)?
-        .ok_or_else(|| CliError::fatal(format!("no captured session matches id '{session_id}'")))?;
+        .ok_or_else(|| {
+            CliError::fatal(format!("no captured session matches id '{session_id}'"))
+                .with_stable_code(crate::utils::error::StableErrorCode::AgentGraphSessionUnknown)
+        })?;
 
     if rec.state == CaptureSessionState::Quarantined {
         return Err(CliError::fatal(format!(
@@ -1477,7 +1737,8 @@ async fn mutate_session_state(
     if !table_exists(conn, "agent_session").await? {
         return Err(CliError::fatal(format!(
             "no captured session matches '{session_id}': agent_session table not yet present (run `libra init`?)"
-        )));
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::AgentGraphSessionUnknown));
     }
 
     let row = conn
@@ -1489,7 +1750,10 @@ async fn mutate_session_state(
         ))
         .await
         .map_err(|e| CliError::fatal(format!("failed to query agent_session: {e}")))?
-        .ok_or_else(|| CliError::fatal(format!("no captured session matches id '{session_id}'")))?;
+        .ok_or_else(|| {
+            CliError::fatal(format!("no captured session matches id '{session_id}'"))
+                .with_stable_code(crate::utils::error::StableErrorCode::AgentGraphSessionUnknown)
+        })?;
 
     let current_state = row.try_get_by::<String, _>("state").map_err(|e| {
         CliError::fatal(format!(

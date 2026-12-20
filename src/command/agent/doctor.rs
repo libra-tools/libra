@@ -143,7 +143,7 @@ use crate::{
             },
             capture_scope::{CaptureCommitDeadline, CaptureScope},
             history::HistoryManager,
-            hooks::providers::{claude_provider, gemini_provider},
+            hooks::providers::{claude_provider, gemini_provider, grok_provider, hermes_provider},
             observed_agents::{AgentStability, PREVIEW_SPECS, STABLE_PROMOTED_SPECS},
             traces,
         },
@@ -1535,6 +1535,8 @@ async fn collect_redb_doctor_report(storage: &Path, args: &DoctorArgs) -> CliRes
             Some(claude_provider()),
         ),
         check_provider("gemini", AgentStability::Stable, Some(gemini_provider())),
+        check_provider("grok", AgentStability::Stable, Some(grok_provider())),
+        check_provider("hermes", AgentStability::Stable, Some(hermes_provider())),
         check_provider(
             "pi",
             AgentStability::Stable,
@@ -1737,6 +1739,8 @@ pub async fn execute_safe(args: DoctorArgs, output: &OutputConfig) -> CliResult<
             Some(claude_provider()),
         ),
         check_provider("gemini", AgentStability::Stable, Some(gemini_provider())),
+        check_provider("grok", AgentStability::Stable, Some(grok_provider())),
+        check_provider("hermes", AgentStability::Stable, Some(hermes_provider())),
         check_provider(
             "pi",
             AgentStability::Stable,
@@ -2260,9 +2264,25 @@ struct E4Sweep {
     entry_limit_hit: bool,
 }
 
+fn higher_object_index_priority(a: &'static str, b: &'static str) -> &'static str {
+    if b.starts_with("agent_") && !a.starts_with("agent_") {
+        b
+    } else {
+        a
+    }
+}
+
+fn object_index_type_is_sticky_compatible(existing_type: &str, canonical_type: &str) -> bool {
+    existing_type == canonical_type
+        || (canonical_type == "blob" && existing_type.starts_with("agent_"))
+}
+
 impl E4Sweep {
     /// Record one object, deduplicating by OID (the manifest re-declares
-    /// blobs the tree enumeration already visited).
+    /// blobs the tree enumeration already visited). When the same content-addressed
+    /// OID (such as empty blob `e69de29...`) appears as both a generic sidecar
+    /// (`blob`) and a transcript (`agent_transcript`), keep `agent_transcript`
+    /// deterministically to match `client_storage` promotion rules.
     fn record(
         &mut self,
         seen: &mut BTreeSet<String>,
@@ -2276,6 +2296,17 @@ impl E4Sweep {
             return;
         }
         if !seen.insert(oid.to_string()) {
+            if exists && o_type.starts_with("agent_") {
+                for existing in &mut self.present {
+                    if existing.oid == oid && !existing.o_type.starts_with("agent_") {
+                        existing.o_type = o_type;
+                        existing.label = label.to_string();
+                        if manifest_role.is_some() {
+                            existing.manifest_role = manifest_role;
+                        }
+                    }
+                }
+            }
             return;
         }
         if self.present.len().saturating_add(self.missing.len()) >= DOCTOR_E4_OBJECT_CAP {
@@ -4112,6 +4143,25 @@ async fn scan_checkpoint_store(
         manual_checkpoint_ids.extend(artifact_specs.iter().map(|spec| spec.checkpoint_id.clone()));
         notes.push("reasoning artifact lifecycle scan unavailable or exceeded its safety budget; these checkpoint indexes were not repaired".to_string());
     }
+    let mut canonical_oid_types: HashMap<String, &'static str> = HashMap::new();
+    for row in &rows {
+        if legacy_ids.contains(&row.checkpoint_id)
+            || manual_checkpoint_ids.contains(&row.checkpoint_id)
+        {
+            continue;
+        }
+        if let Some(sweep) = e4_sweeps.get(&row.checkpoint_id) {
+            for object in &sweep.present {
+                canonical_oid_types
+                    .entry(object.oid.clone())
+                    .and_modify(|existing| {
+                        *existing = higher_object_index_priority(existing, object.o_type);
+                    })
+                    .or_insert(object.o_type);
+            }
+        }
+    }
+
     let mut validation_budget = ObjectIndexValidationBudget::new();
     for row in &rows {
         if legacy_ids.contains(&row.checkpoint_id)
@@ -4137,9 +4187,13 @@ async fn scan_checkpoint_store(
         )];
         if let Some(sweep) = e4_sweeps.get(&row.checkpoint_id) {
             for object in &sweep.present {
+                let canonical_o_type = canonical_oid_types
+                    .get(&object.oid)
+                    .copied()
+                    .unwrap_or(object.o_type);
                 targets.push((
                     object.oid.clone(),
-                    object.o_type,
+                    canonical_o_type,
                     format!("{} {}", object.label, diagnostic_oid(&object.oid)),
                 ));
             }
@@ -4175,9 +4229,10 @@ async fn scan_checkpoint_store(
                 // A row that exists but drifted from the writer's
                 // semantics (e.g. a transcript blob indexed as a generic
                 // `blob`, or a wrong size) breaks cloud-sync classification
-                // just like a missing row. Size is proven from the
-                // descriptor-pinned content-addressed object stream.
-                let type_drift = existing_type != o_type;
+                // just like a missing row. Sticky `agent_*` tags (such as a
+                // shared empty blob indexed as `agent_transcript`) stay valid
+                // when another checkpoint references the same OID as `blob`.
+                let type_drift = !object_index_type_is_sticky_compatible(&existing_type, o_type);
                 let size_drift = size != existing_size;
                 if type_drift || size_drift {
                     drifted.push((oid.clone(), o_type.to_string(), size));
@@ -5985,71 +6040,195 @@ fn walk_traces_checkpoints(
         }
     }
 
-    let mut per_commit: Vec<HashMap<String, ObjectHash>> = Vec::with_capacity(chain.len());
-    let mut has_noncanonical_checkpoint_id = false;
-    for commit in &chain {
-        match checkpoint_ids_in_commit(reader, commit) {
-            Ok((ids, has_noncanonical_id)) => {
-                has_noncanonical_checkpoint_id |= has_noncanonical_id;
-                per_commit.push(ids);
-            }
-            Err(_) => {
+    let mut out: HashMap<String, RefCheckpoint> = HashMap::new();
+    if chain.is_empty() {
+        return (out, false);
+    }
+
+    #[derive(Clone)]
+    enum CheckpointTreeRef {
+        Empty,
+        Unreadable,
+        Tree(ObjectHash),
+    }
+
+    fn read_commit_checkpoint_tree_ref(
+        reader: &ObjectReader,
+        commit: &Commit,
+    ) -> CheckpointTreeRef {
+        let Ok(root) = reader.read_tree(&commit.tree_id) else {
+            return CheckpointTreeRef::Unreadable;
+        };
+        let Some(entry) = root
+            .tree_items
+            .iter()
+            .find(|item| item.name == "checkpoint" && item.mode == TreeItemMode::Tree)
+        else {
+            return CheckpointTreeRef::Empty;
+        };
+        CheckpointTreeRef::Tree(entry.id)
+    }
+
+    enum CheckpointPrefixState {
+        Empty,
+        Prefixes(HashMap<String, ObjectHash>),
+    }
+
+    fn load_prefix_state(
+        reader: &ObjectReader,
+        tree_ref: &CheckpointTreeRef,
+        notes: &mut Vec<String>,
+    ) -> CheckpointPrefixState {
+        match tree_ref {
+            CheckpointTreeRef::Empty => CheckpointPrefixState::Empty,
+            CheckpointTreeRef::Unreadable => {
                 notes.push(
                     "a checkpoint tree is unreadable; reachability scan is incomplete".to_string(),
                 );
-                per_commit.push(HashMap::new());
+                CheckpointPrefixState::Empty
             }
-        }
-    }
-
-    let empty: HashMap<String, ObjectHash> = HashMap::new();
-    let mut out: HashMap<String, RefCheckpoint> = HashMap::new();
-    for (index, commit) in chain.iter().enumerate() {
-        let parent_ids = per_commit.get(index + 1).unwrap_or(&empty);
-        for (id, inner_oid) in &per_commit[index] {
-            if parent_ids.contains_key(id) || out.contains_key(id) {
-                continue;
-            }
-            let trailers = parse_libra_trailers(&commit.message);
-            let mut rc = RefCheckpoint {
-                commit: commit.id.to_string(),
-                root_tree: commit.tree_id.to_string(),
-                metadata_blob: None,
-                manifest_present: false,
-                metadata_present: false,
-                inner_readable: false,
-                parent_commit_trailer: trailers.parent_commit,
-                scope_trailer: trailers.scope,
-            };
-            match reader.read_tree(inner_oid) {
-                Ok(inner) => {
-                    rc.inner_readable = true;
-                    for item in &inner.tree_items {
-                        match item.name.as_str() {
-                            "manifest.json" => rc.manifest_present = true,
-                            "metadata.json" => {
-                                rc.metadata_present = true;
-                                rc.metadata_blob = Some(item.id.to_string());
-                            }
-                            _ => {}
-                        }
-                    }
+            CheckpointTreeRef::Tree(tree_oid) => match reader.read_tree(tree_oid) {
+                Ok(tree) => {
+                    let map = tree
+                        .tree_items
+                        .into_iter()
+                        .filter(|item| item.mode == TreeItemMode::Tree)
+                        .map(|item| (item.name, item.id))
+                        .collect();
+                    CheckpointPrefixState::Prefixes(map)
                 }
                 Err(_) => {
                     notes.push(
-                        "a checkpoint inner tree is unreadable; reachability scan is incomplete"
+                        "a checkpoint tree is unreadable; reachability scan is incomplete"
                             .to_string(),
                     );
+                    CheckpointPrefixState::Empty
+                }
+            },
+        }
+    }
+
+    let mut has_noncanonical_checkpoint_id = false;
+    let mut curr_ref = read_commit_checkpoint_tree_ref(reader, &chain[0]);
+    let mut curr_state = load_prefix_state(reader, &curr_ref, notes);
+
+    for (index, commit) in chain.iter().enumerate() {
+        let parent_ref = match chain.get(index + 1) {
+            Some(parent_commit) => read_commit_checkpoint_tree_ref(reader, parent_commit),
+            None => CheckpointTreeRef::Empty,
+        };
+        let parent_state = match (&curr_ref, &parent_ref) {
+            (CheckpointTreeRef::Tree(c_oid), CheckpointTreeRef::Tree(p_oid)) if c_oid == p_oid => {
+                // Identical `checkpoint` root tree OID means this commit did not
+                // add or alter any checkpoint subtree. Skip tree expansion.
+                continue;
+            }
+            (CheckpointTreeRef::Empty, CheckpointTreeRef::Empty)
+            | (CheckpointTreeRef::Unreadable, _) => {
+                curr_ref = parent_ref;
+                curr_state = load_prefix_state(reader, &curr_ref, notes);
+                continue;
+            }
+            _ => load_prefix_state(reader, &parent_ref, notes),
+        };
+
+        if let CheckpointPrefixState::Prefixes(curr_prefixes) = &curr_state {
+            let empty_parent_prefixes = HashMap::new();
+            let parent_prefixes = match &parent_state {
+                CheckpointPrefixState::Prefixes(map) => map,
+                CheckpointPrefixState::Empty => &empty_parent_prefixes,
+            };
+            let mut prefix_read_failed = false;
+
+            for (prefix_name, curr_prefix_oid) in curr_prefixes {
+                if parent_prefixes.get(prefix_name) == Some(curr_prefix_oid) {
+                    // Unchanged 2-char prefix shard: skip descending.
+                    continue;
+                }
+                let Ok(curr_prefix_tree) = reader.read_tree(curr_prefix_oid) else {
+                    prefix_read_failed = true;
+                    continue;
+                };
+                let parent_rest_oids: HashMap<String, ObjectHash> =
+                    match parent_prefixes.get(prefix_name) {
+                        Some(parent_prefix_oid) => match reader.read_tree(parent_prefix_oid) {
+                            Ok(tree) => tree
+                                .tree_items
+                                .into_iter()
+                                .filter(|item| item.mode == TreeItemMode::Tree)
+                                .map(|item| (item.name, item.id))
+                                .collect(),
+                            Err(_) => {
+                                prefix_read_failed = true;
+                                HashMap::new()
+                            }
+                        },
+                        None => HashMap::new(),
+                    };
+
+                for rest in curr_prefix_tree.tree_items {
+                    if rest.mode != TreeItemMode::Tree {
+                        continue;
+                    }
+                    let raw_id = format!("{prefix_name}{}", rest.name);
+                    let Some(id) = canonical_checkpoint_id(&raw_id) else {
+                        has_noncanonical_checkpoint_id = true;
+                        continue;
+                    };
+                    if parent_rest_oids.get(&rest.name) == Some(&rest.id) || out.contains_key(&id) {
+                        continue;
+                    }
+                    let trailers = parse_libra_trailers(&commit.message);
+                    let mut rc = RefCheckpoint {
+                        commit: commit.id.to_string(),
+                        root_tree: commit.tree_id.to_string(),
+                        metadata_blob: None,
+                        manifest_present: false,
+                        metadata_present: false,
+                        inner_readable: false,
+                        parent_commit_trailer: trailers.parent_commit,
+                        scope_trailer: trailers.scope,
+                    };
+                    match reader.read_tree(&rest.id) {
+                        Ok(inner) => {
+                            rc.inner_readable = true;
+                            for item in &inner.tree_items {
+                                match item.name.as_str() {
+                                    "manifest.json" => rc.manifest_present = true,
+                                    "metadata.json" => {
+                                        rc.metadata_present = true;
+                                        rc.metadata_blob = Some(item.id.to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            notes.push(
+                                "a checkpoint inner tree is unreadable; reachability scan is incomplete"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    out.insert(id, rc);
                 }
             }
-            out.insert(id.clone(), rc);
+            if prefix_read_failed {
+                notes.push(
+                    "a checkpoint tree is unreadable; reachability scan is incomplete".to_string(),
+                );
+            }
         }
+
+        curr_ref = parent_ref;
+        curr_state = parent_state;
     }
     (out, has_noncanonical_checkpoint_id)
 }
 
 /// Enumerate `checkpoint/<prefix>/<rest>` ids (and their inner tree OIDs)
 /// in one commit's root tree.
+#[cfg(test)]
 fn checkpoint_ids_in_commit(
     reader: &ObjectReader,
     commit: &Commit,
@@ -7579,7 +7758,7 @@ fn check_provider(
                         ),
                         PiDiagnostic::VersionDrift { .. } => (
                             "version",
-                            "the installed Pi release differs from the audited 1.4.0 baseline; re-audit the source before relying on capture",
+                            "the installed Pi release differs from the audited 1.10.0 baseline; re-audit the source before relying on capture",
                         ),
                     };
                     ProviderHookEventStatus {
@@ -10222,5 +10401,242 @@ mod tests {
         execute_safe(ro_args, &quiet_output)
             .await
             .expect("agent doctor execute_safe must succeed on Redb repo");
+    }
+
+    #[test]
+    fn walk_traces_checkpoints_matches_reference_across_250_commits() {
+        use git_internal::internal::object::{
+            signature::{Signature, SignatureType},
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_path = temp.path().join(".libra");
+        std::fs::create_dir_all(repo_path.join("objects")).expect("objects dir");
+
+        let write_tree_items = |items: &[(TreeItemMode, String, ObjectHash)]| -> ObjectHash {
+            let mut sorted = items.to_vec();
+            sorted.sort_by(|a, b| {
+                let a_key = if a.0 == TreeItemMode::Tree {
+                    format!("{}/", a.1)
+                } else {
+                    a.1.clone()
+                };
+                let b_key = if b.0 == TreeItemMode::Tree {
+                    format!("{}/", b.1)
+                } else {
+                    b.1.clone()
+                };
+                a_key.cmp(&b_key)
+            });
+            let tree_items: Vec<TreeItem> = sorted
+                .into_iter()
+                .map(|(mode, name, id)| TreeItem::new(mode, id, name))
+                .collect();
+            let data = if tree_items.is_empty() {
+                Vec::new()
+            } else {
+                Tree::from_tree_items(tree_items)
+                    .expect("valid tree items")
+                    .to_data()
+                    .expect("encode tree")
+            };
+            crate::utils::object::write_git_object(&repo_path, "tree", &data).expect("write tree")
+        };
+
+        let manifest_oid =
+            crate::utils::object::write_git_object(&repo_path, "blob", b"{}").expect("manifest");
+        let meta_oid =
+            crate::utils::object::write_git_object(&repo_path, "blob", b"{}").expect("metadata");
+        let mut by_prefix: BTreeMap<String, Vec<(TreeItemMode, String, ObjectHash)>> =
+            BTreeMap::new();
+        let mut commits: Vec<Commit> = Vec::new();
+        let mut parent_oid: Option<ObjectHash> = None;
+
+        let mut commit_oids: Vec<ObjectHash> = Vec::new();
+
+        for i in 0..250u128 {
+            let cp_id = uuid::Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0000 + i)
+                .hyphenated()
+                .to_string();
+            let (prefix, rest) = cp_id.split_at(2);
+            let inner_oid = write_tree_items(&[
+                (
+                    TreeItemMode::Blob,
+                    "manifest.json".to_string(),
+                    manifest_oid,
+                ),
+                (TreeItemMode::Blob, "metadata.json".to_string(), meta_oid),
+            ]);
+            by_prefix.entry(prefix.to_string()).or_default().push((
+                TreeItemMode::Tree,
+                rest.to_string(),
+                inner_oid,
+            ));
+
+            let prefix_items: Vec<(TreeItemMode, String, ObjectHash)> = by_prefix
+                .iter()
+                .map(|(pfx, entries)| (TreeItemMode::Tree, pfx.clone(), write_tree_items(entries)))
+                .collect();
+            let cp_tree_oid = write_tree_items(&prefix_items);
+            let root_tree_oid =
+                write_tree_items(&[(TreeItemMode::Tree, "checkpoint".to_string(), cp_tree_oid)]);
+
+            let author = Signature::new(
+                SignatureType::Author,
+                "Libra".to_string(),
+                "ai@libra".to_string(),
+            );
+            let committer = Signature::new(
+                SignatureType::Committer,
+                "Libra".to_string(),
+                "ai@libra".to_string(),
+            );
+            let parents = parent_oid.into_iter().collect();
+            let commit = Commit::new(
+                author,
+                committer,
+                root_tree_oid,
+                parents,
+                &format!("checkpoint {i}"),
+            );
+            let commit_data = commit.to_data().expect("commit bytes");
+            let commit_oid =
+                crate::utils::object::write_git_object(&repo_path, "commit", &commit_data)
+                    .expect("write commit");
+            parent_oid = Some(commit_oid);
+            commit_oids.push(commit_oid);
+            commits.push(commit);
+        }
+
+        // Rewrite checkpoint 0 in a newer commit (simulating legacy repair) and
+        // verify walk_traces_checkpoints attributes it to the newer commit.
+        let repaired_id = uuid::Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0000)
+            .hyphenated()
+            .to_string();
+        let (repaired_prefix, repaired_rest) = repaired_id.split_at(2);
+        let repaired_meta_oid =
+            crate::utils::object::write_git_object(&repo_path, "blob", br#"{"repaired":true}"#)
+                .expect("repaired metadata");
+        let repaired_inner_oid = write_tree_items(&[
+            (
+                TreeItemMode::Blob,
+                "manifest.json".to_string(),
+                manifest_oid,
+            ),
+            (
+                TreeItemMode::Blob,
+                "metadata.json".to_string(),
+                repaired_meta_oid,
+            ),
+        ]);
+        if let Some(entries) = by_prefix.get_mut(repaired_prefix)
+            && let Some(entry) = entries
+                .iter_mut()
+                .find(|(_, name, _)| name == repaired_rest)
+        {
+            entry.2 = repaired_inner_oid;
+        }
+        let prefix_items: Vec<(TreeItemMode, String, ObjectHash)> = by_prefix
+            .iter()
+            .map(|(pfx, entries)| (TreeItemMode::Tree, pfx.clone(), write_tree_items(entries)))
+            .collect();
+        let cp_tree_oid = write_tree_items(&prefix_items);
+        let root_tree_oid =
+            write_tree_items(&[(TreeItemMode::Tree, "checkpoint".to_string(), cp_tree_oid)]);
+        let repair_commit = Commit::new(
+            Signature::new(
+                SignatureType::Author,
+                "Libra".to_string(),
+                "ai@libra".to_string(),
+            ),
+            Signature::new(
+                SignatureType::Committer,
+                "Libra".to_string(),
+                "ai@libra".to_string(),
+            ),
+            root_tree_oid,
+            parent_oid.into_iter().collect(),
+            "repair checkpoint 0",
+        );
+        let repair_commit_oid = crate::utils::object::write_git_object(
+            &repo_path,
+            "commit",
+            &repair_commit.to_data().expect("repair commit bytes"),
+        )
+        .expect("write repair commit");
+        parent_oid = Some(repair_commit_oid);
+        commit_oids.push(repair_commit_oid);
+        commits.push(repair_commit);
+
+        let reader = ObjectReader { repo_path };
+        let mut notes = Vec::new();
+        let (walked, walked_noncanonical) =
+            walk_traces_checkpoints(&reader, parent_oid, &mut notes);
+        assert!(notes.is_empty(), "unexpected notes: {notes:?}");
+        assert!(!walked_noncanonical);
+
+        // Reference union across commit chain (newest first).
+        let mut reference_ids = BTreeMap::new();
+        for (commit, commit_oid) in commits.iter().zip(commit_oids.iter()).rev() {
+            let (ids, noncanonical) =
+                checkpoint_ids_in_commit(&reader, commit).expect("reference commit ids");
+            assert!(!noncanonical);
+            for (id, tree_id) in ids {
+                reference_ids.entry(id).or_insert((tree_id, *commit_oid));
+            }
+        }
+        assert_eq!(reference_ids.len(), 250);
+        assert_eq!(walked.len(), reference_ids.len());
+        assert_eq!(
+            walked[&repaired_id].commit,
+            repair_commit_oid.to_string(),
+            "rewritten checkpoint must be attributed to newest commit"
+        );
+        for (id, rc) in &walked {
+            assert!(reference_ids.contains_key(id), "missing id {id}");
+            assert!(rc.inner_readable);
+            assert!(rc.manifest_present);
+            assert!(rc.metadata_present);
+        }
+    }
+
+    #[test]
+    fn shared_empty_blob_object_index_priority_is_deterministic_and_sticky() {
+        let mut sweep = E4Sweep::default();
+        let mut seen = BTreeSet::new();
+        let empty_oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        sweep.record(
+            &mut seen,
+            "lifecycle event entry",
+            empty_oid,
+            "blob",
+            Some(ManifestRole::LifecycleEvents),
+            true,
+        );
+        sweep.record(
+            &mut seen,
+            "transcript entry",
+            empty_oid,
+            "agent_transcript",
+            Some(ManifestRole::Transcript),
+            true,
+        );
+        assert_eq!(sweep.present.len(), 1);
+        assert_eq!(sweep.present[0].o_type, "agent_transcript");
+
+        assert!(object_index_type_is_sticky_compatible(
+            "agent_transcript",
+            "blob"
+        ));
+        assert!(object_index_type_is_sticky_compatible(
+            "agent_transcript",
+            "agent_transcript"
+        ));
+        assert!(!object_index_type_is_sticky_compatible(
+            "blob",
+            "agent_transcript"
+        ));
+        assert!(!object_index_type_is_sticky_compatible("blob", "tree"));
     }
 }

@@ -447,6 +447,28 @@ mod tests {
                 !error.render().contains("capture could not be completed"),
                 "{cmd}: the restored class must replace the generic message: {error}"
             );
+
+            let protected = classify_capture_ingress_for_target(
+                Err(trusted_active_repository_failure(
+                    ActiveRepositoryFailureClass::ProtectedRepositoryStorage,
+                )),
+                crate::internal::ai::hooks::HookTarget::AgentTraces,
+                cmd.lifecycle_event_kind(),
+            )
+            .map(|_| ());
+            let protected_error = settle_legacy_codex_capture_result(cmd, protected)
+                .expect_err("the legacy alias stays fail-closed for protected storage");
+            assert_eq!(
+                protected_error.stable_code(),
+                StableErrorCode::RepoStateInvalid,
+                "{cmd}: protected repository storage must carry LBR-REPO-003"
+            );
+            assert!(
+                protected_error
+                    .render()
+                    .contains("protected Libra repository storage"),
+                "{cmd}: protected storage error must explain protection: {protected_error}"
+            );
         }
     }
 

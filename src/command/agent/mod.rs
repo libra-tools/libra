@@ -300,12 +300,19 @@ pub struct EnableArgs {
     pub hook_timeout: Option<u64>,
 }
 
-/// Parse `--hook-timeout`: a positive whole number of seconds whose derived
-/// capture budget is representable, checked before any agent is installed.
+const MAX_CLI_HOOK_TIMEOUT_SECS: u64 = 3600;
+
+/// Parse `--hook-timeout`: a whole number of seconds in `1..=3600` whose
+/// derived capture budget is representable, checked before any agent is installed.
 fn parse_hook_timeout_secs(raw: &str) -> Result<u64, String> {
     let secs = raw
         .parse::<u64>()
         .map_err(|_| format!("'{raw}' is not a whole number of seconds"))?;
+    if secs > MAX_CLI_HOOK_TIMEOUT_SECS {
+        return Err(format!(
+            "'--hook-timeout' must be at most {MAX_CLI_HOOK_TIMEOUT_SECS} seconds"
+        ));
+    }
     crate::internal::ai::hooks::provider::capture_budget_millis_for_host_timeout(secs)
         .map_err(|err| err.to_string())?;
     Ok(secs)
@@ -520,6 +527,10 @@ pub struct CheckpointExportArgs {
     /// Write the export to this file instead of stdout.
     #[arg(long, short = 'o', value_name = "PATH")]
     pub output_path: Option<String>,
+
+    /// Overwrite an existing `-o` export file if it already exists (symlinks are still refused).
+    #[arg(long, short = 'f')]
+    pub force: bool,
 }
 
 #[derive(Args, Debug)]
@@ -533,6 +544,9 @@ pub struct CheckpointRewindArgs {
     /// Actually restore the working tree; provider transcripts remain unchanged
     #[arg(long)]
     pub apply: bool,
+    /// Rewind even when uncommitted tracked/staged edits or colliding untracked files exist.
+    #[arg(long, short = 'f')]
+    pub force: bool,
 }
 
 /// Run an `agent` subcommand. Every variant routes to its implemented
@@ -717,6 +731,7 @@ fn install_or_uninstall(
             )));
         }
     }
+    let mut skipped_prereq: Vec<serde_json::Value> = Vec::new();
     if install && resolved.contains(&AgentKind::Hermes) {
         use crate::internal::ai::hooks::providers::hermes::settings::{
             HermesEnableGate, MIN_HERMES_VERSION, hermes_enable_gate, hermes_runtime_is_supported,
@@ -725,7 +740,12 @@ fn install_or_uninstall(
             HermesEnableGate::Install => {}
             HermesEnableGate::SkipBare => {
                 resolved.retain(|kind| *kind != AgentKind::Hermes);
-                if !output.quiet {
+                skipped_prereq.push(serde_json::json!({
+                    "agent": "hermes",
+                    "status": "skipped",
+                    "reason": format!("requires Hermes v{MIN_HERMES_VERSION} or later on PATH"),
+                }));
+                if !output.quiet && !output.is_json() {
                     eprintln!(
                         "libra agent enable: skipping 'hermes' (requires Hermes v{MIN_HERMES_VERSION} or later on PATH; no Hermes files were changed)"
                     );
@@ -744,7 +764,12 @@ fn install_or_uninstall(
     {
         if agents.is_empty() {
             resolved.retain(|kind| *kind != AgentKind::Pi);
-            if !output.quiet {
+            skipped_prereq.push(serde_json::json!({
+                "agent": "pi",
+                "status": "skipped",
+                "reason": "no `pi` executable found on PATH",
+            }));
+            if !output.quiet && !output.is_json() {
                 eprintln!(
                     "libra agent enable: skipping 'pi' (no `pi` executable was found on PATH; no Pi files were changed)"
                 );
@@ -766,10 +791,11 @@ fn install_or_uninstall(
     {
         return Err(hook_timeout_unsupported(slug, secs));
     }
-    if install && !output.quiet {
+    if install && !output.quiet && !output.is_json() {
         eprintln!("{CIPHERTEXT_ARCHIVE_DISCLOSURE}");
     }
 
+    let mut json_results = Vec::with_capacity(resolved.len());
     for kind in resolved {
         let row = registration_for(kind);
         let slug = row.slug;
@@ -778,13 +804,18 @@ fn install_or_uninstall(
                 // Supported (first-batch) but its HookProvider has not
                 // landed yet — transcript capture still works, so this is
                 // an informational skip, not an error (AG-19 wires it).
-                if !output.quiet {
+                if !output.quiet && !output.is_json() {
                     eprintln!(
                         "libra agent {verb_present}: skipping '{slug}' \
                          (HookProvider not landed yet — transcript-readable only; \
                          hook install arrives with AG-19)"
                     );
                 }
+                json_results.push(serde_json::json!({
+                    "agent": slug,
+                    "status": "skipped",
+                    "reason": "hook provider not hook-installable",
+                }));
                 continue;
             }
             let provider = agent_for(kind).as_hooks().ok_or_else(|| {
@@ -793,11 +824,15 @@ fn install_or_uninstall(
                      HookProvider; run libra agent doctor and report this"
                 ))
             })?;
-            install_provider_hooks(provider, hook_timeout)
+            install_provider_hooks(provider, hook_timeout, output.quiet || output.is_json())
                 .map_err(|err| CliError::fatal(format!("failed to enable '{slug}': {err}")))?;
-            if !output.quiet {
+            if !output.quiet && !output.is_json() {
                 println!("libra agent enable: enabled '{slug}' (provider hooks installed)");
             }
+            json_results.push(serde_json::json!({
+                "agent": slug,
+                "status": "enabled",
+            }));
         } else {
             // Uninstall side: supported agents plus the uninstall-only
             // channel for formerly-supported agents (gemini). Agents that
@@ -814,11 +849,16 @@ fn install_or_uninstall(
                     .then(crate::internal::ai::hooks::providers::gemini_provider)
             });
             let Some(provider) = provider else {
-                if !output.quiet {
+                if !output.quiet && !output.is_json() {
                     println!(
                         "libra agent disable: '{slug}' has no hook provider; nothing to remove"
                     );
                 }
+                json_results.push(serde_json::json!({
+                    "agent": slug,
+                    "status": "skipped",
+                    "reason": "no hook provider",
+                }));
                 continue;
             };
             // A stale managed command is intentionally not "installed" in
@@ -835,9 +875,12 @@ fn install_or_uninstall(
                 ))
             })?;
             provider
-                .uninstall_hooks()
+                .uninstall_hooks_with_options(&ProviderInstallOptions {
+                    quiet: output.quiet || output.is_json(),
+                    ..Default::default()
+                })
                 .map_err(|err| CliError::fatal(format!("failed to disable '{slug}': {err}")))?;
-            if !output.quiet {
+            if !output.quiet && !output.is_json() {
                 if installed {
                     println!("libra agent disable: disabled '{slug}' (provider hooks removed)");
                 } else {
@@ -846,7 +889,32 @@ fn install_or_uninstall(
                     );
                 }
             }
+            json_results.push(serde_json::json!({
+                "agent": slug,
+                "status": if installed { "disabled" } else { "cleaned" },
+                "was_installed": installed,
+            }));
         }
+    }
+    if output.is_json() {
+        let mut payload = serde_json::json!({
+            "action": verb_present,
+            "agents": json_results,
+            "skipped": skipped_prereq,
+        });
+        if install {
+            payload["disclosure"] =
+                serde_json::Value::String(CIPHERTEXT_ARCHIVE_DISCLOSURE.to_string());
+        }
+        return crate::utils::output::emit_json_data(
+            if install {
+                "agent_enable"
+            } else {
+                "agent_disable"
+            },
+            &payload,
+            output,
+        );
     }
     Ok(())
 }
@@ -898,6 +966,7 @@ fn hook_timeout_unsupported(slug: &str, secs: u64) -> CliError {
 fn install_provider_hooks(
     provider: &dyn HookProvider,
     hook_timeout: Option<u64>,
+    quiet: bool,
 ) -> anyhow::Result<()> {
     // Use the running binary's path so installed hooks point at exactly the
     // libra the user is invoking — falling back to the bare `libra` symbol
@@ -909,6 +978,7 @@ fn install_provider_hooks(
     let opts = ProviderInstallOptions {
         binary_path,
         timeout_secs: hook_timeout,
+        quiet,
     };
     provider.install_hooks(&opts)
 }
@@ -928,10 +998,11 @@ fn resolve_agent_kinds(agents: &[String]) -> CliResult<Vec<AgentKind>> {
     let mut out = Vec::with_capacity(agents.len());
     for slug in agents {
         let Some(kind) = AgentKind::from_cli_slug(slug) else {
-            return Err(CliError::fatal(format!(
+            return Err(CliError::command_usage(format!(
                 "unknown agent '{slug}'; supported: {}",
                 supported_slugs().join(", ")
-            )));
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidTarget));
         };
         out.push(kind);
     }
@@ -1012,7 +1083,17 @@ mod tests {
         assert_eq!(parse_hook_timeout_secs("1"), Ok(1));
         assert_eq!(parse_hook_timeout_secs("30"), Ok(30));
         assert_eq!(parse_hook_timeout_secs("601"), Ok(601));
-        for invalid in ["0", "-5", "1.5", "abc", "", "18446744073709551615"] {
+        assert_eq!(parse_hook_timeout_secs("3600"), Ok(3600));
+        for invalid in [
+            "0",
+            "-5",
+            "1.5",
+            "abc",
+            "",
+            "3601",
+            "999999",
+            "18446744073709551615",
+        ] {
             assert!(
                 parse_hook_timeout_secs(invalid).is_err(),
                 "'{invalid}' must be rejected"

@@ -652,3 +652,4 @@ src/command/commit.rs	expected_unborn_commits_root	lane:cwd	MC-28 fenced commit 
 src/command/commit.rs	expected_unborn_with_existing_ref_errors	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
 src/command/commit.rs	expected_unborn_with_existing_ref_keeps_ref	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
 crates/libra-protocol/src/ssh_client.rs	ssh_host_key_tty_eligibility_matrix	lane:env	SHK-03 host-key TTY eligibility test sets/unsets LIBRA_SSH_HOST_KEY_CONFIRM via ScopedEnvVar
+crates/libra-ai/src/observed_agents/pi_live.rs	pi_env_dir_overrides_resolve_and_reject_traversal	lane:env	mutates LIBRA_TEST_HOME, PI_CODING_AGENT_DIR, and PI_CODING_AGENT_SESSION_DIR while resolving Pi session directories

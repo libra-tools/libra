@@ -1,4 +1,4 @@
-//! Codex 0.162.1/0.163.0 reasoning fields at the ordinary source boundary.
+//! Codex 0.162.1 through 0.178.x reasoning fields at the ordinary source boundary.
 //!
 //! This classifier grants no native authority. Associated JSON values remain
 //! ordinary transcript data; only decoded strings undergo credential scanning.
@@ -88,6 +88,17 @@ pub fn authorize_codex_attached_fields(
     project_catalog_bound_codex_attached_fields(session_id, source)
 }
 
+/// Only stable release headers in the qualified range can bind attached fields.
+pub(super) fn supported_reasoning_writer(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| {
+        v.pre.is_empty()
+            && v.build.is_empty()
+            && v.major == 0
+            && (162..=178).contains(&v.minor)
+            && (v.minor != 162 || v.patch >= 1)
+    })
+}
+
 /// For a transcript already loaded through a repository-scoped committed
 /// checkpoint: its catalog provider session supplies the independent binding,
 /// while the rollout header is still checked from the original bytes.
@@ -140,23 +151,8 @@ pub(crate) fn project_catalog_bound_codex_attached_fields(
         };
         let tag = entry.get("type").and_then(CanonValue::as_str);
         let payload = entry.get("payload");
-        if !header_valid {
-            header_valid = tag == Some("session_meta")
-                && payload
-                    .and_then(|value| value.get("id"))
-                    .and_then(CanonValue::as_str)
-                    == Some(session_id)
-                && payload
-                    .and_then(|value| value.get("cli_version"))
-                    .and_then(CanonValue::as_str)
-                    .is_some_and(super::coverage::supported_codex_cli_version);
-            if !header_valid {
-                result.refused = true;
-                return result;
-            }
-            continue;
-        }
-        if tag == Some("session_meta") {
+        // Recheck resumed headers before retaining any earlier fields.
+        if !header_valid || tag == Some("session_meta") {
             let same_session = payload
                 .and_then(|value| value.get("id"))
                 .and_then(CanonValue::as_str)
@@ -164,13 +160,14 @@ pub(crate) fn project_catalog_bound_codex_attached_fields(
             let supported_version = payload
                 .and_then(|value| value.get("cli_version"))
                 .and_then(CanonValue::as_str)
-                .is_some_and(super::coverage::supported_codex_cli_version);
-            if !same_session || !supported_version {
+                .is_some_and(supported_reasoning_writer);
+            if tag != Some("session_meta") || !same_session || !supported_version {
                 return CodexAttachedProjection {
                     refused: true,
                     ..CodexAttachedProjection::default()
                 };
             }
+            header_valid = true;
             current_turn = None;
             continue;
         }
@@ -1063,6 +1060,85 @@ pub(crate) fn merge_sidecar_report(report: &mut serde_json::Value, sidecar: serd
         // A malformed old diagnostic cannot become a panic or an apparently
         // successful complete report. Never copy its unknown values forward.
         *report = serde_json::json!({"partial":true,"redaction_report_invalid":true,"codex_reasoning":sidecar});
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    const FILE: &str = "rollout-2026-12-19T19-50-29-abcd-1234.jsonl";
+    const SESSION: &str = "abcd-1234";
+
+    fn header(session: &str, version: &str) -> String {
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": session, "cli_version": version, "originator": "codex_exec"}
+        })
+        .to_string()
+    }
+
+    fn rollout(version: &str) -> String {
+        [
+            header(SESSION, version),
+            serde_json::json!({"type":"turn_context","payload":{"turn_id":"turn-A"}}).to_string(),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "fixture summary"}],
+                    "content": [{"type": "reasoning_text", "text": "fixture text"}],
+                    "encrypted_content": "opaque-fixture"
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn codex_reasoning_projects_supported_writer_fields() {
+        for version in ["0.162.1", "0.163.0", "0.170.2", "0.178.0", "0.178.42"] {
+            let source = rollout(version);
+            let result = authorize_codex_attached_fields(FILE, SESSION, source.as_bytes());
+            assert!(!result.refused, "{version}");
+            assert_eq!(result.unsupported, 0);
+            assert_eq!(result.readable, ["fixture summary", "fixture text"]);
+            assert_eq!(result.fields.len(), 1);
+            let field = &result.fields[0];
+            assert_eq!(field.session_id, SESSION);
+            assert_eq!(field.turn_key.as_deref(), Some("turn-A"));
+            assert_eq!(field.value, "opaque-fixture");
+            assert_eq!(field.availability, "unproven");
+        }
+    }
+
+    #[test]
+    fn codex_reasoning_rejects_invalid_initial_and_resumed_headers() {
+        for version in [
+            "",
+            "0.142.4",
+            "0.162.0",
+            "0.179.0",
+            "1.178.0",
+            "0.178",
+            "0.178.01",
+            "0.178.0-rc.1",
+            "0.178.0+local",
+            " 0.178.0",
+        ] {
+            for source in [
+                rollout(version),
+                format!("{}\n{}", rollout("0.178.0"), header(SESSION, version)),
+            ] {
+                let result = authorize_codex_attached_fields(FILE, SESSION, source.as_bytes());
+                assert!(result.refused, "{version}");
+                assert!(result.fields.is_empty() && result.readable.is_empty());
+            }
+        }
+        let foreign = format!("{}\n{}", rollout("0.178.0"), header("ffff", "0.178.0"));
+        let result = authorize_codex_attached_fields(FILE, SESSION, foreign.as_bytes());
+        assert!(result.refused && !result.data_obtained());
     }
 }
 

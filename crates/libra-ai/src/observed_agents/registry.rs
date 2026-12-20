@@ -279,7 +279,7 @@ static REGISTRY: [AgentRegistration; 10] = [
         launchable_review: false,
         launchable_investigate: false,
         external_binary: false,
-        config_paths: &[],
+        config_paths: &[".grok/hooks/libra-grok-capture.json"],
         capabilities: HOOKS_ONLY,
     },
     AgentRegistration {
@@ -427,6 +427,9 @@ mod tests {
         let grok = registration_for(AgentKind::Grok);
         assert_eq!(grok.support_wave, Some(GROK_WAVE));
         assert_ne!(grok.support_wave, Some(FIRST_BATCH_WAVE));
+        assert_eq!(grok.config_paths, [".grok/hooks/libra-grok-capture.json"]);
+        let codex = registration_for(AgentKind::Codex);
+        assert_eq!(codex.config_paths, [".codex/hooks.json"]);
         let hermes = registration_for(AgentKind::Hermes);
         assert_eq!(hermes.support_wave, Some(HERMES_WAVE));
         let pi = registration_for(AgentKind::Pi);

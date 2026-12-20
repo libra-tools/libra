@@ -1034,16 +1034,17 @@ fn collect_hermes_facts(bytes: &[u8], facts: &mut SourceFacts) -> Result<()> {
     let created = session
         .get("created_source")
         .and_then(serde_json::Value::as_str);
-    if !source.is_some_and(|value| value.eq_ignore_ascii_case("cli"))
-        || created.is_some_and(|value| !value.eq_ignore_ascii_case("cli"))
-    {
+    // Hermes v1.0.2: `cli`, `local` + created_source=cli and `oneshot`
+    // (created_source=oneshot/cli) are local CLI transports. Remote platforms
+    // (telegram/discord/gateway/...) stay refused through the shared scope gate.
+    if !crate::internal::ai::hooks::providers::hermes::scope::hermes_local_cli_transport(
+        source, created,
+    ) {
         return Err(ImportError::SourceAuthorization.into());
     }
-    if session
-        .get("user_id")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|user| !user.is_empty())
-    {
+    if !crate::internal::ai::hooks::providers::hermes::scope::hermes_local_operator_user(
+        session.get("user_id").and_then(serde_json::Value::as_str),
+    ) {
         return Err(ImportError::SourceAuthorization.into());
     }
     let profile = session
@@ -1163,10 +1164,14 @@ fn collect_facts(kind: AgentKind, bytes: &[u8], deadline: Option<Instant>) -> Re
             let document = parse_canon_value(bytes)
                 .context("parse OpenCode export metadata with duplicate-key rejection")?;
             if let Some(info) = document.get("info") {
-                if matches!(
+                let terminal_status = matches!(
                     info.get("status").and_then(CanonValue::as_str),
                     Some("idle" | "completed" | "stopped")
-                ) {
+                ) || matches!(
+                    info.get("outcome").and_then(CanonValue::as_str),
+                    Some("succeeded" | "failed" | "interrupted")
+                );
+                if terminal_status {
                     facts.terminal = true;
                 }
                 // Native exports bind the session directory under location;
@@ -1203,6 +1208,13 @@ fn collect_facts(kind: AgentKind, bytes: &[u8], deadline: Option<Instant>) -> Re
                         if let Some(time) = info.get("time") {
                             collect_timestamp_fields(time, &mut facts);
                         }
+                    }
+                    // Native OpenCode 2.6.3 messages carry `time` on the
+                    // message envelope. Session terminal state comes from
+                    // `info.status` / `info.outcome`, not per-turn `idle`
+                    // markers (which settle a turn inside an active session).
+                    if let Some(time) = message.get("time") {
+                        collect_timestamp_fields(time, &mut facts);
                     }
                 }
             }
@@ -1704,6 +1716,32 @@ fn retain_claude_attached_fields(
     Ok(())
 }
 
+/// Move Claude's readable thinking out of the ordinary turns.
+///
+/// The Claude normalizer emits thinking as typed reasoning, which the ordinary
+/// projection refuses to serialize. The returned complete turns go through the
+/// closed coverage runtime codec instead, as OpenCode's do, so an imported turn
+/// gets the same coverage-v2 claim as a live one. `None` means there was no
+/// readable thinking, and the ordinary projection keeps its earlier wire form.
+fn split_claude_typed_turns(turns: &mut [NormalizedTurn]) -> Option<Vec<NormalizedTurn>> {
+    if !turns
+        .iter()
+        .any(|turn| select_coverage_schema(turn) == CoverageSchemaVersion::V2)
+    {
+        return None;
+    }
+    let typed = turns.to_vec();
+    for turn in turns {
+        turn.records.retain(|record| {
+            !matches!(
+                record,
+                super::observed_agents::SemanticRecord::Reasoning { .. }
+            )
+        });
+    }
+    Some(typed)
+}
+
 /// Parse authorized, already-budgeted bytes and build the transient import
 /// request. The returned request contains no raw provider payload or path.
 pub fn prepare_import_request(
@@ -2028,6 +2066,11 @@ pub fn prepare_import_projection_with_reasoning(
     {
         last.completeness = Completeness::Incomplete;
     }
+    if agent_kind == AgentKind::ClaudeCode {
+        // Claude has no snapshot-side reasoning fragment: the split happens
+        // here, after the same redaction the ordinary turns went through.
+        runtime.turns = split_claude_typed_turns(&mut turns);
+    }
     // Import lifecycle evidence owns the final active-turn fence for both
     // projections; typed snapshot completeness cannot override that fence.
     if !facts.terminal
@@ -2045,7 +2088,9 @@ pub fn prepare_import_projection_with_reasoning(
     {
         return Err(ImportError::SourceAuthorization.into());
     }
-    let coverage_runtime = if agent_kind == AgentKind::OpenCode {
+    let coverage_runtime = if agent_kind == AgentKind::OpenCode
+        || (agent_kind == AgentKind::ClaudeCode && runtime.turns.is_some())
+    {
         Some(
             encode_redacted_import_runtime(
                 agent_kind.as_db_str(),
@@ -4418,18 +4463,25 @@ async fn validate_import_storage_and_scope_until(
             database_file = Some(database.try_get_by::<String, _>("file")?);
         }
     }
-    let expected_database = storage_root.join(util::DATABASE);
-    if database_file.as_ref().is_none_or(|file| {
+    let expected_legacy = storage_root.join(util::DATABASE);
+    let expected_capture = super::capture::store::capture_database_path(storage_root);
+    let matches_expected = |file: &str| {
         #[cfg(windows)]
         {
-            util::normalize_path_for_comparison(Path::new(file))
-                != util::normalize_path_for_comparison(&expected_database)
+            let actual = util::normalize_path_for_comparison(Path::new(file));
+            actual == util::normalize_path_for_comparison(&expected_legacy)
+                || actual == util::normalize_path_for_comparison(&expected_capture)
         }
         #[cfg(not(windows))]
         {
-            Path::new(file) != expected_database
+            let actual = Path::new(file);
+            actual == expected_legacy || actual == expected_capture
         }
-    }) {
+    };
+    if database_file
+        .as_deref()
+        .is_none_or(|file| !matches_expected(file))
+    {
         bail!(
             "explicit import database and storage root differ; pass the database's absolute .libra directory"
         );
@@ -4935,7 +4987,7 @@ pub(crate) async fn import_prepared_with_subagent_discovery(
     .await
 }
 
-/// Opaque cross-crate carrier for decoded OpenCode coverage runtime data,
+/// Opaque cross-crate carrier for decoded OpenCode or Claude coverage runtime data,
 /// keeping [`CaptureCoverageRuntime`] crate-private inside `libra-ai`.
 #[doc(hidden)]
 pub struct DecodedImportCoverageRuntime(CaptureCoverageRuntime);
@@ -5091,6 +5143,8 @@ pub fn consume_prepared_reasoning_transport(
 
 /// Shape validation only: source/native authentication remains the caller's
 /// prerequisite. Missing runtime data cannot choose a legacy OpenCode path.
+/// Claude sends runtime data only with typed thinking turns; without them its
+/// ordinary response is complete.
 #[cfg_attr(windows, allow(dead_code))]
 #[doc(hidden)]
 pub fn validate_prepared_runtime_response(
@@ -5107,6 +5161,11 @@ pub fn validate_prepared_runtime_response(
     match (kind, projection.coverage_runtime.as_ref()) {
         (AgentKind::OpenCode, Some(dto))
             if !native_present || !import_runtime_has_typed_turns(dto) =>
+        {
+            Ok(())
+        }
+        (AgentKind::ClaudeCode, Some(dto))
+            if !native_present && import_runtime_has_typed_turns(dto) =>
         {
             Ok(())
         }
@@ -5170,8 +5229,10 @@ pub async fn import_prepared_with_retention(
         ensure_before_deadline(deadline.monotonic())?;
         validate_persisted_import_timestamps(&request, Utc::now().timestamp())?;
         assert_v2_durable_import_request(&request)?;
-        if request.agent_kind != AgentKind::OpenCode
-            || runtime.source_partial
+        if !matches!(
+            request.agent_kind,
+            AgentKind::OpenCode | AgentKind::ClaudeCode
+        ) || runtime.source_partial
             || (runtime.classifier_rejected && runtime.turns.is_some())
             || request.session_id
                 != build_ai_session_id(
@@ -6959,6 +7020,60 @@ pub(crate) mod tests {
                 source_partial,
             },
         )
+    }
+
+    /// The helper response for a Claude session carries readable thinking only
+    /// in the typed runtime, and has no runtime at all without thinking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_thinking_projection_serializes_through_runtime() {
+        const SESSION: &str = "claude-thinking-projection";
+        let (_tmp, _conn, root, _scope) = cov2_runtime_store_setup().await;
+        let source = |block: serde_json::Value| {
+            [
+                serde_json::json!({"type":"user","uuid":"turn-1","sessionId":SESSION,"cwd":root,
+                    "message":{"role":"user","content":"hi"}}),
+                serde_json::json!({"type":"assistant","uuid":"a1","sessionId":SESSION,"cwd":root,
+                    "message":{"role":"assistant","content":[block]}}),
+            ]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+            .into_bytes()
+        };
+        let prepare = |bytes| {
+            let (projection, native) = prepare_import_projection_with_reasoning(
+                AgentKind::ClaudeCode,
+                import_provider_commitment(SESSION),
+                bytes,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect("prepare the Claude session");
+            assert!(native.is_none());
+            validate_prepared_runtime_response(AgentKind::ClaudeCode, &projection, false)
+                .expect("the parent accepts the helper response");
+            serde_json::to_value(&projection).expect("the helper response serializes")
+        };
+
+        for block in [
+            serde_json::json!({"type":"thinking","thinking":"weigh it","signature":"SIGNATURE"}),
+            serde_json::json!({"type":"thinking","thinking":"weigh it"}),
+        ] {
+            let wire = prepare(source(block));
+            assert!(!wire["turns"].to_string().contains("weigh it"));
+            let typed = &wire["coverage_runtime"]["turns"][0];
+            assert_eq!(typed["schema_version"], 2);
+            // The session has no terminal record, so its last turn stays open.
+            assert_eq!(typed["completeness"], "incomplete");
+            assert_eq!(typed["records"][1]["text"], "weigh it");
+            assert!(!wire.to_string().contains("SIGNATURE"));
+        }
+        for block in [
+            serde_json::json!({"type":"text","text":"hello"}),
+            serde_json::json!({"type":"thinking","thinking":"","signature":"SIGNATURE"}),
+        ] {
+            assert!(prepare(source(block)).get("coverage_runtime").is_none());
+        }
     }
 
     #[cfg(unix)]
@@ -12956,6 +13071,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn opencode_263_info_outcome_and_message_time_mark_terminal() {
+        let with_info_outcome = serde_json::to_vec(&serde_json::json!({
+            "info": {
+                "id": "ses_v263_term",
+                "location": {"directory": "/repo"},
+                "outcome": "succeeded",
+                "time": {"created": 1000, "updated": 2000}
+            },
+            "messages": [
+                {"id": "m1", "type": "user", "time": {"created": 1001}, "text": "hi"},
+                {"id": "m2", "type": "idle", "time": {"created": 1002}, "outcome": "succeeded"}
+            ]
+        }))
+        .expect("encode OpenCode 2.6.3 fixture");
+        let facts = collect_facts(AgentKind::OpenCode, &with_info_outcome, None)
+            .expect("collect OpenCode 2.6.3 facts");
+        assert!(facts.terminal);
+        assert!(
+            facts.timestamps.len() >= 4,
+            "expected info + message envelope timestamps, got {:?}",
+            facts.timestamps
+        );
+
+        let message_idle_only = serde_json::to_vec(&serde_json::json!({
+            "info": {"id": "ses_active", "location": {"directory": "/repo"}},
+            "messages": [
+                {"id": "m1", "type": "user", "text": "hi"},
+                {"id": "m2", "type": "idle", "outcome": "succeeded"}
+            ]
+        }))
+        .expect("encode active session with idle message");
+        let active_facts = collect_facts(AgentKind::OpenCode, &message_idle_only, None)
+            .expect("collect active facts");
+        assert!(!active_facts.terminal);
+    }
+
+    #[test]
     fn opencode_import_directory_conflicts_and_repository_scope_are_preserved() {
         let fixture = tempfile::tempdir().expect("create explicit repository-scope fixture");
         let repository = fixture.path().join("repo");
@@ -14537,6 +14689,250 @@ pub(crate) mod tests {
             "pure-redb repo must not create capture.db"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_263_tool_and_live_exports_import_and_replay_idempotently() {
+        let (_tmp, conn, root, scope) = cov2_runtime_store_setup().await;
+        let storage = root.join(util::ROOT_DIR);
+
+        let tool_export = serde_json::json!({
+            "info": {
+                "id": "ses_v263_tool",
+                "projectID": "prj_263",
+                "cost": 0,
+                "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "outcome": "succeeded",
+                "time": {"created": 1700000000000_i64, "updated": 1700000002000_i64, "idle": 1700000002000_i64},
+                "title": "tool test",
+                "location": {"directory": &root}
+            },
+            "messages": [
+                {"id": "msg_u1", "time": {"created": 1700000000100_i64}, "text": "Write tool file", "files": [], "type": "user"},
+                {
+                    "id": "msg_a1",
+                    "time": {"created": 1700000000200_i64, "completed": 1700000001000_i64},
+                    "type": "assistant",
+                    "agent": "build",
+                    "model": {"id": "m", "providerID": "p"},
+                    "content": [
+                        {
+                            "type": "tool",
+                            "id": "call_tool_1",
+                            "name": "write",
+                            "executed": false,
+                            "state": {
+                                "status": "completed",
+                                "input": {"path": "tool.txt", "content": "hello tool"},
+                                "content": [{"type": "text", "text": "Created file successfully"}],
+                                "metadata": {"truncated": false}
+                            },
+                            "time": {"created": 1700000000200_i64, "ran": 1700000000500_i64, "completed": 1700000000600_i64}
+                        },
+                        {"type": "text", "text": "Done."}
+                    ],
+                    "finish": "stop",
+                    "rawFinish": "stop",
+                    "cost": 0,
+                    "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+                },
+                {"id": "msg_i1", "time": {"created": 1700000002000_i64}, "type": "idle", "outcome": "succeeded"}
+            ]
+        });
+
+        let live_export = serde_json::json!({
+            "info": {
+                "id": "ses_v263_live",
+                "projectID": "prj_263",
+                "cost": 0.001,
+                "tokens": {"input": 100, "output": 10, "reasoning": 5, "cache": {"read": 0, "write": 0}},
+                "outcome": "succeeded",
+                "time": {"created": 1700000000000_i64, "busy": 1700000000100_i64, "updated": 1700000002000_i64, "idle": 1700000002000_i64},
+                "title": "live 263",
+                "location": {"directory": &root}
+            },
+            "messages": [
+                {"id": "msg_u1", "time": {"created": 1700000000100_i64}, "text": "Create hello2.txt", "files": [], "type": "user"},
+                {
+                    "id": "msg_a1",
+                    "time": {"created": 1700000000200_i64, "firstToken": 1700000000300_i64, "streamed": 1700000000400_i64, "completed": 1700000000500_i64},
+                    "type": "assistant",
+                    "agent": "build",
+                    "model": {"id": "deepseek-flash", "providerID": "deepseek"},
+                    "credentialID": "cred_secret_v263",
+                    "content": [
+                        {
+                            "type": "reasoning",
+                            "text": "Plan hello2 write.",
+                            "native": {"reasoningField": "reasoning_content"},
+                            "time": {"created": 1700000000300_i64, "completed": 1700000000350_i64}
+                        },
+                        {
+                            "type": "tool",
+                            "id": "call_live_1",
+                            "name": "write",
+                            "executed": false,
+                            "state": {
+                                "status": "completed",
+                                "input": {"path": "hello2.txt", "content": "hi"},
+                                "content": [{"type": "text", "text": "Created file successfully"}],
+                                "metadata": {"truncated": false}
+                            },
+                            "time": {"created": 1700000000360_i64, "ran": 1700000000400_i64, "completed": 1700000000450_i64}
+                        }
+                    ],
+                    "finish": "tool-calls",
+                    "rawFinish": "tool_calls",
+                    "cost": 0.0005,
+                    "tokens": {"input": 80, "output": 8, "reasoning": 5, "cache": {"read": 0, "write": 0}}
+                },
+                {
+                    "id": "msg_a2",
+                    "time": {"created": 1700000000600_i64, "firstToken": 1700000000700_i64, "streamed": 1700000000750_i64, "completed": 1700000000800_i64},
+                    "type": "assistant",
+                    "agent": "build",
+                    "model": {"id": "deepseek-flash", "providerID": "deepseek"},
+                    "credentialID": "cred_secret_v263",
+                    "content": [{"type": "text", "text": "Done."}],
+                    "finish": "stop",
+                    "rawFinish": "stop",
+                    "cost": 0.0001,
+                    "tokens": {"input": 20, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+                },
+                {"id": "msg_i1", "time": {"created": 1700000002000_i64}, "type": "idle", "outcome": "succeeded"}
+            ]
+        });
+
+        for (sid, doc) in [
+            ("ses_v263_tool", tool_export),
+            ("ses_v263_live", live_export),
+        ] {
+            // Pretty-printed JSON mimics real `opencode session export`: raw byte
+            // length > compacted ordinary bytes after scrubbing `state.metadata`,
+            // `credentialID`, and id-less `native.reasoningField`.
+            let raw_bytes = serde_json::to_vec_pretty(&doc).expect("pretty v2.6.3 fixture");
+
+            let run_once = |bytes: Vec<u8>| {
+                let conn = &conn;
+                let root = &root;
+                let scope = &scope;
+                let storage = &storage;
+                async move {
+                    let (mut projection, native) = prepare_import_projection_with_reasoning(
+                        AgentKind::OpenCode,
+                        import_provider_commitment(sid),
+                        bytes,
+                        Instant::now() + Duration::from_secs(30),
+                    )
+                    .expect("v2.6.3 export prepares cleanly");
+                    assert!(native.is_none());
+                    let dto = projection
+                        .coverage_runtime
+                        .take()
+                        .expect("OpenCode carries runtime metadata");
+                    let (turns, classifier_rejected, source_partial) =
+                        super::super::observed_agents::coverage::decode_redacted_import_runtime(
+                            dto,
+                            "opencode",
+                            &projection.turns,
+                            &projection.session_state,
+                            Instant::now() + Duration::from_secs(30),
+                        )
+                        .expect("decode runtime");
+                    assert!(!source_partial, "{sid} must not be marked partial");
+                    let runtime = CaptureCoverageRuntime {
+                        turns,
+                        classifier_rejected,
+                        source_partial,
+                    };
+                    let source_preimage =
+                        import_source_preimage(AgentKind::OpenCode, "export", sid, sid)
+                            .expect("source preimage");
+                    let source_commitment =
+                        super::super::capture::key::derive_capture_source_commitment_in_scope_until(
+                            conn,
+                            scope,
+                            storage,
+                            root,
+                            super::super::capture::key::CaptureSourceCommitmentDomain::ImportSourceV2,
+                            &source_preimage,
+                            Instant::now() + Duration::from_secs(30),
+                        )
+                        .await
+                        .expect("source commitment");
+                    let snapshot_preimage = projection
+                        .transcript_snapshot
+                        .as_ref()
+                        .expect("snapshot")
+                        .redacted_digest_preimage()
+                        .expect("snapshot preimage");
+                    let snapshot_commitment =
+                        super::super::capture::key::derive_snapshot_content_commitment_in_scope_until(
+                            conn,
+                            scope,
+                            storage,
+                            root,
+                            &snapshot_preimage,
+                            Instant::now() + Duration::from_secs(30),
+                        )
+                        .await
+                        .expect("snapshot commitment");
+                    assert!(
+                        projection
+                            .transcript_snapshot
+                            .as_mut()
+                            .expect("snapshot")
+                            .bind_source_commitment(snapshot_commitment)
+                    );
+                    let mut request = import_request_from_projection(
+                        AgentKind::OpenCode,
+                        sid.to_owned(),
+                        "export".to_owned(),
+                        source_commitment,
+                        root.to_path_buf(),
+                        projection,
+                    );
+                    request.capture_scope = Some(scope.clone());
+                    let existing = load_existing_session_ownership_in_scope(
+                        conn,
+                        AgentKind::OpenCode,
+                        sid,
+                        scope,
+                    )
+                    .await
+                    .expect("existing ownership");
+                    validate_scoped_prepared_existing_session(&mut request, existing.as_ref())
+                        .expect("validate existing");
+                    super::super::authorized_read::with_test_helper_program(
+                        native_import_test_helper_program(),
+                        import_prepared_with_subagent_discovery_and_runtime(
+                            conn,
+                            storage,
+                            request,
+                            commit_deadline_after(Duration::from_secs(30)),
+                            super::super::subagent_content::SubagentDiscovery::default(),
+                            None,
+                            Some(runtime),
+                        ),
+                    )
+                    .await
+                }
+            };
+
+            let first = run_once(raw_bytes.clone())
+                .await
+                .unwrap_or_else(|err| panic!("{sid} first import failed: {err:#}"));
+            assert_eq!(first.summary.checkpoints_written, 1, "{sid} first");
+            assert!(!first.summary.partial, "{sid} first non-partial");
+
+            let second = run_once(raw_bytes)
+                .await
+                .unwrap_or_else(|err| panic!("{sid} repeat import failed: {err:#}"));
+            assert_eq!(second.summary.checkpoints_written, 0, "{sid} repeat");
+            assert_eq!(second.summary.skipped_covered, 1, "{sid} skipped");
+            assert!(!second.summary.partial, "{sid} repeat non-partial");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -15380,6 +15776,14 @@ mod reasoning_transport_tests {
         .err()
         .unwrap();
         assert_transport_rejected_before_native_proof(&error);
+        projection.coverage_runtime = Some(serde_json::from_str(
+            r#"{"version":1,"classifier_rejected":false,"source_partial":false,"turns":[{"schema_version":2,"agent_kind":"claude_code","logical_turn_key":"u","ordinal":0,"completeness":"complete","records":[{"type":"reasoning","provider":"claude_code","source_kind":"thinking","text":"visible"}]}]}"#).unwrap());
+        assert!(
+            validate_prepared_runtime_response(AgentKind::ClaudeCode, &projection, false).is_ok()
+        );
+        assert!(
+            validate_prepared_runtime_response(AgentKind::ClaudeCode, &projection, true).is_err()
+        );
         projection.coverage_runtime = Some(serde_json::from_str(
             r#"{"version":1,"classifier_rejected":false,"source_partial":false,"turns":[{"schema_version":2,"agent_kind":"opencode","logical_turn_key":"u","ordinal":0,"completeness":"complete","records":[{"type":"reasoning","provider":"opencode","source_kind":"reasoning","text":"visible"}]}]}"#).unwrap());
         assert!(

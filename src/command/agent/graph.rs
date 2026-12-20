@@ -688,7 +688,7 @@ fn graph_store_error(action: &str) -> CliError {
         .with_hint("run `libra agent doctor` to inspect the capture catalog.")
 }
 
-fn safe_display(value: &str) -> String {
+pub(super) fn safe_display(value: &str) -> String {
     let mut output = value
         .chars()
         .filter(|character| !character.is_control())

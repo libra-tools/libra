@@ -2037,7 +2037,7 @@ an erased or out-of-scope session; it does not create a new local link, and
 `--no-agent-trailer` does not delete inherited message text.
 
 Codex ordinary reasoning retention accepts source-pinned rollout writer
-versions 0.162.1 and 0.163.0. Nonempty `encrypted_content` from authorized
+versions 0.162.1 through 0.178.x. Nonempty `encrypted_content` from authorized
 rollout and compacted history is preserved as unproven ordinary data; readable
 summary text is independent of opaque bytes. `agent doctor --repair` can append
 an idempotent `codex_legacy_reasoning_revision` for a current-scope,

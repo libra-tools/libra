@@ -9014,13 +9014,13 @@ fn pi_asset_doctor_reports_a_pi_version_drift() {
         diagnosis.findings.iter().any(|finding| matches!(
             finding,
             PiDiagnostic::VersionDrift { installed, audited }
-                if installed == "1.5.0" && *audited == "1.4.0"
+                if installed == "1.5.0" && *audited == "1.10.0"
         )),
         "{:?}",
         diagnosis.findings
     );
 
-    std::fs::write(&fake, b"#!/bin/sh\necho 1.4.0\n").expect("fake audited pi");
+    std::fs::write(&fake, b"#!/bin/sh\necho 1.10.0\n").expect("fake audited pi");
     let diagnosis =
         diagnose_pi_project(temp.path(), Some(&fake), PiProjectTrust::Granted).expect("diagnose");
     assert!(

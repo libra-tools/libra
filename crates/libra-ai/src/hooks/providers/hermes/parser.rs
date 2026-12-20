@@ -29,6 +29,15 @@ const OBSERVERS: &[&str] = &[
     "agent_loop_stopped",
 ];
 
+/// Hermes v1.0.2 local session ids are `local-` plus 64 hex digits (70
+/// characters); older ids are shorter. Anything over the cap, with path
+/// separators, control characters, or `..` stays out.
+const MAX_SESSION_ID_LEN: usize = 128;
+/// Hermes v1.0.2 `turn_id` composes two session ids and a suffix (~150).
+const MAX_TURN_ID_LEN: usize = 256;
+const MAX_MESSAGE_ID_LEN: usize = 256;
+const MAX_EVENT_ID_LEN: usize = 1024;
+
 /// Admit or refuse a session value before any message body is walked.
 pub fn parse_hermes_scope_value(
     value: &Value,
@@ -74,7 +83,9 @@ pub fn hermes_event_is_ingested(name: &str) -> bool {
 
 /// Decode one proven observer. Control hooks, subagent events, and message
 /// bodies are not accepted. `on_session_end` is a turn result, not session
-/// teardown.
+/// teardown. `on_session_finalize` and `agent_loop_stopped` in Hermes v1.0.2
+/// may omit `turn_id`/`message_id`; those fields then fall back to the
+/// session id (and the event's fixed phase).
 pub fn parse_hermes_hook_event(
     hook_event_name: &str,
     envelope: &SessionHookEnvelope,
@@ -109,10 +120,52 @@ pub fn parse_hermes_hook_event(
     if let HermesScopeDecision::Refuse(reason) = decision {
         bail!(reason);
     }
-    let turn_id = required_text(&envelope.extra, "turn_id")?;
-    let message_id = required_text(&envelope.extra, "message_id")?;
-    let phase = required_text(&envelope.extra, "phase")?;
-    let event_id = required_text(&envelope.extra, "event_id")?;
+    if !valid_identity(&envelope.session_id, MAX_SESSION_ID_LEN) {
+        bail!("hermes hook session id is not valid");
+    }
+    let boundary = matches!(
+        hook_event_name,
+        "on_session_finalize" | "agent_loop_stopped"
+    );
+    let turn_id = match text_field(envelope.extra.get("turn_id")) {
+        Some(value) if !value.is_empty() => value,
+        _ if boundary => envelope.session_id.clone(),
+        _ => bail!("hermes hook is missing an identity field"),
+    };
+    if !valid_identity(&turn_id, MAX_TURN_ID_LEN) {
+        bail!("hermes hook identity field is not valid");
+    }
+    let message_id = match text_field(envelope.extra.get("message_id")) {
+        Some(value) if !value.is_empty() => value,
+        _ if boundary => turn_id.clone(),
+        _ => bail!("hermes hook is missing an identity field"),
+    };
+    if !valid_identity(&message_id, MAX_MESSAGE_ID_LEN) {
+        bail!("hermes hook identity field is not valid");
+    }
+    let default_phase = match hook_event_name {
+        "on_session_finalize" => "session",
+        "agent_loop_stopped" => "interrupt",
+        _ => "turn",
+    };
+    let phase = match text_field(envelope.extra.get("phase")) {
+        Some(value) if !value.is_empty() => value,
+        _ if boundary => default_phase.to_string(),
+        _ => bail!("hermes hook is missing an identity field"),
+    };
+    if !valid_identity(&phase, 64) {
+        bail!("hermes hook identity field is not valid");
+    }
+    let event_id = match text_field(envelope.extra.get("event_id")) {
+        Some(value) if !value.is_empty() => value,
+        _ => format!(
+            "{}|{}|{}|{}|{}",
+            envelope.session_id, turn_id, message_id, phase, hook_event_name
+        ),
+    };
+    if !valid_identity(&event_id, MAX_EVENT_ID_LEN) {
+        bail!("hermes hook identity field is not valid");
+    }
     let outcome = text_field(envelope.extra.get("outcome"));
     let kind = lifecycle_kind(hook_event_name, outcome.as_deref())?;
     Ok(LifecycleEvent {
@@ -136,11 +189,14 @@ pub fn parse_hermes_hook_event(
     })
 }
 
-fn required_text(extra: &Map<String, Value>, key: &str) -> Result<String> {
-    match text_field(extra.get(key)) {
-        Some(value) if !value.is_empty() => Ok(value),
-        _ => bail!("hermes hook is missing an identity field"),
-    }
+fn valid_identity(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= limit
+        && !value.contains("..")
+        && !value.contains(['/', '\\'])
+        && value
+            .chars()
+            .all(|character| !character.is_whitespace() && !character.is_control())
 }
 
 fn lifecycle_kind(event: &str, outcome: Option<&str>) -> Result<LifecycleEventKind> {
@@ -154,5 +210,56 @@ fn lifecycle_kind(event: &str, outcome: Option<&str>) -> Result<LifecycleEventKi
             _ => bail!("hermes turn outcome is not recognized"),
         },
         _ => bail!("unsupported hermes hook event"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermes_identity_accepts_v1_session_and_turn_ids() {
+        let session = format!("local-{}", "a".repeat(64));
+        assert_eq!(session.len(), 70);
+        assert!(valid_identity(&session, MAX_SESSION_ID_LEN));
+        let turn = format!("{session}:{session}:96163b06");
+        assert!(valid_identity(&turn, MAX_TURN_ID_LEN));
+        assert!(valid_identity("hermes-observe-1", MAX_SESSION_ID_LEN));
+    }
+
+    #[test]
+    fn hermes_identity_rejects_oversized_path_and_control_values() {
+        assert!(!valid_identity("", MAX_SESSION_ID_LEN));
+        assert!(!valid_identity(
+            &"a".repeat(MAX_SESSION_ID_LEN + 1),
+            MAX_SESSION_ID_LEN
+        ));
+        assert!(!valid_identity(
+            &"a".repeat(MAX_TURN_ID_LEN + 1),
+            MAX_TURN_ID_LEN
+        ));
+        assert!(!valid_identity("../escape", MAX_SESSION_ID_LEN));
+        assert!(!valid_identity("a/b", MAX_SESSION_ID_LEN));
+        assert!(!valid_identity("a\\b", MAX_SESSION_ID_LEN));
+        assert!(!valid_identity("a b", MAX_SESSION_ID_LEN));
+        assert!(!valid_identity("a\nb", MAX_SESSION_ID_LEN));
+    }
+
+    #[test]
+    fn hermes_lifecycle_kinds_map_finalize_and_interrupt() {
+        assert_eq!(
+            lifecycle_kind("on_session_finalize", None).expect("finalize kind"),
+            LifecycleEventKind::SessionEnd
+        );
+        assert_eq!(
+            lifecycle_kind("agent_loop_stopped", None).expect("interrupt kind"),
+            LifecycleEventKind::TurnInterrupted
+        );
+        assert_eq!(
+            lifecycle_kind("on_session_end", Some("completed")).expect("turn end kind"),
+            LifecycleEventKind::TurnEnd
+        );
+        assert!(lifecycle_kind("on_session_end", Some("mystery")).is_err());
+        assert!(lifecycle_kind("pre_tool_call", None).is_err());
     }
 }

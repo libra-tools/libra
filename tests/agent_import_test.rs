@@ -1082,6 +1082,206 @@ async fn agent_import_derives_working_dir_and_is_idempotent() {
     );
 }
 
+/// A Claude Code session as 2.1 writes it: one content block per line, with
+/// signed, unsigned, empty and redacted thinking. `turn-plain` has no readable
+/// thinking. `terminal` appends the record that ends the session.
+#[cfg(feature = "storage-sqlite")]
+fn claude_thinking_transcript(cwd: &Path, session_id: &str, terminal: bool) -> String {
+    let user = |uuid: &str, text: &str| ("user", uuid.to_string(), json!(text));
+    let assistant = |uuid: &str, block: Value| ("assistant", uuid.to_string(), json!([block]));
+    let entries = [
+        user("turn-signed", "inspect the repo"),
+        assistant(
+            "a1",
+            json!({"type": "thinking", "thinking": "signed thought AKIAAAAAAAAAAAAAAAAA",
+                "signature": "SIGNATURE-CANARY"}),
+        ),
+        assistant(
+            "a2",
+            json!({"type": "tool_use", "id": "toolu_1", "name": "Read",
+                "input": {"file_path": "README.md", "limit": 3}}),
+        ),
+        (
+            "user",
+            "r1".to_string(),
+            json!([{"type": "tool_result", "tool_use_id": "toolu_1", "content": "contents"}]),
+        ),
+        assistant("a3", json!({"type": "text", "text": "read it"})),
+        user("turn-plain", "thanks"),
+        assistant(
+            "a4",
+            json!({"type": "thinking", "thinking": "", "signature": "SIGNATURE-CANARY"}),
+        ),
+        assistant("a5", json!({"type": "text", "text": "welcome"})),
+        user("turn-unsigned", "one more"),
+        assistant(
+            "a6",
+            json!({"type": "thinking", "thinking": "unsigned thought"}),
+        ),
+        assistant(
+            "a7",
+            json!({"type": "redacted_thinking", "data": "REDACTED-DATA-CANARY"}),
+        ),
+        assistant("a8", json!({"type": "text", "text": "done"})),
+    ];
+    let mut lines = entries
+        .into_iter()
+        .enumerate()
+        .map(|(second, (role, uuid, content))| {
+            json!({
+                "type": role, "uuid": uuid, "sessionId": session_id, "cwd": cwd,
+                "timestamp": format!("2026-07-15T01:00:{second:02}Z"),
+                "message": {"role": role, "content": content}
+            })
+        })
+        .collect::<Vec<_>>();
+    if terminal {
+        lines.push(json!({
+            "type": "session_end", "sessionId": session_id, "cwd": cwd,
+            "timestamp": "2026-07-15T01:01:00Z"
+        }));
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn import_claude_path(fixture: &ImportRepo, path: &Path) -> Value {
+    let path = path_arg(path);
+    let output = fixture.run(&[
+        "agent",
+        "import",
+        "--path",
+        path.as_str(),
+        "--agent",
+        "claude-code",
+        "--yes",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "Claude import: {}",
+        describe(&output)
+    );
+    let body: Value = serde_json::from_slice(&output.stdout).expect("import JSON");
+    body["data"]["results"][0].clone()
+}
+
+/// Sessions with signed or unsigned thinking import instead of failing with
+/// LBR-AGENT-020. Thinking turns are claimed as coverage v2, the rest keep v1,
+/// and a replay writes nothing.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn agent_import_claude_thinking_is_typed_and_idempotent() {
+    let fixture = ImportRepo::init();
+    let session_id = "thinking-import";
+    let path = fixture.transcript_path(session_id);
+    std::fs::create_dir_all(path.parent().expect("transcript parent"))
+        .expect("create transcript dir");
+    std::fs::write(
+        &path,
+        claude_thinking_transcript(&fixture.repo, session_id, false),
+    )
+    .expect("write open session");
+
+    let first = import_claude_path(&fixture, &path);
+    assert_eq!(first["status"], "imported");
+    assert_eq!(first["checkpoints_written"], 3);
+    let claims = || {
+        fixture.text_rows(
+            "SELECT logical_turn_key || ' v' || coverage_schema_version || ' ' || state \
+                 || ' ' || completeness AS row \
+             FROM agent_coverage_claim ORDER BY logical_turn_key",
+            "row",
+        )
+    };
+    assert_eq!(
+        claims().await,
+        [
+            "turn-plain v1 catalog_committed complete",
+            "turn-signed v2 catalog_committed complete",
+            "turn-unsigned v2 catalog_committed incomplete",
+        ]
+    );
+    let replay = import_claude_path(&fixture, &path);
+    assert_eq!(replay["status"], "noop");
+    assert_eq!(replay["checkpoints_written"], 0);
+
+    // Ending the session upgrades only its open last turn.
+    std::fs::write(
+        &path,
+        claude_thinking_transcript(&fixture.repo, session_id, true),
+    )
+    .expect("write ended session");
+    let ended = import_claude_path(&fixture, &path);
+    assert_eq!(ended["checkpoints_written"], 1);
+    assert_eq!(
+        claims().await[2],
+        "turn-unsigned v2 catalog_committed complete"
+    );
+    let replay = import_claude_path(&fixture, &path);
+    assert_eq!(replay["status"], "noop");
+
+    // The stored turns hold the redacted thinking and no opaque provider field.
+    let storage = fixture.repo.join(".libra");
+    let mut stored = String::new();
+    for row in fixture
+        .text_rows(
+            "SELECT checkpoint_id || ' ' || tree_oid AS row FROM agent_checkpoint",
+            "row",
+        )
+        .await
+    {
+        let (checkpoint_id, tree_oid) = row.split_once(' ').expect("checkpoint id and tree oid");
+        stored.push_str(&String::from_utf8_lossy(&read_checkpoint_blob(
+            &storage,
+            tree_oid,
+            checkpoint_id,
+            &["transcript", "claude_code.jsonl"],
+        )));
+    }
+    for text in ["signed thought <REDACTED:", "unsigned thought"] {
+        assert!(stored.contains(text), "missing {text:?}: {stored}");
+    }
+    for secret in ["AKIAAAAAAAAAAAAAAAAA", "CANARY"] {
+        assert!(!stored.contains(secret), "stored {secret:?}: {stored}");
+    }
+}
+
+/// Live capture and import give a thinking turn one coverage-v2 identity, so
+/// importing a captured session adds no checkpoint.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn agent_import_claude_thinking_skips_live_covered_turns() {
+    let fixture = ImportRepo::init();
+    let session_id = "thinking-live";
+    let path = fixture.discoverable_transcript_path(session_id);
+    std::fs::create_dir_all(path.parent().expect("transcript parent"))
+        .expect("create transcript dir");
+    std::fs::write(
+        &path,
+        claude_thinking_transcript(&fixture.repo, session_id, true),
+    )
+    .expect("write session");
+    let live = fixture.session_end_hook(session_id, &path);
+    assert!(live.status.success(), "live hook: {}", describe(&live));
+    let claims = || {
+        fixture.text_rows(
+            "SELECT logical_turn_key || ' v' || coverage_schema_version || ' ' \
+                 || coverage_digest AS row \
+             FROM agent_coverage_claim ORDER BY logical_turn_key",
+            "row",
+        )
+    };
+    let live_claims = claims().await;
+    assert_eq!(live_claims.len(), 3, "{live_claims:?}");
+    assert!(live_claims[1].starts_with("turn-signed v2 "));
+
+    let imported = import_claude_path(&fixture, &path);
+    assert_eq!(imported["status"], "noop");
+    assert_eq!(imported["checkpoints_written"], 0);
+    assert_eq!(claims().await, live_claims);
+}
+
 /// ACF-08: the post-consent importer must cross the same bounded snapshot
 /// boundary as live capture before it normalizes or persists any source
 /// evidence. The durable checkpoint carries only the safe projection, not a

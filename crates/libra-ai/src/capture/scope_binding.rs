@@ -213,6 +213,8 @@ pub enum ActiveRepositoryFailureClass {
     ObjectFormatUnreadable,
     /// `core.objectformat` names an object format this build does not support.
     ObjectFormatUnsupported,
+    /// Repository storage path is blocked by protected-repository storage guard.
+    ProtectedRepositoryStorage,
 }
 
 impl ActiveRepositoryFailureClass {
@@ -224,6 +226,7 @@ impl ActiveRepositoryFailureClass {
             Self::DatabaseUnavailable => "the active repository database could not be opened",
             Self::ObjectFormatUnreadable => "the active repository object format could not be read",
             Self::ObjectFormatUnsupported => "the active repository object format is not supported",
+            Self::ProtectedRepositoryStorage => "the active repository storage is protected",
         }
     }
 
@@ -346,12 +349,23 @@ pub fn trusted_active_repository_failure(class: ActiveRepositoryFailureClass) ->
 /// non-Unix capability path: discovery `Ok(None)` (no Libra repository at
 /// all) is the unverified [`HookNoActiveRepository`], while a discovery error
 /// is damage to an existing active worktree and stays trusted.
+fn is_protected_repository_storage_io_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|detail| detail.is::<crate::utils::util::ProtectedRepositoryStorage>())
+}
+
 fn classify_active_request_scope(
     discovered: std::io::Result<Option<crate::internal::worktree_scope::RequestScope>>,
 ) -> Result<crate::internal::worktree_scope::RequestScope> {
     match discovered {
         Ok(Some(active)) => Ok(active),
         Ok(None) => Err(no_active_repository_scope_binding_failure()),
+        Err(error) if is_protected_repository_storage_io_error(&error) => {
+            Err(trusted_active_repository_failure(
+                ActiveRepositoryFailureClass::ProtectedRepositoryStorage,
+            ))
+        }
         Err(_) => Err(active_worktree_unresolved()),
     }
 }
@@ -2485,12 +2499,28 @@ mod tests {
             "the classified scope failure must not carry the discovery error's path: {resolved:#}"
         );
 
+        if let Err(protected_err) = crate::utils::util::check_protected_repository_path(
+            &Path::new(env!("LIBRA_WORKSPACE_ROOT")).join(".libra"),
+        ) {
+            let protected = classify_active_request_scope(Err(protected_err))
+                .expect_err("protected repository storage error must not resolve");
+            assert!(
+                protected
+                    .chain()
+                    .any(|cause| cause.is::<HookTrustedScopeBindingFailure>())
+                    && active_repository_failure_class(&protected)
+                        == Some(ActiveRepositoryFailureClass::ProtectedRepositoryStorage),
+                "protected repository storage must preserve ProtectedRepositoryStorage class: {protected:#}"
+            );
+        }
+
         for class in [
             ActiveRepositoryFailureClass::StorageUnresolved,
             ActiveRepositoryFailureClass::DatabaseMissing,
             ActiveRepositoryFailureClass::DatabaseUnavailable,
             ActiveRepositoryFailureClass::ObjectFormatUnreadable,
             ActiveRepositoryFailureClass::ObjectFormatUnsupported,
+            ActiveRepositoryFailureClass::ProtectedRepositoryStorage,
         ] {
             let frame = serde_json::to_vec(&ScopeBindingHelperResponse::TrustedRepositoryFailure {
                 reason: class,

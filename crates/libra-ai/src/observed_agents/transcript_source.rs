@@ -349,24 +349,29 @@ pub(crate) fn normalize_macos_system_directory_alias(path: &Path) -> PathBuf {
     }
 }
 
+pub(crate) fn env_provider_dir(var: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(var)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 fn provider_root_containing(adapter: &dyn ObservedAgent, canonical_path: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("LIBRA_TEST_HOME")
-        .map(PathBuf::from)
-        .or_else(crate::utils::util::home_dir)?;
-    adapter.protected_dirs().iter().find_map(|dir| {
-        let root = if *dir == ".codex" {
-            match std::env::var_os("CODEX_HOME").map(PathBuf::from) {
-                Some(path) if path.is_absolute() => path,
-                _ => home.join(dir),
-            }
-        } else {
-            home.join(dir)
-        };
-        let root = normalize_macos_system_directory_alias(&root)
-            .canonicalize()
-            .ok()?;
-        canonical_path.starts_with(&root).then_some(root)
-    })
+    configured_provider_roots(adapter)
+        .into_iter()
+        .find_map(|root| {
+            let root = root.canonicalize().ok()?;
+            canonical_path.starts_with(&root).then_some(root)
+        })
 }
 
 /// Configured path spelling for legacy discovery results. This is data,
@@ -375,17 +380,41 @@ pub(crate) fn configured_provider_root_spellings(adapter: &dyn ObservedAgent) ->
     let home = std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
         .or_else(crate::utils::util::home_dir);
-    adapter
-        .protected_dirs()
-        .iter()
-        .filter_map(|dir| {
-            let explicit = (*dir == ".codex")
-                .then(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .flatten()
-                .filter(|path| path.is_absolute());
-            explicit.or_else(|| home.as_ref().map(|home| home.join(dir)))
-        })
-        .collect()
+    let mut roots = Vec::new();
+    for dir in adapter.protected_dirs() {
+        match *dir {
+            ".codex" => {
+                if let Some(explicit) = env_provider_dir("CODEX_HOME") {
+                    roots.push(explicit);
+                } else if let Some(home) = home.as_ref() {
+                    roots.push(home.join(dir));
+                }
+            }
+            ".claude" => {
+                if let Some(explicit) = env_provider_dir("CLAUDE_CONFIG_DIR") {
+                    roots.push(explicit);
+                } else if let Some(home) = home.as_ref() {
+                    roots.push(home.join(dir));
+                }
+            }
+            ".pi" => {
+                if let Some(session_dir) = env_provider_dir("PI_CODING_AGENT_SESSION_DIR") {
+                    roots.push(session_dir);
+                }
+                if let Some(agent_dir) = env_provider_dir("PI_CODING_AGENT_DIR") {
+                    roots.push(agent_dir);
+                } else if let Some(home) = home.as_ref() {
+                    roots.push(home.join(dir));
+                }
+            }
+            _ => {
+                if let Some(home) = home.as_ref() {
+                    roots.push(home.join(dir));
+                }
+            }
+        }
+    }
+    roots
 }
 
 pub(crate) fn configured_provider_roots(adapter: &dyn ObservedAgent) -> Vec<PathBuf> {

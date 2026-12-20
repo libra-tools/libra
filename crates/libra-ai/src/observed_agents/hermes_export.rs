@@ -18,7 +18,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use super::{
     builtin::hermes::{
         HermesReadLimits, HermesScope, HermesSourceRequest, HermesSourceStatus, HermesTranscript,
-        hermes_worker_frame, read_hermes_source,
+        hermes_session_id_is_valid, hermes_worker_frame, read_hermes_source,
     },
     trust::{self, HERMES_EXPORTER_SLUG, TrustRecord},
 };
@@ -638,13 +638,9 @@ fn request_is_safe(request: &HermesLiveRequest) -> bool {
 }
 
 fn session_id_is_safe(session_id: &str) -> bool {
-    // One argv token. Hook admission allows 128 characters. A Hermes local
-    // id is `local-` plus 64 hex digits, which is 70 characters.
-    !session_id.is_empty()
-        && session_id.len() <= 128
-        && session_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    // One argv token. 70-character `local-<64hex>` ids from Hermes v1.0.2
+    // pass; hook admission, the reader and the exporter share one grammar.
+    hermes_session_id_is_valid(session_id)
 }
 
 /// Absolute `HERMES_HOME` only. A missing or relative value is not forwarded,

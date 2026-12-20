@@ -125,11 +125,13 @@ pub(super) fn install_gemini_hooks(options: &ProviderInstallOptions) -> Result<(
 
     if changed {
         write_json_settings(&settings_path, &settings, "Gemini")?;
-        println!(
-            "Installed Gemini hook forwarding at {}",
-            settings_path.display()
-        );
-    } else {
+        if !options.quiet {
+            println!(
+                "Installed Gemini hook forwarding at {}",
+                settings_path.display()
+            );
+        }
+    } else if !options.quiet {
         println!(
             "Gemini hook forwarding is already up to date at {}",
             settings_path.display()
@@ -140,12 +142,18 @@ pub(super) fn install_gemini_hooks(options: &ProviderInstallOptions) -> Result<(
 }
 
 pub(super) fn uninstall_gemini_hooks() -> Result<()> {
+    uninstall_gemini_hooks_with_options(false)
+}
+
+pub(super) fn uninstall_gemini_hooks_with_options(quiet: bool) -> Result<()> {
     let settings_path = gemini_settings_path()?;
     if !settings_path.exists() {
-        println!(
-            "Gemini hook settings not found at {}",
-            settings_path.display()
-        );
+        if !quiet {
+            println!(
+                "Gemini hook settings not found at {}",
+                settings_path.display()
+            );
+        }
         return Ok(());
     }
 
@@ -153,11 +161,13 @@ pub(super) fn uninstall_gemini_hooks() -> Result<()> {
     let changed = remove_libra_gemini_hooks(&mut settings)?;
     if changed {
         write_json_settings(&settings_path, &settings, "Gemini")?;
-        println!(
-            "Removed Gemini hook forwarding at {}",
-            settings_path.display()
-        );
-    } else {
+        if !quiet {
+            println!(
+                "Removed Gemini hook forwarding at {}",
+                settings_path.display()
+            );
+        }
+    } else if !quiet {
         println!(
             "No Libra-managed Gemini hooks found at {}",
             settings_path.display()

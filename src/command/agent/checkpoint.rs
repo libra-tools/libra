@@ -696,6 +696,7 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
                             "no checkpoint matches id '{}'",
                             args.checkpoint_id
                         ))
+                        .with_stable_code(StableErrorCode::CliInvalidTarget)
                     })?;
                 (rec.parent_commit, rec.traces_commit)
             }
@@ -721,7 +722,8 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
                     return Err(CliError::fatal(format!(
                         "no checkpoint matches '{}': agent_checkpoint table not yet present (run `libra init`?)",
                         args.checkpoint_id
-                    )));
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget));
                 }
                 let backend = conn.get_database_backend();
                 let row = conn
@@ -738,6 +740,7 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
                             "no checkpoint matches id '{}'",
                             args.checkpoint_id
                         ))
+                        .with_stable_code(StableErrorCode::CliInvalidTarget)
                     })?;
                 let parent_commit: Option<String> = row.try_get_by("parent_commit").ok().flatten();
                 let traces_commit: String = row.try_get_by("traces_commit").unwrap_or_default();
@@ -804,6 +807,7 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
     // The answer is deliberately false until an identity-checked atomic
     // replacement primitive exists; dry-run must mirror that apply policy.
     let truncation_supported = false;
+    let dirty_paths = collect_rewind_dirty_paths(&plan).await?;
 
     if !args.apply {
         // dry-run path. We arrived here because either `--dry-run` was
@@ -815,6 +819,7 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
                 "traces_commit": traces_commit,
                 "would_restore_paths": plan.restore,
                 "would_delete_paths": plan.delete,
+                "dirty_paths": dirty_paths,
                 "applied": false,
                 "transcript_truncation_supported": truncation_supported,
             });
@@ -835,12 +840,33 @@ async fn rewind(args: CheckpointRewindArgs, output: &OutputConfig) -> CliResult<
         for path in &plan.delete {
             println!("  - {path}");
         }
+        if !dirty_paths.is_empty() {
+            println!("dirty/conflicting {} path(s):", dirty_paths.len());
+            for path in &dirty_paths {
+                println!("  ! {path}");
+            }
+            println!(
+                "Re-run with --apply --force to discard uncommitted changes and restore the working tree."
+            );
+            return Ok(());
+        }
         println!(
             "Re-run with --apply to restore the working tree. Provider \
              transcripts will remain untouched because secure, atomic \
              identity-checked rewinding is not available."
         );
         return Ok(());
+    }
+
+    if !dirty_paths.is_empty() && !args.force {
+        return Err(CliError::fatal(format!(
+            "refusing to rewind checkpoint '{}' while uncommitted or conflicting worktree changes exist ({} path(s): {})",
+            args.checkpoint_id,
+            dirty_paths.len(),
+            dirty_paths.join(", ")
+        ))
+        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+        .with_hint("commit or stash your changes first, or re-run with `--apply --force` to discard them."));
     }
 
     // --apply path: drive the typed restore for working-tree only,
@@ -1237,10 +1263,23 @@ pub(crate) fn build_rewind_plan(commit_oid: &ObjectHash) -> Result<RewindPlan, a
         .map_err(|e| anyhow::anyhow!("failed to load tree {}: {e}", commit.tree_id))?;
     let target: Vec<(PathBuf, ObjectHash)> = try_expand_tree_plain_items(&tree)?;
     let target_set: HashSet<PathBuf> = target.iter().map(|(p, _)| p.clone()).collect();
+    let workdir = util::try_working_dir().ok();
 
     let mut restore: Vec<String> = target
         .iter()
-        .map(|(p, _)| p.display().to_string())
+        .filter_map(|(rel_path, target_oid)| {
+            if let Some(root) = workdir.as_deref() {
+                let full = root.join(rel_path);
+                if let Ok(meta) = std::fs::symlink_metadata(&full)
+                    && meta.file_type().is_file()
+                    && let Ok(bytes) = std::fs::read(&full)
+                    && crate::utils::object::git_object_hash("blob", &bytes) == *target_oid
+                {
+                    return None;
+                }
+            }
+            Some(rel_path.display().to_string())
+        })
         .collect();
     restore.sort();
 
@@ -1268,6 +1307,60 @@ pub(crate) fn build_rewind_plan(commit_oid: &ObjectHash) -> Result<RewindPlan, a
     delete.sort();
 
     Ok(RewindPlan { restore, delete })
+}
+
+fn path_collides_with_restore(candidate: &str, restore_paths: &[String]) -> bool {
+    let candidate_prefix = format!("{candidate}/");
+    restore_paths.iter().any(|target| {
+        target == candidate
+            || target.starts_with(&candidate_prefix)
+            || candidate.starts_with(&format!("{target}/"))
+    })
+}
+
+async fn collect_rewind_dirty_paths(plan: &RewindPlan) -> Result<Vec<String>, CliError> {
+    use std::collections::BTreeSet;
+
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let mut dirty = BTreeSet::new();
+
+    let staged = crate::command::status::changes_to_be_committed_safe()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!(
+                "failed to inspect staged changes before rewind: {e}"
+            ))
+        })?;
+    for path in staged
+        .new
+        .iter()
+        .chain(staged.modified.iter())
+        .chain(staged.deleted.iter())
+    {
+        dirty.insert(norm(path));
+    }
+    for (from, to) in &staged.renamed {
+        dirty.insert(norm(from));
+        dirty.insert(norm(to));
+    }
+
+    let (unstaged, ignored) =
+        crate::command::status::changes_to_be_staged_split_safe().map_err(|e| {
+            CliError::fatal(format!(
+                "failed to inspect working-tree status before rewind: {e}"
+            ))
+        })?;
+    for path in unstaged.modified.iter().chain(unstaged.deleted.iter()) {
+        dirty.insert(norm(path));
+    }
+    for path in unstaged.new.iter().chain(ignored.new.iter()) {
+        let rel = norm(path);
+        if path_collides_with_restore(&rel, &plan.restore) {
+            dirty.insert(rel);
+        }
+    }
+
+    Ok(dirty.into_iter().collect())
 }
 
 /// Upper bound on the inflated size of checkpoint metadata objects (trees
@@ -1472,6 +1565,7 @@ async fn export_redb(
             .map_err(CliError::from)?
             .ok_or_else(|| {
                 CliError::fatal(format!("no checkpoint matches '{}'", args.checkpoint_id))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
             })?;
         let bytes =
             load_reasoning_artifact_bytes(storage, &rec.tree_oid, &rec.checkpoint_id, digest)?;
@@ -1534,6 +1628,7 @@ async fn export_redb(
         .map_err(CliError::from)?
         .ok_or_else(|| {
             CliError::fatal(format!("no checkpoint matches '{}'", args.checkpoint_id))
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
         })?;
     let row = CheckpointRow {
         checkpoint_id: rec.checkpoint_id,
@@ -1549,8 +1644,10 @@ async fn export_redb(
     let cap = max_transcript_read_bytes_with_store(config.as_ref())
         .await
         .map_err(|e| CliError::fatal(format!("read max_transcript_read_bytes config: {e:#}")))?;
-    let (bytes, truncated) = load_checkpoint_transcript_bytes(&row, cap)?;
+    let (bytes, truncated, redacted_at_capture) =
+        load_checkpoint_transcript_bytes_with_layout(&row, cap)?;
     let transcript_captured = !bytes.is_empty();
+    let effective_mode = export_effective_mode(wants_raw, redacted_at_capture);
 
     let emitted = if wants_raw {
         let audit = append_audit(
@@ -1602,35 +1699,16 @@ async fn export_redb(
         redacted.as_ref().to_vec()
     };
 
-    if let Some(path) = &args.output_path {
-        std::fs::write(path, &emitted)
-            .map_err(|e| CliError::fatal(format!("failed to write export to {path}: {e}")))?;
-        if output.is_json() {
-            emit_json_data(
-                "agent_checkpoint_export",
-                &serde_json::json!({
-                    "checkpoint_id": args.checkpoint_id,
-                    "raw": wants_raw,
-                    "bytes": emitted.len(),
-                    "truncated": truncated,
-                    "output_path": path,
-                }),
-                output,
-            )?;
-        } else if !output.quiet {
-            let kind = if wants_raw { "raw" } else { "redacted" };
-            println!(
-                "Exported {} {kind} transcript byte(s) to {path}{}",
-                emitted.len(),
-                if truncated { " (truncated at cap)" } else { "" }
-            );
-        }
-    } else {
-        use std::io::Write;
-        std::io::stdout()
-            .write_all(&emitted)
-            .map_err(|e| CliError::fatal(format!("failed to write export to stdout: {e}")))?;
-    }
+    emit_export_output(
+        &args.checkpoint_id,
+        wants_raw,
+        effective_mode,
+        redacted_at_capture,
+        truncated,
+        &emitted,
+        &args,
+        output,
+    )?;
     if !transcript_captured {
         let agent_kind = capture
             .get_session(&row.session_id)
@@ -1757,8 +1835,10 @@ async fn export_sqlite(
     let cap = max_transcript_read_bytes()
         .await
         .map_err(|e| CliError::fatal(format!("read max_transcript_read_bytes config: {e:#}")))?;
-    let (bytes, truncated) = load_checkpoint_transcript_bytes(&row, cap)?;
+    let (bytes, truncated, redacted_at_capture) =
+        load_checkpoint_transcript_bytes_with_layout(&row, cap)?;
     let transcript_captured = !bytes.is_empty();
+    let effective_mode = export_effective_mode(wants_raw, redacted_at_capture);
 
     let emitted = if wants_raw {
         // Grant: audit the raw access, then emit the un-redacted bytes.
@@ -1812,35 +1892,16 @@ async fn export_sqlite(
     };
     let _ = backend; // backend used inside helpers
 
-    if let Some(path) = &args.output_path {
-        std::fs::write(path, &emitted)
-            .map_err(|e| CliError::fatal(format!("failed to write export to {path}: {e}")))?;
-        if output.is_json() {
-            emit_json_data(
-                "agent_checkpoint_export",
-                &serde_json::json!({
-                    "checkpoint_id": args.checkpoint_id,
-                    "raw": wants_raw,
-                    "bytes": emitted.len(),
-                    "truncated": truncated,
-                    "output_path": path,
-                }),
-                output,
-            )?;
-        } else if !output.quiet {
-            let kind = if wants_raw { "raw" } else { "redacted" };
-            println!(
-                "Exported {} {kind} transcript byte(s) to {path}{}",
-                emitted.len(),
-                if truncated { " (truncated at cap)" } else { "" }
-            );
-        }
-    } else {
-        use std::io::Write;
-        std::io::stdout()
-            .write_all(&emitted)
-            .map_err(|e| CliError::fatal(format!("failed to write export to stdout: {e}")))?;
-    }
+    emit_export_output(
+        &args.checkpoint_id,
+        wants_raw,
+        effective_mode,
+        redacted_at_capture,
+        truncated,
+        &emitted,
+        &args,
+        output,
+    )?;
     if !transcript_captured {
         warn_empty_checkpoint_transcript(&conn, &row).await;
     }
@@ -2033,7 +2094,8 @@ async fn load_checkpoint_row(
     if !table_exists(conn, "agent_checkpoint").await? {
         return Err(CliError::fatal(format!(
             "no checkpoint matches '{checkpoint_id}': agent_checkpoint table not present (run `libra init`?)"
-        )));
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
     }
     let backend = conn.get_database_backend();
     let row = conn
@@ -2046,7 +2108,10 @@ async fn load_checkpoint_row(
         ))
         .await
         .map_err(|e| CliError::fatal(format!("failed to query agent_checkpoint: {e}")))?
-        .ok_or_else(|| CliError::fatal(format!("no checkpoint matches '{checkpoint_id}'")))?;
+        .ok_or_else(|| {
+            CliError::fatal(format!("no checkpoint matches '{checkpoint_id}'"))
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+        })?;
     Ok(CheckpointRow {
         checkpoint_id: row.try_get_by("checkpoint_id").unwrap_or_default(),
         session_id: row.try_get_by("session_id").unwrap_or_default(),
@@ -2059,17 +2124,205 @@ async fn load_checkpoint_row(
     })
 }
 
-/// Read the checkpoint's stored transcript blob(s) from the E4-libra tree,
-/// enforcing the `max_transcript_read_bytes` cap. Returns `(bytes,
-/// truncated)`. Chunked transcripts are concatenated in manifest `parts`
-/// order (never by globbing tree names).
+fn export_effective_mode(wants_raw: bool, redacted_at_capture: bool) -> &'static str {
+    if !wants_raw {
+        "redacted"
+    } else if redacted_at_capture {
+        "redacted_only"
+    } else {
+        "raw"
+    }
+}
+
+fn write_private_export_file(path_str: &str, bytes: &[u8], force: bool) -> CliResult<()> {
+    use std::io::Write;
+
+    if path_str.is_empty() {
+        return Err(CliError::fatal("export output path must not be empty")
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    let path = Path::new(path_str);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::fatal(format!(
+                    "refusing to write export through symlink '{}'",
+                    path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+            if meta.is_dir() {
+                return Err(CliError::fatal(format!(
+                    "export destination '{}' is a directory",
+                    path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+            if !force {
+                return Err(CliError::fatal(format!(
+                    "refusing to overwrite existing export file '{}'",
+                    path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_hint("choose a new path or pass `--force` to overwrite."));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "cannot inspect export destination '{}': {err}",
+                path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        CliError::fatal(format!(
+            "failed to prepare export directory '{}': {e}",
+            parent.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        CliError::fatal(format!("failed to stage export file '{path_str}': {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                CliError::fatal(format!(
+                    "failed to set private 0600 permissions on '{path_str}': {e}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+    }
+    staged
+        .write_all(bytes)
+        .and_then(|()| staged.flush())
+        .map_err(|e| {
+            CliError::fatal(format!("failed to write export to '{path_str}': {e}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    if !force {
+        staged.persist_noclobber(path).map_err(|err| {
+            if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+                CliError::fatal(format!(
+                    "refusing to overwrite existing export file '{path_str}'"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_hint("choose a new path or pass `--force` to overwrite.")
+            } else {
+                CliError::fatal(format!(
+                    "failed to publish export to '{path_str}': {}",
+                    err.error
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            }
+        })?;
+    } else {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::fatal(format!(
+                "refusing to write export through symlink '{}'",
+                path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        staged.persist(path).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to replace export at '{path_str}': {}",
+                err.error
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_export_output(
+    checkpoint_id: &str,
+    wants_raw: bool,
+    effective_mode: &'static str,
+    redacted_at_capture: bool,
+    truncated: bool,
+    emitted: &[u8],
+    args: &super::CheckpointExportArgs,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    if wants_raw && redacted_at_capture && !output.quiet && !output.is_json() {
+        eprintln!(
+            "Note: checkpoint '{checkpoint_id}' stores a capture-time redacted transcript only \
+             (no unredacted raw transcript is retained in traces); exporting the stored bytes."
+        );
+    }
+    if let Some(path) = &args.output_path {
+        write_private_export_file(path, emitted, args.force)?;
+        if output.is_json() {
+            emit_json_data(
+                "agent_checkpoint_export",
+                &serde_json::json!({
+                    "checkpoint_id": checkpoint_id,
+                    "raw": wants_raw,
+                    "effective_mode": effective_mode,
+                    "bytes": emitted.len(),
+                    "truncated": truncated,
+                    "output_path": path,
+                }),
+                output,
+            )?;
+        } else if !output.quiet {
+            let kind = if wants_raw { "raw" } else { "redacted" };
+            println!(
+                "Exported {} {kind} transcript byte(s) to {path}{}",
+                emitted.len(),
+                if truncated { " (truncated at cap)" } else { "" }
+            );
+        }
+    } else {
+        use std::io::Write;
+        std::io::stdout().write_all(emitted).map_err(|e| {
+            CliError::fatal(format!("failed to write export to stdout: {e}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+    Ok(())
+}
+
 fn load_checkpoint_transcript_bytes(
     row: &CheckpointRow,
     cap: u64,
 ) -> Result<(Vec<u8>, bool), CliError> {
+    let (bytes, truncated, _) = load_checkpoint_transcript_bytes_with_layout(row, cap)?;
+    Ok((bytes, truncated))
+}
+
+/// Read the checkpoint's stored transcript blob(s) from the E4-libra tree,
+/// enforcing the `max_transcript_read_bytes` cap. Returns `(bytes,
+/// truncated, redacted_at_capture)`. Chunked transcripts are concatenated in
+/// manifest `parts` order (never by globbing tree names).
+fn load_checkpoint_transcript_bytes_with_layout(
+    row: &CheckpointRow,
+    cap: u64,
+) -> Result<(Vec<u8>, bool, bool), CliError> {
     let storage = util::try_get_storage_path(None)
         .map_err(|e| CliError::fatal(format!("not in a libra repository: {e}")))?;
-    load_checkpoint_transcript_bytes_from_storage(&storage, &row.checkpoint_id, &row.tree_oid, cap)
+    load_checkpoint_transcript_with_layout_from_storage(
+        &storage,
+        &row.checkpoint_id,
+        &row.tree_oid,
+        cap,
+    )
 }
 
 /// Read a bounded checkpoint transcript using an already-resolved repository
@@ -2081,6 +2334,17 @@ pub(super) fn load_checkpoint_transcript_bytes_from_storage(
     tree_oid: &str,
     cap: u64,
 ) -> Result<(Vec<u8>, bool), CliError> {
+    let (bytes, truncated, _) =
+        load_checkpoint_transcript_with_layout_from_storage(storage, checkpoint_id, tree_oid, cap)?;
+    Ok((bytes, truncated))
+}
+
+fn load_checkpoint_transcript_with_layout_from_storage(
+    storage: &Path,
+    checkpoint_id: &str,
+    tree_oid: &str,
+    cap: u64,
+) -> Result<(Vec<u8>, bool, bool), CliError> {
     let root = read_tree_object(storage, tree_oid).map_err(CliError::fatal)?;
     let checkpoint_tree = subtree(storage, &root, "checkpoint").map_err(CliError::fatal)?;
     let prefix = checkpoint_id
@@ -2093,7 +2357,10 @@ pub(super) fn load_checkpoint_transcript_bytes_from_storage(
     let ordinary = checkpoint_plain_files(storage, &inner, &artifacts)?;
     let manifest = match checkpoint_plain_manifest(storage, &inner, &artifacts, &ordinary)? {
         Some(manifest) => manifest,
-        None => return read_legacy_v1_transcript(storage, &inner, cap),
+        None => {
+            let (bytes, truncated) = read_legacy_v1_transcript(storage, &inner, cap)?;
+            return Ok((bytes, truncated, false));
+        }
     };
     let oids = checkpoint_transcript_oids(storage, &inner, &manifest, &artifacts)?;
 
@@ -2116,7 +2383,7 @@ pub(super) fn load_checkpoint_transcript_bytes_from_storage(
             break;
         }
     }
-    Ok((bytes, truncated))
+    Ok((bytes, truncated, true))
 }
 
 /// Pre-manifest checkpoints store the transcript as `transcript/<file>`.
@@ -3429,6 +3696,7 @@ mod tests {
             justification: Some("operator recovery".into()),
             reasoning_artifact: Some("a".repeat(64)),
             output_path: Some(destination.to_str().unwrap().to_owned()),
+            force: false,
         };
         let error = export_reasoning_artifact(&conn, &args, &OutputConfig::default())
             .await

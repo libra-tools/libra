@@ -1573,7 +1573,9 @@ enum Commands {
     Automation(command::automation::AutomationArgs),
     #[command(about = "Inspect AI sandbox diagnostics")]
     Sandbox(command::sandbox::SandboxArgs),
-    #[command(about = "Manage external-agent capture (Claude Code, Gemini, …)")]
+    #[command(
+        about = "Manage external-agent capture (Claude Code, Codex, OpenCode, Pi, Hermes, Grok)"
+    )]
     Agent(command::agent::AgentArgs),
     #[command(about = "Run read-only external-agent code reviews (AG-22)")]
     Review(command::agent::review::ReviewArgs),

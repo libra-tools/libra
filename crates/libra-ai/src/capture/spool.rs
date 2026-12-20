@@ -240,11 +240,14 @@ const CONSUMER_ENV_ALLOWLIST: &[&str] = &[
     "LIBRA_LOG_ROTATION",
     "RUST_LOG",
     // Provider locations the replayed capture reads (transcripts, exports).
+    "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GROK_HOME",
     "HERMES_HOME",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_LIBRA_NATIVE_KEY_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
@@ -1383,5 +1386,23 @@ mod tests {
             READY_FILE_LIMIT
         );
         assert!(list_file_names(&paths.tmp).expect("tmp").is_empty());
+    }
+
+    #[test]
+    fn consumer_env_allowlist_preserves_provider_dir_overrides() {
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "HERMES_HOME",
+            "OPENCODE_CONFIG_DIR",
+        ] {
+            assert!(
+                CONSUMER_ENV_ALLOWLIST.contains(&name),
+                "missing provider env var '{name}' from CONSUMER_ENV_ALLOWLIST"
+            );
+        }
     }
 }

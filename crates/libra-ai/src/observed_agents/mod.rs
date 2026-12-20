@@ -99,7 +99,11 @@ pub(crate) use coverage::{
     normalize_claude_transcript_until, normalize_codex_rollout_until,
     normalize_opencode_export_until, redact_turns_with_report,
 };
-pub use derived::derive_tool_call_records;
+pub use derived::{
+    derive_tool_call_records, derive_tool_call_records_from_transcript,
+    derive_tool_call_records_from_turns, is_safe_turn_projection_transcript,
+    normalize_checkpoint_transcript_turns,
+};
 pub use preview::{PREVIEW_SPECS, PreviewAgent, PreviewSpec, is_preview, preview_spec_for};
 pub use reasoning::{
     OpaqueEncryptedBytes, ReasoningAvailability, ReasoningProvider, ReasoningRecord,

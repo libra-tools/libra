@@ -14,7 +14,7 @@ use std::fmt;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, de::Error as _};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -184,19 +184,104 @@ impl Event for LifecycleEvent {
 
 /// Common hook payload envelope shared by provider-specific parsers.
 ///
-/// The `#[serde(flatten)]` `extra` map captures any provider-specific keys that the
-/// canonical envelope does not name explicitly, allowing downstream parsers to look
-/// up `tool_name`, `prompt`, `model`, etc. without forcing every provider to share
-/// an identical wire schema.
-#[derive(Debug, Deserialize, Clone)]
+/// Decode accepts the canonical snake_case keys and the camelCase aliases some
+/// providers emit (`sessionId`, `hookEventName`, `transcriptPath`). When both
+/// spellings appear in one object, the snake_case value wins. A derived
+/// `#[serde(alias = "...")]` would reject that dual-key object with
+/// `duplicate field`, which live Grok payloads trigger because they emit both
+/// forms. Provider-specific keys, including `tool_name` / `toolName` and
+/// `last_assistant_message` / `lastAssistantMessage`, stay in [`Self::extra`].
+#[derive(Debug, Clone)]
 pub struct SessionHookEnvelope {
     pub hook_event_name: String,
     pub session_id: String,
     pub cwd: String,
-    #[serde(default)]
     pub transcript_path: Option<String>,
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for SessionHookEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        session_hook_envelope_from_value(value).map_err(D::Error::custom)
+    }
+}
+
+const ENVELOPE_IDENTITY_KEYS: &[&str] = &[
+    "hook_event_name",
+    "hookEventName",
+    "session_id",
+    "sessionId",
+    "cwd",
+    "transcript_path",
+    "transcriptPath",
+];
+
+fn session_hook_envelope_from_value(value: Value) -> Result<SessionHookEnvelope, String> {
+    let Value::Object(mut object) = value else {
+        return Err("hook envelope must be a JSON object".to_string());
+    };
+    let hook_event_name = required_aliased_string(&object, "hook_event_name", "hookEventName")?;
+    let session_id = required_aliased_string(&object, "session_id", "sessionId")?;
+    let cwd = required_string(&object, "cwd")?;
+    let transcript_path = optional_aliased_string(&object, "transcript_path", "transcriptPath")?;
+    for key in ENVELOPE_IDENTITY_KEYS {
+        object.remove(*key);
+    }
+    Ok(SessionHookEnvelope {
+        hook_event_name,
+        session_id,
+        cwd,
+        transcript_path,
+        extra: object,
+    })
+}
+
+fn required_aliased_string(
+    object: &Map<String, Value>,
+    snake: &str,
+    camel: &str,
+) -> Result<String, String> {
+    if object.contains_key(snake) {
+        return required_string(object, snake);
+    }
+    if object.contains_key(camel) {
+        return required_string(object, camel);
+    }
+    Err(format!("missing required field: {snake}"))
+}
+
+fn optional_aliased_string(
+    object: &Map<String, Value>,
+    snake: &str,
+    camel: &str,
+) -> Result<Option<String>, String> {
+    if object.contains_key(snake) {
+        return optional_string(object, snake);
+    }
+    if object.contains_key(camel) {
+        return optional_string(object, camel);
+    }
+    Ok(None)
+}
+
+fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(format!("invalid type for field: {key}")),
+        None => Err(format!("missing required field: {key}")),
+    }
+}
+
+fn optional_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("invalid type for field: {key}")),
+    }
 }
 
 /// Core envelope validation shared by all providers.
@@ -417,20 +502,27 @@ pub(crate) fn build_lifecycle_event(
         prompt: find_string(&envelope.extra, &["prompt", "message", "user_prompt"]),
         model: extract_model(&envelope.extra),
         source: envelope.extra.get("source").cloned(),
-        tool_name: find_string(&envelope.extra, &["tool_name", "tool"]),
+        tool_name: find_string(&envelope.extra, &["tool_name", "tool", "toolName"]),
         tool_input: envelope
             .extra
             .get("tool_input")
             .cloned()
-            .or_else(|| envelope.extra.get("tool_request").cloned()),
+            .or_else(|| envelope.extra.get("tool_request").cloned())
+            .or_else(|| envelope.extra.get("toolInput").cloned()),
         tool_response: envelope
             .extra
             .get("tool_response")
             .cloned()
-            .or_else(|| envelope.extra.get("tool_result").cloned()),
+            .or_else(|| envelope.extra.get("tool_result").cloned())
+            .or_else(|| envelope.extra.get("toolResponse").cloned()),
         assistant_message: find_string(
             &envelope.extra,
-            &["last_assistant_message", "assistant_message", "message"],
+            &[
+                "last_assistant_message",
+                "assistant_message",
+                "message",
+                "lastAssistantMessage",
+            ],
         ),
         timestamp: Utc::now(),
     }
@@ -987,6 +1079,110 @@ mod tests {
         assert_eq!(
             LifecycleIdentityScheme::ImportUuidV5.as_wire(),
             "import_uuid_v5"
+        );
+    }
+
+    #[test]
+    fn envelope_decodes_snake_case_fields() {
+        let envelope: SessionHookEnvelope = serde_json::from_value(json!({
+            "hook_event_name": "Stop",
+            "session_id": "sess-1",
+            "cwd": "/tmp",
+            "transcript_path": "/tmp/t.jsonl",
+            "tool_name": "Read",
+            "last_assistant_message": "Done."
+        }))
+        .expect("snake_case envelope");
+        assert_eq!(envelope.hook_event_name, "Stop");
+        assert_eq!(envelope.session_id, "sess-1");
+        assert_eq!(envelope.cwd, "/tmp");
+        assert_eq!(envelope.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+        assert_eq!(
+            envelope.extra.get("tool_name").and_then(Value::as_str),
+            Some("Read")
+        );
+        assert_eq!(
+            envelope
+                .extra
+                .get("last_assistant_message")
+                .and_then(Value::as_str),
+            Some("Done.")
+        );
+    }
+
+    #[test]
+    fn envelope_decodes_camel_case_aliases() {
+        let envelope: SessionHookEnvelope = serde_json::from_value(json!({
+            "hookEventName": "Stop",
+            "sessionId": "sess-1",
+            "cwd": "/tmp",
+            "transcriptPath": "/tmp/t.jsonl",
+            "toolName": "Read",
+            "toolInput": {"path": "a.rs"},
+            "toolResponse": {"ok": true},
+            "lastAssistantMessage": "Done."
+        }))
+        .expect("camelCase envelope");
+        assert_eq!(envelope.hook_event_name, "Stop");
+        assert_eq!(envelope.session_id, "sess-1");
+        assert_eq!(envelope.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
+        assert_eq!(
+            envelope.extra.get("toolName").and_then(Value::as_str),
+            Some("Read")
+        );
+        assert_eq!(
+            envelope
+                .extra
+                .get("lastAssistantMessage")
+                .and_then(Value::as_str),
+            Some("Done.")
+        );
+        let event = build_lifecycle_event(LifecycleEventKind::TurnEnd, &envelope);
+        assert_eq!(event.tool_name.as_deref(), Some("Read"));
+        assert_eq!(event.assistant_message.as_deref(), Some("Done."));
+        assert_eq!(event.tool_input, Some(json!({"path": "a.rs"})));
+        assert_eq!(event.tool_response, Some(json!({"ok": true})));
+    }
+
+    #[test]
+    fn envelope_accepts_dual_snake_and_camel_keys_without_duplicate_field() {
+        let envelope: SessionHookEnvelope = serde_json::from_str(
+            r#"{
+                "hookEventName":"stop",
+                "sessionId":"camel-session",
+                "cwd":"/tmp",
+                "transcriptPath":"/tmp/camel.jsonl",
+                "lastAssistantMessage":"Done.",
+                "hook_event_name":"Stop",
+                "session_id":"snake-session",
+                "transcript_path":"/tmp/snake.jsonl",
+                "last_assistant_message":"Done."
+            }"#,
+        )
+        .expect("dual-key envelope must not fail with duplicate field");
+        assert_eq!(envelope.hook_event_name, "Stop");
+        assert_eq!(envelope.session_id, "snake-session");
+        assert_eq!(
+            envelope.transcript_path.as_deref(),
+            Some("/tmp/snake.jsonl")
+        );
+        assert_eq!(
+            envelope
+                .extra
+                .get("last_assistant_message")
+                .and_then(Value::as_str),
+            Some("Done.")
+        );
+        assert_eq!(
+            envelope
+                .extra
+                .get("lastAssistantMessage")
+                .and_then(Value::as_str),
+            Some("Done.")
+        );
+        assert!(
+            envelope.extra.get("sessionId").is_none(),
+            "consumed identity aliases must not remain in extra"
         );
     }
 }

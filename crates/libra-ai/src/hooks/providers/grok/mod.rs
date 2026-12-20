@@ -17,7 +17,7 @@ pub use settings::{
 };
 
 use super::super::{
-    lifecycle::{LifecycleEvent, SessionHookEnvelope},
+    lifecycle::{LifecycleEvent, LifecycleEventKind, SessionHookEnvelope},
     provider::{
         CANONICAL_DEDUP_IDENTITY_KEYS, HookProvider, ProviderHookCommand, ProviderInstallOptions,
     },
@@ -59,6 +59,14 @@ impl HookProvider for GrokProvider {
         parser::recognizes_grok_event(hook_event_name)
     }
 
+    fn accepts_event_kind(&self, expected: LifecycleEventKind, actual: LifecycleEventKind) -> bool {
+        expected == actual
+            || matches!(
+                (expected, actual),
+                (LifecycleEventKind::TurnEnd, LifecycleEventKind::SessionEnd)
+            )
+    }
+
     fn dedup_identity_keys(&self) -> &'static [&'static str] {
         CANONICAL_DEDUP_IDENTITY_KEYS
     }
@@ -84,5 +92,18 @@ impl HookProvider for GrokProvider {
         Ok(settings::grok_user_hooks_dir()
             .as_deref()
             .is_some_and(settings::marked_hooks_present))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_command_accepts_shutdown_mapped_session_end() {
+        assert!(GROK_PROVIDER.accepts_event_kind(
+            ProviderHookCommand::Stop.lifecycle_event_kind(),
+            LifecycleEventKind::SessionEnd,
+        ));
     }
 }

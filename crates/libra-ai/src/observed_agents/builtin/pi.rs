@@ -1,5 +1,5 @@
-//! Pi coding agent adapter (plan-20260911). Source pin: `earendil-works/pi`
-//! `v1.4.0` (`4a08025`).
+//! Pi coding agent adapter (plan-20260911). Audited source: `earendil-works/pi`
+//! `v1.10.0` (installed managed release; predecessor pin `v1.4.0` `4a08025`).
 //!
 //! PI-01 registered the identity; PI-02 adds restricted provider-root
 //! discovery of session files; PI-15 keeps the discovered sessions of one

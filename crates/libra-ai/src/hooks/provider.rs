@@ -115,12 +115,14 @@ impl fmt::Display for ProviderHookCommand {
 
 /// Generic install options passed from the command layer into a provider installer.
 ///
-/// Both fields are optional so the installer can fall back to provider-specific
-/// defaults (the path to the running `libra` binary, a sensible timeout, etc.).
+/// Fields default to `None` / `false` so the installer can fall back to
+/// provider-specific defaults (the path to the running `libra` binary, a
+/// sensible timeout, interactive stdout messages).
 #[derive(Debug, Clone, Default)]
 pub struct ProviderInstallOptions {
     pub binary_path: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub quiet: bool,
 }
 
 /// Time deliberately retained for the hook process to persist a terminal
@@ -344,6 +346,12 @@ pub trait HookProvider: HookProviderIdentity + Sync {
     fn install_hooks(&self, options: &ProviderInstallOptions) -> Result<()>;
     /// Remove anything previously written by [`Self::install_hooks`].
     fn uninstall_hooks(&self) -> Result<()>;
+    /// Remove anything previously written by [`Self::install_hooks`], respecting
+    /// display options such as [`ProviderInstallOptions::quiet`].
+    fn uninstall_hooks_with_options(&self, options: &ProviderInstallOptions) -> Result<()> {
+        let _ = options;
+        self.uninstall_hooks()
+    }
     /// Detect whether the provider's hooks are currently wired up. Used for status
     /// reporting and idempotent installs.
     fn hooks_are_installed(&self) -> Result<bool>;

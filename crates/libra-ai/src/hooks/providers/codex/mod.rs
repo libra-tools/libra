@@ -160,6 +160,10 @@ impl HookProvider for CodexProvider {
         settings::uninstall_codex_hooks()
     }
 
+    fn uninstall_hooks_with_options(&self, options: &ProviderInstallOptions) -> Result<()> {
+        settings::uninstall_codex_hooks_with_options(options.quiet)
+    }
+
     fn hooks_are_installed(&self) -> Result<bool> {
         settings::codex_hooks_are_installed()
     }

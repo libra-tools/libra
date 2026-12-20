@@ -911,7 +911,7 @@ impl LiveTranscriptExporter for HermesLiveCapture {
             deadline,
         )
         .await?;
-        if read.readable_thinking.is_empty() || read.transcript.is_empty() {
+        if read.transcript.is_empty() {
             anyhow::bail!("hermes export bridge unavailable");
         }
         Ok(TranscriptSource::from_hermes_projection(

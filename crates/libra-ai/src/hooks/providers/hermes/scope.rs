@@ -84,18 +84,23 @@ pub fn admit_hermes_scope(
 }
 
 /// `source=cli` is the explicit CLI label. Hermes v0.22.5 also stores the
-/// CLI transport as `source=local` with `created_source=cli`. A missing
-/// platform, or `local` without that creator, stays out.
+/// CLI transport as `source=local` with `created_source=cli`; Hermes v1.0.2
+/// records headless runs as `source=oneshot` (`created_source=oneshot`).
+/// A missing platform, `local` without that creator, or any remote platform
+/// stays out.
 pub(crate) fn hermes_local_cli_transport(source: Option<&str>, created: Option<&str>) -> bool {
-    let created_ok = match created {
-        None | Some("") => true,
-        Some(value) => value.eq_ignore_ascii_case("cli"),
-    };
+    let created_is =
+        |expected: &str| created.is_some_and(|value| value.eq_ignore_ascii_case(expected));
     match source {
-        Some(value) if value.eq_ignore_ascii_case("cli") => created_ok,
-        Some(value) if value.eq_ignore_ascii_case("local") => {
-            created.is_some_and(|value| value.eq_ignore_ascii_case("cli"))
+        Some(value) if value.eq_ignore_ascii_case("cli") => {
+            created.is_none_or(|created| created.is_empty() || created.eq_ignore_ascii_case("cli"))
         }
+        Some(value) if value.eq_ignore_ascii_case("local") => created_is("cli"),
+        Some(value) if value.eq_ignore_ascii_case("oneshot") => created.is_none_or(|created| {
+            created.is_empty()
+                || created.eq_ignore_ascii_case("oneshot")
+                || created.eq_ignore_ascii_case("cli")
+        }),
         _ => false,
     }
 }
@@ -292,6 +297,42 @@ mod tests {
             Case {
                 platform: Some("cli"),
                 created_source: Some("gateway"),
+                user_id: None,
+                cwd: CwdCase::Root,
+                recorded_profile: Some("default"),
+                caller_profile: "default",
+                admit: false,
+            },
+            Case {
+                platform: Some("oneshot"),
+                created_source: Some("oneshot"),
+                user_id: None,
+                cwd: CwdCase::Root,
+                recorded_profile: Some("default"),
+                caller_profile: "default",
+                admit: true,
+            },
+            Case {
+                platform: Some("oneshot"),
+                created_source: None,
+                user_id: None,
+                cwd: CwdCase::Root,
+                recorded_profile: Some("default"),
+                caller_profile: "default",
+                admit: true,
+            },
+            Case {
+                platform: Some("oneshot"),
+                created_source: Some("gateway"),
+                user_id: None,
+                cwd: CwdCase::Root,
+                recorded_profile: Some("default"),
+                caller_profile: "default",
+                admit: false,
+            },
+            Case {
+                platform: Some("telegram"),
+                created_source: Some("oneshot"),
                 user_id: None,
                 cwd: CwdCase::Root,
                 recorded_profile: Some("default"),
@@ -600,6 +641,19 @@ mod tests {
             ..local
         };
         assert!(!admit_hermes_scope(&verified, &foreign).is_admit());
+        let oneshot = HermesScopeCandidate {
+            platform: Some("oneshot".to_string()),
+            created_source: Some("oneshot".to_string()),
+            user_id: Some(format!("uid:{uid}")),
+            cwd: Some(root.display().to_string()),
+            recorded_profile: Some("default".to_string()),
+        };
+        assert!(admit_hermes_scope(&verified, &oneshot).is_admit());
+        let oneshot_gateway = HermesScopeCandidate {
+            created_source: Some("gateway".to_string()),
+            ..oneshot
+        };
+        assert!(!admit_hermes_scope(&verified, &oneshot_gateway).is_admit());
     }
 
     #[test]

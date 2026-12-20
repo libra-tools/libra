@@ -336,7 +336,7 @@ fn validate_recent_response(
     ensure!(
         snapshot.window_anchor_ms == query.now_ms
             && snapshot.cutoff_ms == cutoff
-            && (25..=59).contains(&snapshot.max_migration)
+            && (25..=codex_index::MAX_SUPPORTED_MIGRATION).contains(&snapshot.max_migration)
             && snapshot.candidate_count == snapshot.threads.len()
             && snapshot.threads.len() <= 10_000
             && snapshot.scope_ambiguous_count
@@ -505,7 +505,7 @@ fn validate_import_response(outcome: &codex_index::ImportIndexOutcome) -> Result
         return Ok(());
     };
     ensure!(
-        (21..=59).contains(&snapshot.max_migration)
+        (21..=codex_index::MAX_SUPPORTED_MIGRATION).contains(&snapshot.max_migration)
             && snapshot.candidate_count == snapshot.threads.len()
             && snapshot.threads.len() <= 10_000
             && snapshot.scope_ambiguous_count
@@ -2189,7 +2189,7 @@ mod tests {
             .execute(&mut db)
             .await
             .unwrap();
-        for version in 1..=59 {
+        for version in 1..=codex_index::MAX_SUPPORTED_MIGRATION {
             sea_orm::sqlx::query("INSERT OR IGNORE INTO _sqlx_migrations(version,success,old_checksum) VALUES(?,1,X'00')").bind(version).execute(&mut db).await.unwrap();
         }
         let alter = format!(
@@ -2231,7 +2231,7 @@ mod tests {
         db.close().await.unwrap();
         assert_eq!(
             read(&backup, scratch.path()).await.unwrap().max_migration,
-            59
+            codex_index::MAX_SUPPORTED_MIGRATION
         );
         assert!(matches!(
             read_recent_outcome(&backup, &repo, scratch.path())
@@ -2616,7 +2616,10 @@ mod tests {
             ("scope_ambiguous_count", serde_json::json!(1)),
             ("backup_max_updated_at_ms", serde_json::json!(NOW_MS - 1)),
             ("freshness", serde_json::json!("empty_snapshot")),
-            ("max_migration", serde_json::json!(60)),
+            (
+                "max_migration",
+                serde_json::json!(codex_index::MAX_SUPPORTED_MIGRATION + 1),
+            ),
         ] {
             let mut value = good.clone();
             value["snapshot"][field] = bad;
@@ -3261,7 +3264,7 @@ mod tests {
     #[ignore = "operator-local Codex acceptance; never run in CI"]
     async fn codex_index_future_failed_checksum_and_row_limit_are_unavailable() {
         for mutation in [
-            "INSERT INTO _sqlx_migrations VALUES (60,1,zeroblob(48))",
+            "INSERT INTO _sqlx_migrations VALUES (65,1,zeroblob(48))",
             "UPDATE _sqlx_migrations SET success=0 WHERE version=5",
             "UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=21",
             "DELETE FROM _sqlx_migrations WHERE version=1",

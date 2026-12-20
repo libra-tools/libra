@@ -163,7 +163,16 @@ pub fn reduce_lifecycle(
             CheckpointWrite::None,
         ),
         LifecycleEventKind::TurnEnd => (
-            CapturePhase::Active,
+            if input.current.is_some_and(|state| {
+                state.phase == CapturePhase::Stopped
+                    && state
+                        .stopped_at
+                        .is_some_and(|stopped_at| input.occurred_at <= stopped_at)
+            }) {
+                CapturePhase::Stopped
+            } else {
+                CapturePhase::Active
+            },
             StoppedAtMutation::Preserve,
             CheckpointWrite::Committed,
         ),
@@ -374,5 +383,33 @@ mod tests {
             reduce_lifecycle(input(Some(overflowing), LifecycleEventKind::TurnStart)),
             Err(CaptureReducerError::RevisionOverflow)
         );
+    }
+
+    #[test]
+    fn out_of_order_turn_end_at_or_before_stopped_at_preserves_stopped_phase_and_writes_checkpoint()
+    {
+        let stopped = DurableCaptureState {
+            phase: CapturePhase::Stopped,
+            stopped_at: Some(1_700_000_000),
+            sync_revision: 5,
+        };
+        for occurred_at in [1_699_999_999, 1_700_000_000] {
+            let mut turn_end = input(Some(stopped), LifecycleEventKind::TurnEnd);
+            turn_end.occurred_at = occurred_at;
+            let action =
+                reduce_lifecycle(turn_end).expect("pre-shutdown out-of-order TurnEnd reduces");
+            assert_eq!(action.next_phase, CapturePhase::Stopped);
+            assert_eq!(action.stopped_at, StoppedAtMutation::Preserve);
+            assert_eq!(action.checkpoint, CheckpointWrite::Committed);
+            assert_eq!(action.expected_sync_revision, Some(5));
+        }
+
+        let mut resumed = input(Some(stopped), LifecycleEventKind::TurnEnd);
+        resumed.occurred_at = 1_700_000_001;
+        let resumed_action =
+            reduce_lifecycle(resumed).expect("post-shutdown TurnEnd reactivates session");
+        assert_eq!(resumed_action.next_phase, CapturePhase::Active);
+        assert_eq!(resumed_action.stopped_at, StoppedAtMutation::Preserve);
+        assert_eq!(resumed_action.checkpoint, CheckpointWrite::Committed);
     }
 }

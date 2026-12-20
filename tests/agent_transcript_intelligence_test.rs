@@ -5338,6 +5338,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                 "Zeroizing::new",
                 "apply_hermes_worker_frame",
                 "apply_pi_worker_frame",
+                "as_reasoning_source_preprocessor",
                 "as_ref",
                 "bytes",
                 "capture_redacted_output_cap",
@@ -5346,6 +5347,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                 "deadline",
                 "deadline_elapsed",
                 "digest_hex",
+                "has_capture_consumer",
                 "is_empty",
                 "is_some",
                 "is_some_and",
@@ -5835,11 +5837,11 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                 ),
                 (
                     "crates/libra-ai/src/capture/snapshot.rs",
-                    "2c4e085d118485710aee11807ae78eebeadf8950c1d7ce8595c003dc418d9fce",
+                    "bc24eaf3c440e5a647dfb3037b70fc4b3f40e07c58fdc18f597fc704f282f2ad",
                 ),
                 (
                     "crates/libra-ai/src/observed_agents/coverage.rs",
-                    "0bdc7a19a2d2893e70d3322d20d91d8fccee7247894c42668de752c349a1388f",
+                    "0ba31067cc0564605508b41429f773d5b1f60e8cd36a014ceb590595a3ebabad",
                 ),
                 (
                     "crates/libra-ai/src/observed_agents/reasoning.rs",
@@ -6207,7 +6209,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             ),
             (
                 "CaptureSnapshotService::capture_authorized_bytes",
-                "ea7c5aa557335f83d88afd6df47a7aba6cea73f6cc164783f0229dc49e35a09d",
+                "a8fe2f63f3e638ca04ad6c2c142132abf0d8f3e3962f49a72dcf2c738d9d3d50",
             ),
             (
                 "CaptureSnapshotService::capture_authorized_framed",

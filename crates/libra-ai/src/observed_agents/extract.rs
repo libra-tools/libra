@@ -11,16 +11,20 @@
 //! Format provenance (see `tests/fixtures/agent_transcripts/MANIFEST.md`):
 //! - Claude Code: session JSONL, entries `{type: user|assistant, message:
 //!   {role, content, model?, usage?}, timestamp?}`; tool calls are
-//!   `tool_use` blocks in assistant content; subagent work is the `Task`
-//!   tool; slash commands appear in user text (optionally wrapped in
-//!   `<command-name>` tags).
+//!   `tool_use` blocks in assistant content; subagent work is the `Agent`
+//!   tool (`Task` in older releases); slash commands appear in user text
+//!   (optionally wrapped in `<command-name>` tags). One API response spans
+//!   several entries that repeat its `message.id` and `usage`.
 //! - Codex: rollout JSONL with heterogeneous records; user prompts carry
 //!   `role:"user"` (string or block content), model ids appear under a
 //!   `model` key, token counts under `usage`/`token_usage`-style objects.
 //! - OpenCode: 2.0.26 session exports with typed `messages`, plus classic
 //!   `info`/`parts` envelopes and best-effort flat JSONL compatibility.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use serde_json::Value;
 
@@ -587,13 +591,65 @@ fn push_skill_event(
     }
 }
 
+/// Tools that start a Claude Code subagent: `Agent`, named `Task` before.
+const CLAUDE_SUBAGENT_TOOLS: &[&str] = &["Agent", "Task"];
+
+/// Token counts of one Claude API response.
+///
+/// Claude Code writes one entry per content block and repeats the response's
+/// `usage` on each, so entries sharing a `message.id` describe one call. Each
+/// counter keeps its largest observed value: a streaming entry may carry an
+/// early or incomplete `usage`, which must not lower or erase a known count.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClaudeResponseUsage {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_creation: Option<u64>,
+    cache_read: Option<u64>,
+}
+
+impl ClaudeResponseUsage {
+    /// Merge Claude-native usage keys (`cache_*_input_tokens`), which differ
+    /// from the E6 wire form.
+    fn observe(&mut self, usage: &Value) {
+        let get = |key: &str| usage.get(key).and_then(Value::as_u64);
+        // `None` orders below every `Some`, so an absent counter changes nothing.
+        self.input = self.input.max(get("input_tokens"));
+        self.output = self.output.max(get("output_tokens"));
+        self.cache_creation = self.cache_creation.max(get("cache_creation_input_tokens"));
+        self.cache_read = self.cache_read.max(get("cache_read_input_tokens"));
+    }
+
+    fn summary(&self) -> CompletionUsageSummary {
+        let input = self.input.unwrap_or(0);
+        let output = self.output.unwrap_or(0);
+        CompletionUsageSummary {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: match (self.cache_creation, self.cache_read) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+            },
+            reasoning_tokens: None,
+            total_tokens: Some(input.saturating_add(output)),
+            cost_usd: None,
+        }
+    }
+}
+
+/// Count one API call and add its final usage.
+fn add_claude_response(out: &mut ExtractionSummary, usage: &ClaudeResponseUsage) {
+    merge_usage(&mut out.usage, &usage.summary());
+    out.api_call_count = out.api_call_count.saturating_add(1);
+}
+
 /// Claude Code session JSONL → full extraction (analyzer + prompts +
 /// tokens + model + subagent + skills). Tool names that modify the
 /// worktree contribute their `input.file_path` to `modified_files`;
-/// `Task` tool calls mark subagent activity (their usage is not broken
-/// out per-call in the transcript, so `subagent_usage` stays the summed
-/// usage of assistant turns that immediately answer a Task result —
-/// approximation flagged via a warning when Task calls are present).
+/// `Agent`/`Task` tool calls mark subagent activity (their usage is not
+/// broken out per-call in the parent transcript, so `subagent_usage` stays
+/// empty and a warning flags the gap). Usage and API calls count once per
+/// `message.id`; an entry without an id counts on its own.
 pub fn extract_claude_code(data: &[u8]) -> ExtractionSummary {
     extract_claude_code_with_limits(data, None)
 }
@@ -617,7 +673,10 @@ fn extract_claude_code_with_limits(
     let mut limiter = limits.map(ExtractionCollectionLimiter::new);
     let mut seen_files = limits.map(|_| HashSet::new());
     let mut undecodable = 0usize;
-    let mut saw_task_tool = false;
+    let mut saw_subagent_tool = false;
+    // Keyed by `message.id`. The map grows only with ids present in `data`,
+    // whose size the caller already bounds.
+    let mut responses: BTreeMap<String, ClaudeResponseUsage> = BTreeMap::new();
     for (line_no, line) in data.split(|b| *b == b'\n').enumerate() {
         if line.is_empty() {
             continue;
@@ -678,28 +737,18 @@ fn extract_claude_code_with_limits(
                     set_model(&mut out, &mut limiter, model);
                 }
                 if let Some(usage) = message.get("usage") {
-                    // Claude-native usage keys (cache_*_input_tokens) —
-                    // distinct from the E6 wire form.
-                    let get = |key: &str| usage.get(key).and_then(Value::as_u64);
-                    let input = get("input_tokens").unwrap_or(0);
-                    let output = get("output_tokens").unwrap_or(0);
-                    let cached = match (
-                        get("cache_creation_input_tokens"),
-                        get("cache_read_input_tokens"),
-                    ) {
-                        (None, None) => None,
-                        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-                    };
-                    let summary = CompletionUsageSummary {
-                        input_tokens: input,
-                        output_tokens: output,
-                        cached_tokens: cached,
-                        reasoning_tokens: None,
-                        total_tokens: Some(input + output),
-                        cost_usd: None,
-                    };
-                    merge_usage(&mut out.usage, &summary);
-                    out.api_call_count += 1;
+                    match message
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        Some(id) => responses.entry(id.to_string()).or_default().observe(usage),
+                        None => {
+                            let mut single = ClaudeResponseUsage::default();
+                            single.observe(usage);
+                            add_claude_response(&mut out, &single);
+                        }
+                    }
                 }
                 if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                     for block in blocks {
@@ -707,8 +756,8 @@ fn extract_claude_code_with_limits(
                             continue;
                         }
                         let tool = block.get("name").and_then(Value::as_str).unwrap_or("");
-                        if tool == "Task" {
-                            saw_task_tool = true;
+                        if CLAUDE_SUBAGENT_TOOLS.contains(&tool) {
+                            saw_subagent_tool = true;
                         }
                         if MODIFYING_TOOLS.contains(&tool)
                             && let Some(path) = block
@@ -727,13 +776,16 @@ fn extract_claude_code_with_limits(
             break;
         }
     }
+    for usage in responses.values() {
+        add_claude_response(&mut out, usage);
+    }
     if undecodable > 0 {
         out.partial = true;
         out.warnings.push(format!(
             "{undecodable} transcript line(s) were not valid JSON"
         ));
     }
-    if saw_task_tool {
+    if saw_subagent_tool {
         // The parent transcript does not attribute usage per child. DR-06's
         // multi-source extractor adds usage only from independently opened
         // `<session>/subagents/*.jsonl` files; never relabel the parent total.
@@ -1887,6 +1939,83 @@ mod tests {
         assert_eq!(out.skill_events[0].skill.name, "/review");
         assert!(out.partial, "undecodable line + Task approximation");
         assert!(!out.warnings.is_empty());
+    }
+
+    fn claude_assistant(message: Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "assistant", "message": message})
+        )
+    }
+
+    #[test]
+    fn claude_split_response_counts_once_with_final_usage() {
+        let data = [
+            // Early streaming counts, then the final ones.
+            claude_assistant(serde_json::json!({"id": "msg_1", "content": [],
+                "usage": {"input_tokens": 11, "output_tokens": 1, "cache_read_input_tokens": 5}})),
+            claude_assistant(serde_json::json!({"id": "msg_1", "content": [],
+                "usage": {"input_tokens": 11, "output_tokens": 42,
+                    "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5}})),
+            // Partial, null and absent usage must not lower the known counts.
+            claude_assistant(serde_json::json!({"id": "msg_1", "content": [],
+                "usage": {"output_tokens": 0}})),
+            claude_assistant(serde_json::json!({"id": "msg_1", "content": [], "usage": null})),
+            claude_assistant(serde_json::json!({"id": "msg_1", "content": []})),
+            claude_assistant(serde_json::json!({"id": "msg_2", "content": [],
+                "usage": {"input_tokens": 7, "output_tokens": 2}})),
+        ]
+        .concat();
+        for out in [
+            extract_claude_code(data.as_bytes()),
+            extract_claude_code_bounded(
+                data.as_bytes(),
+                ExtractionCollectionLimits::new(16, 1024, 4096),
+            ),
+        ] {
+            let usage = out.usage.expect("usage summed per response");
+            assert_eq!(out.api_call_count, 2);
+            assert_eq!(usage.input_tokens, 18);
+            assert_eq!(usage.output_tokens, 44);
+            assert_eq!(usage.cached_tokens, Some(8));
+            assert_eq!(usage.total_tokens, Some(62));
+        }
+    }
+
+    #[test]
+    fn claude_entries_without_message_id_count_separately() {
+        let entry = serde_json::json!({"content": [],
+            "usage": {"input_tokens": 3, "output_tokens": 1}});
+        let mut empty_id = entry.clone();
+        empty_id["id"] = "".into();
+        let data = [
+            claude_assistant(entry.clone()),
+            claude_assistant(entry),
+            claude_assistant(empty_id),
+        ]
+        .concat();
+        let out = extract_claude_code(data.as_bytes());
+        assert_eq!(out.api_call_count, 3);
+        assert_eq!(out.usage.expect("usage summed").input_tokens, 9);
+    }
+
+    #[test]
+    fn claude_agent_and_task_tools_mark_subagent_activity() {
+        for (tool, subagent) in [("Agent", true), ("Task", true), ("Read", false)] {
+            let data = claude_assistant(serde_json::json!({
+                "content": [{"type": "tool_use", "name": tool, "input": {}}]
+            }));
+            let out = extract_claude_code(data.as_bytes());
+            assert_eq!(out.partial, subagent, "{tool}");
+            assert_eq!(
+                out.warnings
+                    .iter()
+                    .any(|warning| warning.contains("subagent")),
+                subagent,
+                "{tool}"
+            );
+            assert_eq!(out.subagent_usage, None, "{tool}");
+        }
     }
 
     #[test]

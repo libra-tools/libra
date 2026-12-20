@@ -19,7 +19,7 @@
 | 身份与能力 | 已有 `AgentKind::Grok`、Repository CHECK、`support_wave=grok`、supported/hook-installable；review/investigate launcher 仍关闭 | `observed_agents/{adapter,registry,mod}.rs`；`sql/migrations/2026101901_agent_kind_grok.sql` |
 | 正文入口 | `GrokObservedAgent::read_transcript` 返回 `None`；`GrokLiveCapture` 使用默认空 capability，没有 Grok 双日志授权和 coverage normalizer | `observed_agents/mod.rs`；`observed_agents/live_capture.rs::GrokLiveCapture` |
 | hook parser | 仅映射生命周期，不读文件、不写 scratch、不授予 source scope；目前把 Stop/StopCancelled/StopFailure 都映为 TurnEnd，不能据此推断成功完成 | `hooks/providers/grok/{mod,parser}.rs` |
-| 安装器 | 当前装 Stop、StopCancelled、StopFailure、PreCompact，文件 timeout=10s；SessionEnd 虽可解析但未安装。命令拼接、marker 更新、实际捕获预算仍须单独核验 | `hooks/providers/grok/settings.rs::{BOUNDARY_EVENTS,grok_hook_command,marked_group}` |
+| 安装器 | 当前装 Stop、StopCancelled、StopFailure、PreCompact、SessionEnd（经 `session-end` 子命令），文件 timeout=10s；缺失 `SessionEnd` 视为漂移并在重新启用时重写已标记文件。命令拼接、marker 更新、实际捕获预算仍须单独核验 | `hooks/providers/grok/settings.rs::{BOUNDARY_EVENTS,grok_hook_command,marked_group}` |
 | 纯 reader | `parse_grok_updates_bytes` / `normalize_grok_reasoning_bytes` 已有界、带 deadline；返回事件与未归属计数，不是已经写入的 `NormalizedTurn` / checkpoint | `observed_agents/{grok_updates,grok_reasoning}.rs` |
 | 旧文件 API | 路径 wrapper 以及 `session_files.rs` 只作离线兼容；其 canonicalize→open 检查不能当作生产持有描述符的授权证明，legacy JSON 不是 catalog | 同上及 `hooks/providers/grok/session_files.rs` |
 | 共享事实源 | provider capability 不接触 SQL/ref/scope/store，不自行 open/stat/read；snapshot 拥有原始字节与授权边界，finalizer 是纯策略，store/coordinator 拥有写入和恢复 | `observed_agents/live_capture.rs`；`capture/{snapshot,finalizer,coordinator,live_checkpoint}.rs` |

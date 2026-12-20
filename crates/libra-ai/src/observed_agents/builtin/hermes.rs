@@ -5,8 +5,10 @@
 //! `active` and `compacted` false are revoked and stay out. Non-empty
 //! `reasoning` or `reasoning_content` is readable thinking. The three JSON
 //! columns stay raw strings. A read-only SQLite view is used only when that
-//! export is unavailable or does not carry the thinking columns. This module
-//! does not install hooks or launch Hermes.
+//! export is unavailable or does not carry the thinking columns. Local CLI
+//! scope admits `cli`, `local` with `created_source=cli`, and Hermes v1.0.2
+//! `oneshot` sessions whose cwd and operator user match. This module does
+//! not install hooks or launch Hermes.
 
 use std::{
     collections::BTreeMap,
@@ -36,6 +38,20 @@ pub const HERMES_SOURCE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const HERMES_SOURCE_MAX_ROWS: usize = 4_096;
 /// A selected session export is one object. Extra lines are not merged.
 pub const HERMES_SOURCE_MAX_SESSIONS: usize = 1;
+/// Hermes v1.0.2 local session ids are `local-` plus 64 hex digits (70
+/// characters); hook admission caps a session id at 128 characters.
+pub const HERMES_SESSION_ID_MAX_LEN: usize = 128;
+
+/// One safe Hermes session id: the same grammar every Hermes reader, hook
+/// and exporter accepts. 70-character `local-<64hex>` ids from Hermes v1.0.2
+/// pass; path-like or oversized values stay out.
+pub fn hermes_session_id_is_valid(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= HERMES_SESSION_ID_MAX_LEN
+        && session_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
 
 /// Caller scope the source must match before any message is returned.
 #[derive(Debug, Clone)]
@@ -373,6 +389,9 @@ fn project_messages(messages: &[Value], limits: &HermesReadLimits) -> HermesSour
 }
 
 fn session_scope_matches(session: &serde_json::Map<String, Value>, scope: &HermesScope) -> bool {
+    if !hermes_session_id_is_valid(&scope.session_id) {
+        return false;
+    }
     if session.get("id").and_then(Value::as_str) != Some(scope.session_id.as_str()) {
         return false;
     }

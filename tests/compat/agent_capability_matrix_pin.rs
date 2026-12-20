@@ -324,6 +324,7 @@ fn grok_supported_wave_is_not_first_batch() {
     assert!(row.hook_installable);
     assert_eq!(row.support_wave, Some(GROK_WAVE));
     assert_ne!(row.support_wave, Some(FIRST_BATCH_WAVE));
+    assert_eq!(row.config_paths, [".grok/hooks/libra-grok-capture.json"]);
     assert!(!row.launchable_review);
     assert!(!row.launchable_investigate);
     assert_eq!(

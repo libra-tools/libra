@@ -643,11 +643,19 @@ fn claude_home() -> Option<PathBuf> {
         .or_else(crate::utils::util::home_dir)
 }
 
-/// `~/.claude/projects/<slug>` for `cwd` (DR-02 `session_dir`).
+/// Configured Claude config root (`CLAUDE_CONFIG_DIR` when absolute and
+/// `..`-free, otherwise `<home>/.claude`).
+pub fn claude_config_dir() -> Option<PathBuf> {
+    if let Some(explicit) = super::super::transcript_source::env_provider_dir("CLAUDE_CONFIG_DIR") {
+        return Some(explicit);
+    }
+    Some(claude_home()?.join(".claude"))
+}
+
+/// `<claude_config_dir>/projects/<slug>` for `cwd` (DR-02 `session_dir`).
 pub fn claude_session_dir(cwd: &Path) -> Option<PathBuf> {
     Some(
-        claude_home()?
-            .join(".claude")
+        claude_config_dir()?
             .join("projects")
             .join(claude_project_slug(cwd)),
     )
@@ -722,22 +730,34 @@ mod tests {
     // -- DR-02: claude_session_dir_resolve ---------------------------------
 
     struct HomeGuard {
-        prior: Option<std::ffi::OsString>,
+        prior_home: Option<std::ffi::OsString>,
+        prior_claude_config: Option<std::ffi::OsString>,
     }
     impl HomeGuard {
         fn set(path: &Path) -> Self {
-            let prior = std::env::var_os("LIBRA_TEST_HOME");
+            let prior_home = std::env::var_os("LIBRA_TEST_HOME");
+            let prior_claude_config = std::env::var_os("CLAUDE_CONFIG_DIR");
             // SAFETY: test-only env mutation, restored on drop; #[serial(env)].
-            unsafe { std::env::set_var("LIBRA_TEST_HOME", path) };
-            Self { prior }
+            unsafe {
+                std::env::set_var("LIBRA_TEST_HOME", path);
+                std::env::remove_var("CLAUDE_CONFIG_DIR");
+            }
+            Self {
+                prior_home,
+                prior_claude_config,
+            }
         }
     }
     impl Drop for HomeGuard {
         fn drop(&mut self) {
             unsafe {
-                match &self.prior {
+                match &self.prior_home {
                     Some(v) => std::env::set_var("LIBRA_TEST_HOME", v),
                     None => std::env::remove_var("LIBRA_TEST_HOME"),
+                }
+                match &self.prior_claude_config {
+                    Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+                    None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
                 }
             }
         }
@@ -817,6 +837,29 @@ mod tests {
                 "symlinked project directory must be rejected"
             );
         }
+
+        // `CLAUDE_CONFIG_DIR` overrides `<home>/.claude` when absolute and `..`-free.
+        let custom_config = tempfile::tempdir().unwrap();
+        let sid = "abcdef00-0000-0000-0000-000000000003";
+        let custom_proj = custom_config.path().join("projects").join("-work-proj");
+        std::fs::create_dir_all(&custom_proj).unwrap();
+        let custom_file = custom_proj.join(format!("{sid}.jsonl"));
+        std::fs::write(&custom_file, "{}\n").unwrap();
+
+        // SAFETY: test-only env mutation inside #[serial(env)].
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", custom_config.path()) };
+        assert_eq!(
+            claude_config_dir(),
+            Some(custom_config.path().to_path_buf())
+        );
+        assert_eq!(claude_session_dir(cwd), Some(custom_proj));
+        assert_eq!(resolve_session_file(cwd, sid).unwrap(), Some(custom_file));
+
+        // Relative or `..`-containing `CLAUDE_CONFIG_DIR` is ignored safely.
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", "relative/claude") };
+        assert_eq!(claude_config_dir(), Some(home.path().join(".claude")));
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", "/tmp/../escape/claude") };
+        assert_eq!(claude_config_dir(), Some(home.path().join(".claude")));
     }
 
     // -- DR-01: transcript_flush_gate --------------------------------------

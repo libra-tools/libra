@@ -591,10 +591,11 @@ pub(crate) fn valid_provider_turn_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Source-pinned Codex rollout writers accepted by the ordinary reasoning
-/// projection. 0.163.0 was validated with the system Codex on macOS.
+/// Codex rollout writers accepted by the ordinary reasoning projection:
+/// stable releases 0.162.1 through 0.178.x. The attached-field reader owns the
+/// range, so both projections always accept the same headers.
 pub(crate) fn supported_codex_cli_version(version: &str) -> bool {
-    matches!(version, "0.162.1" | "0.163.0")
+    super::codex_reasoning::supported_reasoning_writer(version)
 }
 
 pub(crate) fn ordinal_key(ordinal: usize) -> String {
@@ -3734,7 +3735,8 @@ pub fn import_runtime_has_typed_turns(dto: &RedactedImportCoverageRuntimeDto) ->
 }
 
 /// Import kinds whose readable reasoning the import runtime carries:
-/// OpenCode `reasoning` and Pi `thinking` (plan-20260911 PI-08).
+/// OpenCode `reasoning`, Pi `thinking` (plan-20260911 PI-08) and Claude Code
+/// `thinking`.
 fn import_runtime_reasoning_kind(agent_kind: &str) -> bool {
     import_runtime_reasoning_pair(agent_kind).is_some()
 }
@@ -3747,6 +3749,13 @@ fn import_runtime_reasoning_pair(
         "opencode" => Some((
             reasoning::ReasoningProvider::OpenCode,
             reasoning::ReasoningSourceKind::Reasoning,
+        )),
+        // Live capture claims the same provider and source kind, so one turn
+        // has one v2 digest on both paths. Signatures and redacted thinking
+        // are never readable records and stay out of this wire.
+        "claude_code" => Some((
+            reasoning::ReasoningProvider::ClaudeCode,
+            reasoning::ReasoningSourceKind::Thinking,
         )),
         "pi" => Some((
             reasoning::ReasoningProvider::Pi,
@@ -4438,6 +4447,143 @@ mod tests {
                 .is_err(),
                 "{field}={value}"
             );
+        }
+    }
+
+    /// One signed and one unsigned thinking block, an empty signed shell and a
+    /// redacted block, written one content block per line as Claude Code does.
+    fn claude_thinking_transcript() -> String {
+        [
+            serde_json::json!({"type":"user","uuid":"claude-turn",
+                "message":{"role":"user","content":"hi"}}),
+            serde_json::json!({"type":"assistant","uuid":"a1","message":{"id":"msg_1","role":"assistant",
+                "content":[{"type":"thinking","thinking":"signed thought","signature":"SIGNATURE-CANARY"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a2","message":{"id":"msg_1","role":"assistant",
+                "content":[{"type":"thinking","thinking":"unsigned thought"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a3","message":{"id":"msg_1","role":"assistant",
+                "content":[{"type":"thinking","thinking":"","signature":"EMPTY-SHELL-CANARY"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a4","message":{"id":"msg_1","role":"assistant",
+                "content":[{"type":"redacted_thinking","data":"REDACTED-DATA-CANARY"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a5","message":{"id":"msg_1","role":"assistant",
+                "content":[{"type":"text","text":"hello"}]}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    /// Claude thinking crosses the import runtime as `claude_code`/`thinking`
+    /// and restores to the records live capture claims. The generic serde gate
+    /// stays closed, and no signature or redacted data reaches the wire.
+    #[test]
+    fn claude_thinking_import_runtime_round_trips() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let turns = normalize_claude_transcript(claude_thinking_transcript().as_bytes());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(select_coverage_schema(&turns[0]), CoverageSchemaVersion::V2);
+        assert!(
+            serde_json::to_vec(&turns).is_err(),
+            "typed reasoning must not serialize outside the closed codec"
+        );
+        let mut ordinary = turns.clone();
+        ordinary[0]
+            .records
+            .retain(|record| !matches!(record, SemanticRecord::Reasoning { .. }));
+
+        let dto =
+            encode_redacted_import_runtime("claude_code", Some(&turns), false, false, deadline)
+                .expect("the encoder accepts Claude thinking");
+        let wire = serde_json::to_string(&dto).unwrap();
+        assert!(!wire.contains("CANARY"), "attached fields left the source");
+        let json: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        let reasoning = json["turns"][0]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["type"] == "reasoning")
+            .collect::<Vec<_>>();
+        assert_eq!(reasoning.len(), 2);
+        for (record, text) in reasoning.iter().zip(["signed thought", "unsigned thought"]) {
+            assert_eq!(record["provider"], "claude_code");
+            assert_eq!(record["source_kind"], "thinking");
+            assert_eq!(record["text"], text);
+        }
+
+        let (restored, rejected, partial) = decode_redacted_import_runtime(
+            serde_json::from_str(&wire).unwrap(),
+            "claude_code",
+            &ordinary,
+            "stopped",
+            deadline,
+        )
+        .expect("the decoder restores Claude thinking");
+        assert!(!rejected && !partial);
+        let restored = restored.expect("typed turns");
+        assert_eq!(restored, turns);
+        assert_eq!(restored[0].digest_hex(), turns[0].digest_hex());
+    }
+
+    /// The Claude pair stays closed: no other kind may carry Claude thinking,
+    /// and `claude_code` carries no other provider or source kind.
+    #[test]
+    fn claude_thinking_import_runtime_refuses_foreign_pairs() {
+        use reasoning::{ReasoningProvider, ReasoningSourceKind};
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        for (agent_kind, provider, kind) in [
+            (
+                "opencode",
+                ReasoningProvider::ClaudeCode,
+                Some(ReasoningSourceKind::Thinking),
+            ),
+            (
+                "codex",
+                ReasoningProvider::ClaudeCode,
+                Some(ReasoningSourceKind::Thinking),
+            ),
+            (
+                "claude_code",
+                ReasoningProvider::Pi,
+                Some(ReasoningSourceKind::Thinking),
+            ),
+            (
+                "claude_code",
+                ReasoningProvider::ClaudeCode,
+                Some(ReasoningSourceKind::Reasoning),
+            ),
+            ("claude_code", ReasoningProvider::ClaudeCode, None),
+        ] {
+            assert!(
+                encode_redacted_import_runtime(
+                    agent_kind,
+                    Some(&[pi_codec_turn(provider, kind)]),
+                    false,
+                    false,
+                    deadline,
+                )
+                .is_err(),
+                "{agent_kind}/{provider:?}/{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_cli_version_range_is_bounded_and_stable_only() {
+        for version in [
+            "0.162.1", "0.162.9", "0.163.0", "0.170.2", "0.178.0", "0.178.42",
+        ] {
+            assert!(supported_codex_cli_version(version), "{version}");
+        }
+        for version in [
+            "",
+            "0.161.9",
+            "0.162.0",
+            "0.179.0",
+            "1.162.1",
+            "0.178",
+            "0.178.0-rc.1",
+            "v0.178.0",
+        ] {
+            assert!(!supported_codex_cli_version(version), "{version}");
         }
     }
 

@@ -38,6 +38,9 @@ const REQUIRED_MIGRATIONS: [(i64, &str); 3] = [
         "ea1aebe4f5a1d56c8effcc15f705c272275dd8adfeb01bc97d3f7b283474a3b8c2b0c8c69de55786e8bda17cae6f4de7",
     ),
 ];
+// Codex 0.178.0 adds auxiliary tables, a nullable parent and listing
+// indexes through 64. The thread and spawn-edge projections are unchanged.
+pub(crate) const MAX_SUPPORTED_MIGRATION: i64 = 64;
 const ROW_CAP: usize = 10_000;
 
 #[cfg(all(test, feature = "test-live-agent"))]
@@ -131,12 +134,13 @@ async fn begin_snapshot(
         "SELECT CASE WHEN typeof(version)='integer' THEN version END AS version,
             CASE WHEN typeof(success)='integer' THEN success END AS success,
             substr(checksum,1,49) AS checksum
-            FROM _sqlx_migrations ORDER BY CASE WHEN typeof(version)='integer' THEN version ELSE 0 END LIMIT 60",
+            FROM _sqlx_migrations ORDER BY CASE WHEN typeof(version)='integer' THEN version ELSE 0 END LIMIT ?",
     )
+    .bind(MAX_SUPPORTED_MIGRATION + 1)
     .fetch_all(&mut *tx)
     .await?;
     ensure!(
-        !migrations.is_empty() && migrations.len() <= 59,
+        !migrations.is_empty() && migrations.len() <= MAX_SUPPORTED_MIGRATION as usize,
         index_refusal(
             IndexUnavailableReason::MigrationUnsupported,
             "index migration history is unsupported"
@@ -164,7 +168,9 @@ async fn begin_snapshot(
             )
         })?;
         ensure!(
-            (1..=59).contains(&version) && success == 1 && checksum.len() == 48,
+            (1..=MAX_SUPPORTED_MIGRATION).contains(&version)
+                && success == 1
+                && checksum.len() == 48,
             index_refusal(
                 IndexUnavailableReason::MigrationUnsupported,
                 "index migration is unsupported or failed"
@@ -982,6 +988,66 @@ pub(crate) fn run_locator_helper(cap: u64) -> i32 {
             }
         }
         _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    async fn migration_fixture() -> Result<SqliteConnection> {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await?;
+        // No unique constraint here: an oversized history must also be
+        // refused when every row has an individually supported version.
+        for statement in [
+            "CREATE TABLE threads(id, rollout_path, cwd, archived, cli_version)",
+            "CREATE TABLE thread_spawn_edges(parent_thread_id, child_thread_id, status)",
+            "CREATE TABLE _sqlx_migrations(version INTEGER, success INTEGER, checksum BLOB)",
+            "WITH RECURSIVE versions(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM versions WHERE v<64)
+             INSERT INTO _sqlx_migrations SELECT v,1,zeroblob(48) FROM versions",
+        ] {
+            sea_orm::sqlx::query(statement).execute(&mut db).await?;
+        }
+        for (version, checksum) in REQUIRED_MIGRATIONS {
+            sea_orm::sqlx::query("UPDATE _sqlx_migrations SET checksum=? WHERE version=?")
+                .bind(hex::decode(checksum)?)
+                .bind(version)
+                .execute(&mut db)
+                .await?;
+        }
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn codex_index_accepts_64_migrations() -> Result<()> {
+        let mut db = migration_fixture().await?;
+        let (tx, max) = begin_snapshot(&mut db, Instant::now() + Duration::from_secs(10)).await?;
+        assert_eq!(max, 64);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_index_rejects_out_of_range_or_excess_migrations() -> Result<()> {
+        for mutation in [
+            "UPDATE _sqlx_migrations SET version=0 WHERE version=64",
+            "UPDATE _sqlx_migrations SET version=65 WHERE version=64",
+            "UPDATE _sqlx_migrations SET version=999 WHERE version=64",
+            "INSERT INTO _sqlx_migrations VALUES (64,1,zeroblob(48))",
+        ] {
+            let mut db = migration_fixture().await?;
+            sea_orm::sqlx::query(mutation).execute(&mut db).await?;
+            let error = begin_snapshot(&mut db, Instant::now() + Duration::from_secs(10))
+                .await
+                .err()
+                .context("unsupported migration history accepted")?;
+            assert_eq!(
+                error.downcast_ref::<IndexUnavailableReason>(),
+                Some(&IndexUnavailableReason::MigrationUnsupported),
+                "{mutation}"
+            );
+        }
+        Ok(())
     }
 }
 

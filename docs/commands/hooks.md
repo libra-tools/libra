@@ -59,7 +59,7 @@ are `30s → 29000` for Claude and for Codex ordinary events, while the Claude
 `SessionEnd` is capped by its host at `3s → 2000`, even when another requested
 Codex timeout is longer. The budget itself is not a public tuning flag; choose
 the handler timeout it derives from with `libra agent enable --agent <provider>
---hook-timeout <seconds>` (Claude Code and Codex only). Re-run `libra agent
+--hook-timeout <seconds>` (`1..=3600`, Claude Code and Codex only). Re-run `libra agent
 enable --agent <provider>` to refresh an older hook configuration; the runtime
 converts the value to one dual-clock deadline before reading hook stdin,
 bounds its database waits, and never re-anchors a terminal receipt's original
@@ -175,7 +175,10 @@ complete normally; narrow nonterminal checkpoint/maintenance failures can
 also leave a non-sensitive retryable diagnostic on an existing session.
 
 A callback invoked from a working directory outside any Libra repository has
-no scope to bind and is never a trusted terminal boundary. The installed Codex
+no scope to bind and is never a trusted terminal boundary. Protected repository
+storage (`.libra/` itself or `LIBRA_PROTECTED_REPO_STORAGE`) fails explicitly
+as `ProtectedRepositoryStorage` (`LBR-REPO-003`) instead of silently no-oping
+as outside a repository. The installed Codex
 surface acknowledges it and exits `0`, including `SessionEnd`, without
 creating repository state. The installed Claude surface and the hidden
 `libra agent hooks` alias return the fixed, path-free repository-not-found

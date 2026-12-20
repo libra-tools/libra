@@ -179,6 +179,7 @@ async fn grok_agent_kind_round_trip_and_check() {
     assert!(row.hook_installable);
     assert!(!row.launchable_review);
     assert!(!row.launchable_investigate);
+    assert_eq!(row.config_paths, [".grok/hooks/libra-grok-capture.json"]);
     assert_eq!(
         supported_slugs(),
         vec!["claude-code", "codex", "opencode", "grok", "hermes", "pi"]
@@ -226,7 +227,40 @@ async fn grok_agent_kind_round_trip_and_check() {
     let installed_text = std::fs::read_to_string(&installed).expect("marked hook file");
     assert!(installed_text.contains("libra capture"));
     assert!(installed_text.contains("agent hooks grok"));
+    assert!(installed_text.contains("SessionEnd"));
+    assert!(installed_text.contains("agent hooks grok session-end"));
     assert!(installed_text.starts_with('{') || installed_text.contains('/'));
+    let mut drifted: serde_json::Value =
+        serde_json::from_str(&installed_text).expect("owned hook json");
+    drifted["hooks"]
+        .as_object_mut()
+        .expect("hooks object")
+        .remove("SessionEnd");
+    std::fs::write(
+        &installed,
+        serde_json::to_vec_pretty(&drifted).expect("drifted json"),
+    )
+    .expect("write drifted owned file");
+    let drifted_text = std::fs::read_to_string(&installed).expect("drifted hook file");
+    assert!(
+        !drifted_text.contains("SessionEnd"),
+        "drift fixture must drop SessionEnd"
+    );
+    let reenable = execute_safe(
+        AgentArgs {
+            command: AgentSubcommand::Enable(EnableArgs {
+                agents: vec!["grok".to_string()],
+                hook_timeout: None,
+            }),
+        },
+        &output,
+        None,
+    )
+    .await;
+    assert!(reenable.is_ok(), "{reenable:?}");
+    let restored_text = std::fs::read_to_string(&installed).expect("restored hook file");
+    assert!(restored_text.contains("SessionEnd"));
+    assert!(restored_text.contains("agent hooks grok session-end"));
     let disable = execute_safe(
         AgentArgs {
             command: AgentSubcommand::Disable(DisableArgs {

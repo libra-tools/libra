@@ -97,6 +97,14 @@ fn classify_borrowed_coverage_source(
             if fields.get("type").and_then(CanonValue::as_str) != Some("reasoning") {
                 continue;
             }
+            if is_idless_native_reasoning_part(fields) {
+                // OpenCode 2.6.3 exports reasoning parts without an `id` and
+                // with a closed `native: {reasoningField: "reasoning_content"}`
+                // hint. The text stays in the ordinary projection; without a
+                // stable part id it cannot be bound as typed coverage, but its
+                // known closed shape is not malformed/partial evidence.
+                continue;
+            }
             let part_id = fields
                 .get("id")
                 .and_then(CanonValue::as_str)
@@ -565,6 +573,35 @@ enum ReasoningPartShape {
     Unsupported,
 }
 
+/// OpenCode 2.6.3 reports the provider's reasoning wire field in a small
+/// closed hint object. It is metadata about presentation, never native proof;
+/// unknown keys or values fail closed to the partial path.
+fn native_reasoning_hint_is_closed(fields: &BTreeMap<String, CanonValue>) -> bool {
+    match fields.get("native") {
+        None => true,
+        Some(CanonValue::Object(native)) => {
+            native.len() == 1
+                && native.get("reasoningField").and_then(CanonValue::as_str)
+                    == Some("reasoning_content")
+        }
+        Some(_) => false,
+    }
+}
+
+/// The v2.6.3 id-less reasoning part shape: a visible reasoning text part
+/// with the closed `native.reasoningField = reasoning_content` hint and no
+/// part id. Typed coverage requires a source-stable id, so this shape remains
+/// ordinary visible content rather than being misclassified as partial.
+fn is_idless_native_reasoning_part(fields: &BTreeMap<String, CanonValue>) -> bool {
+    fields.get("id").is_none()
+        && fields.get("type").and_then(CanonValue::as_str) == Some("reasoning")
+        && fields.contains_key("native")
+        && matches!(
+            classify_reasoning_fields(fields),
+            ReasoningPartShape::Visible
+        )
+}
+
 /// Only a native/classic assistant reasoning part may supply readable text.
 /// An open `state`, even when it uses one of the three pinned names, cannot
 /// become ordinary content or native proof by inspecting its shape alone.
@@ -575,9 +612,19 @@ fn classify_reasoning_fields(fields: &BTreeMap<String, CanonValue>) -> Reasoning
     if fields.keys().any(|name| {
         !matches!(
             name.as_str(),
-            "id" | "type" | "text" | "time" | "state" | "originProof" | "sessionID" | "messageID"
+            "id" | "type"
+                | "text"
+                | "time"
+                | "state"
+                | "originProof"
+                | "sessionID"
+                | "messageID"
+                | "native"
         )
     }) {
+        return ReasoningPartShape::Unsupported;
+    }
+    if !native_reasoning_hint_is_closed(fields) {
         return ReasoningPartShape::Unsupported;
     }
     if ["sessionID", "messageID"].iter().any(|name| {
@@ -1387,6 +1434,13 @@ fn scrub_assistant_message_hints(
 ) {
     strip_provider_metadata(fields, removed, unproven);
     strip_named_opaque_fields(fields, removed, unproven);
+    // OpenCode 2.6.3 adds an opaque `credentialID` to assistant messages. It
+    // has no extractor use and must never enter the ordinary copy; drop it
+    // explicitly without treating a known credential identifier as provider
+    // metadata drift that makes the whole source unproven.
+    if native && remove_wiping(fields, "credentialID") {
+        *removed = true;
+    }
     let prior_len = fields.len();
     retain_wiping(fields, |name, _| {
         if native {
@@ -1536,7 +1590,7 @@ fn scrub_assistant_message_hints(
         project_envelope_object(
             fields,
             "time",
-            &["created", "streamed", "completed"],
+            &["created", "firstToken", "streamed", "completed"],
             removed,
             unproven,
         );
@@ -2016,20 +2070,31 @@ fn scrub_parts(
                                     (true, Some("error")) => {
                                         &["status", "input", "error", "metadata", "time"]
                                     }
-                                    (false, Some("streaming")) => &["status", "input"],
-                                    (false, Some("running")) => &["status", "input", "metadata"],
+                                    (false, Some("streaming")) => &["status", "input", "executed"],
+                                    (false, Some("running")) => {
+                                        &["status", "input", "metadata", "executed"]
+                                    }
                                     (false, Some("completed")) => {
-                                        &["status", "input", "content", "metadata"]
+                                        &["status", "input", "content", "metadata", "executed"]
                                     }
-                                    (false, Some("error")) => {
-                                        &["status", "input", "error", "content", "metadata"]
-                                    }
+                                    (false, Some("error")) => &[
+                                        "status", "input", "error", "content", "metadata",
+                                        "executed",
+                                    ],
                                     _ => &["status", "input"],
                                 };
                             retain_wiping(state, |name, _| allowed.contains(&name.as_str()));
                             if state.len() != prior_len {
                                 *removed = true;
                                 *unproven = true;
+                            }
+                            if !classic {
+                                project_scalar_fields(
+                                    state,
+                                    &[("executed", ScalarShape::Boolean)],
+                                    removed,
+                                    unproven,
+                                );
                             }
                             for (name, value) in state.iter_mut() {
                                 if name != "input" && !(classic && name == "output") {
@@ -2482,6 +2547,7 @@ fn prepare_ordinary_authorized_source(
                 &[
                     "created",
                     "updated",
+                    "busy",
                     "compacting",
                     "idle",
                     "viewed",
@@ -5374,5 +5440,71 @@ mod tests {
             )
             .unwrap();
         assert!(permit.is_none());
+    }
+
+    const OPENCODE_263_EXPORT: &str = r#"{"info":{"id":"ses_v263","projectID":"prj","cost":0.001,"tokens":{"input":10,"output":5,"reasoning":3,"cache":{"read":2,"write":0}},"outcome":"succeeded","time":{"created":1000,"updated":2000,"busy":1500,"idle":2000},"title":"v263","location":{"directory":"/project"}},"messages":[{"id":"msg_u","time":{"created":1001},"text":"Create file","files":[],"type":"user"},{"id":"msg_a","time":{"created":1002,"firstToken":1003,"streamed":1004,"completed":1005},"type":"assistant","agent":"build","model":{"id":"m","providerID":"p"},"credentialID":"cred_opaque_263","content":[{"type":"reasoning","text":"think with reasoning_content","native":{"reasoningField":"reasoning_content"},"time":{"created":1002,"completed":1003}},{"type":"tool","id":"call_1","name":"write","executed":false,"state":{"status":"completed","input":{"path":"a.txt","content":"x"},"content":[{"type":"text","text":"Created"}],"metadata":{"truncated":false},"executed":false},"time":{"created":1003,"ran":1004,"completed":1005}}],"finish":"tool-calls","rawFinish":"tool_calls","cost":0.001,"tokens":{"input":5,"output":2,"reasoning":1,"cache":{"read":0,"write":0}}},{"id":"msg_i","time":{"created":1006},"type":"idle","outcome":"succeeded"}]}"#;
+
+    #[test]
+    fn opencode263_native_export_schema_is_ordinary_and_scrubbed() {
+        let (ordinary, state) =
+            prepare(OPENCODE_263_EXPORT).expect("OpenCode 2.6.3 schema is accepted");
+        assert!(matches!(state, ReasoningSourceState::Ordinary));
+        let text = String::from_utf8(ordinary).expect("ordinary JSON is UTF-8");
+        assert!(text.contains("think with reasoning_content"));
+        assert!(text.contains("\"busy\":1500"));
+        assert!(text.contains("\"firstToken\":1003"));
+        assert!(text.contains("\"outcome\":\"succeeded\""));
+        assert!(text.contains("\"executed\":false"));
+        assert!(!text.contains("cred_opaque_263"));
+        assert!(!text.contains("reasoningField"));
+        assert!(!text.contains("truncated"));
+
+        let classified = classify_opencode_coverage_source(OPENCODE_263_EXPORT.as_bytes().to_vec());
+        assert!(matches!(
+            classified,
+            OpenCodeCoverageClassification::Parsed(_)
+        ));
+        if let OpenCodeCoverageClassification::Parsed(source) = classified {
+            assert!(!source.partial);
+            assert!(source.visible_parts.is_empty());
+        }
+    }
+
+    #[test]
+    fn opencode263_malformed_native_hint_or_unexpected_fields_stay_partial() {
+        for (native, canary) in [
+            (
+                r#"{"reasoningField":"reasoning_content","signature":"OG263_CANARY"}"#,
+                "OG263_CANARY",
+            ),
+            (r#"{"reasoningField":"OG263_CANARY"}"#, "OG263_CANARY"),
+            (r#""OG263_CANARY""#, "OG263_CANARY"),
+        ] {
+            let input = format!(
+                r#"{{"info":{{"id":"ses_v263"}},"messages":[{{"id":"msg_u","type":"user","text":"go"}},{{"id":"msg_a","type":"assistant","content":[{{"type":"reasoning","text":"safe thought","native":{native}}},{{"type":"text","text":"safe answer"}}]}}]}}"#
+            );
+            let (ordinary, state) =
+                prepare(&input).expect("malformed known hint stays on safe partial path");
+            assert!(matches!(state, ReasoningSourceState::Unproven));
+            assert!(!String::from_utf8_lossy(&ordinary).contains(canary));
+        }
+
+        let canary = "OG263_UNKNOWN_SIBLING";
+        let unknown = OPENCODE_263_EXPORT.replace(
+            r#""credentialID":"cred_opaque_263""#,
+            &format!(r#""credentialID":"cred_opaque_263","unknownField":"{canary}""#),
+        );
+        let (ordinary, state) =
+            prepare(&unknown).expect("unknown assistant field stays on safe partial path");
+        assert!(matches!(state, ReasoningSourceState::Unproven));
+        let text = String::from_utf8(ordinary).expect("ordinary JSON is UTF-8");
+        assert!(!text.contains(canary));
+        assert!(!text.contains("cred_opaque_263"));
+
+        let bad_busy = OPENCODE_263_EXPORT.replace(r#""busy":1500"#, r#""busy":"OG263_BUSY""#);
+        let (ordinary, state) =
+            prepare(&bad_busy).expect("wrong-typed busy time stays on safe partial path");
+        assert!(matches!(state, ReasoningSourceState::Unproven));
+        assert!(!String::from_utf8_lossy(&ordinary).contains("OG263_BUSY"));
     }
 }

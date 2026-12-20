@@ -188,9 +188,9 @@ pub fn remove_owned_pi_asset(project_root: &Path) -> Result<PiAssetRemove> {
     }
 }
 
-/// The Pi release this plan audited (PI-00). A different installed version is
-/// a diagnostic gap, not a supported baseline.
-pub const PI_AUDITED_VERSION: &str = "1.4.0";
+/// The Pi release this audited baseline targets (Pi 1.10.0; previously 1.4.0).
+/// A different installed version is a diagnostic gap, not a supported baseline.
+pub const PI_AUDITED_VERSION: &str = "1.10.0";
 
 /// Whether a `pi` executable is on this process's `PATH`.
 pub fn pi_runtime_is_installed() -> bool {

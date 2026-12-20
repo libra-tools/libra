@@ -101,6 +101,10 @@ impl HookProvider for ClaudeProvider {
         settings::uninstall_claude_hooks()
     }
 
+    fn uninstall_hooks_with_options(&self, options: &ProviderInstallOptions) -> Result<()> {
+        settings::uninstall_claude_hooks_with_options(options.quiet)
+    }
+
     fn hooks_are_installed(&self) -> Result<bool> {
         settings::claude_hooks_are_installed()
     }

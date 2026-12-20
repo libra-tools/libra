@@ -296,6 +296,16 @@ pub(crate) async fn gemini_hook_rejection(context: &str) -> CliError {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return CliError::repo_not_found();
         }
+        Err(error)
+            if error.get_ref().is_some_and(|detail| {
+                detail.is::<crate::utils::util::ProtectedRepositoryStorage>()
+            }) =>
+        {
+            return active_repository_failure_error(
+                ActiveRepositoryFailureClass::ProtectedRepositoryStorage,
+                context,
+            );
+        }
         Err(_) => {
             return active_repository_failure_error(
                 ActiveRepositoryFailureClass::StorageUnresolved,
@@ -412,6 +422,10 @@ pub(crate) fn active_repository_failure_error(
              repair core.objectformat, then retry the hook"
         ))
         .with_stable_code(StableErrorCode::RepoCorrupt),
+        ActiveRepositoryFailureClass::ProtectedRepositoryStorage => CliError::fatal(format!(
+            "{context}: protected Libra repository storage; use an isolated test repository or an installed Libra release"
+        ))
+        .with_stable_code(StableErrorCode::RepoStateInvalid),
     }
 }
 
@@ -903,7 +917,7 @@ mod tests {
         StableErrorCode,
         &str,
         &str,
-    ); 5] = [
+    ); 6] = [
         (
             ActiveRepositoryFailureClass::StorageUnresolved,
             StableErrorCode::RepoStateInvalid,
@@ -933,6 +947,12 @@ mod tests {
             StableErrorCode::RepoCorrupt,
             "the repository configuration names an unsupported object format",
             "repair core.objectformat",
+        ),
+        (
+            ActiveRepositoryFailureClass::ProtectedRepositoryStorage,
+            StableErrorCode::RepoStateInvalid,
+            "protected Libra repository storage",
+            "use an isolated test repository or an installed Libra release",
         ),
     ];
 

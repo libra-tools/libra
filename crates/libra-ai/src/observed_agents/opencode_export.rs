@@ -1532,7 +1532,11 @@ fn create_macos_private_directory(path: &Path) -> Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn macos_opencode_store_directory(data_home: &Path) -> Result<PathBuf> {
-    let canonical_data_home = std::fs::canonicalize(data_home)
+    // Normalize ONLY the OS-owned macOS aliases before the canonical-spelling
+    // check. User-created symlinks below /tmp or /var remain symlink metadata
+    // and are still rejected by the no-follow checks.
+    let data_home = super::transcript_source::normalize_macos_system_directory_alias(data_home);
+    let canonical_data_home = std::fs::canonicalize(&data_home)
         .context("canonicalize OpenCode data root; refusing export")?;
     if canonical_data_home != data_home {
         bail!("OpenCode data root changed after path preflight; refusing export");
@@ -3612,6 +3616,20 @@ fn pin_opencode_store() -> Result<Option<std::os::fd::OwnedFd>> {
     }
 }
 
+/// Normalize only the fixed OS-owned macOS data-root aliases; other
+/// platforms keep their literal path spelling.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn normalize_opencode_data_root(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        super::transcript_source::normalize_macos_system_directory_alias(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.to_path_buf()
+    }
+}
+
 /// Select an ambient data root only when every component is an existing,
 /// non-symlink directory below `/`. This is intentionally stricter than a
 /// normal XDG resolver: the value selects a writable descriptor mount, so
@@ -3628,15 +3646,20 @@ fn ambient_opencode_data_root() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .map(|home| home.join(".local/share"))
         })?;
+    let configured = normalize_opencode_data_root(&configured);
     structurally_safe_host_directory(&configured).then_some(configured)
 }
 
 /// This check intentionally never canonicalizes into a different spelling:
 /// a symlink in any ancestor would make the ambient selection ambiguous. The
 /// pinned descriptor remains the final race-resistant authority after this
-/// preflight succeeds.
+/// preflight succeeds. On macOS only the fixed OS-owned `/tmp` and `/var`
+/// aliases are normalized first; a user symlink anywhere below them is still
+/// rejected component by component.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn structurally_safe_host_directory(path: &Path) -> bool {
+    let normalized = normalize_opencode_data_root(path);
+    let path = normalized.as_path();
     if !path.is_absolute() || path == Path::new("/") {
         return false;
     }
@@ -5415,6 +5438,59 @@ printf 'tty=detached'"#,
         assert!(client_policy.contains("(allow network-outbound (remote ip \"localhost:43197\"))"));
         assert!(!client_policy.contains("(allow network-inbound"));
         assert!(!client_policy.contains("(allow network-bind"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_data_root_aliases_normalize_but_nested_symlinks_are_rejected() {
+        for (alias_root, canonical_root) in
+            [("/tmp", "/private/tmp"), ("/var/tmp", "/private/var/tmp")]
+        {
+            let canonical = tempfile::Builder::new()
+                .prefix("libra-opencode-alias-")
+                .tempdir_in(canonical_root)
+                .expect("create alias test data root");
+            let canonical_path = canonical
+                .path()
+                .canonicalize()
+                .expect("canonicalize alias test data root");
+            let name = canonical_path.file_name().expect("tempdir has a basename");
+            let alias = Path::new(alias_root).join(name);
+            assert_eq!(normalize_opencode_data_root(&alias), canonical_path);
+            assert!(structurally_safe_host_directory(&alias));
+            let store = canonical_path.join("opencode");
+            std::fs::create_dir_all(&store).expect("create alias opencode store");
+            assert_eq!(
+                macos_opencode_store_directory(&alias).expect("alias data root is accepted"),
+                store.canonicalize().expect("canonicalize alias store")
+            );
+        }
+
+        // A user-created symlink anywhere below the OS alias still fails
+        // closed; only the fixed /tmp or /var prefix itself is normalized.
+        let root = tempfile::Builder::new()
+            .prefix("libra-opencode-nested-")
+            .tempdir_in("/private/tmp")
+            .expect("create nested symlink test root");
+        let root_canonical = root
+            .path()
+            .canonicalize()
+            .expect("canonicalize nested symlink test root");
+        let real = root_canonical.join("real");
+        std::fs::create_dir_all(real.join("opencode")).expect("create real store");
+        let link = root_canonical.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("create user symlink below /tmp");
+        let suffix = root_canonical
+            .strip_prefix("/private/tmp")
+            .expect("nested root stays below /private/tmp");
+        let alias_link = Path::new("/tmp").join(suffix).join("link");
+        assert!(!structurally_safe_host_directory(&alias_link));
+        let error = macos_opencode_store_directory(&alias_link)
+            .expect_err("nested user symlink must be rejected");
+        assert!(
+            format!("{error:#}").contains("data root changed after path preflight"),
+            "unexpected nested symlink error: {error:#}"
+        );
     }
 
     #[cfg(target_os = "macos")]

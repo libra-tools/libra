@@ -2,7 +2,7 @@
 
 `libra agent push --mega2 [--remote <name>] [--target <path>] [--token-file <path>] [--new-stream]` 经 HTTP(S) 或 SSH 把本地 `traces` 分支推到 Mega2 TraceRepo 的 `refs/libra/traces`。来源是仓库的 `libra.repoid`。第一次 epoch 在任何网络尝试之前写入，失败重试会复用它。只有 `--new-stream` 会更换 epoch。目标项目默认取 remote URL 的路径（`https://host/project/foo.git` 即 `/project/foo`）；remote 只给出主机时用 `--target` 指定。HTTP 用 `--token-file` 或 `LIBRA_MEGA2_TOKEN` 中的 Mega2 token 认证。SSH 使用派生的 `traces@` 登录名和普通 SSH 配置中的密钥（`LIBRA_SSH_COMMAND`、vault 密钥或 SSH agent），不改已保存的 remote URL。缺少 URL、目标、checkpoint 或 HTTP token 时命令在本地停止，并打印已保存的 epoch。首次推送用 by-path 入口；同一目标与 epoch 的 scope UUID 确认后，后续推送改用只有 stream owner 能更新的 `/.traces/by-scope/<uuid>.git`。客户端在打包前按广告的 tip 检查快进。`--mega2 --force-rewrite` 在打开连接之前被拒绝；非快进不会变成 force、新 epoch，也不会改推普通代码 remote。`libra agent clean` 改写链后，用 `--new-stream` 开新 epoch。TraceRepo 忙（`query_timeout`，HTTP 503）时按有界退避重试。推送已经成功但读不回 scope UUID 时，成功结论保持不变，收据记为 `scope_resolution_pending`，下一次推送补齐且不开新 epoch。`--json` 输出目标、epoch、入口、新旧 tip、对象数、scope 与收据状态。
 
-Grok 的 `support_wave` 是 `grok`，不是 `first_batch`，可安装生命周期 hook，不是 `review` 或 `investigate` 启动器。**自动 Thinking 采集当前暂停。** 生命周期由共享管线记录；hook 解析不读取会话日志，也不写 `GROK_HOME/libra-capture`。已有 `updates.jsonl` 与 `chat_history.jsonl` 读取器尚未接入授权 snapshot/checkpoint writer；离线 observer JSON 是临时状态，不是 Libra checkpoint。后续目标是 transcript 保留 Thinking 正文和未证明的 `encrypted_content`，不解密；当前合成读取器测试不证明真实 checkpoint 已含这些数据。默认 `checkpoint show` 不打印 Thinking 明文；显式 transcript 路径只能返回实际已保存的内容。
+Grok 的 `support_wave` 是 `grok`，不是 `first_batch`，可安装生命周期 hook，不是 `review` 或 `investigate` 启动器。**自动 Thinking 采集当前暂停。** 生命周期由共享管线记录（`libra agent enable --agent grok` 在 `$GROK_HOME/hooks/libra-grok-capture.json` 安装 `Stop`、`StopCancelled`、`StopFailure`、`PreCompact` 与 `SessionEnd`，`Stop` 会直接从 hook payload 复制 `last_assistant_message` / `lastAssistantMessage`）；hook 解析不读取会话日志，也不写 `GROK_HOME/libra-capture`。已有 `updates.jsonl` 与 `chat_history.jsonl` 读取器尚未接入授权 snapshot/checkpoint writer；离线 observer JSON 是临时状态，不是 Libra checkpoint。后续目标是 transcript 保留 Thinking 正文和未证明的 `encrypted_content`，不解密；当前合成读取器测试不证明真实 checkpoint 已含这些数据。默认 `checkpoint show` 不打印 Thinking 明文；显式 transcript 路径只能返回实际已保存的内容。
 
 **Hermes 本地采集。** `libra agent list` 会列出 `hermes`（`support_wave=hermes`）。Libra 0.30.208 启用 hook 时会检查 Hermes v0.22.5 及提交 `bf0203a`。可用 `libra --version` 确认所用版本。
 
@@ -10,7 +10,7 @@ Grok 的 `support_wave` 是 `grok`，不是 `first_batch`，可安装生命周�
 
 迁移 `2026103001` 接受 `agent_kind=hermes`，并保留此前已接受的全部 kind，包括 `grok` 与 `opencode`；它不增加 `pi`（见下文）。内部 reader 接受官方 JSONL：`active` 与 `compacted` 都为假的行不进入，非空 `reasoning` 或 `reasoning_content` 字符串会保留。`reasoning_details`、`codex_reasoning_items`、`codex_message_items` 保持原始字符串。该导出不可用时，Libra 只读打开 SQLite，不迁移 provider 数据库。安装只改写 `HERMES_HOME/plugins/libra-hermes-capture` 中带有 `libra capture` 标记且 sha256 与记录一致的现有文件。无标记或已漂移的文件保持原样。review 与 investigate 启动保持关闭。`cloud sync` 仍在任何远程写入之前拒绝 `hermes`（`LBR-CONFLICT-002`，`--force` 亦然）：存在这类仅本地采集会话时会持续拒绝，直到后续版本为该种类提供云支持，期间提示改用外部工具备份整个仓库（见 [`cloud`](cloud.md)）。`libra agent import --path <session-id>.jsonl --agent hermes --yes` 把一份官方导出写入本地仓库，不扫描 Hermes home。消息按 id 排序。thinking 字符串作为未证明数据附带保留，不写入 assistant 回答。缺少的 usage 保持未知，不写成 0。非 default profile、非 cli 来源和无证 parent 会被拒绝。重复导入不会再写一个 checkpoint。有界 snapshot 把这份 thinking 标成未证明且 partial，保留文本超过 8 MiB 时拒绝该 frame，不把它当成 assistant 回答。合成导出不会通过真实会话获取门。live 桥只在持有 export-job lease 时运行 `hermes sessions export --format jsonl --session-id <id> <output-file>`，子进程最多可运行 20 秒。`libra agent rpc trust hermes` 只固定该可执行文件，不接受 OpenCode trust。超时是 partial，可以再试。`libra agent doctor` 把这条桥标成 source-qualified，不声称 native origin。`libra agent hooks hermes observe` 只接受已证明的 observer。`on_session_end` 记录一轮，不关闭会话。`on_session_finalize` 才是拆除，并使用共用的 capture finalizer。control hook 和 subagent 事件不注册。plugin 只转发身份字段，不读 Hermes 数据库。
 
-Pi 已支持本地采集，并且可以安装 hook：`support_wave=pi`，不是 `first_batch`，也不是 `review` 或 `investigate` 启动器。迁移 `2026103101` 在专用迁移连接上为仓库 `agent_session.agent_kind` CHECK 增加 `pi`，并保留此前已接受的全部 kind。`libra agent list` 会列出 `pi`。`libra agent enable --agent pi` 安装 Libra 自有的项目 extension `.pi/extensions/libra-hooks.ts`，只在 Pi 报告项目受信时转发观察事件；`libra agent disable --agent pi` 只移除该自有文件，用户文件或已漂移文件保持原样。PATH 上没有 `pi` 时，不带名字的 `libra agent enable` 会跳过 `pi`，不会声称已启用。隐藏的 `libra agent hooks pi observe` receiver 为会话开始与 tool 事件保存生命周期元数据，并在未中止的 settle 上从会话文件提交一个 checkpoint。extension 只从项目根目录的 `.pi/extensions` 加载，从子目录启动 Pi 不会加载；`agent doctor` 会报告该覆盖缺口、缺失/漂移/非 owned 的资产、无法确认的 Pi project trust，以及与已审 1.4.0 基线不同的 Pi 版本（Pi 1.5.0 已获操作者授权实测）。未中止的 `agent_settled` 从按会话 id 与仓库 cwd 选中的 Pi 会话文件提交一个 checkpoint，该文件经有界 helper 只读一次；checkpoint 以 partial、unproven 数据保留脱敏后的提示、回答与 thinking（thinking 不并入回答），中止的 settle 不提交。以 error 结束或没有 `turn_end` 的 settle 仍保留 checkpoint，但报告为 partial，绝不呈现为干净完成。会话文件缺失、不是唯一匹配文件或被 reader 拒绝时，settle 写出仅含元数据的 checkpoint，不保存任何 transcript 内容。`agent import --agent pi --path <timestamp>_<session-id>.jsonl --yes` 仍是显式、仅本地的单文件导入方式：只在取得同意后读取该文件，不扫描 Pi 会话目录，按每个 turn 一个 checkpoint 写入，标为 partial 且 unproven。`cloud sync` 仍在任何远程写入之前拒绝本地 `pi` 会话。存在 `pi` 会话时拒绝回滚该迁移，并保留这些行。
+Pi 已支持本地采集，并且可以安装 hook：`support_wave=pi`，不是 `first_batch`，也不是 `review` 或 `investigate` 启动器。迁移 `2026103101` 在专用迁移连接上为仓库 `agent_session.agent_kind` CHECK 增加 `pi`，并保留此前已接受的全部 kind。`libra agent list` 会列出 `pi`。`libra agent enable --agent pi` 安装 Libra 自有的项目 extension `.pi/extensions/libra-hooks.ts`，只在 Pi 报告项目受信时转发观察事件；`libra agent disable --agent pi` 只移除该自有文件，用户文件或已漂移文件保持原样。PATH 上没有 `pi` 时，不带名字的 `libra agent enable` 会跳过 `pi`，不会声称已启用。隐藏的 `libra agent hooks pi observe` receiver 为会话开始与 tool 事件保存生命周期元数据，并在未中止的 settle 上从会话文件提交一个 checkpoint。extension 只从项目根目录的 `.pi/extensions` 加载，从子目录启动 Pi 不会加载；`agent doctor` 会报告该覆盖缺口、缺失/漂移/非 owned 的资产、无法确认的 Pi project trust，以及与已审 1.10.0 基线不同的 Pi 版本。实时采集与导入在环境变量为绝对路径且不含 `..` 时，支持使用 `PI_CODING_AGENT_DIR`（`<dir>/sessions/--<encoded-cwd>--/`）和 `PI_CODING_AGENT_SESSION_DIR`（扁平存放 `.jsonl` 文件的目录）覆盖默认 `~/.pi/agent`，同样 Claude Code 也支持 `CLAUDE_CONFIG_DIR` 覆盖默认 `~/.claude`。未中止的 `agent_settled` 从按会话 id 与仓库 cwd 选中的 Pi 会话文件提交一个 checkpoint，该文件经有界 helper 只读一次；checkpoint 以 partial、unproven 数据保留脱敏后的提示、回答与 thinking（thinking 不并入回答），中止的 settle 不提交。以 error 结束或没有 `turn_end` 的 settle 仍保留 checkpoint，但报告为 partial，绝不呈现为干净完成。会话文件缺失、不是唯一匹配文件或被 reader 拒绝时，settle 写出仅含元数据的 checkpoint，不保存任何 transcript 内容。`agent import --agent pi --path <timestamp>_<session-id>.jsonl --yes` 仍是显式、仅本地的单文件导入方式：只在取得同意后读取该文件，不扫描 Pi 会话目录，按每个 turn 一个 checkpoint 写入，标为 partial 且 unproven。`cloud sync` 仍在任何远程写入之前拒绝本地 `pi` 会话。存在 `pi` 会话时拒绝回滚该迁移，并保留这些行。
 
 > **coverage-v2 源码版本：** 下文 coverage-v2 说明对应 Libra 0.30.50 源码线及后续兼容版本，不宣告稳定版已发布；可用性以[官方发布](https://github.com/libra-tools/libra/releases)及 `libra --version` 为准。其它章节保留各自的版本要求；coverage-v2 不证明 native 来源，也不准入原生 reasoning artifact。
 
@@ -84,7 +84,7 @@ hook 安装、rollout 定位和 TUI 贪吃蛇 smoke 仍有各自的后续计划�
 
 ## Codex 轮次归属（CX-05 开发中）
 
-首条非空持久记录固定整份 source snapshot 的 typed preview codec：`session_meta` 中 `cli_version: 0.162.1` 选择当前结构化 codec，其他或缺失 header 保留 legacy codec。恢复旧会话后追加新标记不能重新解释旧前缀。必须提供完整 source snapshot，孤立 tail 不是等价 coverage 输入。选择依据的 header 保留在 ordinary source；后续自动 writer 激活须将 codec 选择持久绑定 session，不能在重试时重新猜测。
+首条非空持久记录固定整份 source snapshot 的 typed preview codec：稳定 `session_meta` header 中 `cli_version` 在 `0.162.1` 至 `0.178.x` 之间选择当前结构化 preview codec 并参与 attached reasoning header 校验，其它或缺失 header 保留 legacy codec。恢复旧会话后追加新标记不能重新解释旧前缀。必须提供完整 source snapshot，孤立 tail 不是等价 coverage 输入。选择依据的 header 保留在 ordinary source；后续自动 writer 激活须将 codec 选择持久绑定 session，不能在重试时重新猜测。
 
 当前 codec 按 `turn_context`、生命周期标记或已接受输入元数据中的有效 `turn_id` 分组。同轮 steering 共用一组；带作用域回答和迟到输入镜像不回退活动流上下文。无作用域或匹配当前 turn 的终态标记关闭它。终态 scope 为畸形值时不关闭流，并降低投影完整性。可选 turn_context 缺 ID 时降低投影完整性：只保留已有生命周期证明的 scope，否则清除上下文；明确 null 或无效 ID 仍清除。首次 raw 输入若明确属于旧 turn，保留在旧组并标时序 partial，后续无 scope 输出仍用活动 turn；活动 scope 为空或相同时才由新 raw 输入绑定。缺失或无效 turn ID 使用 incomplete 的 ordinal 兼容键，依据分组创建次序，与紧凑的投影 ordinal 分开；前方空组后续变为可见时不改变这些键。
 
@@ -380,11 +380,11 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 | `session show <id>` | 显示一个已捕获会话 |
 | `session stop <id>` | 将已捕获会话标记为 stopped |
 | `session resume <id>` | 将已停止的已捕获会话重新标记为 active |
-| `session derive-tool-calls <id>` | 从已捕获会话推导工具调用记录 |
+| `session derive-tool-calls <id>` | 从已捕获会话推导工具调用记录（支持从基于 `agent_session`/`agent_checkpoint` 的 `safe_turn_projection` 或 provider transcript 推导，并兼容旧 `SessionStore`；未知会话返回 `LBR-AGENT-021`） |
 | `checkpoint list` | 列出已捕获 checkpoint |
 | `checkpoint show <id>` | 显示安全的 checkpoint 结构摘要（隐藏 metadata 和内部对象 ID） |
-| `checkpoint rewind <id>` | 检查或应用某个 checkpoint 的工作树回退 |
-| `checkpoint export <id>` | 导出 checkpoint transcript：默认脱敏（无需授权）；raw（未脱敏）导出须 `--allow-raw --raw` 并写入 append-only `agent_audit_log`（缺失授权时拒绝并返回 `LBR-AGENT-013`）。未采集到 transcript 的 checkpoint（metadata-only 采集——对 OpenCode 而言即写入时 export bridge 不可用或执行失败）导出 0 字节并发出 warning |
+| `checkpoint rewind <id>` | 检查或应用某个 checkpoint 的工作树回退（dry-run 返回 `dirty_paths`；若存在未提交修改或冲突未跟踪文件，除非传入 `--force`/`-f`，否则 `--apply` 会以 `LBR-CONFLICT-002` fail-closed 拒绝） |
+| `checkpoint export <id>` | 导出 checkpoint transcript：默认脱敏（无需授权）；raw（未脱敏）导出须 `--allow-raw --raw` 并写入 append-only `agent_audit_log`（缺失授权时拒绝并返回 `LBR-AGENT-013`）。若对仅存捕获期脱敏副本的标准 checkpoint 执行 `--allow-raw --raw`，`-o --json` 会标注 `"effective_mode": "redacted_only"` 并在人类模式输出 stderr 提示。`-o <path>` 默认按 Unix `0600` 写入、禁止 symlink（即使带 `--force`）且默认不覆盖已有文件（`LBR-IO-002`），除非传入 `--force`/`-f`。未采集到 transcript 的 checkpoint 导出 0 字节并发出 warning |
 | `skill search` | 按 `--skill`、`--provider`、`--session`、RFC3339 `--since`/`--until` 搜索捕获的 skill events（`--limit`/`--cursor` keyset 分页、`--json`）。基于 checkpoint metadata 的读时投影，无独立表 |
 | `skill list` | `skill search` 的别名（同过滤项） |
 | `skill registry` | 展示各 agent 的 curated 可发现 skill 注册表（`--provider <slug>` 限定；公开 SkillDiscoverer 面） |
@@ -490,8 +490,8 @@ libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1
 
 | 标志 | 子命令 | 说明 |
 |------|------------|-------------|
-| `--agent <name>` | `enable`, `disable` | 选择代理名称；省略时针对支持 roster（`add`/`remove` 以位置参数接收名称） |
-| `--hook-timeout <seconds>` | `enable` | 写入已安装 Claude Code 与 Codex hook 的宿主 handler timeout（默认 30）。隐藏的 `--capture-budget-ms` 由它减去最多 1000ms 清理余量得出（`30 → 29000`、`60 → 59000`）。Claude `SessionEnd` 仍不设置 timeout、预算保持 `9000`；Codex `SessionEnd` 与 `Interrupt` 仍限制为 `3s → 2000`。所有选中的代理都必须接受宿主 timeout：与 OpenCode、Grok 或 Hermes 同时使用时，会在写入任何 hook 前以 `LBR-CLI-002` 失败。`0` 或非数字会被拒绝。不带该参数重跑 `enable` 会恢复默认值 |
+| `--agent <name>` | `enable`, `disable` | 选择代理名称（`add`/`remove` 以位置参数接收名称）；省略时针对支持 roster；未知代理名返回 `LBR-CLI-003`。使用 `--json` 时，`enable`/`disable`/`add`/`remove` 输出结构化 `agent_enable`/`agent_disable` JSON 且抑制 disclosure stderr |
+| `--hook-timeout <seconds>` | `enable` | 写入已安装 Claude Code 与 Codex hook 的宿主 handler timeout（`1..=3600` 秒，默认 30）。隐藏的 `--capture-budget-ms` 由它减去最多 1000ms 清理余量得出（`30 → 29000`、`60 → 59000`）。Claude `SessionEnd` 仍不设置 timeout、预算保持 `9000`；Codex `SessionEnd` 与 `Interrupt` 仍限制为 `3s → 2000`。所有选中的代理都必须接受宿主 timeout：与 OpenCode、Grok、Hermes 或 Pi 同时使用时，会在写入任何 hook 前以 `LBR-CLI-002` 失败。`0`、`> 3600` 或非整数会被拒绝。不带该参数重跑 `enable` 会恢复默认值 |
 | `--schema-version <1\|2>` | `list` | 选择 machine schema；版本 1 保持冻结旧行结构，版本 2 增加 `transcript_discoverable`、`importable`、`export_bridge` 的 `methods[]` 可用性 |
 | `--session <id>` / `--path <path>` / `--since <rfc3339>` / `--all` | `import` | 四选一的历史导入范围；`--path` 还必须指定 `--agent`，OpenCode 通过 export bridge 支持显式 `--session` |
 | `--yes` | `import` | JSON/非 TTY 导入必需；确认 Libra 可以读取私有 provider session 内容、脱敏并把类型化投影写入当前仓库 |
@@ -501,8 +501,9 @@ libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1
 | `--limit <n>` | `session list`, `checkpoint list` | 每页最大行数（默认 50，硬上限 500——超过时钳制并在 stderr 提示；`0` 按 `1` 处理） |
 | `--cursor <cursor>` | `session list`, `checkpoint list` | 上一页 `next_cursor` 返回的不透明 keyset 游标；不要手工构造 |
 | `--extract-transcript <path>` | `session show` | 从当前已验证的 Claude Code transcript 来源重新派生并最多复制 16 MiB 到一个新的本地文件；绝不回退使用已捕获的 metadata 路径，也绝不覆盖已有路径，超限时不发布输出，代理不受支持或当前来源不可用时会失败。使用 `--json` 时，结果为安全 envelope：`{ "session": <session row>, "extracted_transcript": { "output_path": <path>, "bytes": <count> } }`；提取块只包含目标路径和字节数。JSON 和人类输出都不暴露 provider 来源路径。 |
-| `--allow-raw` / `--raw` | `checkpoint export` | 授权并请求 raw（未脱敏）导出；缺少 `--allow-raw` 时 `--raw` 请求会被拒绝（`LBR-AGENT-013`）并记入审计 |
-| `--justification <text>` / `-o <path>` | `checkpoint export` | raw 导出的审计理由与输出文件 |
+| `--allow-raw` / `--raw` | `checkpoint export` | 授权并请求 raw（未脱敏）导出；缺少 `--allow-raw` 时 `--raw` 请求会被拒绝（`LBR-AGENT-013`）并记入审计；标准仅含捕获期脱敏副本的 checkpoint 在 `-o --json` 中返回 `"effective_mode": "redacted_only"` |
+| `--justification <text>` / `-o <path>` | `checkpoint export` | 审计理由与输出文件（`-o` 按 Unix `0600` 写入、禁止 symlink 且默认不覆盖已有文件，除非传 `--force`/`-f`） |
+| `--force` / `-f` | `checkpoint export`, `checkpoint rewind` | 对 `checkpoint export -o` 允许原子覆盖已有普通文件（仍拒绝 symlink）；对 `checkpoint rewind --apply` 允许在存在 `dirty_paths` 时强制覆盖恢复工作树 |
 | `--all` | `clean` | 清理所有已停止会话的 checkpoint，而不只是最近一个 |
 | `--gc` / `--retention-days <n>` / `--dry-run` | `clean` | 三窗口保留期 GC：(1) 删除已停止会话中早于 `agent.retention.transcript_days`（默认 90；用 `--retention-days` 覆盖）的 checkpoint；(2) 清理早于 `agent.retention.stderr_days`（默认 30）的**终态** run 的 reviewer stderr 诊断日志，保留聚合记录；(3) **A0-09** 删除早于 `agent.retention.findings_days`（默认 90）的**终态** review/investigate run 整个目录（`findings.md`/`manifest.json`/`state.json`/reviewer 日志）。对象化的 findings blob 是内容寻址对象，由仓库级 `libra maintenance run --task gc` 可达性回收（PD-04）：孤儿 findings blob 连同其 `object_index` 行一起回收，live-run manifest 引用的 OID 保持存活（per-run retention 绝不删除可能被共享的对象）。non-terminal/时间戳不可解析的 run 一律 fail-safe 跳过；永不触碰 `agent_audit_log`。`--dry-run` 仅预览各窗口及配套清理的 would-be 删除（包括 JSON `findings_runs_pruned`/`import_identities_pruned`），不实际删除 |
 | `--repair` | `doctor` | 修复检测到的 checkpoint 存储不一致（重建 catalog 行、补插 `object_index` 行、安全 drain 有效的过期普通 writer marker，并忽略普通 TTL 立即 drain `cleanup_pending` marker）；损坏 marker 保持 `manual_required`。同时修复当前授权、可达的 agent 提交关联；省略时仅检测，完整帧损坏的 journal 会保留供检查 |
@@ -517,7 +518,7 @@ libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1
 | `--target <path>` | `push --mega2` | 拥有这些 traces 的 Mega2 项目（默认取 remote URL 路径） |
 | `--token-file <path>` | `push --mega2` | 从该文件读取 Mega2 HTTP token（默认 `LIBRA_MEGA2_TOKEN`）；SSH 使用已配置的密钥 |
 | `--force-rewrite` | `push` | 允许本地 `clean` prune 之后的非快进推送（traces 引用由 Libra 托管，prune 即整链重写）；采用针对本仓库最近一次推送记录的 force-with-lease 语义——绝非无条件 force——远程被别处重写时仍 fail-closed 拒绝 |
-| `--dry-run` | `checkpoint rewind` | 显示影响而不修改文件；这是默认值 |
+| `--dry-run` | `checkpoint rewind` | 显示影响而不修改文件（包含 `would_restore_paths`、`would_delete_paths` 与 `dirty_paths`）；这是默认值 |
 | `--apply` | `checkpoint rewind` | 恢复所选 checkpoint 的工作树 |
 
 ## Review 与 investigate 工作区
@@ -906,7 +907,7 @@ model/provider。空摘要不等于 Libra 丢失正文，比对前应先解码 e
 
 Libra 只用一份 Claude Code hook 事件注册表。空 stdout 且 exit 0 不会接管宿主动作的名字才是可安全安装的。`WorktreeCreate`、`WorktreeRemove` 和 `PreModelSwitch` 是控制敏感项，不会安装。`SessionStop`、`ModelUpdate` 和 `Compaction` 是已废弃别名，不在当前可安装集合里。未知事件名或未知字段记为 partial，诊断不包含 payload。`libra agent enable` 写入每一个可安全安装的事件。`SessionEnd` 不设置 timeout。`FileChanged` 不写 matcher，也不发出 `watchPaths`。`libra agent doctor` 把每个已知事件列为可安装或排除，并说明是否已有 Libra 拥有的配置。`libra agent hooks claude-code observe` 从 stdin 读一帧 JSON，把可安全安装的事件交给既有采集协调器，并且不打印内容。可控的成功和失败都是 exit 0。`WorktreeCreate`、`WorktreeRemove` 和 `PreModelSwitch` 不会安装，也不会输出路径或决定。MessageDisplay 每个会话跨 hook 进程最多保留 128 批。之后的批次不写采集 revision，只增加丢弃计数，会话 erase 时一并删除。需要 Libra 0.30.66 或更高版本。这不表示每个已知事件都已安装。
 
-已授权的 Claude Code transcript 会把非空 `thinking` 字符串留在普通 snapshot 和 coverage 投影里。`thinking.signature` 与 `redacted_thinking.data` 留在普通 transcript 字节中；没有 native 证明时标为 Unproven。空的 thinking 字符串和缺键不同，空壳不算读取成功。没有 reasoning 记录的 turn 仍用 coverage schema 1，出现可读 thinking 记录时用 2。会话 metadata 和脱敏报告不含 thinking 正文。授权的 `libra agent checkpoint show --json` 和普通 checkpoint export 会返回 thinking 正文与 `thinking.signature`，并标为 unproven。`checkpoint list`、`session list` 和 `agent graph` 不打印正文。实时采集、导入和 snapshot 恢复从原始 JSONL 读取这些附带字段，并带上 provider、session、turn、record 和 content index。重复键拒绝该记录，已经保留的字节留在原地。会话文件不匹配则不关联。这种普通保留不创建 native artifact。显式 `libra agent doctor --repair` 为已授权的旧 Claude checkpoint 追加一条 coverage revision。这条 revision 的幂等键绑定该 checkpoint 和普通 transcript 内容。相同内容再次修复不会改写 revision，也不会改动已存储对象。erase 和云端 mirror 同时覆盖这条 replacement 与旧 checkpoint 引用，tombstone 阻止复活。
+已授权的 Claude Code transcript 会把非空 `thinking` 字符串留在普通 snapshot 和 coverage 投影里。`thinking.signature` 与 `redacted_thinking.data` 留在普通 transcript 字节中；没有 native 证明时标为 Unproven。空的 thinking 字符串和缺键不同，空壳不算读取成功。没有 reasoning 记录的 turn 仍用 coverage schema 1，出现可读 thinking 记录时用 2。会话 metadata 和脱敏报告不含 thinking 正文。授权的 `libra agent checkpoint show --json` 和普通 checkpoint export 会返回 thinking 正文与 `thinking.signature`，并标为 unproven。`checkpoint list`、`session list` 和 `agent graph` 不打印正文。实时采集、导入和 snapshot 恢复从原始 JSONL 读取这些附带字段，并带上 provider、session、turn、record 和 content index；`agent import` 通过 coverage-v2 runtime 导入可读 Claude thinking，且不把 `signature` 与 `redacted_thinking.data` 复制到导入 turn 中。重复键拒绝该记录，已经保留的字节留在原地。会话文件不匹配则不关联。这种普通保留不创建 native artifact。显式 `libra agent doctor --repair` 为已授权的旧 Claude checkpoint 追加一条 coverage revision。这条 revision 的幂等键绑定该 checkpoint 和普通 transcript 内容。相同内容再次修复不会改写 revision，也不会改动已存储对象。erase 和云端 mirror 同时覆盖这条 replacement 与旧 checkpoint 引用，tombstone 阻止复活。
 
 ## 示例
 
@@ -1671,7 +1672,7 @@ pending 包括当前 `capture_status=retryable` 与旧 `retryable_error`。CX-22
 
 普通 checkpoint 保留脱敏 rollout，包括可读 `reasoning.summary[].text`；decoded credential 值在持久化前扫描，opaque encrypted content 保持 opaque。本路径不增加 native 来源资格，也不改变已有 V1 coverage 记录及已完成 checkpoint 的身份。
 
-内部 index reader 只接受显式提供的、已关闭且一致、无硬链接的单文件备份，不自动打开热 `state_5.sqlite` 或复制 WAL。发现 sidecar、源变化/截断、迁移失败/不支持、虚拟表 schema 或资源超限时为 unavailable，不报零会话。该 reader 留待对账 consumer 使用，本卡没有新增公开 index 命令或配置项。
+内部 index reader 只接受显式提供的、已关闭且一致、无硬链接的单文件备份，不自动打开热 `state_5.sqlite` 或复制 WAL。reader 最多接受 64 条成功 migration（版本 `1..=64`）并校验必需 schema 与 checksum pin；发现超出版本、sidecar、源变化/截断、迁移失败/不支持、虚拟表 schema 或资源超限时为 unavailable，不报零会话。该 reader 留待对账 consumer 使用，本卡没有新增公开 index 命令或配置项。
 
 新增 Codex 回归只在本机执行，必须开启 feature 并显式运行 ignored：
 
@@ -1734,7 +1735,7 @@ checkpoint metadata 及解压后的 tree/manifest 证明字节合计 8 MiB、ord
 worker 收尾保留原行为。失败或截断不报可靠的零缺失。所有新增 Codex 测试仅在本机
 以 `test-live-agent` + `--ignored` 运行，不加入 CI。
 
-CX-22 固定 section reason 还包括 `schema_unsupported`、`migration_unsupported`、`integrity_failed`、`scope_unavailable`、`worker_unavailable`、`catalog_unavailable`、`scope_or_catalog_unavailable` 与 `backup_unreadable`。catalog deadline 或 typed budget 错误明确为 `budget_exhausted`；其它 catalog/scope 错误为 `scope_or_catalog_unavailable`。
+CX-22 固定 section reason 还包括 `schema_unsupported`、`migration_unsupported`、`integrity_failed`、`scope_unavailable`、`worker_unavailable`、`catalog_unavailable`、`scope_or_catalog_unavailable` 与 `backup_unreadable`（遇到 `migration_unsupported` 时，`agent import --codex-index-backup` 提示升级 Libra 或不使用索引导入，而非更换备份重试）。catalog deadline 或 typed budget 错误明确为 `budget_exhausted`；其它 catalog/scope 错误为 `scope_or_catalog_unavailable`。
 
 
 ### 从完整 Codex 索引补导缺失会话（CX-19 开发中）

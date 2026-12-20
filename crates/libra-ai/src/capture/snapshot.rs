@@ -1621,8 +1621,13 @@ impl CaptureSnapshotService {
             usize::try_from(capture_redacted_output_cap(raw_bytes)).unwrap_or(usize::MAX);
         let max_working_set_bytes =
             usize::try_from(capture_redaction_working_set_cap(raw_bytes)).unwrap_or(usize::MAX);
-        let source_scan_bytes = (coverage_fragment.is_some() || ordinary_preprocessor.is_some())
-            .then_some(raw_input_len);
+        let source_scan_bytes = (coverage_fragment.is_some()
+            || ordinary_preprocessor.is_some()
+            || (adapter.as_reasoning_source_preprocessor().is_some()
+                && !classifier_rejected
+                && !source_partial
+                && reasoning.has_capture_consumer()))
+        .then_some(raw_input_len);
         let redacted = if let Some(fragment) = coverage_fragment {
             prepare_authorized_reasoning_coverage(
                 bytes,

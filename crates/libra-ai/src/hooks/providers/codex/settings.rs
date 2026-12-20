@@ -496,12 +496,16 @@ pub(super) fn install_codex_hooks(options: &ProviderInstallOptions) -> Result<()
         .timeout_secs
         .unwrap_or(DEFAULT_CODEX_HOOK_TIMEOUT_SECS);
     let codex_home = resolve_codex_home()?;
-    install_codex_hooks_at(&codex_home, &binary_path, timeout)
+    install_codex_hooks_at_with_quiet(&codex_home, &binary_path, timeout, options.quiet)
 }
 
 pub(super) fn uninstall_codex_hooks() -> Result<()> {
+    uninstall_codex_hooks_with_options(false)
+}
+
+pub(super) fn uninstall_codex_hooks_with_options(quiet: bool) -> Result<()> {
     let codex_home = resolve_codex_home()?;
-    uninstall_codex_hooks_at(&codex_home)
+    uninstall_codex_hooks_at_with_quiet(&codex_home, quiet)
 }
 
 pub(super) fn codex_hooks_are_installed() -> Result<bool> {
@@ -585,7 +589,17 @@ fn canonical_codex_home_if_present(codex_home: &Path) -> Result<PathBuf> {
 /// rollback for every *observed* external edit. The lock serializes Libra
 /// processes; arbitrary editors that do not honor it still have an inherent
 /// cross-platform check-to-rename race (documented at the publish helper).
+#[cfg_attr(not(test), allow(dead_code))]
 fn install_codex_hooks_at(codex_home: &Path, binary_path: &str, timeout: u64) -> Result<()> {
+    install_codex_hooks_at_with_quiet(codex_home, binary_path, timeout, false)
+}
+
+fn install_codex_hooks_at_with_quiet(
+    codex_home: &Path,
+    binary_path: &str,
+    timeout: u64,
+    quiet: bool,
+) -> Result<()> {
     let alias_hooks_path = codex_home.join(CODEX_HOOKS_FILE);
     let capture_budget_millis = capture_budget_millis_for_host_timeout(timeout)?;
 
@@ -637,41 +651,50 @@ fn install_codex_hooks_at(codex_home: &Path, binary_path: &str, timeout: u64) ->
         },
     )?;
 
-    if changed {
-        println!(
-            "Installed Codex hook forwarding at {}",
-            hooks_path.display()
-        );
-    } else {
-        println!(
-            "Codex hook forwarding is already up to date at {}",
-            hooks_path.display()
-        );
-    }
-    if state_changed {
-        println!(
-            "Updated Codex hook trust state at {}",
-            config_path.display()
-        );
-    } else {
-        println!(
-            "Codex hook trust state is already up to date at {}",
-            config_path.display()
-        );
+    if !quiet {
+        if changed {
+            println!(
+                "Installed Codex hook forwarding at {}",
+                hooks_path.display()
+            );
+        } else {
+            println!(
+                "Codex hook forwarding is already up to date at {}",
+                hooks_path.display()
+            );
+        }
+        if state_changed {
+            println!(
+                "Updated Codex hook trust state at {}",
+                config_path.display()
+            );
+        } else {
+            println!(
+                "Codex hook trust state is already up to date at {}",
+                config_path.display()
+            );
+        }
     }
     Ok(())
 }
 
 /// Remove Libra-managed handlers from `hooks.json` (never deleting the file)
 /// and Libra's `[hooks.state]` entries from `config.toml`. Idempotent.
+#[cfg_attr(not(test), allow(dead_code))]
 fn uninstall_codex_hooks_at(codex_home: &Path) -> Result<()> {
+    uninstall_codex_hooks_at_with_quiet(codex_home, false)
+}
+
+fn uninstall_codex_hooks_at_with_quiet(codex_home: &Path, quiet: bool) -> Result<()> {
     let alias_hooks_path = codex_home.join(CODEX_HOOKS_FILE);
 
     let Some(_lock) = CodexSettingsTransactionLock::acquire(codex_home, false)? else {
-        println!(
-            "Codex hook settings not found at {}",
-            alias_hooks_path.display()
-        );
+        if !quiet {
+            println!(
+                "Codex hook settings not found at {}",
+                alias_hooks_path.display()
+            );
+        }
         return Ok(());
     };
     recover_codex_settings_transaction(codex_home)?;
@@ -724,22 +747,24 @@ fn uninstall_codex_hooks_at(codex_home: &Path) -> Result<()> {
         },
     )?;
 
-    if hooks_changed {
-        println!("Removed Codex hook forwarding at {}", hooks_path.display());
-    } else if hooks_present {
-        println!(
-            "No Libra-managed Codex hooks found at {}",
-            hooks_path.display()
-        );
-    } else {
-        println!("Codex hook settings not found at {}", hooks_path.display());
-    }
+    if !quiet {
+        if hooks_changed {
+            println!("Removed Codex hook forwarding at {}", hooks_path.display());
+        } else if hooks_present {
+            println!(
+                "No Libra-managed Codex hooks found at {}",
+                hooks_path.display()
+            );
+        } else {
+            println!("Codex hook settings not found at {}", hooks_path.display());
+        }
 
-    if state_changed {
-        println!(
-            "Removed Codex hook trust state at {}",
-            config_path.display()
-        );
+        if state_changed {
+            println!(
+                "Removed Codex hook trust state at {}",
+                config_path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -4170,7 +4195,9 @@ mod tests {
             .expect("seed hooks.json");
 
         install_codex_hooks_at(&codex_home, BINARY, 30).expect("install");
-        let old_key = format!("{}:session_start:1:0", hooks_path.display());
+        let canonical_hooks =
+            hooks_path_of(&canonical_codex_home_if_present(&codex_home).expect("canonical home"));
+        let old_key = format!("{}:session_start:1:0", canonical_hooks.display());
         let old_header = format!("[hooks.state.\"{}\"]", escape_toml_basic_string(&old_key));
         assert!(
             fs::read_to_string(&config_path)
@@ -4192,7 +4219,7 @@ mod tests {
 
         install_codex_hooks_at(&codex_home, BINARY, 30).expect("re-install");
         let config = fs::read_to_string(&config_path).expect("read");
-        let new_key = format!("{}:session_start:0:0", hooks_path.display());
+        let new_key = format!("{}:session_start:0:0", canonical_hooks.display());
         let new_header = format!("[hooks.state.\"{}\"]", escape_toml_basic_string(&new_key));
         assert!(
             config.contains(&new_header),
@@ -4892,6 +4919,7 @@ mod tests {
         let options = ProviderInstallOptions {
             binary_path: None,
             timeout_secs: Some(0),
+            ..Default::default()
         };
         let err = install_codex_hooks(&options).unwrap_err();
         assert!(

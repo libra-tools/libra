@@ -2298,6 +2298,36 @@ pub(crate) async fn reserve_turn_claims_with_reasoning_no_deadline(
     .await
 }
 
+/// Reserve runtime versioned (v1/v2) turn claims without a hook deadline
+/// (used by deferred live-capture spool drains).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reserve_runtime_turn_claims_with_reasoning_no_deadline(
+    conn: &DatabaseConnection,
+    scope: &CaptureScope,
+    session_id: &str,
+    turns: &[NormalizedTurn],
+    owner: &str,
+    now_ms: i64,
+    source_channel: &'static str,
+    input: ReasoningCoverageInput<'_>,
+    source_rejected: bool,
+) -> Result<ReasoningReservationOutcome> {
+    reserve_turn_claims_with_reasoning_inner_versioned(
+        conn,
+        scope,
+        session_id,
+        turns,
+        None,
+        owner,
+        now_ms,
+        source_channel,
+        None,
+        input,
+        CoverageVersionAdmission::Runtime { source_rejected },
+    )
+    .await
+}
+
 /// Reserve explicit per-turn coverage versions without activating a provider
 /// Session. `versions[i]` names `turns[i]`; invalid versions and v1 typed
 /// Reasoning reject before the first database write. This entry point is the

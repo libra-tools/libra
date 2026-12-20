@@ -64,6 +64,10 @@ impl HookProvider for GeminiProvider {
         settings::uninstall_gemini_hooks()
     }
 
+    fn uninstall_hooks_with_options(&self, options: &ProviderInstallOptions) -> Result<()> {
+        settings::uninstall_gemini_hooks_with_options(options.quiet)
+    }
+
     fn hooks_are_installed(&self) -> Result<bool> {
         settings::gemini_hooks_are_installed()
     }

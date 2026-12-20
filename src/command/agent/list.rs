@@ -95,50 +95,169 @@ fn methods_for(
     kind: AgentKind,
     secure_file_import_available: bool,
     opencode_available: bool,
+    hermes_available: bool,
 ) -> Vec<AgentMethod> {
-    let file_backed = matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex);
-    let export_backed = kind == AgentKind::OpenCode;
-    vec![
-        AgentMethod {
-            name: "transcript_discoverable",
-            supported: file_backed,
-            available: file_backed && secure_file_import_available,
-            unavailable_reason: if file_backed && !secure_file_import_available {
-                Some("secure provider-root file opening is unavailable on this platform")
-            } else if !file_backed {
-                Some(
-                    "OpenCode has no bounded local transcript discovery; select an explicit session id",
-                )
-            } else {
-                None
+    match kind {
+        AgentKind::ClaudeCode | AgentKind::Codex => {
+            let reason = (!secure_file_import_available)
+                .then_some("secure provider-root file opening is unavailable on this platform");
+            vec![
+                AgentMethod {
+                    name: "transcript_discoverable",
+                    supported: true,
+                    available: secure_file_import_available,
+                    unavailable_reason: reason,
+                },
+                AgentMethod {
+                    name: "importable",
+                    supported: true,
+                    available: secure_file_import_available,
+                    unavailable_reason: reason,
+                },
+                AgentMethod {
+                    name: "export_bridge",
+                    supported: false,
+                    available: false,
+                    unavailable_reason: Some("agent uses an authorized transcript file"),
+                },
+            ]
+        }
+        AgentKind::Pi => {
+            let reason = (!secure_file_import_available)
+                .then_some("secure provider-root file opening is unavailable on this platform");
+            vec![
+                AgentMethod {
+                    name: "transcript_discoverable",
+                    supported: true,
+                    available: secure_file_import_available,
+                    unavailable_reason: reason,
+                },
+                AgentMethod {
+                    name: "importable",
+                    supported: true,
+                    available: secure_file_import_available,
+                    unavailable_reason: reason,
+                },
+                AgentMethod {
+                    name: "export_bridge",
+                    supported: false,
+                    available: false,
+                    unavailable_reason: Some("Pi uses local session JSONL transcript files"),
+                },
+            ]
+        }
+        AgentKind::OpenCode => {
+            let bridge_reason = (!opencode_available).then_some(opencode_unavailable_reason());
+            vec![
+                AgentMethod {
+                    name: "transcript_discoverable",
+                    supported: false,
+                    available: false,
+                    unavailable_reason: Some(
+                        "OpenCode has no bounded local transcript discovery; select an explicit session id",
+                    ),
+                },
+                AgentMethod {
+                    name: "importable",
+                    supported: true,
+                    available: opencode_available,
+                    unavailable_reason: bridge_reason,
+                },
+                AgentMethod {
+                    name: "export_bridge",
+                    supported: true,
+                    available: opencode_available,
+                    unavailable_reason: bridge_reason,
+                },
+            ]
+        }
+        AgentKind::Hermes => {
+            let import_reason = (!secure_file_import_available)
+                .then_some("secure provider-root file opening is unavailable on this platform");
+            let bridge_reason = (!hermes_available).then_some(
+                "Hermes export bridge is not trusted or `hermes` executable is unavailable",
+            );
+            vec![
+                AgentMethod {
+                    name: "transcript_discoverable",
+                    supported: false,
+                    available: false,
+                    unavailable_reason: Some(
+                        "Hermes uses explicit export files or the official `hermes sessions export` CLI bridge",
+                    ),
+                },
+                AgentMethod {
+                    name: "importable",
+                    supported: true,
+                    available: secure_file_import_available,
+                    unavailable_reason: import_reason,
+                },
+                AgentMethod {
+                    name: "export_bridge",
+                    supported: true,
+                    available: hermes_available,
+                    unavailable_reason: bridge_reason,
+                },
+            ]
+        }
+        AgentKind::Grok => vec![
+            AgentMethod {
+                name: "transcript_discoverable",
+                supported: false,
+                available: false,
+                unavailable_reason: Some(
+                    "Grok transcript capture is currently paused (GK-08); hooks record lifecycle metadata only",
+                ),
             },
-        },
-        AgentMethod {
-            name: "importable",
-            supported: file_backed || export_backed,
-            available: (file_backed && secure_file_import_available)
-                || (export_backed && opencode_available),
-            unavailable_reason: if file_backed && !secure_file_import_available {
-                Some("secure provider-root file opening is unavailable on this platform")
-            } else if export_backed && !opencode_available {
-                Some(opencode_unavailable_reason())
-            } else {
-                None
+            AgentMethod {
+                name: "importable",
+                supported: false,
+                available: false,
+                unavailable_reason: Some("Grok historical transcript import is paused (GK-08)"),
             },
-        },
-        AgentMethod {
-            name: "export_bridge",
-            supported: export_backed,
-            available: export_backed && opencode_available,
-            unavailable_reason: if export_backed && !opencode_available {
-                Some(opencode_unavailable_reason())
-            } else if !export_backed {
-                Some("agent uses an authorized transcript file")
-            } else {
-                None
+            AgentMethod {
+                name: "export_bridge",
+                supported: false,
+                available: false,
+                unavailable_reason: Some("Grok does not use an export bridge"),
             },
-        },
-    ]
+        ],
+        AgentKind::Gemini | AgentKind::Cursor | AgentKind::Copilot | AgentKind::FactoryAi => vec![
+            AgentMethod {
+                name: "transcript_discoverable",
+                supported: false,
+                available: false,
+                unavailable_reason: Some("agent is outside the supported capture roster"),
+            },
+            AgentMethod {
+                name: "importable",
+                supported: false,
+                available: false,
+                unavailable_reason: Some("agent is outside the supported capture roster"),
+            },
+            AgentMethod {
+                name: "export_bridge",
+                supported: false,
+                available: false,
+                unavailable_reason: Some("agent is outside the supported capture roster"),
+            },
+        ],
+    }
+}
+
+async fn resolve_hermes_export_available() -> bool {
+    use crate::internal::ai::observed_agents::hermes_export::HermesBridgeStatus;
+
+    if let Ok(storage) = crate::utils::util::try_get_storage_path(None)
+        && let Ok(store) = crate::storage::runtime::open_repo_config_store_read_only(&storage).await
+        && let Ok(status) = HermesBridgeStatus::from_store(store.as_ref()).await
+        && status.trusted
+    {
+        return true;
+    }
+    HermesBridgeStatus::current()
+        .await
+        .is_ok_and(|status| status.trusted)
 }
 
 fn opencode_unavailable_reason() -> &'static str {
@@ -183,6 +302,10 @@ pub async fn execute_safe(args: ListArgs, output: &OutputConfig) -> CliResult<()
                     "failed to inspect '{}' hook installation state: {err}",
                     row.slug
                 ))
+                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+                .with_hint(
+                    "fix or remove the malformed provider settings file and retry `libra agent list`",
+                )
             })?,
             _ => false,
         };
@@ -218,6 +341,7 @@ pub async fn execute_safe(args: ListArgs, output: &OutputConfig) -> CliResult<()
                 .is_ok()
                 && (cfg!(windows) || crate::internal::ai::observed_agents::opencode_export::required_export_sandbox_available()
                     .await);
+            let hermes_available = resolve_hermes_export_available().await;
             let agents = payload
                 .agents
                 .iter()
@@ -227,7 +351,12 @@ pub async fn execute_safe(args: ListArgs, output: &OutputConfig) -> CliResult<()
                         CliError::internal("agent list registry emitted an unknown db kind")
                     })?;
                     Ok(ListAgentRowV2 {
-                        methods: methods_for(kind, cfg!(any(unix, windows)), opencode_available),
+                        methods: methods_for(
+                            kind,
+                            cfg!(any(unix, windows)),
+                            opencode_available,
+                            hermes_available,
+                        ),
                         base,
                     })
                 })
@@ -299,7 +428,7 @@ mod tests {
             "macOS availability must not depend on Linux bwrap"
         );
         for available in [true, false] {
-            let methods = methods_for(AgentKind::OpenCode, true, available);
+            let methods = methods_for(AgentKind::OpenCode, true, available, false);
             for name in ["importable", "export_bridge"] {
                 let method = methods
                     .iter()
@@ -319,7 +448,7 @@ mod tests {
 
     #[test]
     fn schema_v2_reports_file_import_unavailable_without_secure_open_support() {
-        let methods = methods_for(AgentKind::ClaudeCode, false, false);
+        let methods = methods_for(AgentKind::ClaudeCode, false, false, false);
         for name in ["transcript_discoverable", "importable"] {
             let method = methods
                 .iter()
@@ -330,6 +459,44 @@ mod tests {
             assert_eq!(
                 method.unavailable_reason,
                 Some("secure provider-root file opening is unavailable on this platform")
+            );
+        }
+    }
+
+    #[test]
+    fn schema_v2_differentiates_hermes_pi_and_grok_methods() {
+        let hermes = methods_for(AgentKind::Hermes, true, false, false);
+        assert!(
+            hermes
+                .iter()
+                .any(|m| m.name == "importable" && m.supported && m.available)
+        );
+        assert!(hermes.iter().any(|m| m.name == "export_bridge"
+            && m.supported
+            && !m.available
+            && m.unavailable_reason.is_some_and(|r| r.contains("Hermes"))));
+
+        let pi = methods_for(AgentKind::Pi, true, false, false);
+        assert!(
+            pi.iter()
+                .any(|m| m.name == "transcript_discoverable" && m.supported && m.available)
+        );
+        assert!(
+            pi.iter()
+                .any(|m| m.name == "importable" && m.supported && m.available)
+        );
+        assert!(pi.iter().any(|m| m.name == "export_bridge"
+            && !m.supported
+            && m.unavailable_reason.is_some_and(|r| r.contains("Pi"))));
+
+        let grok = methods_for(AgentKind::Grok, true, false, false);
+        for m in &grok {
+            assert!(!m.supported, "{m:?}");
+            assert!(!m.available, "{m:?}");
+            assert!(
+                m.unavailable_reason
+                    .is_some_and(|r| r.contains("Grok") && !r.contains("OpenCode")),
+                "{m:?}"
             );
         }
     }

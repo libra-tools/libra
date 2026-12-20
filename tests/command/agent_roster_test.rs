@@ -467,6 +467,7 @@ fn agent_remove_gemini_uninstalls_legacy_hooks_idempotent() {
             .install_hooks(&ProviderInstallOptions {
                 binary_path: Some(env!("CARGO_BIN_EXE_libra").to_string()),
                 timeout_secs: None,
+                ..Default::default()
             })
             .expect("legacy gemini install succeeds");
     }
@@ -537,6 +538,7 @@ fn agent_remove_preserves_user_hook_entries() {
             .install_hooks(&ProviderInstallOptions {
                 binary_path: Some(env!("CARGO_BIN_EXE_libra").to_string()),
                 timeout_secs: None,
+                ..Default::default()
             })
             .expect("legacy gemini install succeeds");
     }

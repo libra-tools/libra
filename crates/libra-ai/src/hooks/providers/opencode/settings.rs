@@ -438,17 +438,21 @@ pub(super) fn install_opencode_hooks(options: &ProviderInstallOptions) -> Result
                 "OpenCode duplicate cleanup failed; canonical plugin was not changed"
             });
         }
-        println!("Removed stray Libra-managed OpenCode plugin duplicate");
+        if !options.quiet {
+            println!("Removed stray Libra-managed OpenCode plugin duplicate");
+        }
     }
-    println!(
-        "OpenCode hook plugin {} at {}",
-        if changed {
-            "installed/updated"
-        } else {
-            "is already up to date"
-        },
-        plugin_path.display()
-    );
+    if !options.quiet {
+        println!(
+            "OpenCode hook plugin {} at {}",
+            if changed {
+                "installed/updated"
+            } else {
+                "is already up to date"
+            },
+            plugin_path.display()
+        );
+    }
     Ok(())
 }
 
@@ -459,6 +463,10 @@ pub(super) fn install_opencode_hooks(options: &ProviderInstallOptions) -> Result
 /// are removed, so user-owned plugin files are never touched. Idempotent —
 /// running it with nothing installed succeeds with a notice.
 pub(super) fn uninstall_opencode_hooks() -> Result<()> {
+    uninstall_opencode_hooks_with_options(false)
+}
+
+pub(super) fn uninstall_opencode_hooks_with_options(quiet: bool) -> Result<()> {
     validate_plugin_paths()?;
     let paths = [opencode_plugin_path()?, opencode_legacy_plugin_path()?];
     let snapshots = [
@@ -471,18 +479,22 @@ pub(super) fn uninstall_opencode_hooks() -> Result<()> {
             continue;
         };
         if !is_libra_managed(&existing.content) {
-            println!(
-                "Skipping unmanaged OpenCode plugin file at {} (missing the Libra marker)",
-                path.display()
-            );
+            if !quiet {
+                println!(
+                    "Skipping unmanaged OpenCode plugin file at {} (missing the Libra marker)",
+                    path.display()
+                );
+            }
             continue;
         }
         remove_plugin_file(&path, &existing)?;
-        println!("Removed OpenCode hook plugin at {}", path.display());
+        if !quiet {
+            println!("Removed OpenCode hook plugin at {}", path.display());
+        }
         removed_any = true;
     }
 
-    if !removed_any {
+    if !removed_any && !quiet {
         println!("No Libra-managed OpenCode plugin found under .opencode/");
     }
     Ok(())
@@ -1019,6 +1031,7 @@ mod tests {
         ProviderInstallOptions {
             binary_path: Some(binary.display().to_string()),
             timeout_secs: None,
+            ..Default::default()
         }
     }
 
@@ -1037,6 +1050,7 @@ mod tests {
         let options = ProviderInstallOptions {
             binary_path: None,
             timeout_secs: Some(5),
+            ..Default::default()
         };
         let err = install_opencode_hooks(&options).unwrap_err();
         assert!(

@@ -502,3 +502,100 @@ async fn checkpoint_show_json_byte_stable() {
     });
     assert_eq!(actual, expected);
 }
+
+#[tokio::test]
+async fn agent_checkpoint_rewind_refuses_dirty_worktree_without_force_and_allows_force() {
+    let repo = create_committed_sqlite_repo_via_cli();
+    fs::write(repo.path().join("base_only.txt"), "base-only\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "base_only.txt"], repo.path()),
+        "stage base_only.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "add base_only", "--no-verify"],
+            repo.path(),
+        ),
+        "commit base_only.txt",
+    );
+    let rev = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&rev, "rev-parse HEAD");
+    let base = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+
+    // Advance commit: modify tracked.txt and remove base_only.txt cleanly.
+    fs::write(repo.path().join("tracked.txt"), "v2\n").unwrap();
+    fs::remove_file(repo.path().join("base_only.txt")).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], repo.path()),
+        "stage v2 changes",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], repo.path()),
+        "commit v2",
+    );
+
+    let conn = connect_catalog_db(repo.path()).await;
+    seed_checkpoint_for_parent(&conn, "cp-dirty-guard", &base).await;
+
+    // Create dirty tracked modification and a colliding untracked file.
+    fs::write(repo.path().join("tracked.txt"), "uncommitted\n").unwrap();
+    fs::write(repo.path().join("base_only.txt"), "untracked-collision\n").unwrap();
+
+    let dry = run_libra_command(
+        &[
+            "--json",
+            "agent",
+            "checkpoint",
+            "rewind",
+            "cp-dirty-guard",
+            "--dry-run",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&dry, "dirty rewind dry-run");
+    let dry_json = parse_json_stdout(&dry);
+    let dirty = dry_json["data"]["dirty_paths"].as_array().unwrap();
+    assert!(dirty.iter().any(|p| p == "tracked.txt"), "{dry_json}");
+    assert!(dirty.iter().any(|p| p == "base_only.txt"), "{dry_json}");
+
+    // Without --force, --apply fails closed with LBR-CONFLICT-002 and leaves files intact.
+    let refused = run_libra_command(
+        &["agent", "checkpoint", "rewind", "cp-dirty-guard", "--apply"],
+        repo.path(),
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("base_only.txt")).unwrap(),
+        "untracked-collision\n"
+    );
+
+    // With --force, --apply overwrites and restores both files to base commit.
+    let forced = run_libra_command(
+        &[
+            "--json",
+            "agent",
+            "checkpoint",
+            "rewind",
+            "cp-dirty-guard",
+            "--apply",
+            "--force",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&forced, "forced dirty rewind apply");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "tracked\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("base_only.txt")).unwrap(),
+        "base-only\n"
+    );
+}
