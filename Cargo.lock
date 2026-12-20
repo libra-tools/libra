@@ -6516,7 +6516,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libra"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -6628,7 +6628,7 @@ dependencies = [
 
 [[package]]
 name = "libra-ai"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6681,7 +6681,7 @@ dependencies = [
 
 [[package]]
 name = "libra-cloud"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6719,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "libra-core"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6794,7 +6794,7 @@ dependencies = [
 
 [[package]]
 name = "libra-gui"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6817,7 +6817,7 @@ dependencies = [
 
 [[package]]
 name = "libra-migrate"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "chrono",
  "futures",
@@ -6837,7 +6837,7 @@ dependencies = [
 
 [[package]]
 name = "libra-model"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "sea-orm",
  "serde",
@@ -6846,7 +6846,7 @@ dependencies = [
 
 [[package]]
 name = "libra-protocol"
-version = "0.30.809"
+version = "0.30.810"
 dependencies = [
  "anyhow",
  "async-trait",
