@@ -336,6 +336,7 @@ struct AuthorizedReasoningPreparation {
     coverage_fragment: Option<ReasoningCoverageFragment>,
     classifier_rejected: bool,
     source_partial: bool,
+    reasoning_preprocessed: bool,
 }
 
 /// Called once, after source authorization and a bounded read, before Redactor.
@@ -363,6 +364,7 @@ fn prepare_authorized_reasoning_source(
             coverage_fragment: None,
             classifier_rejected: false,
             source_partial: false,
+            reasoning_preprocessed: false,
         });
     };
     let mut prepared = preprocessor
@@ -396,6 +398,7 @@ fn prepare_authorized_reasoning_source(
         coverage_fragment,
         classifier_rejected,
         source_partial,
+        reasoning_preprocessed: true,
     })
 }
 
@@ -1607,6 +1610,7 @@ impl CaptureSnapshotService {
             coverage_fragment,
             classifier_rejected,
             source_partial,
+            reasoning_preprocessed,
         } = prepared;
         let mut coverage_runtime = CaptureCoverageRuntime {
             turns: None,
@@ -1623,7 +1627,7 @@ impl CaptureSnapshotService {
             usize::try_from(capture_redaction_working_set_cap(raw_bytes)).unwrap_or(usize::MAX);
         let source_scan_bytes = (coverage_fragment.is_some()
             || ordinary_preprocessor.is_some()
-            || (adapter.as_reasoning_source_preprocessor().is_some()
+            || (reasoning_preprocessed
                 && !classifier_rejected
                 && !source_partial
                 && reasoning.has_capture_consumer()))
