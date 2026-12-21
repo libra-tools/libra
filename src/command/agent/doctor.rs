@@ -2114,7 +2114,7 @@ struct ObjectReader {
 
 impl ObjectReader {
     fn secure_reads_supported() -> bool {
-        cfg!(unix)
+        cfg!(any(unix, windows))
     }
 
     fn open_loose(&self, oid: &ObjectHash) -> std::io::Result<std::fs::File> {
