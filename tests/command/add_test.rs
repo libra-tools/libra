@@ -5360,6 +5360,164 @@ fn test_t2200_n10_add_u_resolves_all_stage_combinations() {
     );
 }
 
+const I1270_UNMERGED_CASES: &[(&str, &[(u32, u8)])] = &[
+    // Stage 2 wins over both a plain base and a plain theirs entry.
+    ("file", &[(0o100644, 1), (0o100755, 2), (0o100644, 3)]),
+    (
+        "plain",
+        &[(0o100755, 1), (0o100644, 2), (0o100755, 3)],
+    ),
+    // Without stage 2, stage 1 wins over stage 3; a lone stage 3 is valid.
+    ("stage1", &[(0o100755, 1), (0o100644, 3)]),
+    ("stage1-only", &[(0o100755, 1)]),
+    ("stage1-plain", &[(0o100644, 1), (0o100755, 3)]),
+    ("stage3", &[(0o100755, 3)]),
+    (
+        "symlink",
+        &[(0o100644, 1), (0o120000, 2), (0o100644, 3)],
+    ),
+    ("symlink-stage1", &[(0o120000, 1), (0o100644, 3)]),
+    ("symlink-stage3", &[(0o120000, 3)]),
+];
+
+fn i1270_seed_unmerged_modes(root: &std::path::Path) -> (String, String) {
+    let blob = |body: &str| {
+        let output = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, body);
+        assert_cli_success(&output, "hash-object -w --stdin");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let old = blob("old\n");
+    let new = blob("new\n");
+    assert_ne!(old, new, "the fixture must distinguish old and new blobs");
+
+    let mut info = String::new();
+    for (path, stages) in I1270_UNMERGED_CASES {
+        for (mode, stage) in *stages {
+            info.push_str(&format!("{mode:o} {old} {stage}\t{path}\n"));
+        }
+    }
+    // A normal stage-0 executable entry is a control for the existing helper.
+    info.push_str(&format!("100755 {old} 0\tnormal-tracked\n"));
+    let seeded = run_libra_command_with_stdin(&["update-index", "--index-info"], root, &info);
+    assert_cli_success(&seeded, "seed real unmerged index stages");
+
+    for path in I1270_UNMERGED_CASES
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(["normal-tracked", "normal-new"])
+    {
+        fs::write(root.join(path), "new\n").expect("write resolved worktree content");
+    }
+
+    let listed = run_libra_command(&["ls-files", "-s"], root);
+    assert_cli_success(&listed, "list seeded stages");
+    let mut before: Vec<_> = info.lines().map(str::to_owned).collect();
+    before.sort();
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout),
+        format!("{}\n", before.join("\n")),
+        "the fixture must contain the exact requested stages before add"
+    );
+    (old, new)
+}
+
+fn i1270_verify_mode_matrix(resolved: bool) {
+    for file_mode in [false, true] {
+        for symlinks_enabled in [false, true] {
+            let repo = tempdir().unwrap();
+            let root = repo.path();
+            init_repo_via_cli(root);
+            for (key, value) in [
+                ("core.filemode", if file_mode { "true" } else { "false" }),
+                (
+                    "core.symlinks",
+                    if symlinks_enabled { "true" } else { "false" },
+                ),
+            ] {
+                assert_cli_success(
+                    &run_libra_command(&["config", "set", key, value], root),
+                    "set independent index-mode config",
+                );
+            }
+            let (old, new) = i1270_seed_unmerged_modes(root);
+            let output = if resolved {
+                run_libra_command(&["add", "--resolved"], root)
+            } else {
+                run_libra_command(&["add", "."], root)
+            };
+            assert_cli_success(&output, "resolve exact unmerged mode matrix");
+
+            let mut expected = Vec::new();
+            for (path, stages) in I1270_UNMERGED_CASES {
+                let selected = stages
+                    .iter()
+                    .find(|(_, stage)| *stage == 2)
+                    .or_else(|| stages.iter().find(|(_, stage)| *stage == 1))
+                    .or_else(|| stages.iter().find(|(_, stage)| *stage == 3))
+                    .expect("every fixture has a selected stage")
+                    .0;
+                let mode = if selected & 0o170000 == 0o120000 {
+                    if symlinks_enabled { 0o100644 } else { 0o120000 }
+                } else if file_mode {
+                    0o100644
+                } else {
+                    selected
+                };
+                expected.push(format!("{mode:o} {new} 0\t{path}"));
+            }
+            if resolved {
+                // --resolved does not touch the ordinary tracked control and
+                // does not stage the ordinary untracked control.
+                expected.push(format!("100755 {old} 0\tnormal-tracked"));
+            } else {
+                let tracked_mode = if file_mode { 0o100644 } else { 0o100755 };
+                expected.push(format!("{tracked_mode:o} {new} 0\tnormal-tracked"));
+                expected.push(format!("100644 {new} 0\tnormal-new"));
+            }
+            expected.sort();
+
+            let listed = run_libra_command(&["ls-files", "-s"], root);
+            assert_cli_success(&listed, "list resolved stage-0 rows");
+            assert_eq!(
+                String::from_utf8_lossy(&listed.stdout),
+                format!("{}\n", expected.join("\n")),
+                "wrong mode/OID/stage for core.filemode={file_mode}, core.symlinks={symlinks_enabled}, resolved={resolved}"
+            );
+            assert_eq!(
+                ls_unmerged(root, ""),
+                "",
+                "all conflict stages must be removed"
+            );
+            let staged = run_libra_command(&["cat-file", "-p", &new], root);
+            assert_cli_success(&staged, "read the resolved worktree blob");
+            assert_eq!(staged.stdout, b"new\n");
+
+            for path in I1270_UNMERGED_CASES
+                .iter()
+                .map(|(path, _)| *path)
+                .chain(["normal-tracked", "normal-new"])
+            {
+                let metadata = fs::symlink_metadata(root.join(path)).expect("worktree metadata");
+                assert!(
+                    metadata.file_type().is_file() && !metadata.file_type().is_symlink(),
+                    "{path} must remain a regular worktree file"
+                );
+                assert_eq!(fs::read(root.join(path)).unwrap(), b"new\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_i1270_unmerged_add_preserves_selected_modes() {
+    i1270_verify_mode_matrix(false);
+}
+
+#[test]
+fn test_i1270_resolved_preserves_selected_modes() {
+    i1270_verify_mode_matrix(true);
+}
+
 #[test]
 fn i1062_classification_attributes_only_change_restages_clean_content() {
     let temp = tempdir().unwrap();
