@@ -39,6 +39,10 @@ Reflog 条目存储在 SQLite `reflog` 表中，提供事务安全性和可查�
 | Stat | | `--stat` | 为每个 reflog 条目显示 diffstat（变更文件、插入、删除）。 |
 | No abbrev | | `--no-abbrev` | 打印完整对象名而非缩写的 7 位前缀（对所有 `--pretty` 格式生效）。 |
 
+自定义 `--format` / `--pretty=format:` 模板支持 `%xNN`：两个十六进制数字会输出对应的原始字节（包括以 `%x00` 输出 NUL）。非法或不完整的十六进制转义保持字面值，且不会吞掉后续 placeholder。根提交的 reflog subject 为 `commit (initial): <message>`，`update-ref` 条目的 subject 恰好为 `<message>`；后续提交仍为 `commit: <message>`。human 格式、`%gs` 与 JSON `summary` 字段共用这些 subject。
+
+`show` 会以 Git 的 unknown-revision 诊断拒绝不存在的 ref，即使仍残留 reflog 行。已存在但没有 reflog 行的 ref 会成功并产生空输出。new OID 为全零的删除行不会被当作 commit 渲染；这些行会被省略，但保留其它条目的原 selector 编号，因此编号间隙仍可见。该规则适用于 human、自定义、patch/stat 与 JSON 输出。
+
 ```bash
 # 显示 HEAD reflog（默认）
 libra reflog show

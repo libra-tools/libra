@@ -45,6 +45,19 @@ Display reflog entries for a reference.
 | No abbrev | | `--no-abbrev` | Print full object names instead of the abbreviated 7-char prefix (applies to every `--pretty` format). |
 | Date mode | | `--date=<MODE>` | Timestamp rendering mode (`default` / `short` / `iso` / `iso-strict` / `rfc` / `unix` / `raw`). |
 
+Custom `--format` / `--pretty=format:` templates support `%xNN`, where two hexadecimal
+digits emit the corresponding raw byte (including `%x00` for NUL). Invalid or incomplete
+hex escapes remain literal without consuming the following placeholder. Reflog subjects use
+`commit (initial): <message>` for a root commit and exactly `<message>` for `update-ref`
+entries; later commits retain `commit: <message>`. These subjects are shared by human formats,
+`%gs`, and the JSON `summary` field.
+
+`show` rejects a ref that does not exist with Git's unknown-revision diagnostic, even if stale
+reflog rows remain. An existing ref with no reflog rows succeeds with empty output. Deletion
+rows whose new OID is all zero are not rendered as commits; they are omitted without
+renumbering the surviving selectors, so selector gaps remain visible. This applies to human,
+custom, patch/stat, and JSON output.
+
 ```bash
 # Show HEAD reflog (default)
 libra reflog show

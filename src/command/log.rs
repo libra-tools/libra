@@ -4308,7 +4308,11 @@ async fn execute_walk_reflogs(
     let mut matched_seen: usize = 0;
 
     if max_count > 0 {
+        let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
         for (reflog_idx, entry) in logs.into_iter().enumerate() {
+            if entry.new_oid == zero_oid {
+                continue;
+            }
             let oid =
                 crate::internal::object_format::parse_repo_oid(&entry.new_oid).map_err(|e| {
                     CliError::fatal(format!(

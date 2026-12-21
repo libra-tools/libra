@@ -469,10 +469,13 @@ async fn handle_show(
             })?
         }
     };
-    let total_count = logs.len();
-
-    // Preserve original indices before filtering
-    let logs_with_index: Vec<_> = logs.into_iter().enumerate().collect();
+    let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
+    let logs_with_index: Vec<_> = logs
+        .into_iter()
+        .enumerate()
+        .filter(|(_, log)| log.new_oid != zero_oid)
+        .collect();
+    let total_count = logs_with_index.len();
 
     // Apply filters
     let filter = ReflogFilter::new(

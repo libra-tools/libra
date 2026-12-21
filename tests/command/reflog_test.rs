@@ -1175,6 +1175,60 @@ fn reflog_show_existing_ref_with_missing_object_is_not_unknown_revision() {
     assert!(stderr.contains("LBR-REPO-002"), "{stderr}");
 }
 
+#[test]
+fn reflog_show_omits_zero_new_oid_deletions_without_renumbering() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_output, "rev-parse HEAD");
+    let head = String::from_utf8(head_output.stdout)
+        .expect("HEAD object id is UTF-8")
+        .trim()
+        .to_owned();
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "create tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/tags/recreated"], p),
+        "delete tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "recreate tag",
+    );
+
+    let custom = run_libra_command(
+        &["reflog", "show", "refs/tags/recreated", "--format=%gD:%H"],
+        p,
+    );
+    assert_cli_success(&custom, "reflog with a deletion row");
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("refs/tags/recreated@{{0}}:{head}"),
+            format!("refs/tags/recreated@{{2}}:{head}"),
+        ]
+    );
+
+    let json = run_libra_command(&["--json", "reflog", "show", "refs/tags/recreated"], p);
+    assert_cli_success(&json, "JSON reflog with a deletion row");
+    let json = parse_json_stdout(&json);
+    assert_eq!(json["data"]["count"], 2);
+    assert_eq!(json["data"]["total_count"], 2);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["selector"], "refs/tags/recreated@{0}");
+    assert_eq!(entries[0]["new_oid"], head);
+    assert_eq!(entries[1]["index"], 2);
+    assert_eq!(entries[1]["selector"], "refs/tags/recreated@{2}");
+    assert_eq!(entries[1]["new_oid"], head);
+}
+
 #[cfg(feature = "storage-redb")]
 #[test]
 fn test_gc_expires_tag_reflogs_on_redb() {
