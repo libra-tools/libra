@@ -1810,6 +1810,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | [`issues/979.md`](issues/979.md) | `--pretty=format:` 不附加终止换行（`%b` 零正文须 0 字节） | Codex R7 PASS（P0=0，P1=0，P2=0）；仅规划、未授权执行；EX-01 仍由 Eli Ma <eli@patch.sh> 于 2026-11-12 批准 | I979-01（1 卡，AC=40/8@EX-01，VER=14/8@EX-01） |
 | [`issues/1267.md`](issues/1267.md) | `commit-tree` 零字节与空白消息精确字节兼容 | **实施中**（2026-12-19 06:48:28 UTC 开工；07:00:08 UTC 主 Agent review correction；隔离 worktree detached at `2408fe88ddaf981e21289545dc8ced0510aa872b`） | `I1267-01` `in-progress` / Acceptance 空；AC=7/8、VER=6/8、scope=S、无依赖/waiver；ADR 已依 Git 2.52.0.windows.1 七项实跑观测改为删除整个消息拒绝 guard，本地测试保留四条零字节路径并新增四条空白成功精确 raw-body 路径。Cargo 验证、实现 review、提交/PR/推送、Issue 修改与发布均未执行，由主 Agent 后续按授权处理 |
 | [`issues/1269.md`](issues/1269.md) | `update-index` 混合 `--chmod` 重现与回归判别（#1269） | **审计/spike 进行中（2026-12-19 06:51:21 UTC）**：当前 `Vec<String>` 与 raw argv walker 不支持 Issue 的单值 Clap 根因；已强化 B=`100755→100644` 与双 verbose 行回归但 **UNRUN**。当前代码失败尚未复现；生产 readiness 与后续 PR 交付保持 blocked，待主 Agent 串行运行 focused 门并作 go/no-go | I1269-01（1 卡，`in-progress` / 验收空；spike / no-release；AC=6/8，VER=3/8；C/D=`CLOSE-1269`） |
+| [`issues/1273.md`](issues/1273.md) | `commit -F` 在解码与对象写入前拒绝 UTF-16/原始 NUL | `I1273-01` **in-progress / 验收空**（2026-12-19 07:15:16 UTC）；本地实现/测试/文档已落地，V7 diff/allowlist PASS；Cargo、行为验收、全量、网站与发布门均未完成 | I1273-01（1 卡，scope=S，AC=7/8，VER=7/8，independent patch） |
 
 ---
 

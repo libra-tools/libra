@@ -259,9 +259,15 @@ Read the commit message from `<FILE>`, or from **standard input** when `<FILE>`
 is `-` (both file paths and standard input are bounded to 16 MiB). Mutually
 exclusive with `-m`, `-C`, and `-c` (`LBR-CLI-002`). May be combined with
 `--fixup <COMMIT>` or `--squash <COMMIT>`.
-Non-conforming UTF-8 bytes and Unicode non-characters (`U+xxFFFE`, `U+xxFFFF`,
-and `U+FDD0..=U+FDEF`) are mapped byte-by-byte from Latin-1 to UTF-8 (matching
-Git's `ensure_utf8`) while emitting
+The raw input must not contain a NUL byte (`0x00`). This rejects UTF-16LE and
+UTF-16BE messages, including BOM-prefixed input, with exit 128, `LBR-CLI-002`,
+and `a NUL byte in commit log message not allowed`, matching Git. Rejection
+happens before decoding and before writing any objects or changing HEAD, the
+index, or refs. This guard is specific to `commit -F`; it does not change
+`commit-tree`.
+For NUL-free input, non-conforming UTF-8 bytes and Unicode non-characters
+(`U+xxFFFE`, `U+xxFFFF`, and `U+FDD0..=U+FDEF`) are mapped byte-by-byte from
+Latin-1 to UTF-8 (matching Git's `ensure_utf8`) while emitting
 `Warning: commit message did not conform to UTF-8.` on stderr (even under
 `--json` and `--quiet`). Valid UTF-8 is stored unchanged without a warning. The
 message is cleaned according to `--cleanup` and the `commit-msg` hook still runs.

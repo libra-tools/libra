@@ -787,6 +787,9 @@ pub enum CommitError {
     #[error("failed to read message file '{path}': {detail}")]
     MessageFileRead { path: String, detail: String },
 
+    #[error("a NUL byte in commit log message not allowed")]
+    NulInCommitMessage,
+
     #[error("could not read commit template '{path}': {detail}")]
     TemplateRead { path: String, detail: String },
 
@@ -996,6 +999,8 @@ impl From<CommitError> for CliError {
             CommitError::MessageFileRead { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            CommitError::NulInCommitMessage => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             CommitError::MessageFileWrite { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
             }
@@ -5082,10 +5087,7 @@ async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
     Ok(buf)
 }
 
-/// Read `-F <file>` or `-F -` (stdin) as bounded raw bytes. When
-/// `commit_encoding` is configured (non-UTF-8), decode using that encoding
-/// without triggering the UTF-8 warning; otherwise validate/normalize per Git's
-/// `ensure_utf8`.
+/// Read bounded `-F` bytes, rejecting NUL before decoding or UTF-8 normalization.
 async fn read_message_file_arg(
     file_path: &str,
     commit_encoding: Option<&str>,
@@ -5101,6 +5103,9 @@ async fn read_message_file_arg(
         })?;
         read_bounded_bytes(file, file_path).await?
     };
+    if raw_bytes.contains(&0) {
+        return Err(CommitError::NulInCommitMessage);
+    }
     if let Some(enc) = commit_encoding {
         Ok((
             libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
