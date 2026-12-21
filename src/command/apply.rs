@@ -190,6 +190,8 @@ struct PreparedFile {
     mode: Option<u32>,
     /// Pure mode-only update on an existing regular file (no content rewrite).
     mode_only: bool,
+    /// Whether the section carried a decoded `GIT binary patch` payload.
+    is_binary: bool,
 }
 
 /// Whitespace handling mode for the shared patch pipeline (`AM-10` / `SAA-01` / ADR-AP-03).
@@ -462,6 +464,32 @@ impl PreparedPatch {
                     continue;
                 }
             }
+
+            // Prepared content is canonical clean blob bytes; materialize
+            // regular text files through the configured checkout conversion.
+            let content = if file.is_binary {
+                content
+            } else {
+                match crate::utils::worktree_conversion::smudge_worktree_bytes_beneath(
+                    &self.workdir,
+                    &rollback.root,
+                    rel,
+                    content,
+                    crate::utils::worktree_conversion::current_eol_config(),
+                ) {
+                    Ok(smudged) => smudged,
+                    Err(error) => {
+                        return fail(
+                            rollback,
+                            format!(
+                                "failed to convert line endings for patched file '{}': {error}",
+                                file.target
+                            ),
+                            &partial_parents,
+                        );
+                    }
+                }
+            };
 
             if let Err(error) =
                 beneath::write_regular_file_atomic_beneath(&rollback.root, rel, &content, unix_mode)
@@ -3502,6 +3530,8 @@ struct SectionEntry {
     mode: Option<u32>,
     /// Pure mode-only change on an existing regular file with no content edit.
     mode_only: bool,
+    /// Whether this entry carries decoded `GIT binary patch` payload bytes.
+    is_binary: bool,
 }
 
 /// Reject any multi-section path collision before any worktree or index write:
@@ -3938,13 +3968,16 @@ fn prepare_patch_with_context_and_budget_and_rule(
     // cloning first, then fall back to the index (for `--cached`) or disk
     // strictly beneath `root` without following symlinks or blocking on
     // special files.
+    #[allow(clippy::too_many_arguments)]
     fn load_base<'a>(
         root: &fs::File,
+        workdir: &Path,
         cached_index: Option<&git_internal::internal::index::Index>,
         results: &'a HashMap<String, SectionEntry>,
         symlink_targets: &mut HashSet<String>,
         budget: &mut PatchMemoryBudget,
         target: &str,
+        clean_eol: bool,
     ) -> Result<(Cow<'a, [u8]>, Option<fs::Permissions>), PatchPreparationError> {
         if let Some(entry) = results.get(target) {
             return match &entry.content {
@@ -4028,7 +4061,22 @@ fn prepare_patch_with_context_and_budget_and_rule(
             budget
                 .charge_decoded(file_bytes.len() as u64, "worktree patch base")
                 .map_err(PatchPreparationError::Invalid)?;
-            file_bytes
+            if clean_eol {
+                crate::utils::worktree_conversion::clean_worktree_eol_bytes_beneath(
+                    workdir,
+                    root,
+                    rel,
+                    file_bytes,
+                    crate::utils::worktree_conversion::current_eol_config(),
+                )
+                .map_err(|error| {
+                    PatchPreparationError::DoesNotApply(format!(
+                        "cannot clean line endings for patch target '{target}': {error}"
+                    ))
+                })?
+            } else {
+                file_bytes
+            }
         };
         #[cfg(unix)]
         let permissions = {
@@ -4160,11 +4208,13 @@ fn prepare_patch_with_context_and_budget_and_rule(
             .map_err(invalid)?;
             let (current, permissions) = load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &target,
+                headers.binary.is_none(),
             )?;
             let (Some(pre), Some(post)) =
                 (headers.index_old.as_deref(), headers.index_new.as_deref())
@@ -4278,6 +4328,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions,
                     mode: headers.new_mode.or(headers.old_mode),
                     mode_only: false,
+                    is_binary: false,
                 },
             )?;
             continue;
@@ -4308,13 +4359,17 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     .get(&from)
                     .and_then(|entry| entry.mode)
                     .is_some_and(|mode| mode & 0o170000 == 0o120000);
+            let is_binary =
+                headers.binary.is_some() || results.get(&from).is_some_and(|entry| entry.is_binary);
             let (base, permissions) = load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &from,
+                !is_binary,
             )?;
             assert_absent(&root, cached_index, &results, &to)?;
             let applied = apply_section_content(
@@ -4358,6 +4413,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions: None,
                     mode: None,
                     mode_only: false,
+                    is_binary: false,
                 },
             )?;
             store_entry(
@@ -4372,6 +4428,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions,
                     mode,
                     mode_only: false,
+                    is_binary,
                 },
             )?;
             continue;
@@ -4400,13 +4457,17 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     .get(&from)
                     .and_then(|entry| entry.mode)
                     .is_some_and(|mode| mode & 0o170000 == 0o120000);
+            let is_binary =
+                headers.binary.is_some() || results.get(&from).is_some_and(|entry| entry.is_binary);
             let (base, permissions) = load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &from,
+                !is_binary,
             )?;
             assert_absent(&root, cached_index, &results, &to)?;
             let applied = apply_section_content(
@@ -4450,6 +4511,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions,
                     mode,
                     mode_only: false,
+                    is_binary,
                 },
             )?;
             continue;
@@ -4485,13 +4547,17 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     .get(&from)
                     .and_then(|entry| entry.mode)
                     .is_some_and(|mode| mode & 0o170000 == 0o120000);
+            let is_binary =
+                headers.binary.is_some() || results.get(&from).is_some_and(|entry| entry.is_binary);
             let (base, permissions) = load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &from,
+                !is_binary,
             )?;
             let applied = apply_section_content(
                 section,
@@ -4534,6 +4600,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions,
                     mode,
                     mode_only: false,
+                    is_binary,
                 },
             )?;
             continue;
@@ -4574,6 +4641,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                         permissions: None,
                         mode: Some(new_file_mode),
                         mode_only: false,
+                        is_binary: false,
                     },
                 )?;
                 continue;
@@ -4581,11 +4649,13 @@ fn prepare_patch_with_context_and_budget_and_rule(
             if headers.deleted_file_mode.is_some() || headers.svn_empty_delete_target.is_some() {
                 let (bytes, _permissions) = load_base(
                     &root,
+                    workdir,
                     cached_index,
                     &results,
                     &mut symlink_targets,
                     &mut budget,
                     &target,
+                    headers.binary.is_none(),
                 )?;
                 let is_empty = bytes.is_empty();
                 drop(bytes);
@@ -4606,6 +4676,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                         permissions: None,
                         mode: None,
                         mode_only: false,
+                        is_binary: false,
                     },
                 )?;
                 continue;
@@ -4630,11 +4701,13 @@ fn prepare_patch_with_context_and_budget_and_rule(
             }
             let (bytes, permissions) = load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &target,
+                headers.binary.is_none(),
             )?;
             let bytes = bytes.into_owned();
             store_entry(
@@ -4649,11 +4722,13 @@ fn prepare_patch_with_context_and_budget_and_rule(
                     permissions,
                     mode: Some(new_mode),
                     mode_only: true,
+                    is_binary: false,
                 },
             )?;
             continue;
         }
 
+        let is_binary = headers.binary.is_some();
         let is_new_file = headers.is_new_file(section);
         let is_deletion = headers.is_deletion(section);
         let (base, permissions) = if is_new_file {
@@ -4662,11 +4737,13 @@ fn prepare_patch_with_context_and_budget_and_rule(
         } else {
             load_base(
                 &root,
+                workdir,
                 cached_index,
                 &results,
                 &mut symlink_targets,
                 &mut budget,
                 &target,
+                !is_binary,
             )?
         };
 
@@ -4714,6 +4791,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                 permissions,
                 mode,
                 mode_only: false,
+                is_binary,
             },
         )?;
     }
@@ -4734,6 +4812,7 @@ fn prepare_patch_with_context_and_budget_and_rule(
                 permissions: entry.permissions,
                 mode: entry.mode,
                 mode_only: entry.mode_only,
+                is_binary: entry.is_binary,
             })
         })
         .collect();
@@ -9229,6 +9308,7 @@ index 1111111..2222222 100644\n\
                     permissions: None,
                     mode: None,
                     mode_only: false,
+                    is_binary: false,
                 },
                 PreparedFile {
                     target: "d".to_string(),
@@ -9236,6 +9316,7 @@ index 1111111..2222222 100644\n\
                     permissions: None,
                     mode: Some(0o100644),
                     mode_only: false,
+                    is_binary: false,
                 },
                 PreparedFile {
                     target: "z.txt".to_string(),
@@ -9243,6 +9324,7 @@ index 1111111..2222222 100644\n\
                     permissions: None,
                     mode: Some(0o100644),
                     mode_only: false,
+                    is_binary: false,
                 },
             ],
             conflicted: Vec::new(),

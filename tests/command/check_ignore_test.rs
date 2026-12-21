@@ -281,7 +281,7 @@ fn check_ignore_global_sources_follow_git() {
         String::from_utf8_lossy(&out.stdout),
         format!(
             "{}:1:xdgignored\txdgignored\n",
-            xdg_git.join("ignore").display()
+            xdg_git.join("ignore").to_string_lossy().replace('\\', "/")
         ),
         "AC6"
     );
