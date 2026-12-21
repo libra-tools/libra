@@ -2405,21 +2405,38 @@ fn editor_buffers_are_worktree_local_not_shared() {
 
     // Drive the editor via a script that records WHICH file it was handed, then
     // writes a message. Each worktree must be handed its own gitdir's buffer.
-    let probe = parent.path().join("probe.sh");
     let seen = parent.path().join("seen.txt");
-    fs::write(
-        &probe,
-        format!(
-            "#!/bin/sh\necho \"$1\" >> {}\necho 'the tag message' > \"$1\"\n",
-            seen.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    #[cfg(not(windows))]
+    let probe = {
+        let probe = parent.path().join("probe.sh");
+        fs::write(
+            &probe,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> {}\necho 'the tag message' > \"$1\"\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        probe
+    };
+    #[cfg(windows)]
+    let probe = {
+        let probe = parent.path().join("probe.cmd");
+        fs::write(
+            &probe,
+            format!(
+                "@echo off\necho %~1>>\"{}\"\necho the tag message>\"%~1\"\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        probe
+    };
 
     // `-e` is Libra's editor-driven annotated-tag flow (there is no `-a`), and
     // `GIT_EDITOR` is the highest-precedence explicit editor (runs without a
@@ -2504,7 +2521,8 @@ fn editor_buffers_are_worktree_local_not_shared() {
         );
     }
 
-    let seen_text = fs::read_to_string(&seen).unwrap_or_default();
+    let seen_text = fs::read_to_string(&seen)
+        .unwrap_or_else(|e| panic!("editor probe never wrote {}: {e}", seen.display()));
     let paths: Vec<&str> = seen_text.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(
         paths.len(),

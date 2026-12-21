@@ -1078,14 +1078,70 @@ impl SurfaceLock {
     }
 }
 
+#[cfg(windows)]
+fn find_git_for_windows_sh() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            roots.push(PathBuf::from(root).join("Git"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("Git"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.join("git.exe").is_file() {
+                continue;
+            }
+            if let (Some(name), Some(root)) = (dir.file_name(), dir.parent())
+                && name.eq_ignore_ascii_case("cmd")
+            {
+                roots.push(root.to_path_buf());
+            }
+            break;
+        }
+    }
+    roots.push(PathBuf::from(r"C:\Program Files\Git"));
+    roots.push(PathBuf::from(r"C:\Program Files (x86)\Git"));
+    for root in roots {
+        for relative in ["bin", "usr/bin"] {
+            let candidate = root.join(relative).join("sh.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Run `SURFACES.gen` over a registry and return the lock it prints.
 fn run_surfaces_gen(registry: &Path) -> Result<String, String> {
     let generator = ledger_root().join("SURFACES.gen");
-    let output = std::process::Command::new(&generator)
-        .env("SURFACE_REGISTRY", registry)
-        .current_dir(repo_root())
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", generator.display()))?;
+    let run = |program: &std::ffi::OsStr| {
+        std::process::Command::new(program)
+            .arg(&generator)
+            .env("SURFACE_REGISTRY", registry)
+            .current_dir(repo_root())
+            .output()
+    };
+    let output = match run(std::ffi::OsStr::new("sh")) {
+        Ok(output) => output,
+        Err(error) => {
+            #[cfg(windows)]
+            if let Some(fallback) = find_git_for_windows_sh() {
+                run(fallback.as_os_str()).map_err(|fallback_error| {
+                    format!("cannot run {}: {fallback_error}", generator.display())
+                })?
+            } else {
+                return Err(format!("cannot run {}: {error}", generator.display()));
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(format!("cannot run {}: {error}", generator.display()));
+            }
+        }
+    };
     if !output.status.success() {
         return Err(format!(
             "SURFACES.gen exited {:?}: {}",

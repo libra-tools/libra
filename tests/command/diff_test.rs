@@ -9956,6 +9956,33 @@ fn stat_name_width_truncates_long_paths() {
                 .success()
         );
 
+        // Git fixed UTF-8 display-width truncation of --stat-name-width in
+        // f85b49f3d4af and covered it with t4073 in 04f5d95ef771 (first
+        // released in Git 2.54.0). Older host Git binaries still emit the
+        // pre-fix output (` .../f再见` at width 8), so compare against the live
+        // oracle only when the host has the fixed behavior.
+        let version_out = diff_p6_git(gp, &["--version"]);
+        assert!(
+            version_out.status.success(),
+            "git --version failed: {}",
+            String::from_utf8_lossy(&version_out.stderr)
+        );
+        let version_text = String::from_utf8_lossy(&version_out.stdout);
+        let version = version_text
+            .split_whitespace()
+            .nth(2)
+            .expect("git --version must include a version number");
+        let mut version_parts = version.split('.');
+        let git_major = version_parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .expect("git --version major must be numeric");
+        let git_minor = version_parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .expect("git --version minor must be numeric");
+        let live_git_has_t4073_fix = (git_major, git_minor) >= (2, 54);
+
         let snap = diff_p5_readonly_snapshot(lp);
         for width in [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1] {
             let flag = format!("--stat-name-width={width}");
@@ -9964,11 +9991,31 @@ fn stat_name_width_truncates_long_paths() {
             assert_cli_success(&l_out, &flag);
             assert!(g_out.status.success());
             assert!(l_out.stderr.is_empty());
+            let expected_line = match width {
+                12 | 11 => " d你好/f再见 | 0\n",
+                10 => " .../f再见  | 0\n",
+                9 => " .../f再见 | 0\n",
+                8 => " ...f再见 | 0\n",
+                7 => " ...再见 | 0\n",
+                6 => " ...见  | 0\n",
+                5 => " ...见 | 0\n",
+                4 => " ...  | 0\n",
+                1..=3 => " ... | 0\n",
+                _ => unreachable!("width table is exhaustive"),
+            };
+            let expected =
+                format!("{expected_line} 1 file changed, 0 insertions(+), 0 deletions(-)\n");
             assert_eq!(
-                String::from_utf8_lossy(&l_out.stdout),
-                String::from_utf8_lossy(&g_out.stdout),
-                "DIFF-29 t4073 width={width} must match Git byte-for-byte"
+                l_out.stdout,
+                expected.as_bytes(),
+                "DIFF-29 t4073 width={width} must match the normative upstream output"
             );
+            if live_git_has_t4073_fix {
+                assert_eq!(
+                    l_out.stdout, g_out.stdout,
+                    "DIFF-29 t4073 width={width} must match Git >= 2.54 byte-for-byte"
+                );
+            }
             if width >= 11 {
                 assert!(String::from_utf8_lossy(&l_out.stdout).contains("d你好/f再见 |"));
             }

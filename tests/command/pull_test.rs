@@ -2644,7 +2644,6 @@ impl PlEnv {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -2653,6 +2652,20 @@ impl PlEnv {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("LIBRA_TEST", "1");
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            let system_root = std::env::var_os("SYSTEMROOT")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+            cmd.env("PATH", PathBuf::from(&system_root).join("System32"));
+        }
         if let Some(llvm_profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", llvm_profile_file);
         }
@@ -6538,47 +6551,117 @@ fn pl13_write_editor_script(env: &PlEnv, name: &str, body: &str) -> String {
     path.to_str().expect("utf8 editor path").to_string()
 }
 
+fn pl13_accepting_editor(env: &PlEnv) -> String {
+    #[cfg(windows)]
+    {
+        pl13_write_editor_script(env, "accepting_editor.cmd", "@exit /b 0\r\n")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = env;
+        "true".to_string()
+    }
+}
+
 fn pl13_fail_editor(env: &PlEnv) -> (String, PathBuf) {
+    #[cfg(not(windows))]
     let editor = pl13_write_editor_script(
         env,
         "fail_editor.sh",
         "#!/bin/sh\nprintf 'I was here\\n' > \"$PL_MARKER\"\nexit 1\n",
+    );
+    #[cfg(windows)]
+    let editor = pl13_write_editor_script(
+        env,
+        "fail_editor.cmd",
+        concat!(
+            "@echo off\r\n",
+            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" ",
+            "-NoProfile -NonInteractive -Command ",
+            "\"[IO.File]::WriteAllText($env:PL_MARKER, 'I was here' + [char]10)\"\r\n",
+            "exit /b 1\r\n",
+        ),
     );
     let marker = env.root.join("_pl13_marker.txt");
     (editor, marker)
 }
 
 fn pl13_drop_editor(env: &PlEnv) -> String {
-    pl13_write_editor_script(
-        env,
-        "drop_editor.sh",
-        "#!/bin/sh\nsed -i 's/^pick /drop /' \"$1\"\nexit 0\n",
-    )
+    #[cfg(not(windows))]
+    {
+        pl13_write_editor_script(
+            env,
+            "drop_editor.sh",
+            "#!/bin/sh\nsed -i 's/^pick /drop /' \"$1\"\nexit 0\n",
+        )
+    }
+    #[cfg(windows)]
+    {
+        pl13_write_editor_script(
+            env,
+            "drop_editor.cmd",
+            concat!(
+                "@echo off\r\n",
+                "set \"LIBRA_EDITOR_FILE=%~1\"\r\n",
+                "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" ",
+                "-NoProfile -NonInteractive -Command ",
+                "\"$p=$env:LIBRA_EDITOR_FILE; $t=[IO.File]::ReadAllText($p); ",
+                "$lines=$t -split '\\r?\\n'; $out=[string[]]@(); ",
+                "foreach($line in $lines){if($line.StartsWith('pick ')){",
+                "$out+='drop '+$line.Substring(5)}else{$out+=$line}}; ",
+                "[IO.File]::WriteAllText($p, ($out -join ([string][char]10)))\"\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+    }
 }
 
 fn pl13_noisy_editor(env: &PlEnv) -> String {
-    pl13_write_editor_script(
-        env,
-        "noisy_editor.sh",
-        "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 0\n",
-    )
+    #[cfg(not(windows))]
+    {
+        pl13_write_editor_script(
+            env,
+            "noisy_editor.sh",
+            "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 0\n",
+        )
+    }
+    #[cfg(windows)]
+    {
+        pl13_write_editor_script(
+            env,
+            "noisy_editor.cmd",
+            "@echo off\r\necho EDOUT\r\n>&2 echo EDERR\r\nexit /b 0\r\n",
+        )
+    }
 }
 
 fn pl13_noisy_fail_editor(env: &PlEnv) -> String {
-    pl13_write_editor_script(
-        env,
-        "noisy_fail_editor.sh",
-        "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 1\n",
-    )
+    #[cfg(not(windows))]
+    {
+        pl13_write_editor_script(
+            env,
+            "noisy_fail_editor.sh",
+            "#!/bin/sh\nprintf 'EDOUT\\n'\nprintf 'EDERR\\n' >&2\nexit 1\n",
+        )
+    }
+    #[cfg(windows)]
+    {
+        pl13_write_editor_script(
+            env,
+            "noisy_fail_editor.cmd",
+            "@echo off\r\necho EDOUT\r\n>&2 echo EDERR\r\nexit /b 1\r\n",
+        )
+    }
 }
 
 #[test]
 fn pl13_accepting_editor_rebases() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6608,10 +6691,11 @@ fn pl13_todo_edit_drops_commit() {
 #[test]
 fn pl13_json_single_envelope() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6630,10 +6714,11 @@ fn pl13_json_single_envelope() {
 #[test]
 fn pl13_json_status_completed() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6648,10 +6733,11 @@ fn pl13_json_status_completed() {
 #[test]
 fn pl13_quiet_stdout_empty() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["pull", "-q", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6668,10 +6754,11 @@ fn pl13_quiet_stdout_empty() {
 #[test]
 fn pl13_quiet_stderr_empty() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["pull", "-q", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6688,10 +6775,11 @@ fn pl13_quiet_stderr_empty() {
 #[test]
 fn pl13_json_stderr_empty() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6708,10 +6796,11 @@ fn pl13_json_stderr_empty() {
 #[test]
 fn pl13_machine_one_line() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["--machine", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),
@@ -6725,10 +6814,11 @@ fn pl13_machine_one_line() {
 #[test]
 fn pl13_machine_is_json() {
     let f1 = PlFixtureF1::new();
+    let accepting = pl13_accepting_editor(&f1.env);
     let out = f1.env.run_with_env(
         &f1.repo,
         &["--machine", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", "true")],
+        &[("EDITOR", &accepting)],
     );
     assert!(
         out.status.success(),

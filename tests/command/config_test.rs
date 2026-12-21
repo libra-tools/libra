@@ -20,6 +20,37 @@ mod subcommands;
 mod types;
 mod validation;
 
+/// Format a `--file` path the way Git's human-readable `--show-origin` does.
+///
+/// Git C-quotes human-readable file origins when the path contains characters
+/// such as backslashes or double quotes; `-z`, `--json`, and `--machine` keep
+/// the raw path. On Windows, for example, `C:\tmp\f.ini` is rendered as
+/// `file:"C:\\tmp\\f.ini"`, while a POSIX path stays `file:/tmp/f.ini`.
+fn expected_human_file_origin(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    let needs_quoting = raw
+        .chars()
+        .any(|ch| matches!(ch, '\\' | '"' | '\n' | '\r' | '\t') || ch.is_control());
+    if !needs_quoting {
+        return format!("file:{raw}");
+    }
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            ch if ch.is_control() => quoted.push_str(&format!("\\{:03o}", ch as u32)),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    format!("file:{quoted}")
+}
+
 #[cfg(feature = "storage-sqlite")]
 async fn fix_npr_config_rows(
     path: &std::path::Path,
@@ -12409,7 +12440,7 @@ fn cg02_present_show_scope_and_origin_combined_5() {
         "user.name",
     ]);
     assert_cli_success(&out, "file present combined human");
-    let expected = format!("command\tfile:{}\talice\n", cfg.display());
+    let expected = format!("command\t{}\talice\n", expected_human_file_origin(&cfg));
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
 
@@ -12666,7 +12697,7 @@ fn cg02_shared_prefix_file_list_and_get_all_1() {
     assert_cli_success(&out, "--file --list human");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        format!("command\tfile:{}\tsec.k=v1\n", cfg.display())
+        format!("command\t{}\tsec.k=v1\n", expected_human_file_origin(&cfg))
     );
 }
 
@@ -12752,11 +12783,8 @@ fn cg02_shared_prefix_file_list_and_get_all_5() {
         "sec.k",
     ]);
     assert_cli_success(&out, "--file --get-all human");
-    let expected = format!(
-        "command\tfile:{}\tv1\ncommand\tfile:{}\tv2\n",
-        cfg.display(),
-        cfg.display()
-    );
+    let origin = expected_human_file_origin(&cfg);
+    let expected = format!("command\t{origin}\tv1\ncommand\t{origin}\tv2\n");
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 }
 
@@ -12849,7 +12877,7 @@ fn cg02_shared_prefix_file_get_regexp_1() {
     assert_cli_success(&out, "--file --get-regexp human");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        format!("command\tfile:{}\tsec.k val\n", cfg.display())
+        format!("command\t{}\tsec.k val\n", expected_human_file_origin(&cfg))
     );
 }
 
@@ -12891,16 +12919,9 @@ fn cg02_shared_prefix_file_get_regexp_3() {
         "^sec\\.",
     ]);
     assert_cli_success(&out, "--file --get-regexp --name-only human");
-    #[cfg(windows)]
-    let expected_origin = {
-        let s = cfg.display().to_string();
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-    };
-    #[cfg(not(windows))]
-    let expected_origin = cfg.display().to_string();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        format!("command\tfile:{expected_origin}\tsec.k\n")
+        format!("command\t{}\tsec.k\n", expected_human_file_origin(&cfg))
     );
 }
 
