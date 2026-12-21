@@ -1681,7 +1681,9 @@ fn output_porcelain_v2(
     // their endpoints are excluded below so they never double as change rows.
     let mut endpoints: HashSet<PathBuf> = HashSet::new();
     for (old, new) in &staged.renamed {
-        endpoints.insert(old.clone());
+        if !unstaged.new.contains(old) {
+            endpoints.insert(old.clone());
+        }
         endpoints.insert(new.clone());
         // Worktree state of the NEW path rides in the second XY column
         // (`RM`/`RD`), mirroring Git — the endpoint row is suppressed.
@@ -1771,6 +1773,9 @@ fn output_porcelain_v2(
     let status_list =
         generate_short_format_status_with_unmerged(staged, unstaged, &[], intent_to_add);
     for (file, staged_status, unstaged_status) in status_list {
+        if staged_status == 'D' && staged.renamed.iter().any(|(old, _)| old == &file) {
+            continue;
+        }
         if endpoints.contains(&file) {
             continue;
         }
@@ -1836,7 +1841,7 @@ fn output_porcelain_v2(
             (0, zero_hash.clone())
         };
 
-        let mode_worktree = if unstaged_status == 'D' {
+        let mode_worktree = if staged_status == 'D' || unstaged_status == 'D' {
             0
         } else {
             match get_worktree_mode_result_for_workdir(&workdir_path) {
@@ -1991,7 +1996,9 @@ fn get_unmerged_worktree_mode(workdir_path: &std::path::Path) -> u32 {
 /// A `, an unstaged rename contributes an unstaged `D` on its source (merged
 /// with any staged state via the ordinary rules) and `??` on its
 /// destination — so a chain `a→b` staged + `b→c` unstaged yields `a = D `,
-/// `b = AD`, `c = ??` with no duplicate rows. Rename-aware consumers use
+/// `b = AD`, `c = ??` with no duplicate rows. A staged deletion recreated as
+/// an untracked file is the exception: Git emits independent `D ` and `??`
+/// rows for that path. Rename-aware consumers use
 /// [`generate_short_status_entries`] instead.
 pub fn generate_short_format_status(
     staged: &Changes,
@@ -2039,6 +2046,9 @@ fn short_xy_base(
     process_unstaged_changes(&unstaged.deleted, &mut file_status, 'D');
 
     for file in &unstaged.new {
+        if staged.deleted.contains(file) {
+            continue;
+        }
         file_status.insert(file.clone(), ('?', '?'));
     }
     for entry in unmerged {
@@ -2080,6 +2090,12 @@ pub(crate) fn generate_short_format_status_with_unmerged(
     }
 
     for file in &unstaged.new {
+        if file_status
+            .get(file)
+            .is_some_and(|(staged, unstaged)| *staged == 'D' && *unstaged == ' ')
+        {
+            continue;
+        }
         file_status.insert(file.clone(), ('?', '?'));
     }
     // … and an untracked destination.
@@ -2100,24 +2116,25 @@ pub(crate) fn generate_short_format_status_with_unmerged(
         file_status.insert(entry.path.clone(), entry.xy());
     }
 
-    let mut sorted_files: Vec<_> = file_status.iter().collect();
+    let mut rows = Vec::with_capacity(file_status.len());
+    for (file, (staged_status, unstaged_status)) in file_status {
+        let recreated_staged_deletion =
+            staged_status == 'D' && unstaged_status == ' ' && unstaged.new.contains(&file);
+        rows.push((file.clone(), staged_status, unstaged_status));
+        if recreated_staged_deletion {
+            rows.push((file, '?', '?'));
+        }
+    }
     // Git's short/porcelain v1 list is grouped: every TRACKED change (X or Y
     // is not `?`) sorted by path, then every untracked `??` row sorted by
     // path. A single global path sort interleaves `?? dir1/x` ahead of
     // `A  dir2/y`, which is not byte-compatible (t7508).
-    sorted_files.sort_by(|a, b| {
-        let untracked = |(staged, unstaged): (char, char)| staged == '?' && unstaged == '?';
-        untracked(*a.1)
-            .cmp(&untracked(*b.1))
-            .then_with(|| a.0.cmp(b.0))
+    rows.sort_by(|a, b| {
+        let a_untracked = a.1 == '?' && a.2 == '?';
+        let b_untracked = b.1 == '?' && b.2 == '?';
+        a_untracked.cmp(&b_untracked).then_with(|| a.0.cmp(&b.0))
     });
-
-    sorted_files
-        .into_iter()
-        .map(|(file, (staged_status, unstaged_status))| {
-            (file.clone(), *staged_status, *unstaged_status)
-        })
-        .collect()
+    rows
 }
 
 /// One short-format / porcelain-v1 render entry (§B.6.1 public API): either a
@@ -2197,7 +2214,9 @@ pub(crate) fn generate_short_status_entries_with_unmerged(
     let mut entries: Vec<ShortStatusEntry> = Vec::new();
     let mut endpoints: HashSet<PathBuf> = HashSet::new();
     for (old, new) in &staged.renamed {
-        endpoints.insert(old.clone());
+        if !unstaged.new.contains(old) {
+            endpoints.insert(old.clone());
+        }
         endpoints.insert(new.clone());
         // The endpoint rows are suppressed, so this column is the only
         // signal for the destination's worktree state.
@@ -2251,11 +2270,22 @@ pub(crate) fn generate_short_status_entries_with_unmerged(
         if endpoints.contains(&path) {
             continue;
         }
+        let recreated_staged_deletion = staged_char == 'D'
+            && unstaged_char == ' '
+            && staged.deleted.contains(&path)
+            && unstaged.new.contains(&path);
         entries.push(ShortStatusEntry::Path {
-            path,
+            path: path.clone(),
             staged: staged_char,
             unstaged: unstaged_char,
         });
+        if recreated_staged_deletion {
+            entries.push(ShortStatusEntry::Path {
+                path,
+                staged: '?',
+                unstaged: '?',
+            });
+        }
     }
     entries.sort_by(|a, b| {
         a.is_untracked().cmp(&b.is_untracked()).then_with(|| {

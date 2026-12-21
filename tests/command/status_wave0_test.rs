@@ -201,6 +201,7 @@ fn porcelain_v1_uses_rename_arrow_when_detected() {
     let repo = create_repo_with_committed_file("a.txt", "hello rename world\ncontent line two\n");
     let mv = run_libra_command(&["mv", "a.txt", "b.txt"], repo.path());
     assert_cli_success(&mv, "libra mv");
+    fs::write(repo.path().join("a.txt"), "recreated source\n").unwrap();
 
     let out = status_stdout(repo.path(), &["status", "--porcelain"]);
     assert!(
@@ -208,9 +209,47 @@ fn porcelain_v1_uses_rename_arrow_when_detected() {
         "porcelain v1 rename should be a single arrow record: {out:?}"
     );
     assert!(
+        out.lines().any(|l| l == "?? a.txt"),
+        "a recreated rename source is independently untracked: {out:?}"
+    );
+    assert!(
         !out.lines().any(|l| l == "R  a.txt" || l == "R  b.txt"),
         "endpoints must not double as separate R rows: {out:?}"
     );
+}
+
+#[test]
+fn staged_deletion_recreated_untracked_path_keeps_both_records() {
+    let repo = create_repo_with_committed_file("a.txt", "base\n");
+    assert_cli_success(
+        &run_libra_command(&["rm", "-f", "--", "a.txt"], repo.path()),
+        "stage deletion",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "--all"], repo.path()),
+        "settle staged deletion",
+    );
+    fs::write(repo.path().join("a.txt"), "recreated\n").unwrap();
+
+    let porcelain = run_libra_command(&["status", "--porcelain", "-z"], repo.path());
+    assert_cli_success(&porcelain, "porcelain v1 status");
+    assert_eq!(porcelain.stdout, b"D  a.txt\0?? a.txt\0");
+
+    let short = status_stdout(repo.path(), &["--no-color", "status", "--short"]);
+    assert_eq!(short, "D  a.txt\n?? a.txt\n");
+
+    let v2 = status_stdout(repo.path(), &["status", "--porcelain=v2"]);
+    let rows: Vec<&str> = v2.lines().filter(|line| line.ends_with(" a.txt")).collect();
+    assert_eq!(rows.len(), 2, "staged deletion and untracked rows: {v2:?}");
+    assert!(rows[0].starts_with("1 D. "), "staged deletion row: {v2:?}");
+    let fields: Vec<&str> = rows[0].split_whitespace().collect();
+    assert_eq!(fields[3], "100644", "HEAD mode: {v2:?}");
+    assert_eq!(fields[4], "000000", "index mode: {v2:?}");
+    assert_eq!(
+        fields[5], "000000",
+        "a staged-deletion row must not describe the recreated untracked file: {v2:?}"
+    );
+    assert_eq!(rows[1], "? a.txt");
 }
 
 // ── R0-2/R0-4: engine-backed rename detection, default-on (§B.4/§B.5) ─────────
@@ -273,6 +312,10 @@ fn rename_no_renames_flag_splits_add_delete() {
         !out.contains("renamed:"),
         "--no-renames must not report a rename: {out}"
     );
+
+    fs::write(repo.path().join("a.txt"), "recreated source\n").unwrap();
+    let porcelain = status_stdout(repo.path(), &["status", "--porcelain", "--no-renames"]);
+    assert_eq!(porcelain, "D  a.txt\nA  b.txt\n?? a.txt\n");
 }
 
 /// `status.renames=false` disables detection through the config cascade,
@@ -382,8 +425,13 @@ fn rename_porcelain_v2_emits_rename_record() {
     let repo = create_repo_with_committed_file("a.txt", "hello rename world\ncontent line two\n");
     let mv = run_libra_command(&["mv", "a.txt", "b.txt"], repo.path());
     assert_cli_success(&mv, "libra mv");
+    fs::write(repo.path().join("a.txt"), "recreated source\n").unwrap();
 
     let out = status_stdout(repo.path(), &["status", "--porcelain=v2"]);
+    assert!(
+        out.lines().any(|l| l == "? a.txt"),
+        "a recreated rename source is independently untracked: {out:?}"
+    );
     let line = out
         .lines()
         .find(|l| l.starts_with("2 "))
@@ -2157,6 +2205,22 @@ fn generate_short_status_entries_api() {
             (PathBuf::from("loose.txt"), '?', '?'),
         ],
         "the legacy tuple API decomposes renames into pre-R0 endpoints"
+    );
+
+    let recreated = Changes {
+        modified: vec![PathBuf::from("b.txt")],
+        new: vec![PathBuf::from("a.txt"), PathBuf::from("loose.txt")],
+        ..Default::default()
+    };
+    assert_eq!(
+        generate_short_format_status(&staged, &recreated),
+        vec![
+            (PathBuf::from("a.txt"), 'D', ' '),
+            (PathBuf::from("b.txt"), 'A', 'M'),
+            (PathBuf::from("a.txt"), '?', '?'),
+            (PathBuf::from("loose.txt"), '?', '?'),
+        ],
+        "a recreated rename source remains both deleted and independently untracked"
     );
 }
 
