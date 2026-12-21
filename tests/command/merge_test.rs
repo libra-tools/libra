@@ -16671,6 +16671,10 @@ fn conflict_markers_carry_path_labels() {
     assert_cli_success(&run_libra_command(&["checkout", "rename"], p), "co");
     std::fs::write(p.join("original_file"), format!("{base}9\n")).unwrap();
     assert_cli_success(
+        &run_libra_command(&["add", "original_file"], p),
+        "stage pre-rename edit",
+    );
+    assert_cli_success(
         &run_libra_command(&["mv", "original_file", "renamed_file"], p),
         "mv",
     );
@@ -20035,6 +20039,10 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
                 assert_cli_success(&run_libra_command(&["checkout", "rename"], p), "co rename");
                 fs::write(p.join("original_file"), format!("{base}9\n")).unwrap();
                 assert_cli_success(
+                    &run_libra_command(&["add", "original_file"], p),
+                    "stage pre-rename edit",
+                );
+                assert_cli_success(
                     &run_libra_command(&["mv", "original_file", "renamed_file"], p),
                     "mv",
                 );
@@ -20111,6 +20119,10 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
             assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
             assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
             fs::write(p.join("old"), format!("{base}side\n")).unwrap();
+            assert_cli_success(
+                &run_libra_command(&["add", "old"], p),
+                "stage side pre-rename edit",
+            );
             assert_cli_success(&run_libra_command(&["mv", "old", "new"], p), "mv side");
             assert_cli_success(
                 &run_libra_command(&["commit", "-m", "side 1to1", "--no-verify"], p),
@@ -20118,6 +20130,10 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
             );
             assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
             fs::write(p.join("old"), format!("{base}main\n")).unwrap();
+            assert_cli_success(
+                &run_libra_command(&["add", "old"], p),
+                "stage main pre-rename edit",
+            );
             assert_cli_success(&run_libra_command(&["mv", "old", "new"], p), "mv main");
             assert_cli_success(
                 &run_libra_command(&["commit", "-m", "main 1to1", "--no-verify"], p),

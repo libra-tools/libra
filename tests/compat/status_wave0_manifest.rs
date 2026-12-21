@@ -173,6 +173,7 @@ pub const STATUS_WAVE0_TESTS: &[&str] = &[
     "short_z_rename_record_is_raw_new_then_old",
     "similarity_budget_warning",
     "st_bare_z_emits_porcelain_v1",
+    "staged_deletion_recreated_untracked_path_keeps_both_records",
     "staged_rename_then_delete_emits_rd",
     "staged_rename_then_modify_emits_rm",
     "status_blake3_repo_smoke",

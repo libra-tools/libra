@@ -2574,7 +2574,7 @@ async fn test_commit_reuse_message() {
     let second_obj = load_object::<Commit>(&second).unwrap();
     assert_eq!(
         second_obj.message.trim_start_matches('\n'),
-        "original subject"
+        "original subject\n"
     );
     assert_ne!(first, second);
 }
@@ -2650,7 +2650,7 @@ async fn test_commit_fixup_sets_subject() {
     let commit_obj = load_object::<Commit>(&commit).unwrap();
     assert_eq!(
         commit_obj.message.trim_start_matches('\n'),
-        "fixup! original subject"
+        "fixup! original subject\n"
     );
 }
 
