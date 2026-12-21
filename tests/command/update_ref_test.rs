@@ -7,7 +7,7 @@ use std::{fs, process::Output};
 use tempfile::TempDir;
 
 use super::{
-    create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
     run_libra_command_with_env, run_libra_command_with_stdin,
 };
 
@@ -180,6 +180,29 @@ fn deleting_a_missing_ref_is_a_noop() {
         "stderr: {}",
         String::from_utf8_lossy(&cas.stderr)
     );
+}
+
+#[test]
+fn argv_delete_zero_old_ignores_cas_for_existing_and_missing_refs() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/zero-delete", &c1], repo.path()),
+        "create zero-delete fixture",
+    );
+
+    let existing = run_libra_command(
+        &["update-ref", "-d", "refs/heads/zero-delete", ZERO_SHA1],
+        repo.path(),
+    );
+    assert_cli_success(&existing, "argv delete existing ref with zero old");
+    assert!(!ref_exists(&repo, "refs/heads/zero-delete"));
+
+    let missing = run_libra_command(
+        &["update-ref", "-d", "refs/heads/zero-missing", ZERO_SHA1],
+        repo.path(),
+    );
+    assert_cli_success(&missing, "argv delete missing ref with zero old");
+    assert!(!ref_exists(&repo, "refs/heads/zero-missing"));
 }
 
 #[test]

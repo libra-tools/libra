@@ -2962,6 +2962,7 @@ pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResu
 
     // Parse the optional compare-and-swap operand.
     let old_spec = match old_spec {
+        Some(value) if args.delete && value == zero => None,
         Some(value) => Some(resolve_old_value(&value, &zero, ref_name).await?),
         None => None,
     };
