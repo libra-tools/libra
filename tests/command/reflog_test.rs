@@ -897,6 +897,55 @@ fn test_reflog_exists_exit_status() {
     );
 }
 
+#[test]
+fn reflog_custom_format_expands_hex_escapes_without_consuming_invalid_suffixes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_output, "rev-parse HEAD");
+    let head = String::from_utf8(head_output.stdout)
+        .expect("HEAD object id is UTF-8")
+        .trim()
+        .to_owned();
+
+    let output = run_libra_command(
+        &[
+            "reflog",
+            "show",
+            "--format=%x41|%x00|%x80|%xFF|%x0%H|%xGG|%x",
+            "-n",
+            "1",
+        ],
+        p,
+    );
+    assert_cli_success(&output, "reflog custom hexadecimal escapes");
+    let rendered = output
+        .stdout
+        .strip_suffix(b"\n")
+        .expect("custom reflog row ends with a newline");
+    let mut expected = b"A|".to_vec();
+    expected.push(0);
+    expected.extend_from_slice(b"|");
+    expected.push(0x80);
+    expected.extend_from_slice(b"|");
+    expected.push(0xff);
+    expected.extend_from_slice(b"|%x0");
+    expected.extend_from_slice(head.as_bytes());
+    expected.extend_from_slice(b"|%xGG|%x");
+    assert_eq!(rendered, expected);
+
+    let newline = run_libra_command(&["reflog", "show", "--format=%x0A", "-n", "1"], p);
+    assert_cli_success(&newline, "newline-only custom reflog format");
+    assert_eq!(newline.stdout, b"\n\n");
+
+    let trailing_newline = run_libra_command(&["reflog", "show", "--format=%H%x0A", "-n", "1"], p);
+    assert_cli_success(
+        &trailing_newline,
+        "custom reflog format with trailing newline",
+    );
+    assert_eq!(trailing_newline.stdout, format!("{head}\n\n").into_bytes());
+}
+
 #[cfg(feature = "storage-redb")]
 #[test]
 fn test_gc_expires_tag_reflogs_on_redb() {

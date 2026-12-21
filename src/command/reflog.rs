@@ -484,7 +484,8 @@ async fn handle_show(
     let rendered = formatter.render()?;
     if !rendered.is_empty() {
         let mut pager = Pager::with_config(output)?;
-        pager.write_line(&rendered)?;
+        pager.write_bytes(&rendered)?;
+        pager.write_bytes(b"\n")?;
         pager.finish()?;
     }
 
@@ -1510,58 +1511,74 @@ fn expand_custom_reflog_format(
     log: &Model,
     commit: &Commit,
     abbrev_oid: &str,
-) -> String {
+) -> Vec<u8> {
     let commit_subject = commit.message.trim().lines().next().unwrap_or_default();
     let commit_body = commit.message.trim();
-    let mut out = String::with_capacity(template.len() + 32);
+    let mut out = Vec::with_capacity(template.len() + 32);
     let mut chars = template.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '%' {
-            out.push(ch);
+            let mut encoded = [0; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
             continue;
         }
         match chars.next() {
-            Some('%') => out.push('%'),
-            Some('n') => out.push('\n'),
-            Some('H') => out.push_str(&log.new_oid),
-            Some('h') => out.push_str(abbrev_oid),
-            Some('s') => out.push_str(commit_subject),
-            Some('B') => out.push_str(commit_body),
-            Some('g') => match chars.next() {
-                Some('d') => out.push_str(short_selector),
-                Some('D') => out.push_str(full_selector),
-                Some('s') => out.push_str(reflog_subject),
-                Some('n') => out.push_str(&log.committer_name),
-                Some('e') => out.push_str(&log.committer_email),
-                Some(other) => {
-                    out.push_str("%g");
-                    out.push(other);
+            Some('%') => out.push(b'%'),
+            Some('n') => out.push(b'\n'),
+            Some('H') => out.extend_from_slice(log.new_oid.as_bytes()),
+            Some('h') => out.extend_from_slice(abbrev_oid.as_bytes()),
+            Some('s') => out.extend_from_slice(commit_subject.as_bytes()),
+            Some('B') => out.extend_from_slice(commit_body.as_bytes()),
+            Some('x') => {
+                let mut escaped = chars.clone();
+                if let (Some(high), Some(low)) = (escaped.next(), escaped.next())
+                    && let (Some(high), Some(low)) = (high.to_digit(16), low.to_digit(16))
+                {
+                    out.push(((high << 4) | low) as u8);
+                    chars = escaped;
+                } else {
+                    out.extend_from_slice(b"%x");
                 }
-                None => out.push_str("%g"),
+            }
+            Some('g') => match chars.next() {
+                Some('d') => out.extend_from_slice(short_selector.as_bytes()),
+                Some('D') => out.extend_from_slice(full_selector.as_bytes()),
+                Some('s') => out.extend_from_slice(reflog_subject.as_bytes()),
+                Some('n') => out.extend_from_slice(log.committer_name.as_bytes()),
+                Some('e') => out.extend_from_slice(log.committer_email.as_bytes()),
+                Some(other) => {
+                    out.extend_from_slice(b"%g");
+                    let mut encoded = [0; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut encoded).as_bytes());
+                }
+                None => out.extend_from_slice(b"%g"),
             },
             Some('a') => match chars.next() {
-                Some('n') => out.push_str(&commit.author.name),
-                Some('e') => out.push_str(&commit.author.email),
+                Some('n') => out.extend_from_slice(commit.author.name.as_bytes()),
+                Some('e') => out.extend_from_slice(commit.author.email.as_bytes()),
                 Some(other) => {
-                    out.push_str("%a");
-                    out.push(other);
+                    out.extend_from_slice(b"%a");
+                    let mut encoded = [0; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut encoded).as_bytes());
                 }
-                None => out.push_str("%a"),
+                None => out.extend_from_slice(b"%a"),
             },
             Some('c') => match chars.next() {
-                Some('n') => out.push_str(&commit.committer.name),
-                Some('e') => out.push_str(&commit.committer.email),
+                Some('n') => out.extend_from_slice(commit.committer.name.as_bytes()),
+                Some('e') => out.extend_from_slice(commit.committer.email.as_bytes()),
                 Some(other) => {
-                    out.push_str("%c");
-                    out.push(other);
+                    out.extend_from_slice(b"%c");
+                    let mut encoded = [0; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut encoded).as_bytes());
                 }
-                None => out.push_str("%c"),
+                None => out.extend_from_slice(b"%c"),
             },
             Some(other) => {
-                out.push('%');
-                out.push(other);
+                out.push(b'%');
+                let mut encoded = [0; 4];
+                out.extend_from_slice(other.encode_utf8(&mut encoded).as_bytes());
             }
-            None => out.push('%'),
+            None => out.push(b'%'),
         }
     }
     out
@@ -1579,7 +1596,7 @@ struct ReflogFormatter<'a> {
 }
 
 impl ReflogFormatter<'_> {
-    fn render(&self) -> CliResult<String> {
+    fn render(&self) -> CliResult<Vec<u8>> {
         let mut rendered = Vec::with_capacity(self.logs.len());
         for (idx, log) in self.logs {
             let short_selector = format_reflog_selector(
@@ -1621,19 +1638,23 @@ impl ReflogFormatter<'_> {
                 FormatterKind::Oneline => format!(
                     "{} {short_selector}: {full_msg}",
                     new_oid.to_string().bright_magenta(),
-                ),
+                )
+                .into_bytes(),
                 FormatterKind::Short => format!(
                     "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\n\n  {commit_msg}\n",
                     format!("commit {new_oid}").bright_magenta(),
-                ),
+                )
+                .into_bytes(),
                 FormatterKind::Medium => format!(
                     "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nDate:   {datetime}\n\n  {commit_msg}\n",
                     format!("commit {new_oid}").bright_magenta(),
-                ),
+                )
+                .into_bytes(),
                 FormatterKind::Full => format!(
                     "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nCommit: {committer}\n\n  {commit_msg}\n",
                     format!("commit {new_oid}").bright_magenta(),
-                ),
+                )
+                .into_bytes(),
                 FormatterKind::Custom(template) => expand_custom_reflog_format(
                     template,
                     &short_selector,
@@ -1650,10 +1671,10 @@ impl ReflogFormatter<'_> {
                 && let Ok(patch_output) = generate_diff_sync(&commit)
                 && !patch_output.is_empty()
             {
-                if !output.ends_with('\n') {
-                    output.push('\n');
+                if !output.ends_with(b"\n") {
+                    output.push(b'\n');
                 }
-                output.push_str(&patch_output);
+                output.extend_from_slice(patch_output.as_bytes());
             }
 
             // Append stat output if requested
@@ -1661,16 +1682,22 @@ impl ReflogFormatter<'_> {
                 && let Ok(stat_output) = generate_stat_sync(&commit)
                 && !stat_output.is_empty()
             {
-                if !output.ends_with('\n') {
-                    output.push('\n');
+                if !output.ends_with(b"\n") {
+                    output.push(b'\n');
                 }
-                output.push_str(&stat_output);
+                output.extend_from_slice(stat_output.as_bytes());
             }
 
             rendered.push(output);
         }
-        let all = rendered.join("\n");
-        Ok(all.trim_end_matches('\n').to_string())
+        let mut all = rendered.join(b"\n".as_slice());
+        if matches!(self.kind, FormatterKind::Custom(_)) {
+            return Ok(all);
+        }
+        while all.last() == Some(&b'\n') {
+            all.pop();
+        }
+        Ok(all)
     }
 }
 
