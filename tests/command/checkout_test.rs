@@ -4969,6 +4969,187 @@ fn detach_incompatible_with_branch_create() {
 }
 
 // =========================================================================
+// I1268-01 (#1268): fail-closed checkout argument validation and diagnostics
+// =========================================================================
+
+fn i1268_setup_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("i1268 tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    for (path, contents) in [
+        ("file1", "file 1\n"),
+        ("one.t", "one\n"),
+        ("one.two", "two\n"),
+    ] {
+        fs::write(root.join(path), contents).expect("write i1268 fixture");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "one.t", "one.two"], root),
+        "i1268 add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "i1268 commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch1"], root),
+        "i1268 branch1",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], root), "i1268 tag v1");
+    repo
+}
+
+fn i1268_assert_rejection_without_mutation(
+    root: &Path,
+    args: &[&str],
+    expected_message: &str,
+    expected_code: &str,
+    absent_branch: Option<&str>,
+) {
+    let before = csr_libra_snapshot(root);
+    let out = run_libra_command(args, root);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "{args:?} must exit 128; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "{args:?} must keep stdout empty; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let (human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(
+        human,
+        format!("fatal: {expected_message}\nError-Code: {expected_code}"),
+        "{args:?} human diagnostic mismatch"
+    );
+    assert_eq!(report.message, expected_message, "{args:?} JSON message");
+    assert_eq!(report.error_code, expected_code, "{args:?} stable code");
+    assert_eq!(report.category, "cli", "{args:?} error category");
+    assert_eq!(report.exit_code, 128, "{args:?} JSON exit code");
+    assert_eq!(report.severity, "fatal", "{args:?} JSON severity");
+    assert!(
+        report.hints.is_empty(),
+        "{args:?} must not add a Libra-only hint: {:?}",
+        report.hints
+    );
+
+    if let Some(branch) = absent_branch {
+        let reference = format!("refs/heads/{branch}");
+        let ref_check = run_libra_command(&["show-ref", "--verify", &reference], root);
+        assert!(
+            !ref_check.status.success(),
+            "{args:?} must not create {reference}"
+        );
+    }
+    assert_eq!(
+        csr_libra_snapshot(root),
+        before,
+        "{args:?} must preserve worktree, index, refs, HEAD, reflog, and config"
+    );
+}
+
+#[test]
+fn i1268_detach_rejects_paths_without_mutation() {
+    for args in [
+        &["checkout", "--detach", "v1", "one.two"][..],
+        &["checkout", "--detach", "v1", "--", "one.two"][..],
+    ] {
+        let repo = i1268_setup_repo();
+        i1268_assert_rejection_without_mutation(
+            repo.path(),
+            args,
+            "git checkout: --detach does not take a path argument 'one.two'",
+            "LBR-CLI-002",
+            None,
+        );
+    }
+}
+
+#[test]
+fn i1268_orphan_rejects_tracking_without_mutation() {
+    for args in [
+        &["checkout", "--orphan", "new", "-t", "main"][..],
+        &["checkout", "--orphan", "new", "--track", "main"][..],
+    ] {
+        let repo = i1268_setup_repo();
+        i1268_assert_rejection_without_mutation(
+            repo.path(),
+            args,
+            "'--orphan' cannot be used with '-t'",
+            "LBR-CLI-002",
+            Some("new"),
+        );
+    }
+}
+
+#[test]
+fn i1268_branch_path_conflicts_match_git_without_mutation() {
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["checkout", "--track", "-b", "branch2", "main", "one.t"],
+            "'--track' cannot be used with updating paths",
+            "branch2",
+        ),
+        (
+            &[
+                "checkout", "-t", "-b", "branch2", "main", "--", "one.t",
+            ],
+            "'--track' cannot be used with updating paths",
+            "branch2",
+        ),
+        (
+            &["checkout", "-b", "branch5", "branch1", "file1"],
+            "Cannot update paths and switch to branch 'branch5' at the same time.",
+            "branch5",
+        ),
+        (
+            &["checkout", "-B", "branch5", "branch1", "file1"],
+            "Cannot update paths and switch to branch 'branch5' at the same time.",
+            "branch5",
+        ),
+        (
+            &["checkout", "--orphan", "new", "main", "one.t"],
+            "Cannot update paths and switch to branch 'new' at the same time.",
+            "new",
+        ),
+    ];
+    for &(args, message, branch) in cases {
+        let repo = i1268_setup_repo();
+        i1268_assert_rejection_without_mutation(
+            repo.path(),
+            args,
+            message,
+            "LBR-CLI-002",
+            Some(branch),
+        );
+    }
+}
+
+#[test]
+fn i1268_branch_create_rejects_non_commit_start_without_mutation() {
+    for args in [
+        &["checkout", "-b", "branch4", "file1"][..],
+        &["checkout", "-B", "branch4", "file1"][..],
+        &["checkout", "--track", "-b", "branch4", "file1"][..],
+    ] {
+        let repo = i1268_setup_repo();
+        i1268_assert_rejection_without_mutation(
+            repo.path(),
+            args,
+            "'file1' is not a commit and a branch 'branch4' cannot be created from it",
+            "LBR-CLI-003",
+            Some("branch4"),
+        );
+    }
+}
+
+// =========================================================================
 // CSR-08 & CSR-28 (#707): checkout tracking status output, status alignment,
 // and suppression/JSON/missing-upstream degradation
 // =========================================================================
