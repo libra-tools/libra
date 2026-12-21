@@ -56,7 +56,7 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/grep.md`。
 - Synopsis：`libra grep [<options>] [<pattern>] [<pathspec>...]`。
-- 公开参数/子命令包括：位置参数 `<PATTERN>`（可选，`pattern`）、位置参数 `<PATHS>...`（`pathspec`）、`-e, --regexp <PATTERN>`、`-f, --file <FILE>`、`--all-match`、`-F, --fixed-string`、`-E, --extended-regexp`、`-G, --basic-regexp`、`-P, --perl-regexp`（拒绝，退出 2）、`-i, --ignore-case`、`-c, --count`、`-l, --files-with-matches`、`-L, --files-without-matches`、`-n, --line-number`、`-w, --word-regexp`、`-v, --invert-match`、`-b, --byte-offset`、`-A, --after-context <NUM>`、`-B, --before-context <NUM>`、`-C, --context <NUM>`、`-a, --text`、`-I`、`--tree <REVISION>`、`--cached`、`--heading`/`--no-heading`、`--break`/`--no-break`、`-z, --null`、`-m, --max-count <NUM>`、`-o, --only-matching`、`--exclude-standard`/`--no-exclude-standard`、`--full-name`、`--max-depth <DEPTH>` 等。`-m`/`--max-count` 接受有符号整数 `Option<i64>`（负值表示不限，`0` 不匹配退出 1），在 `search_in_content` 展开上下文之前按文件截断选中命中列表，因此达到上限后最后一个命中的 `-A`/`-C` 后文上下文照常输出，上限之后的命中行若落入后文上下文窗口则按上下文行（`-`）输出（对齐 Git）；`-o`/`--only-matching` 用 `matcher.find_iter` 把每个匹配行展开为逐个匹配子串（每个匹配一行，上下文行被丢弃；`-b` 时输出每个匹配的行内字节偏移 `m.start()`，与 Libra 既有的行内 `-b`（首个匹配的行内偏移）一致）。
+- 公开参数/子命令包括：位置参数 `<PATTERN>`（可选，`pattern`）、位置参数 `<PATHS>...`（`pathspec`）、`-e, --regexp <PATTERN>`、`-f, --file <FILE>`、`--all-match`、`-F, --fixed-string`、`-E, --extended-regexp`、`-G, --basic-regexp`、`-P, --perl-regexp`（拒绝，退出 2）、`-i, --ignore-case`、`-c, --count`、`-l, --files-with-matches`、`-L, --files-without-matches`、`-n, --line-number` / `--no-line-number`、`-w, --word-regexp`、`-v, --invert-match`、`-b, --byte-offset`、`-A, --after-context <NUM>`、`-B, --before-context <NUM>`、`-C, --context <NUM>`、`-a, --text`、`-I`、`--tree <REVISION>`、`--cached`、`--heading`/`--no-heading`、`--break`/`--no-break`、`-z, --null`、`-m, --max-count <NUM>`、`-o, --only-matching`、`--exclude-standard`/`--no-exclude-standard`、`--full-name`、`--max-depth <DEPTH>` 等。`-m`/`--max-count` 接受有符号整数 `Option<i64>`（负值表示不限，`0` 不匹配退出 1），在 `search_in_content` 展开上下文之前按文件截断选中命中列表，因此达到上限后最后一个命中的 `-A`/`-C` 后文上下文照常输出，上限之后的命中行若落入后文上下文窗口则按上下文行（`-`）输出（对齐 Git）；`-o`/`--only-matching` 用 `matcher.find_iter` 把每个匹配行展开为逐个匹配子串（每个匹配一行，上下文行被丢弃；`-b` 时输出每个匹配的行内字节偏移 `m.start()`，与 Libra 既有的行内 `-b`（首个匹配的行内偏移）一致）。
 - P1-01 后，仓库内 pathspec 通过 `compile_repo_pathspecs` 统一解析，`get_working_tree_files` / `get_index_files` / `get_tree_files` / `get_working_tree_files_with_untracked` 共享同一 matcher；exclude-only pathspec 表示“全部路径再排除”。
 - P1-03 后，`grep` 命中退出 0、无命中退出 1 且 stderr 静默、命令层错误退出 2；该契约同时适用于 human 与 JSON/machine 错误 envelope 的进程退出码。
 
@@ -110,3 +110,7 @@ flowchart TD
 ## Wave AG（2026-12-08，`GAW-01` / `#535`）
 
 - 实现 `--recurse-submodules` 递归子模块搜索（工作树、`--cached`、`<rev>`、`--tree <rev>`），同时支持 `.libra`（SQLite/Redb）与 `.git` 子模块（有界静默 Git 索引 v2/v3/v4 解析器），带符号链接/环路拒绝、递归深度上限、模式类型参数透传（`TC-1640`）与 `SKIP_WORKTREE` 索引 blob 回退（`TC-1589`），正式收口 `DEFER-GP-04` 与 `#535`。
+
+## Issue #1260（2026-12-19）
+
+- `GrepArgs` 新增 `--no-line-number`，与 `-n`/`--line-number` 通过 clap `overrides_with` 互覆盖；搜索完成并确定 `GrepOutput.context` 后，`resolve_grep_line_number` 只在没有显式开关的位置修订/`--tree` 人读路径读取严格级联 `grep.linenumber`。结果接回既有 `args.line_number` 渲染分支，absent/false 默认与 `-b` 的 line/offset 字段不变，JSON 数据路径不改。回归：`gp01_rev_linenumber_*`（已编写，当前委派未运行 Cargo）。

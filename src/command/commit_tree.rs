@@ -6,9 +6,7 @@
 //! this closes the Git-idiomatic off-worktree revision-composition loop.
 //!
 //! Intentional differences from `git commit-tree` (documented in
-//! COMPATIBILITY.md): empty messages are refused (the repo-wide
-//! D-empty-message rule — replaying foreign history with empty messages
-//! needs porcelain-side allowances first); commits are always UNSIGNED in
+//! COMPATIBILITY.md): commits are always UNSIGNED in
 //! v1 (git honors `commit.gpgsign` here — vault signing is a recorded
 //! follow-up); `-m`/`-F` may be combined but paragraphs append in group
 //! order (all `-m` first, then all `-F`) rather than argv interleaving;
@@ -238,12 +236,6 @@ fn assemble_message_with_io<R: std::io::Read>(
         message = read_bounded_utf8(&mut stdin, max_bytes, max_bytes, "the message from stdin")?;
     }
 
-    if message.trim().is_empty() {
-        // Repo-wide D-empty-message rule (intentional difference from git
-        // plumbing, which accepts empty messages).
-        return Err(CliError::command_usage("commit message must not be empty")
-            .with_stable_code(StableErrorCode::CliInvalidArguments));
-    }
     Ok(message)
 }
 

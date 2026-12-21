@@ -9,6 +9,7 @@
 - 兼容级别：`partial`。
 - 已对齐面：`-a`/`--all`、`-r`/`--remotes`、`--list`、`--topo-order`、`--date-order`、`--sparse`、`--more[=<N>]` / `--no-more`、`--no-name` / `--name`、`--sha1-name`、`--current`、`-q`/`--quiet`、`--merge-base`（无公共祖先退出 `1`）、`--independent`、`-g`/`--reflog [<N[,BASE]>]`、`--topics`、`[REV]...`、`showbranch.default`、`color.showbranch`/`color.ui`、`.libra/shallow`、以及 `--json`/`--machine`。
 - 差异与限制：每轮最多对比 `MAX_SHOW_BRANCH_REVS = 29` 个分支修订，拓扑遍历上限 `MAX_EXPLORED_COMMITS = 50_000` 个提交以防止无界遍历。
+- Issue #1275 输出契约：普通矩阵沿用声明顺序的分支列颜色与 `ESC[m` reset；`--list` 独立使用 `* `（当前分支）或两个空格（其它分支）前缀，保留分支名且不输出 ANSI、分隔线或提交行。空人读修订集合退出 `0`、stdout 为空，非 quiet 模式的 stderr 为 `No revs to be shown.\n`；空 JSON 不混入该诊断。I1275-01/02 已写入实现和字节级测试，但本 worktree 禁止 Cargo/build，focused、t3202/TC、全量和 C/D 均未执行，Acceptance 保持为空。
 
 ## 设计方案
 
@@ -33,6 +34,7 @@ flowchart TD
 ## 实现历史
 
 - 2026-12-09 `R261209-05`（`#1052`）：新增顶层 `libra show-branch` 命令、用户中英文档与 `tests/command/show_branch_test.rs`，关闭 `DEFER-I1052-11`。
+- 2026-12-19 `I1275-01/02`（`#1275`）：按 Git 2.52.0.windows.1 实测拆分 list 与矩阵图例渲染、补空人读结果诊断，并新增十分支及空 remotes 的字节级集成 golden；历史 R261209-05 的宽泛覆盖不作为本 Issue 验收。当前生命周期为 `in-progress` / Acceptance 空，测试与外部兼容门未运行。
 
 ## 当前状态
 

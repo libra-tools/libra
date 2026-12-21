@@ -266,6 +266,12 @@ D-empty-message 已由 HF-06 实现
 - **DEFER-03**（已撤销，2026-11-01 起生效）`update-index --skip-worktree` / `--no-skip-worktree`：原判断为需要 index v3 扩展标志位，实测已生效——`ls-files -v` 输出 `S`、`status --porcelain` 与 `diff-files` 忽略该路径、`--no-skip-worktree` 可清除。保留本条只作历史判断更正，不再是延后项。
 - **DEFER-04**（已于 2026-12-06 Wave AC `RBT-02` 全量闭环，[`issues/541.md`](../plan/issues/541.md) & [`issues/556.md`](../plan/issues/556.md)）#479 `DEFER-04` 与 `DEFER-UR-01..07` 全部交付：`update-ref` 完整支持 `HEAD`（含 `--no-deref HEAD`、`-d HEAD` 与 unborn `HEAD`）、`refs/heads/*`、`refs/tags/*`（含悬空/畸形但对象存在的 tag ref）、`refs/remotes/<r>/*`、symbolic 与 direct detached `refs/remotes/<r>/HEAD`（含解引用与 `--no-deref` 以及在 `branch`/`show-ref`/`for-each-ref` 中可见）、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、worktree 作用域可写伪引用（`ORIG_HEAD`/`CHERRY_PICK_HEAD` 等）以及 `--stdin [-z]` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 与 C 风格引号解码；`symbolic-ref` 与 `branch` 已完整交付 [`issues/556.md`](../plan/issues/556.md)（`SY-01..SY-14`）。`symbolic-ref` 侧仅余 `DEFER-SY-01..02`（`HEAD` 嵌套符号引用链附着、跨远端/任意目标 `refs/remotes/<r>/HEAD` 写入）。
 
+### 本地 clone/fetch 的混合 Libra 源优先级（Issue #1280）
+
+- **实现口径：** 同一源目录同时含有效 `.libra` worktree storage 与 root bare storage 时，本地 clone/fetch 以 `.libra` 的 refs、HEAD 和对象为准；root bare store 被遮蔽且不被修改。`LocalClient::from_path` 仅在无有效 `.libra` 时进入 root `objects/` 的 bare-source 分支，因此普通 worktree 与纯 bare 控制保持原行为，默认 local-object adoption 与 `--no-local` reachable walk 也使用同一对象库。
+- **边界：** 此项不改变 `.git`/gitfile 分支顺序，不扩展 #1264 的 Git-format 源支持，不重开 CFP-07，也不改变远端传输、CLI 参数、输出 schema 或稳定错误码。非仓库源仍为 exit 128 / `LBR-REPO-001`。
+- **回归：** `command::clone_test::clone_mixed_libra_worktree_shadows_root_bare_store` 覆盖普通/纯 bare 控制、relative 默认、relative/absolute bare、absolute no-local、第三方 fetch、main/remote-main、HEAD/symbolic HEAD、本地 commit/tree/blob 可读性与源只读性。当前本地切片的 Rust 门因执行限制保持 UNRUN，证据与精确命令只登记于 [`issues/1280.md`](../plan/issues/1280.md)，不得据此宣称验收通过。
+
 ### D25: `init` 的 Git 布局与引用存储选项（issue #473 / #550）
 
 - 状态：**已于 2026-12-07（Wave AF `GIC-01`/`CFP-07`/`CFP-13`）与 2026-12-09（`R261209-01` / `#550`）重开并交付**：

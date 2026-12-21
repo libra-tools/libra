@@ -259,6 +259,8 @@ libra add -p
 
 未合并（冲突）路径也在同一候选集里：`add`、`add -A`、`add .`、`add -u` 会把工作树内容写入 stage 0，并在同一索引事务里删掉 stage 1–3。普通 `add` 不检查残留冲突标记（`--resolved` 会检查）。解决后的未合并路径记为 modified，而不是 new file。
 
+普通解决与 `--resolved` 都按 stage 2、1、3 的顺序选择索引 mode 来源。对于工作树普通文件，`core.filemode=false` 保留所选普通文件 mode（`100644` 或 `100755`）；若所选条目不是普通文件且未保留其 symlink mode，则回退为 `100644`。`core.symlinks=false` 独立保留所选 `120000` mode，`core.symlinks=true` 不保留；`core.filemode=true` 时，所选普通文件 mode 不覆盖由工作树得到的 executable bit。stage 0 的 OID 始终属于新暂存的工作树内容，而不是旧冲突 blob。保留 `120000` 只修改索引元数据，不会创建 symlink，也不会把工作树普通文件转换成 symlink。
+
 ## 人类可读输出
 
 stdout 是终端时，普通（非 `--refresh`）`add` 的默认人类模式写暂存摘要；stdout 被重定向或接到管道时默认静默（与 Git 一致）。`add --refresh` 在管道和终端下（含 `--dry-run`）均静默，仅显式指定 `-v`/`--verbose` 时输出汇总；普通 `add` 仍保留终端与 `--dry-run` 摘要。`--quiet` 仍然抑制 stdout；成功路径 stderr 为空，警告输出不受终端判定影响。

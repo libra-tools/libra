@@ -926,6 +926,7 @@ fn is_entry_ignored_at_level(
     workdir: &Path,
     abs_path: &Path,
     is_dir: bool,
+    index: &Index,
     policy: IgnorePolicy,
     exclude_matcher: Option<&ignore::gitignore::Gitignore>,
     layers: &crate::internal::layer::ExclusionSnapshot,
@@ -941,7 +942,9 @@ fn is_entry_ignored_at_level(
     match policy {
         IgnorePolicy::IncludeIgnored => false,
         IgnorePolicy::Respect | IgnorePolicy::OnlyIgnored => {
-            util::check_gitignore_with_layers_as_dir(workdir, abs_path, layers, is_dir)
+            util::check_gitignore_with_index_and_layers_as_dir(
+                workdir, abs_path, index, layers, is_dir,
+            )
         }
     }
 }
@@ -953,6 +956,7 @@ fn is_effectively_ignored(
     workdir: &Path,
     relative: &Path,
     is_dir: bool,
+    index: &Index,
     policy: IgnorePolicy,
     exclude_matcher: Option<&ignore::gitignore::Gitignore>,
     layers: &crate::internal::layer::ExclusionSnapshot,
@@ -961,14 +965,22 @@ fn is_effectively_ignored(
     let mut cur = workdir.to_path_buf();
     for comp in comps.iter().take(comps.len().saturating_sub(1)) {
         cur.push(comp.as_os_str());
-        if is_entry_ignored_at_level(workdir, &cur, true, policy, exclude_matcher, layers) {
+        if is_entry_ignored_at_level(workdir, &cur, true, index, policy, exclude_matcher, layers) {
             return true;
         }
     }
     if let Some(last) = comps.last() {
         cur.push(last.as_os_str());
     }
-    is_entry_ignored_at_level(workdir, &cur, is_dir, policy, exclude_matcher, layers)
+    is_entry_ignored_at_level(
+        workdir,
+        &cur,
+        is_dir,
+        index,
+        policy,
+        exclude_matcher,
+        layers,
+    )
 }
 
 /// Single-pass pruning directory walk for `libra clean` (`GAW-06`).
@@ -997,7 +1009,7 @@ fn scan_clean_candidates(
 
     let initial_ignored = match scan_root.strip_prefix(workdir) {
         Ok(rel) if !rel.as_os_str().is_empty() => {
-            is_effectively_ignored(workdir, rel, true, policy, exclude_matcher, layers)
+            is_effectively_ignored(workdir, rel, true, index, policy, exclude_matcher, layers)
         }
         _ => false,
     };
@@ -1067,6 +1079,7 @@ fn scan_clean_candidates(
                         workdir,
                         &path,
                         true,
+                        index,
                         policy,
                         exclude_matcher,
                         layers,
@@ -1108,6 +1121,7 @@ fn scan_clean_candidates(
                         workdir,
                         &path,
                         false,
+                        index,
                         policy,
                         exclude_matcher,
                         layers,

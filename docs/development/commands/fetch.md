@@ -33,9 +33,30 @@ flowchart TD
 - 底层操作对象：`RemoteConfig`（remote URL、refspec 和凭据配置）；`GitClient` / protocol client（Git wire 协议协商）；SSH transport（SSH remote 连接和认证）；HTTPS transport（HTTP(S) remote 连接和认证）；pack / idx 对象（传输包、索引、delta 和完整性校验）；`Branch` / branch store（SQLite refs 上的分支读写、过滤和上游关系）；`Head`（SQLite 中的 HEAD 指向、当前分支和 detached 状态）；`ReflogContext` / `with_reflog`（SQLite reflog 写入和动作记录）；`ObjectHash`（SHA-1/SHA-256 对象 ID 和 revision 解析结果）；`Commit`（提交对象、父提交关系和提交消息载荷）；SeaORM / `.libra/libra.db`（配置、refs、reflog、AI/发布元数据等 SQLite 表）；Vault/libvault（身份、密钥或 vault-backed 签名边界）
 - 输出与错误契约：人类输出、`--json` / `--machine` 输出和 quiet/verbose 分支必须继续走现有 `OutputConfig` / `emit_json_data` / `CliError` 路径；新增失败模式要补稳定错误码、用户提示和回归测试。
 - 本地 upstream：显式 `libra fetch . <branch>` 读取当前仓库并写 `FETCH_HEAD`（issues/480 HP-16 D2）；无参数且配置 `branch.<name>.remote=.` 的零写入保护仍按 HF-30 处理。
+- Issue #1264 源形式复核：匿名 repository 参数可把工作树根目录、真实 `.git` 目录或 separate-gitdir `.git` gitfile 交给既有本地 Git 客户端；相对 `gitdir:` 目标相对于 gitfile，源发现与对象读取不转换源，也不修改其 refs/index/worktree。匿名 fetch 只写 `FETCH_HEAD` 和显式 refspec destination，不创建 `refs/remotes/*`，目标 index/worktree 不变；配置的 `remote.<name>.url=../src/.git/` 继续走同一传输。回归 `issue1264_fetch_git_directory_and_gitfile_sources` 固定对象、refs、index、工作树与源只读快照；失效 gitfile 保留 Libra 既有失败时 `FETCH_HEAD` 行为，不为对齐 Git 2.52 清空该文件而扩大本 Issue。
 - 已确认的 `s3`/`r2` 对象存储配置若无法完成，`fetch_repository_with_result` 在非 dry-run 的引用更新和 `write_pack_and_index` 之前通过 `resolve_configured_objects_storage` 返回 `FetchError::StorageConfig`，稳定码 `LBR-IO-001`。错误只含变量名。`init` 对同样的确认失败也不构造可写本地后端。可读的未设置类型，包括全局库文件不存在，保持本地结果。仓库库打不开或解析没有返回时，`resolve_configured_storage` 返回错误，fetch、pull、clone 以 `LBR-IO-001` 失败并且不安装 pack。仓库库只是被其他写者占用（SQLite busy/locked）时，`read_config_env_value` 先在进程级约 5 秒的预算内退避重试，预算用尽后每次只尝试一次（FIX-LTR-08）。`ClientStorage::init` 对这种读取也不构造可写本地后端。全局库文件存在但打不开时，对象存储仍用历史本地后端。future global schema 仍保持本地结果。`GlobalSchemaFuture` 的本地降级只发生在读取 TYPE 时。`gcs` 与大小写不同的 `S3` 视为不支持的类型并失败。`pull`/`clone` 映射同一错误；`convert` 仍是 `RepoStateInvalid`。
 - 配置 schema 保护（MIG-04，更新 P0-12 的 CLI preflight 描述）：dispatch 前通过 `utils::client_storage::inspect_configuration_schema_issues` 只读检查 GlobalConfig 与 SystemConfig 的角色化元数据。当前 manifest 已知的 Repository-only receipt 不造成配置 future；真正配置 future 或未注册／名称不匹配的 receipt 在命令需要该作用域时以 `LBR-CONFIG-001`（category `config`，exit 128）fail-closed。完整 process/repo-local storage 配置可使 GlobalConfig 不再必需（`cloud` 还需满足 D1 配置），但不能豁免 SystemConfig 问题。`--offline` 或 `LIBRA_READ_POLICY=offline|local` 仅用于明确的本地对象访问，warning 一次，不授权远端同步。诊断保留二进制路径／版本、配置 DB 路径、当前／支持版本和升级命令，并标明 scope/ledger/reason，不输出配置值、未信任 receipt 名称或 `vault.env.*` secret。回归测试：`compat_global_config_schema_future`。完整契约见 [config 设计](config.md)、[role map](../internal/database-migration-scope.md) 与[用户 fetch 文档](../../commands/fetch.md)；旧 Global helper 仍用于既有 cascade 路径，不代表 CLI preflight 仍是 Global-only。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
+
+### Issue #1265：source-side 负向 refspec
+
+- `FetchRefspec` 把 `^` 前缀保存在独立的 `negative` 状态；精确模式和单个 `*`
+  仍由 refspec 解析与校验负责，短名称保持字面匹配，不隐式补成 `refs/heads/*`。
+- 配置式 fetch 先展开所有正向 `remote.<name>.fetch`，再应用配置负向项与
+  Issue 专用的 `fetch.negativeRefSpec`。缺少 `remote.<name>.fetch` 时保留调用方既有
+  默认选择（CLI 的 HEAD-only 或 pull/prune 的 heads/MR）再过滤；显式配置为负向-only
+  则没有正向包含，保持空选择。显式 CLI source 不继承配置负向项；显式多 refspec
+  先按命令行顺序展开正向项，再由全部负向项过滤组合结果，负向项的参数位置不影响结果。
+- 过滤发生在 object want、tracking 更新和 `FETCH_HEAD` 构造之前。默认 tag 模式下，
+  空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags 选择不被此次改动扩大。
+  负向-only `--set-upstream` 只发出 Git 兼容警告。
+- prune 使用正向映射产生候选，再通过反向 source-shaped 映射保护负向排除的
+  destination，包括 source 已消失的 stale ref；负向-only 配置不会因此清空 tracking
+  namespace。
+- 聚焦回归位于 `tests/command/fetch_test.rs` 的
+  `fetch_negative_refspecs_filter_refs_objects_and_prune` 与
+  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`。当前文档只记录
+  实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
 
 ## 实现历史
 

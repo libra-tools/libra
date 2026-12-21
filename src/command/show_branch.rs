@@ -253,6 +253,9 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
             };
             return emit_json_data("show-branch", &empty, output);
         }
+        if !output.quiet {
+            eprintln!("No revs to be shown.");
+        }
         return Ok(());
     }
 
@@ -300,21 +303,24 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
 
     let mut pager = Pager::with_config(output)?;
 
+    if is_list {
+        for tip in &tips {
+            let prefix = if tip.is_current { "* " } else { "  " };
+            pager.write_line(&format!(
+                "{prefix}[{}] {}",
+                tip.display_name, tip.legend_text
+            ))?;
+        }
+        pager.finish()?;
+        return Ok(());
+    }
+
     if tips.len() == 1 {
-        if is_list {
-            let t = &tips[0];
-            if show_names {
-                pager.write_line(&format!("  [{}] {}", t.display_name, t.legend_text))?;
+        for row in &rows {
+            if let Some(label) = &row.name_label {
+                pager.write_line(&format!("[{label}] {}", row.subject))?;
             } else {
-                pager.write_line(&format!("  {}", t.legend_text))?;
-            }
-        } else {
-            for row in &rows {
-                if let Some(label) = &row.name_label {
-                    pager.write_line(&format!("[{label}] {}", row.subject))?;
-                } else {
-                    pager.write_line(&row.subject)?;
-                }
+                pager.write_line(&row.subject)?;
             }
         }
         pager.finish()?;
@@ -331,15 +337,13 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
         ))?;
     }
 
-    if !is_list {
-        pager.write_line(&"-".repeat(tips.len()))?;
-        for row in &rows {
-            let cols = format_columns(row, &tips, use_color);
-            if let Some(label) = &row.name_label {
-                pager.write_line(&format!("{cols} [{label}] {}", row.subject))?;
-            } else {
-                pager.write_line(&format!("{cols} {}", row.subject))?;
-            }
+    pager.write_line(&"-".repeat(tips.len()))?;
+    for row in &rows {
+        let cols = format_columns(row, &tips, use_color);
+        if let Some(label) = &row.name_label {
+            pager.write_line(&format!("{cols} [{label}] {}", row.subject))?;
+        } else {
+            pager.write_line(&format!("{cols} {}", row.subject))?;
         }
     }
 
@@ -1045,13 +1049,12 @@ fn collect_matrix_rows(
     shallow: &ShallowSet,
 ) -> CliResult<Vec<MatrixCommitRow>> {
     let graph = explore_reachable_subgraph(tips, more, shallow)?;
-    let names = assign_commit_names(tips, &graph);
-
     let ordered_ids = if args.date_order {
         order_date_priority(&graph)
     } else {
         order_topo_lifo(tips, &graph)
     };
+    let names = assign_commit_names(tips, &graph, &ordered_ids);
 
     let all_mask = (1_u32 << tips.len()) - 1;
     let mut rows = Vec::new();
@@ -1316,11 +1319,15 @@ fn order_topo_lifo(tips: &[BranchTip], graph: &HashMap<ObjectHash, GraphNode>) -
 fn assign_commit_names(
     tips: &[BranchTip],
     graph: &HashMap<ObjectHash, GraphNode>,
+    ordered_ids: &[ObjectHash],
 ) -> HashMap<ObjectHash, String> {
     let mut names: HashMap<ObjectHash, String> = HashMap::with_capacity(graph.len());
     let mut queue: VecDeque<ObjectHash> = VecDeque::new();
 
-    for tip in tips {
+    for oid in ordered_ids {
+        let Some(tip) = tips.iter().find(|tip| tip.commit_id == *oid) else {
+            continue;
+        };
         if graph.contains_key(&tip.commit_id) && !names.contains_key(&tip.commit_id) {
             names.insert(tip.commit_id, tip.display_name.clone());
             queue.push_back(tip.commit_id);

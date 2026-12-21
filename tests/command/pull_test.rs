@@ -8690,3 +8690,264 @@ fn pull_explicit_full_tag_refspec_reports_parsed_upstream_and_checked_out_dst() 
         "advanced\n"
     );
 }
+
+fn negative_pull_tracking_refs(env: &PlEnv, repo: &Path) -> String {
+    String::from_utf8_lossy(
+        &env.run(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+        )
+        .stdout,
+    )
+    .lines()
+    .filter(|line| !line.ends_with("/HEAD"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+#[test]
+#[serial(env)]
+fn pull_negative_refspecs_filter_configured_and_explicit_fetches() {
+    let env = PlEnv::new();
+    let upstream = env.root.join("negative-upstream");
+    env.init_repo(&upstream);
+    let base = env.commit(&upstream, "base.txt", "base\n", "base");
+
+    let configured = env.root.join("negative-configured");
+    let explicit = env.root.join("negative-explicit");
+    for repo in [&configured, &explicit] {
+        env.init_repo(repo);
+        env.ok(
+            repo,
+            &["pull", "--no-rebase", "../negative-upstream", "main"],
+        );
+        assert_eq!(env.ok(repo, &["rev-parse", "HEAD"]), base);
+    }
+    env.ok(
+        &configured,
+        &["remote", "add", "origin", "../negative-upstream"],
+    );
+    env.ok(&configured, &["config", "branch.main.remote", "origin"]);
+    env.ok(
+        &configured,
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    env.ok(
+        &configured,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    env.ok(
+        &configured,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "^refs/heads/alternate",
+        ],
+    );
+    env.ok(
+        &explicit,
+        &["remote", "add", "origin", "../negative-upstream"],
+    );
+
+    let main = env.commit(&upstream, "main.txt", "main\n", "main update");
+    env.ok(&upstream, &["switch", "-c", "alternate"]);
+    let alternate = env.commit(
+        &upstream,
+        "alternate.txt",
+        "alternate\n",
+        "alternate update",
+    );
+    env.ok(&upstream, &["switch", "main"]);
+    env.ok(&upstream, &["switch", "-c", "alternate-two"]);
+    let alternate_two = env.commit(
+        &upstream,
+        "alternate-two.txt",
+        "alternate two\n",
+        "alternate two update",
+    );
+    env.ok(&upstream, &["switch", "main"]);
+
+    env.ok(&configured, &["pull", "--no-rebase"]);
+    assert_eq!(env.ok(&configured, &["rev-parse", "HEAD"]), main);
+    assert_eq!(
+        negative_pull_tracking_refs(&env, &configured),
+        "refs/remotes/origin/alternate-two\nrefs/remotes/origin/main"
+    );
+    assert_eq!(
+        env.ok(&configured, &["rev-parse", "refs/remotes/origin/main"]),
+        main
+    );
+    assert_eq!(
+        env.ok(
+            &configured,
+            &["rev-parse", "refs/remotes/origin/alternate-two"],
+        ),
+        alternate_two
+    );
+    env.ok(&configured, &["cat-file", "-e", &alternate_two]);
+    assert!(
+        !env.run(&configured, &["cat-file", "-e", &alternate])
+            .status
+            .success(),
+        "configured pull fetched the excluded alternate tip"
+    );
+    let fetch_head = fs::read_to_string(configured.join(".libra/FETCH_HEAD"))
+        .expect("configured pull FETCH_HEAD");
+    assert!(fetch_head.contains(&main));
+    assert!(fetch_head.contains(&alternate_two));
+    assert!(!fetch_head.contains(&alternate));
+
+    // Explicit pull accepts one integration refspec plus any number of negative
+    // filters, independently of their order (Git 2.52.0 probe).
+    for refspecs in [
+        vec!["main", "^refs/heads/alternate", "^refs/heads/alternate-two"],
+        vec!["^refs/heads/alternate*", "main"],
+    ] {
+        let mut args = vec!["pull", "--no-rebase", "origin"];
+        args.extend(refspecs);
+        env.ok(&explicit, &args);
+        assert_eq!(env.ok(&explicit, &["rev-parse", "HEAD"]), main);
+    }
+    assert_eq!(
+        negative_pull_tracking_refs(&env, &explicit),
+        "refs/remotes/origin/main"
+    );
+    assert!(
+        !env.run(&explicit, &["cat-file", "-e", &alternate_two])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&explicit, &["cat-file", "-e", &alternate])
+            .status
+            .success()
+    );
+
+    // Negative-only pulls (including repeated filters) are successful empty
+    // fetches followed by Git's no-candidates integration error. An explicitly
+    // excluded positive target takes the same path instead of merging stale
+    // origin/main or the advertised remote HEAD.
+    let head_before = env.ok(&explicit, &["rev-parse", "HEAD"]);
+    let refs_before = env.run(&explicit, &["show-ref"]).stdout;
+    for refspecs in [
+        vec!["^refs/heads/alternate", "^refs/heads/alternate-two"],
+        vec!["main", "^refs/heads/main"],
+    ] {
+        let mut args = vec!["pull", "--no-rebase", "origin"];
+        args.extend(refspecs);
+        let no_candidates = env.run(&explicit, &args);
+        assert_eq!(no_candidates.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&no_candidates.stderr).contains(
+                "There are no candidates for merging among the refs that you just fetched."
+            ),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&no_candidates.stderr)
+        );
+        assert_eq!(env.ok(&explicit, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(env.run(&explicit, &["show-ref"]).stdout, refs_before);
+        assert_eq!(
+            fs::read_to_string(explicit.join(".libra/FETCH_HEAD"))
+                .expect("empty explicit pull FETCH_HEAD"),
+            ""
+        );
+    }
+
+    // Unsupported arity is rejected before transport or FETCH_HEAD/ref writes.
+    // Point origin at a missing repository so any accidental discovery fails
+    // differently and cannot be mistaken for the intended usage error.
+    env.ok(
+        &explicit,
+        &["remote", "set-url", "origin", "../definitely-missing"],
+    );
+    let fetch_head_path = explicit.join(".libra/FETCH_HEAD");
+    fs::write(&fetch_head_path, format!("{head_before}\n")).expect("seed pull FETCH_HEAD");
+    let before = pl_state_snapshot(&env, &explicit, false, None);
+    let fetch_head_before = fs::read(&fetch_head_path).expect("read pull FETCH_HEAD");
+    for refspecs in [
+        vec!["main", "alternate"],
+        vec!["main", "alternate-two", "^refs/heads/alternate"],
+        vec![
+            "^refs/heads/alternate",
+            "main",
+            "^refs/heads/alternate-two",
+            "alternate-two",
+        ],
+    ] {
+        let mut args = vec!["pull", "--no-rebase", "origin"];
+        args.extend(refspecs);
+        let out = env.run(&explicit, &args);
+        assert_eq!(out.status.code(), Some(129), "unsupported {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("LBR-CLI-002"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("unsupported pull refspec combination"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(pl_state_snapshot(&env, &explicit, false, None), before);
+        assert_eq!(
+            fs::read(&fetch_head_path).expect("read unchanged FETCH_HEAD"),
+            fetch_head_before
+        );
+    }
+
+    // A configured negative can exclude the branch named by branch.main.merge.
+    // Other configured sources still fetch, but the absent integration mapping
+    // must produce Git's "no such ref was fetched" error rather than merging
+    // the previous origin/main value.
+    env.ok(
+        &explicit,
+        &["remote", "set-url", "origin", "../negative-upstream"],
+    );
+    env.ok(&explicit, &["config", "branch.main.remote", "origin"]);
+    env.ok(
+        &explicit,
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    env.ok(
+        &explicit,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    env.ok(
+        &explicit,
+        &["config", "--add", "remote.origin.fetch", "^refs/heads/main"],
+    );
+    let excluded_main = env.commit(
+        &upstream,
+        "configured-exclusion.txt",
+        "configured exclusion\n",
+        "configured exclusion update",
+    );
+    let tracking_before = env.ok(&explicit, &["rev-parse", "refs/remotes/origin/main"]);
+    let configured_exclusion = env.run(&explicit, &["pull", "--no-rebase"]);
+    assert_eq!(configured_exclusion.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&configured_exclusion.stderr);
+    assert!(
+        stderr.contains("no such ref was fetched"),
+        "configured exclusion: {stderr}"
+    );
+    assert_eq!(env.ok(&explicit, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        env.ok(&explicit, &["rev-parse", "refs/remotes/origin/main"]),
+        tracking_before
+    );
+    assert!(
+        !env.run(&explicit, &["cat-file", "-e", &excluded_main])
+            .status
+            .success()
+    );
+    let configured_fetch_head =
+        fs::read_to_string(&fetch_head_path).expect("configured exclusion FETCH_HEAD");
+    assert!(!configured_fetch_head.contains(&excluded_main));
+    assert!(configured_fetch_head.contains("not-for-merge"));
+}

@@ -1846,6 +1846,41 @@ pub(crate) fn format_diff_stat_output(result: &DiffOutput) -> String {
     format_diff_stat_output_with_options(result, DiffStatOptions::default())
 }
 
+/// Render normalized range-diff patches as a synthetic `a => b` diffstat.
+pub(crate) fn format_range_diff_stat_output(insertions: usize, deletions: usize) -> String {
+    if insertions == 0 && deletions == 0 {
+        return String::new();
+    }
+    let file = DiffFileStat::from_plumbing_pair(
+        "b".to_string(),
+        "renamed".to_string(),
+        insertions,
+        deletions,
+        String::new(),
+        Some("a".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let result = DiffOutput {
+        old_ref: "a".to_string(),
+        new_ref: "b".to_string(),
+        files: vec![file],
+        total_insertions: insertions,
+        total_deletions: deletions,
+        files_changed: 1,
+        files_omitted: 0,
+        external_diff_applied: false,
+        binary_patch: false,
+    };
+    format_diff_stat_output(&result)
+}
+
 pub(super) fn format_diff_stat_output_with_options(
     result: &DiffOutput,
     options: DiffStatOptions,

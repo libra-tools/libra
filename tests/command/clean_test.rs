@@ -1765,6 +1765,124 @@ fn clean_t7300_require_force_no_and_exclude_matrix() {
     }
 }
 
+/// I1259-01 / TC-0542: read an absent skip-worktree `.gitignore` from the index.
+#[test]
+fn clean_skip_worktree_gitignore_uses_index_blob() {
+    let build_repo = |with_libra_whitelist: bool| {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        fs::write(root.join(".gitignore"), "*.o\nbuild/\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitignore"], root),
+            "add .gitignore",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+            "commit .gitignore",
+        );
+        assert_cli_success(
+            &run_libra_command(&["update-index", "--skip-worktree", ".gitignore"], root),
+            "mark .gitignore skip-worktree",
+        );
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        if with_libra_whitelist {
+            fs::write(root.join(".libraignore"), "!keep.o\n").unwrap();
+        }
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("obj.o"), "object\n").unwrap();
+        fs::write(root.join("keep.o"), "whitelisted\n").unwrap();
+        fs::write(root.join("build/lib.so"), "library\n").unwrap();
+        fs::write(root.join("a.out"), "untracked\n").unwrap();
+        repo
+    };
+
+    // Ordinary clean uses the indexed rules, while the higher-precedence
+    // `.libraignore` whitelist keeps keep.o eligible for removal.
+    {
+        let repo = build_repo(true);
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-f", "-d"], root),
+            "clean with indexed .gitignore",
+        );
+        for kept in ["obj.o", "build/lib.so"] {
+            assert!(root.join(kept).exists(), "ordinary clean must keep {kept}");
+        }
+        for gone in ["a.out", "keep.o"] {
+            assert!(
+                !root.join(gone).exists(),
+                "ordinary clean must remove {gone}"
+            );
+        }
+        assert!(!root.join(".gitignore").exists());
+        let listed = run_libra_command(&["ls-files", "-v", ".gitignore"], root);
+        assert_cli_success(&listed, "ls-files skip-worktree entry");
+        assert!(String::from_utf8_lossy(&listed.stdout).contains("S .gitignore"));
+    }
+
+    // -X consumes the same indexed rules and still honors the whitelist.
+    {
+        let repo = build_repo(true);
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-f", "-d", "-X"], root),
+            "clean -X with indexed .gitignore",
+        );
+        for gone in ["obj.o", "build"] {
+            assert!(!root.join(gone).exists(), "clean -X must remove {gone}");
+        }
+        for kept in ["a.out", "keep.o"] {
+            assert!(root.join(kept).exists(), "clean -X must keep {kept}");
+        }
+    }
+
+    // A present worktree file remains disk-first even when its index entry is
+    // marked skip-worktree: only the disk copy whitelists keep.o here.
+    {
+        let repo = build_repo(false);
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "*.o\nbuild/\n!keep.o\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-f", "-d"], root),
+            "clean with present skip-worktree .gitignore",
+        );
+        assert!(!root.join("keep.o").exists(), "disk whitelist must win");
+        assert!(root.join("obj.o").exists());
+        assert!(root.join("build/lib.so").exists());
+        assert!(!root.join("a.out").exists());
+    }
+}
+
+/// I1259-01: ordinary deletion alone must not opt into the index fallback.
+#[test]
+fn clean_deleted_gitignore_without_skip_worktree_ignores_index_blob() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join(".gitignore"), "*.o\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitignore"], root),
+        "add .gitignore",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit .gitignore",
+    );
+    fs::remove_file(root.join(".gitignore")).unwrap();
+    fs::write(root.join("obj.o"), "object\n").unwrap();
+    fs::write(root.join("a.out"), "untracked\n").unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-d"], root),
+        "clean without skip-worktree fallback",
+    );
+    assert!(!root.join("obj.o").exists());
+    assert!(!root.join("a.out").exists());
+}
+
 /// GAW-07 AC3: negated `-e` patterns and multiple `-e` flags follow Git's
 /// last-matching `EXC_CMDL` precedence across `-X`, `-x`, and default modes,
 /// and protect directories containing surviving files.

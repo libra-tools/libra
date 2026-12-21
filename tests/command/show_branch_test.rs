@@ -12,6 +12,107 @@ fn commit_file(repo: &Path, path: &str, content: &str, message: &str) {
     assert_cli_success(&commit, &format!("commit {message}"));
 }
 
+fn commit_file_at_date(repo: &Path, path: &str, content: &str, message: &str, date: &str) {
+    fs::write(repo.join(path), content).expect("write worktree file");
+    let add = run_libra_command(&["add", path], repo);
+    assert_cli_success(&add, &format!("add {path}"));
+    let commit = run_libra_command_with_env(
+        &["commit", "-m", message, "--no-verify"],
+        repo,
+        &[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)],
+    );
+    assert_cli_success(&commit, &format!("commit {message}"));
+}
+
+const T3202_BRANCHES: [&str; 10] = [
+    "branch1", "branch2", "branch3", "branch4", "branch5", "branch6", "branch7", "branch8",
+    "branch9", "branch10",
+];
+
+const T3202_PLAIN: &str = concat!(
+    "! [branch1] branch1\n",
+    " ! [branch2] branch2\n",
+    "  ! [branch3] branch3\n",
+    "   ! [branch4] branch4\n",
+    "    ! [branch5] branch5\n",
+    "     ! [branch6] branch6\n",
+    "      ! [branch7] branch7\n",
+    "       ! [branch8] branch8\n",
+    "        ! [branch9] branch9\n",
+    "         * [branch10] branch10\n",
+    "----------\n",
+    "         * [branch10] branch10\n",
+    "        +  [branch9] branch9\n",
+    "       +   [branch8] branch8\n",
+    "      +    [branch7] branch7\n",
+    "     +     [branch6] branch6\n",
+    "    +      [branch5] branch5\n",
+    "   +       [branch4] branch4\n",
+    "  +        [branch3] branch3\n",
+    " +         [branch2] branch2\n",
+    "+          [branch1] branch1\n",
+    "+++++++++* [branch10^] initial\n",
+);
+
+const T3202_COLOR: &str = concat!(
+    "\x1b[31m!\x1b[m [branch1] branch1\n",
+    " \x1b[32m!\x1b[m [branch2] branch2\n",
+    "  \x1b[33m!\x1b[m [branch3] branch3\n",
+    "   \x1b[34m!\x1b[m [branch4] branch4\n",
+    "    \x1b[35m!\x1b[m [branch5] branch5\n",
+    "     \x1b[36m!\x1b[m [branch6] branch6\n",
+    "      \x1b[1;31m!\x1b[m [branch7] branch7\n",
+    "       \x1b[1;32m!\x1b[m [branch8] branch8\n",
+    "        \x1b[1;33m!\x1b[m [branch9] branch9\n",
+    "         \x1b[1;34m*\x1b[m [branch10] branch10\n",
+    "----------\n",
+    "         \x1b[1;34m*\x1b[m [branch10] branch10\n",
+    "        \x1b[1;33m+\x1b[m  [branch9] branch9\n",
+    "       \x1b[1;32m+\x1b[m   [branch8] branch8\n",
+    "      \x1b[1;31m+\x1b[m    [branch7] branch7\n",
+    "     \x1b[36m+\x1b[m     [branch6] branch6\n",
+    "    \x1b[35m+\x1b[m      [branch5] branch5\n",
+    "   \x1b[34m+\x1b[m       [branch4] branch4\n",
+    "  \x1b[33m+\x1b[m        [branch3] branch3\n",
+    " \x1b[32m+\x1b[m         [branch2] branch2\n",
+    "\x1b[31m+\x1b[m          [branch1] branch1\n",
+    "\x1b[31m+\x1b[m\x1b[32m+\x1b[m\x1b[33m+\x1b[m\x1b[34m+\x1b[m\x1b[35m+\x1b[m\x1b[36m+\x1b[m\x1b[1;31m+\x1b[m\x1b[1;32m+\x1b[m\x1b[1;33m+\x1b[m\x1b[1;34m*\x1b[m [branch10^] initial\n",
+);
+
+const T3202_LIST: &str = concat!(
+    "  [branch1] branch1\n",
+    "  [branch2] branch2\n",
+    "  [branch3] branch3\n",
+    "  [branch4] branch4\n",
+    "  [branch5] branch5\n",
+    "  [branch6] branch6\n",
+    "  [branch7] branch7\n",
+    "  [branch8] branch8\n",
+    "  [branch9] branch9\n",
+    "* [branch10] branch10\n",
+);
+
+fn setup_t3202_branches_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file_at_date(p, "initial.txt", "initial\n", "initial", "1700000000 +0000");
+
+    for (index, branch) in T3202_BRANCHES.iter().enumerate() {
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", branch, "main"], p),
+            &format!("create {branch}"),
+        );
+        let date = format!("{} +0000", 1_700_000_001 + index);
+        let path = format!("{branch}.txt");
+        commit_file_at_date(p, &path, &format!("{branch}\n"), branch, &date);
+        if index + 1 < T3202_BRANCHES.len() {
+            assert_cli_success(&run_libra_command(&["switch", "main"], p), "back to main");
+        }
+    }
+
+    repo
+}
+
 fn rev_parse_oid(repo: &Path, rev: &str) -> String {
     let out = run_libra_command(&["rev-parse", rev], repo);
     assert_cli_success(&out, &format!("rev-parse {rev}"));
@@ -34,6 +135,96 @@ fn setup_divergent_branches_repo() -> tempfile::TempDir {
     commit_file(p, "main.txt", "m2\n", "main commit m2");
 
     repo
+}
+
+#[test]
+fn show_branch_t3202_matrix_and_color_are_byte_exact() {
+    let repo = setup_t3202_branches_repo();
+    let p = repo.path();
+
+    let mut plain_args = vec!["show-branch"];
+    plain_args.extend(T3202_BRANCHES);
+    let plain = run_libra_command(&plain_args, p);
+    assert_cli_success(&plain, "show-branch t3202 plain matrix");
+    assert_eq!(plain.stderr.as_slice(), b"");
+    assert_eq!(T3202_PLAIN.len(), 581);
+    assert_eq!(plain.stdout.as_slice(), T3202_PLAIN.as_bytes());
+
+    let mut color_args = vec!["show-branch", "--color=always"];
+    color_args.extend(T3202_BRANCHES);
+    let color = run_libra_command(&color_args, p);
+    assert_cli_success(&color, "show-branch t3202 color matrix");
+    assert_eq!(color.stderr.as_slice(), b"");
+    assert_eq!(T3202_COLOR.len(), 845);
+    assert_eq!(color.stdout.as_slice(), T3202_COLOR.as_bytes());
+}
+
+#[test]
+fn show_branch_t3202_list_layout_is_byte_exact_and_uncolored() {
+    let repo = setup_t3202_branches_repo();
+    let p = repo.path();
+
+    let mut list_args = vec!["show-branch", "--list"];
+    list_args.extend(T3202_BRANCHES);
+    let list = run_libra_command(&list_args, p);
+    assert_cli_success(&list, "show-branch t3202 list");
+    assert_eq!(list.stderr.as_slice(), b"");
+    assert_eq!(T3202_LIST.len(), 202);
+    assert_eq!(list.stdout.as_slice(), T3202_LIST.as_bytes());
+
+    let mut color_args = vec!["show-branch", "--color=always", "--list"];
+    color_args.extend(T3202_BRANCHES);
+    let color = run_libra_command(&color_args, p);
+    assert_cli_success(&color, "show-branch t3202 color list");
+    assert_eq!(color.stderr.as_slice(), b"");
+    assert_eq!(color.stdout, list.stdout);
+    assert!(!color.stdout.contains(&0x1b));
+
+    let current = run_libra_command(&["show-branch", "--color=always", "--list", "branch10"], p);
+    assert_cli_success(&current, "show-branch single current list");
+    assert_eq!(current.stderr.as_slice(), b"");
+    assert_eq!(current.stdout.as_slice(), b"* [branch10] branch10\n");
+
+    let noncurrent = run_libra_command(&["show-branch", "--list", "branch1"], p);
+    assert_cli_success(&noncurrent, "show-branch single noncurrent list");
+    assert_eq!(noncurrent.stderr.as_slice(), b"");
+    assert_eq!(noncurrent.stdout.as_slice(), b"  [branch1] branch1\n");
+
+    let no_name = run_libra_command(&["show-branch", "--list", "--no-name", "branch10"], p);
+    assert_cli_success(&no_name, "show-branch list --no-name");
+    assert_eq!(no_name.stderr.as_slice(), b"");
+    assert_eq!(no_name.stdout, current.stdout);
+}
+
+#[test]
+fn show_branch_empty_remotes_matches_git_diagnostic() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    for args in [
+        &["show-branch", "--remotes"][..],
+        &["show-branch", "--remotes", "--list"][..],
+        &["show-branch", "--color=always", "--remotes"][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("show-branch empty remotes: {args:?}"));
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout.as_slice(), b"");
+        assert_eq!(out.stderr.as_slice(), b"No revs to be shown.\n");
+    }
+
+    let quiet = run_libra_command(&["--quiet", "show-branch", "--remotes"], p);
+    assert_cli_success(&quiet, "show-branch quiet empty remotes");
+    assert_eq!(quiet.stdout.as_slice(), b"");
+    assert_eq!(quiet.stderr.as_slice(), b"");
+
+    let json = run_libra_command(&["--json", "show-branch", "--remotes"], p);
+    assert_cli_success(&json, "show-branch empty remotes JSON");
+    assert_eq!(json.stderr.as_slice(), b"");
+    let parsed = parse_json_stdout(&json);
+    assert!(parsed["data"]["oids"].is_null());
+    assert!(parsed["data"]["branches"].is_null());
+    assert!(parsed["data"]["commits"].is_null());
 }
 
 #[test]

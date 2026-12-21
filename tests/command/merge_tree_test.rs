@@ -123,6 +123,110 @@ fn merge_tree_clean_merge_prints_tree_and_preserves_index_and_worktree() {
 }
 
 #[test]
+fn merge_tree_quiet_clean_writes_no_objects() {
+    let repo = setup_divergent_clean_repo();
+    let p = repo.path();
+    let before_state = snapshot_worktree_and_index(p);
+    let before_objects = count_objects_snapshot(p);
+
+    // Run quiet first so object deduplication cannot hide an unintended write.
+    let quiet = run_libra_command(
+        &["merge-tree", "--write-tree", "--quiet", "ours", "theirs"],
+        p,
+    );
+    assert_cli_success(&quiet, "quiet clean merge-tree");
+    assert_eq!(quiet.stdout, b"", "quiet clean stdout must be empty");
+    assert_eq!(quiet.stderr, b"", "quiet clean stderr must be empty");
+    assert_no_objects_written(p, &before_objects, "quiet clean merge-tree");
+
+    let before_control = count_objects_snapshot(p);
+    let control = run_libra_command(&["merge-tree", "--write-tree", "ours", "theirs"], p);
+    assert_cli_success(&control, "non-quiet clean control");
+    assert!(control.stderr.is_empty(), "clean control stderr");
+    let tree_oid = String::from_utf8_lossy(&control.stdout).trim().to_string();
+    assert!(
+        tree_oid.len() == 40 || tree_oid.len() == 64,
+        "non-quiet control must print a tree OID: {tree_oid:?}"
+    );
+    let persisted = run_libra_command(&["ls-tree", &tree_oid], p);
+    assert_cli_success(&persisted, "non-quiet control must persist its tree");
+    assert_ne!(
+        before_control,
+        count_objects_snapshot(p),
+        "non-quiet clean control must retain its object-writing behavior"
+    );
+    assert_worktree_index_and_refs_unchanged(p, &before_state, "quiet clean merge-tree");
+}
+
+#[test]
+fn merge_tree_quiet_conflict_writes_no_objects() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(
+        p,
+        "conflict.txt",
+        "line1\nbase\nline3\n",
+        "add quiet conflict base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "quiet-b1"], p),
+        "create quiet b1",
+    );
+    commit_file(
+        p,
+        "conflict.txt",
+        "line1\nbranch1\nline3\n",
+        "quiet edit on b1",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "back to main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "quiet-b2"], p),
+        "create quiet b2",
+    );
+    commit_file(
+        p,
+        "conflict.txt",
+        "line1\nbranch2\nline3\n",
+        "quiet edit on b2",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let before_state = snapshot_worktree_and_index(p);
+    let before_objects = count_objects_snapshot(p);
+    let quiet = run_libra_command(
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--quiet",
+            "quiet-b1",
+            "quiet-b2",
+        ],
+        p,
+    );
+    assert_eq!(quiet.status.code(), Some(1), "quiet conflict exit code");
+    assert_eq!(quiet.stdout, b"", "quiet conflict stdout must be empty");
+    assert_eq!(quiet.stderr, b"", "quiet conflict stderr must be empty");
+    assert_no_objects_written(p, &before_objects, "quiet conflicted merge-tree");
+
+    let before_control = count_objects_snapshot(p);
+    let control = run_libra_command(&["merge-tree", "--write-tree", "quiet-b1", "quiet-b2"], p);
+    assert_eq!(control.status.code(), Some(1), "non-quiet conflict control");
+    assert!(control.stderr.is_empty(), "conflict control stderr");
+    let control_stdout = String::from_utf8_lossy(&control.stdout);
+    assert!(
+        control_stdout.contains("CONFLICT (content): Merge conflict in conflict.txt"),
+        "non-quiet control must retain conflict output: {control_stdout}"
+    );
+    assert_ne!(
+        before_control,
+        count_objects_snapshot(p),
+        "non-quiet conflict control must retain its object-writing behavior"
+    );
+    assert_worktree_index_and_refs_unchanged(p, &before_state, "quiet conflicted merge-tree");
+}
+
+#[test]
 fn merge_tree_conflict_exits_one_and_supports_name_only_no_messages_nul_and_x_favor() {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();

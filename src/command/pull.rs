@@ -54,9 +54,9 @@ pub struct PullArgs {
     /// The repository to pull from
     repository: Option<String>,
 
-    /// The refspec to pull, usually a branch name
+    /// The refspecs to pull: one positive integration target and optional negative filters
     #[clap(requires("repository"))]
-    refspec: Option<String>,
+    refspec: Vec<String>,
 
     /// Rebase the current branch onto the upstream after fetching instead of merging
     #[clap(
@@ -293,6 +293,19 @@ pub(crate) enum PullError {
     )]
     ConfiguredRemoteNoBranch { remote: String },
 
+    #[error("There are no candidates for merging among the refs that you just fetched.")]
+    NoMergeCandidates,
+
+    #[error(
+        "Your configuration specifies to merge with the ref '{merge_ref}'\nfrom the remote, but no such ref was fetched."
+    )]
+    ConfiguredRefNotFetched { merge_ref: String },
+
+    #[error(
+        "unsupported pull refspec combination: expected at most one positive refspec and any number of negative filters"
+    )]
+    UnsupportedRefspecCombination,
+
     #[error("Need to specify how to reconcile divergent branches.")]
     DivergentBranchesUnconfigured,
 
@@ -409,6 +422,24 @@ impl From<PullError> for CliError {
                  for your current branch, you must specify a branch on the command line."
             ))
             .with_stable_code(StableErrorCode::RepoStateInvalid),
+            PullError::NoMergeCandidates => CliError::unprefixed_failure(
+                "There are no candidates for merging among the refs that you just fetched.\n\
+                 Generally this means that you provided a wildcard refspec which had no\n\
+                 matches on the remote end.",
+            )
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_exit_code(1),
+            PullError::ConfiguredRefNotFetched { merge_ref } => CliError::unprefixed_failure(
+                format!(
+                    "Your configuration specifies to merge with the ref '{merge_ref}'\n\
+                     from the remote, but no such ref was fetched."
+                ),
+            )
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_exit_code(1),
+            PullError::UnsupportedRefspecCombination => CliError::command_usage(
+                "unsupported pull refspec combination: expected at most one positive refspec and any number of negative filters",
+            ),
             PullError::DivergentBranchesUnconfigured => CliError::fatal(
                 "Need to specify how to reconcile divergent branches.",
             )
@@ -508,7 +539,7 @@ impl PullArgs {
     pub fn make(repository: Option<String>, refspec: Option<String>) -> Self {
         Self {
             repository,
-            refspec,
+            refspec: refspec.into_iter().collect(),
             rebase: None,
             no_rebase: false,
             verbose: 0,
@@ -535,11 +566,14 @@ impl PullArgs {
 #[derive(Debug, Clone)]
 enum PullFetchTarget {
     Branch {
-        remote_branch: String,
+        fetch_refspecs: Vec<String>,
         merge_target: String,
         rebase_target: String,
         suppress_tracking: bool,
         explicit_destination: bool,
+    },
+    NegativeOnly {
+        fetch_refspecs: Vec<String>,
     },
     /// Configured remote without an explicit refspec (`DEFER-PL-07`): fetch
     /// using `remote.<name>.fetch`, then integrate `branch.<current>.merge`
@@ -714,7 +748,7 @@ pub(crate) async fn run_pull(
 
     let (fetch_result, merge_target, rebase_target) = match fetch_target {
         PullFetchTarget::Branch {
-            remote_branch,
+            fetch_refspecs,
             merge_target,
             rebase_target,
             suppress_tracking,
@@ -722,7 +756,7 @@ pub(crate) async fn run_pull(
         } => {
             let (fetch_result, untracked_oid) = fetch::fetch_refspec_for_pull(
                 remote_config,
-                remote_branch,
+                fetch_refspecs,
                 suppress_tracking,
                 target_branch.as_deref(),
                 args.depth,
@@ -731,6 +765,15 @@ pub(crate) async fn run_pull(
             )
             .await
             .map_err(PullError::Fetch)?;
+            if !fetch_result.has_merge_candidates() {
+                report_pull_fetch_before_integration_error(
+                    fetch_result,
+                    output,
+                    verbose,
+                    args.repository.is_some(),
+                )?;
+                return Err(PullError::NoMergeCandidates);
+            }
             let (merge_target, rebase_target) = if let Some(direct_oid) = untracked_oid {
                 (direct_oid.clone(), direct_oid)
             } else if explicit_destination
@@ -741,6 +784,21 @@ pub(crate) async fn run_pull(
                 (merge_target, rebase_target)
             };
             (fetch_result, merge_target, rebase_target)
+        }
+        PullFetchTarget::NegativeOnly { fetch_refspecs } => {
+            let (fetch_result, _) = fetch::fetch_refspec_for_pull(
+                remote_config,
+                fetch_refspecs,
+                false,
+                target_branch.as_deref(),
+                args.depth,
+                args.notes,
+                &child_output,
+            )
+            .await
+            .map_err(PullError::Fetch)?;
+            report_pull_fetch_before_integration_error(fetch_result, output, verbose, true)?;
+            return Err(PullError::NoMergeCandidates);
         }
         PullFetchTarget::ConfiguredRemoteDefault {
             remote_name,
@@ -754,17 +812,9 @@ pub(crate) async fn run_pull(
             )
             .await
             .map_err(PullError::Fetch)?;
-            fetch::write_fetch_head_for_single_remote(&fetch_result).map_err(PullError::Fetch)?;
-            fetch_result.release_pack_pin();
-
             let branch_cfg = ConfigKv::branch_config(&branch_name).await.ok().flatten();
             let Some(branch_cfg) = branch_cfg.filter(|cfg| cfg.remote == remote_name) else {
-                let partial_fetch = build_pull_fetch_result(fetch_result, false);
-                if !output.is_json() && !output.quiet {
-                    let stderr = std::io::stderr();
-                    let mut err_writer = stderr.lock();
-                    let _ = emit_pull_fetch_report(&mut err_writer, &partial_fetch, verbose);
-                }
+                report_pull_fetch_before_integration_error(fetch_result, output, verbose, false)?;
                 return Err(PullError::ConfiguredRemoteNoBranch {
                     remote: remote_name,
                 });
@@ -778,9 +828,14 @@ pub(crate) async fn run_pull(
                 .strip_prefix("refs/heads/")
                 .unwrap_or(&full_merge_ref)
                 .to_string();
-            let tracking_ref = fetch_result
-                .resolved_tracking_target(&full_merge_ref)
-                .unwrap_or_else(|| format!("refs/remotes/{remote_name}/{short_branch}"));
+            let Some(tracking_ref) = fetch_result.resolved_tracking_target(&full_merge_ref) else {
+                report_pull_fetch_before_integration_error(fetch_result, output, verbose, false)?;
+                return Err(PullError::ConfiguredRefNotFetched {
+                    merge_ref: full_merge_ref,
+                });
+            };
+            fetch::write_fetch_head_for_single_remote(&fetch_result).map_err(PullError::Fetch)?;
+            fetch_result.release_pack_pin();
             let upstream = format!("{remote_name}/{short_branch}");
             target_upstream = upstream.clone();
             let fetch_summary = build_pull_fetch_result(fetch_result, false);
@@ -866,6 +921,27 @@ fn build_pull_fetch_result(
         ref_update_lines,
         verbose_up_to_date_lines,
     }
+}
+
+/// Persist and report the completed fetch before returning an integration
+/// error. In particular, an empty negative-filtered selection with default tag
+/// handling replaces `FETCH_HEAD` with an empty file, but must never fall back
+/// to a stale tracking ref or the advertised remote HEAD.
+fn report_pull_fetch_before_integration_error(
+    fetch_result: fetch::FetchRepositoryResult,
+    output: &OutputConfig,
+    verbose: bool,
+    show_direct_fetch_head: bool,
+) -> Result<(), PullError> {
+    fetch::write_fetch_head_for_single_remote(&fetch_result).map_err(PullError::Fetch)?;
+    fetch_result.release_pack_pin();
+    let fetch_summary = build_pull_fetch_result(fetch_result, show_direct_fetch_head);
+    if !output.is_json() && !output.quiet {
+        let stderr = std::io::stderr();
+        let mut err_writer = stderr.lock();
+        let _ = emit_pull_fetch_report(&mut err_writer, &fetch_summary, verbose);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1497,9 +1573,26 @@ async fn resolve_pull_target(
     branch: Option<String>,
     rebase: bool,
 ) -> Result<ResolvedPullTarget, PullError> {
-    match (&args.repository, &args.refspec) {
-        (Some(remote), Some(refspec)) => {
+    match (&args.repository, args.refspec.as_slice()) {
+        (Some(remote), refspecs @ [_, ..]) => {
+            let positive_count = refspecs
+                .iter()
+                .filter(|refspec| !refspec.starts_with('^'))
+                .count();
+            if positive_count > 1 {
+                return Err(PullError::UnsupportedRefspecCombination);
+            }
             let (remote_config, is_anonymous) = resolve_remote_config(remote).await?;
+            let Some(refspec) = refspecs.iter().find(|refspec| !refspec.starts_with('^')) else {
+                return Ok(ResolvedPullTarget {
+                    branch,
+                    upstream: remote.to_string(),
+                    fetch_target: PullFetchTarget::NegativeOnly {
+                        fetch_refspecs: refspecs.to_vec(),
+                    },
+                    remote_config,
+                });
+            };
             // Explicit `<src>:<dst>` refspecs (both branch and tag sources) write
             // their requested `<dst>` local ref; integrate that written ref directly
             // instead of treating `<src>:<dst>` as a single branch name (`ADR-I997-02`).
@@ -1528,7 +1621,7 @@ async fn resolve_pull_target(
                     branch,
                     upstream,
                     fetch_target: PullFetchTarget::Branch {
-                        remote_branch: refspec.to_string(),
+                        fetch_refspecs: refspecs.to_vec(),
                         rebase_target: merge_target.clone(),
                         merge_target,
                         suppress_tracking: false,
@@ -1555,7 +1648,7 @@ async fn resolve_pull_target(
                 branch,
                 upstream,
                 fetch_target: PullFetchTarget::Branch {
-                    remote_branch,
+                    fetch_refspecs: refspecs.to_vec(),
                     merge_target,
                     rebase_target,
                     suppress_tracking: is_anonymous,
@@ -1564,7 +1657,7 @@ async fn resolve_pull_target(
                 remote_config,
             })
         }
-        (Some(remote), None) => {
+        (Some(remote), []) => {
             let (remote_config, is_anonymous) = resolve_remote_config(remote).await?;
             if is_anonymous {
                 // ADR-PL-07 / PL-10: anonymous repository without refspec pulls
@@ -1589,7 +1682,7 @@ async fn resolve_pull_target(
                 remote_config,
             })
         }
-        (None, None) => {
+        (None, []) => {
             let Some(branch_name) = branch else {
                 return Err(PullError::DetachedHeadNoTarget { rebase });
             };
@@ -1612,7 +1705,7 @@ async fn resolve_pull_target(
                     branch: Some(branch_name),
                     upstream: format!("./{merge_short}"),
                     fetch_target: PullFetchTarget::Branch {
-                        remote_branch: merge_short,
+                        fetch_refspecs: vec![merge_short],
                         rebase_target: merge_target.clone(),
                         merge_target,
                         suppress_tracking: true,
@@ -1635,11 +1728,29 @@ async fn resolve_pull_target(
                 .unwrap_or(&branch_config.merge)
                 .to_string();
             let upstream = format!("{}/{}", branch_config.remote, remote_branch);
+            if fetch::configured_fetch_has_negative_refspecs(&branch_config.remote)
+                .await
+                .map_err(PullError::Fetch)?
+            {
+                // A no-argument configured pull is not an explicit source: its
+                // configured negatives must filter the complete configured fetch.
+                // Keep the legacy single-branch path when no negatives exist so
+                // positive-only pull behavior remains unchanged.
+                return Ok(ResolvedPullTarget {
+                    branch: Some(branch_name.clone()),
+                    upstream,
+                    fetch_target: PullFetchTarget::ConfiguredRemoteDefault {
+                        remote_name: branch_config.remote.clone(),
+                        branch_name,
+                    },
+                    remote_config,
+                });
+            }
             Ok(ResolvedPullTarget {
                 branch: Some(branch_name),
                 upstream: upstream.clone(),
                 fetch_target: PullFetchTarget::Branch {
-                    remote_branch: remote_branch.clone(),
+                    fetch_refspecs: vec![remote_branch.clone()],
                     merge_target: format!(
                         "refs/remotes/{}/{}",
                         branch_config.remote, remote_branch
@@ -1651,7 +1762,7 @@ async fn resolve_pull_target(
                 remote_config,
             })
         }
-        (None, Some(_)) => unreachable!("clap requires repository when refspec is provided"),
+        (None, _) => unreachable!("clap requires repository when refspec is provided"),
     }
 }
 

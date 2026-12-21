@@ -62,7 +62,10 @@ pub(super) fn sort_entries(
     sort: Option<&str>,
 ) -> Result<(), LsRemoteError> {
     match sort {
-        None => Ok(()),
+        None => {
+            entries.sort_by(|left, right| left.refname.cmp(&right.refname));
+            Ok(())
+        }
         Some("refname") => {
             entries.sort_by(|left, right| left.refname.cmp(&right.refname));
             Ok(())

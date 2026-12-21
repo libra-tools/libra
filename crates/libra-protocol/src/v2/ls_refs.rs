@@ -6,7 +6,7 @@
 //! `peeled:<oid>` attributes.
 //!
 //! The parser synthesizes the two v0-shaped artifacts the rest of Libra expects
-//! from a reference advertisement — the `symref=HEAD:<target>` capability and
+//! from a reference advertisement — `symref=<name>:<target>` capabilities and
 //! the `refs/...^{}` peeled-tag entries — so `ls-remote`, default-branch
 //! resolution and tag persistence keep their v0 behavior.
 
@@ -52,19 +52,30 @@ pub struct LsRefsResult {
     pub refs: Vec<DiscoveredReference>,
     /// Target of the `HEAD` symref, when the server reported one.
     pub head_symref: Option<String>,
+    /// Every advertised symbolic ref and its immediate target, in wire order.
+    pub symrefs: Vec<(String, String)>,
 }
 
 impl LsRefsResult {
     /// Capability lines derived from the response, v0-shaped.
     ///
     /// `symref=HEAD:<target>` is what `command::fetch::resolve_remote_default_branch`
-    /// and `ls-remote --symref` consume, so an `ls-refs` answer feeds the
-    /// existing reference machinery without a second transport concept.
+    /// consumes. `ls-remote --symref` additionally consumes non-HEAD entries.
+    /// Keeping them here feeds the existing reference machinery without a
+    /// second transport concept.
     pub fn derived_capabilities(&self) -> Vec<String> {
-        self.head_symref
-            .as_ref()
-            .map(|target| vec![format!("symref=HEAD:{target}")])
-            .unwrap_or_default()
+        let mut capabilities = self
+            .symrefs
+            .iter()
+            .map(|(name, target)| format!("symref={name}:{target}"))
+            .collect::<Vec<_>>();
+        if let Some(target) = self.head_symref.as_ref()
+            && !self.symrefs.iter().any(|(name, _)| name == "HEAD")
+        {
+            // Unborn HEAD has no ref line but still carries a symref target.
+            capabilities.push(format!("symref=HEAD:{target}"));
+        }
+        capabilities
     }
 }
 
@@ -179,10 +190,13 @@ fn parse_ref_line(
     });
     for attribute in fields {
         let Some(peeled) = attribute.strip_prefix("peeled:") else {
-            if let Some(target) = attribute.strip_prefix("symref-target:")
-                && refname == "HEAD"
-            {
-                result.head_symref = Some(target.to_string());
+            if let Some(target) = attribute.strip_prefix("symref-target:") {
+                if refname == "HEAD" {
+                    result.head_symref = Some(target.to_string());
+                }
+                result
+                    .symrefs
+                    .push((refname.to_string(), target.to_string()));
             }
             continue;
         };
@@ -356,6 +370,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_non_head_symref_targets() {
+        let head = "a".repeat(40);
+        let main = "b".repeat(40);
+        let body = response(&[
+            &format!("{head} HEAD symref-target:refs/heads/main"),
+            &format!("{main} refs/heads/main"),
+            &format!("{main} refs/remotes/origin/HEAD symref-target:refs/remotes/origin/main"),
+            &format!("{main} refs/remotes/origin/main"),
+        ]);
+
+        let result = parse_response(body, HashKind::Sha1).expect("valid response");
+        assert_eq!(
+            result.symrefs,
+            vec![
+                ("HEAD".to_string(), "refs/heads/main".to_string()),
+                (
+                    "refs/remotes/origin/HEAD".to_string(),
+                    "refs/remotes/origin/main".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            result.derived_capabilities(),
+            vec![
+                "symref=HEAD:refs/heads/main".to_string(),
+                "symref=refs/remotes/origin/HEAD:refs/remotes/origin/main".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_oids_and_tagged_ids() {
         for line in [
             "1 refs/heads/main".to_string(),
@@ -416,6 +461,7 @@ mod tests {
                 _ref: "../../etc/passwd".to_string(),
             }],
             head_symref: None,
+            ..Default::default()
         };
         validate_ref_names(&result).expect_err("refs outside refs/ are rejected");
         let ok = LsRefsResult {
@@ -430,6 +476,7 @@ mod tests {
                 },
             ],
             head_symref: None,
+            ..Default::default()
         };
         validate_ref_names(&ok).expect("HEAD and refs/ names are valid");
     }

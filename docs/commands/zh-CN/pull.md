@@ -5,7 +5,7 @@
 ## 概要
 
 ```text
-libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
+libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>...]]
 ```
 
 ## 说明
@@ -33,6 +33,24 @@ libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squas
 未传命令行集成标志时，Libra 会按本地、全局、系统配置的顺序读取 Git 风格的 pull 默认值（变量名不区分大小写）：`branch.<name>.rebase` 覆盖 `pull.rebase`，`pull.ff` 接受 `true`、`false` 或 `only`。`merge.log` 与 `merge.verifySignatures` 在所有经 merge 分派的路径（含可快进的 rebase）上读取并校验——与 Git 一致，即使命令行给了 `--no-log`/`--no-verify-signatures` 也不豁免非法配置值；真正执行 rebase 时不读取。本地和全局的加密值会先解密再校验。`pull.rebase=interactive`/`i` 执行交互式 rebase，而 `pull.rebase=merges`/`m`（区分大小写，例如 `Merges` 会被判为非法布尔值）会被识别为不支持的模式，并以 `LBR-CLI-002` 拒绝。命令行标志仍优先于配置。空值或其他无效的本地/全局配置会在 fetch 或集成前以 `LBR-CLI-002` 失败；本地/全局配置读取失败以 `LBR-IO-001` 失败。不可读或不支持的 system 配置 scope 会跳过，继续尝试低优先级默认值或内置 merge 行为。
 
 不带参数调用时，命令读取当前分支 tracking 配置（`branch.<name>.remote` 和 `branch.<name>.merge`）。已配置的本地 upstream（`branch.<name>.remote=.`，由 `libra branch -u <本地分支>` 写入）现已直接支持，以 `FETCH_HEAD`-only 语义直接整合 `branch.<name>.merge` 指向的本地分支，不创建 `refs/remotes/*` 跟踪引用（[issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)）。只给出已配置的 `<repository>` 时，当前分支名会被用作远程分支；同时给出已配置远端 `<repository>` 和 `<refspec>` 时，会获取并集成指定远程引用。只给出 `.`、本地路径或 `file://` 匿名 `<repository>` 时拉取远端 `HEAD`，给出无目标 `<refspec>` 时也保持 `FETCH_HEAD`-only（不写 `refs/remotes/*`）；只有传入显式 `<src>:<dst>` refspec 时才写入并集成 `<dst>`，且若 `<dst>` 正是当前检出分支（`refs/heads/<当前分支>`），则先在 fetch 阶段强制校验快进/`+` 规则并把该分支、索引和工作树更新安全延迟到集成阶段（而其他已关联工作树检出的目标分支仍会被拒绝）。
+
+### Source-side 负向 refspec
+
+显式 pull 接受零个或一个正向 refspec，以及任意数量的 `^<pattern>` 负向过滤器
+（精确模式或一个 `*`）。先展开正向选择，再由所有显式负向项过滤远端通告的 source
+全名，与参数顺序无关。多于一个正向项仍不受支持，会在 remote 解析、discovery、
+对象传输、`FETCH_HEAD` 或 ref 写入之前以 `LBR-CLI-002` 拒绝。配置式 pull 使用
+`remote.<name>.fetch` 与 Issue 专用的 `fetch.negativeRefSpec` 扩展中的负向项；显式
+source 覆盖配置负向项，而显式负向项过滤显式正向项。
+
+在默认 tag 处理下，只有负向项的显式 pull，或正向项也被排除的 pull，会先完成空
+fetch、写入空 `FETCH_HEAD`，再以退出码 1 报告
+`There are no candidates for merging among the refs that you just fetched.`；不会执行
+merge/rebase，也不会改变 HEAD、refs、索引或工作树；独立的
+`remote.<name>.tagOpt=--tags` 选择仍可获取 tag。如果配置负向项排除了
+`branch.<name>.merge` 指定的引用，其它所选引用仍可能被获取并记录为
+`not-for-merge`，但 pull 会以退出码 1 报告 `no such ref was fetched`，不会整合旧的
+tracking 值。这两种空选择路径都不会回退到陈旧 tracking ref 或远端通告的 HEAD。
 
 pull 的 merge 阶段开始前继承 `libra merge` 的索引检查。没有 merge 状态但索引仍有未解决条目时（例如冲突 squash 后），即使获取到的目标已最新，也会以 `LBR-CONFLICT-002` 拒绝（退出 128，`phase: "merge"`）。该阶段保持 HEAD、索引和工作树原样，提示先解决冲突、用 `libra add` 暂存，再运行普通 `libra commit`。已有 merge 状态仍使用 `merge --continue` / `--abort` 提示。拒绝发生前 fetch 可能已经下载对象并更新远程跟踪引用，因此这不是整个 pull 的零写入保证。
 

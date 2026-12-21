@@ -121,6 +121,18 @@ libra tag --json v1.0                 # 面向代理的结构化 JSON 输出
 - `libra tag -d v1.0`：`Deleted tag 'v1.0' (was abc1234)`
 - 默认创建路径保留当前人类可读输出
 
+成功创建**附注标签**，且其直接目标是另一个标签时，Libra 会向 stderr 写入嵌套标签提示。未设置 `advice.nestedTag`（默认）时，提示为：
+
+```text
+hint: You have created a nested tag. The object referred to by your new tag is
+hint: already a tag. If you meant to tag the object that it points to, use:
+hint:
+hint: 	git tag -f nested annotated^{}
+hint: Disable this message with "git config set advice.nestedTag false"
+```
+
+命令行中 `hint: ` 后包含一个制表符。无论持久设置还是通过 `-c` 显式设置 `advice.nestedTag=true`，都会输出同样的前四行，但省略最后的 Disable 行。可用 `libra config set advice.nestedTag false` 持久关闭，或用 `libra -c advice.nestedTag=false tag ...` 只关闭当前命令；`-c` 优先于持久配置。轻量嵌套标签、非标签目标、`annotated^{}` 等显式 peel 的目标、创建失败、`--json` 和 `--quiet` 均不输出此提示。既有 stdout 成功确认和 JSON 创建 schema 保持不变。
+
 ## 结构化输出（JSON 示例）
 
 `--json` / `--machine` 使用 `action` 区分操作：

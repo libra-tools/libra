@@ -68,6 +68,8 @@ flowchart TD
 
 - 2026-11-23（WC-04b / #735）：显式 pathspec 路径复用 WC-04 的嵌套仓库剔除谓词（`candidate == root || candidate.starts_with(root) || root.starts_with(candidate)`），因此指向嵌套仓库目录、其内文件或包含它的父目录的单 force 都不会删除嵌套文件。回归：`clean_single_force_pathspec_keeps_nested_repos`（AC1–AC5）；`clean_test` 35/35。
 
+- 2026-12-19（I1259-01 / #1259，仅 TC-0542）：`clean` 通过 opt-in 的 index-aware ignore 查询，在 worktree `.gitignore` 读取返回 `NotFound` 时，仅对精确路径的 stage-0 `skip-worktree` 条目加载索引 blob，并将 matcher 放回原 `.gitignore` 的优先级位置；存在的 worktree 文件仍 disk-first，普通删除的 `.gitignore` 不做索引回退。索引 matcher 不写入共享 disk walk-cache，避免同 walk 的非 index 调用继承；编译后的 bytes 仍复用现有内容缓存。新增 `clean_skip_worktree_gitignore_uses_index_blob`（普通、`-X`、`.libraignore` whitelist 与 disk-first）及 `clean_deleted_gitignore_without_skip_worktree_ignores_index_blob` 负面对照。此卡不修改 WC-04/WC-04b 的嵌套仓库实现或 TC-0543 范围；Cargo 验证由主 Agent 待跑。
+
 clean prints cwd-relative paths while JSON stays repo-root-relative.
 
 clean honors core.excludesfile case-insensitively.

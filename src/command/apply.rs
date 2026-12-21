@@ -1082,10 +1082,11 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
             .with_stable_code(StableErrorCode::CliInvalidArguments)
     };
     let map_parse_error = |message: String| -> CliError {
-        let is_corrupt = message.starts_with("corrupt patch at ")
+        let is_git_apply_error = message.starts_with("corrupt patch at ")
             || message.starts_with("corrupt binary patch at ")
-            || message.starts_with("unrecognized binary patch at ");
-        if is_corrupt {
+            || message.starts_with("unrecognized binary patch at ")
+            || (message.starts_with("new file ") && message.ends_with(" depends on old contents"));
+        if is_git_apply_error {
             let json_forced = matches!(
                 std::env::var(crate::utils::error::LIBRA_ERROR_JSON_ENV).as_deref(),
                 Ok("1" | "true" | "yes" | "on" | "always")
@@ -4901,6 +4902,15 @@ fn apply_text_patch(
     context: Option<usize>,
     fix_blank_at_eof: bool,
 ) -> Result<String, ()> {
+    if !base_text.is_empty()
+        && patch.hunks().iter().any(|hunk| {
+            hunk.old_range().start() == 0
+                && hunk.old_range().is_empty()
+                && !hunk.new_range().is_empty()
+        })
+    {
+        return Err(());
+    }
     if context.is_none() && !fix_blank_at_eof {
         return diffy::apply(base_text, patch).map_err(|_| ());
     }
@@ -5891,6 +5901,18 @@ fn parse_section_headers_inner(
     }
     if headers.copy_from.is_some() != headers.copy_to.is_some() {
         return Err("copy patch is missing one of its 'copy from'/'copy to' lines".into());
+    }
+    if headers.new_file_mode.is_some() {
+        let target = if headers.rename_from.is_some() {
+            headers.rename_to.as_deref()
+        } else if headers.copy_from.is_some() {
+            headers.copy_to.as_deref()
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            return Err(format!("new file {target} depends on old contents"));
+        }
     }
     Ok(headers)
 }

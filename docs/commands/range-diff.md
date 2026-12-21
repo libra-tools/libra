@@ -27,6 +27,8 @@ Related commands: [`libra diff`](diff.md), [`libra log`](log.md), [`libra format
 |------|-------|-------------|---------|
 | `<REV>...` | | Revisions or ranges to compare (`<rev1>...<rev2>`, `<range1> <range2>`, or `<base> <rev1> <rev2>`) | Required |
 | `--creation-factor <PERCENT>` | | Weight of creation/deletion cost relative to diff size as a percentage | `60` |
+| `--abbrev[=<n>]` | | Abbreviate displayed object IDs to at least `n` hex digits (`=` required when `n` is given); bare `--abbrev` retains default abbreviation | `7`, expanded for uniqueness |
+| `--no-abbrev` | | Show full object IDs, equivalent to `--abbrev=0`; the later of `--abbrev` and `--no-abbrev` wins | Off |
 | `--dual-color` | | Highlight both outer and inner diff changes with dual colors | On (default) |
 | `--no-dual-color` | | Use simple single-layer diff colors instead of dual-color highlighting | Off |
 | `--left-only` | | Only show commits and differences belonging to the first range | Off |
@@ -35,10 +37,13 @@ Related commands: [`libra diff`](diff.md), [`libra log`](log.md), [`libra format
 | `--no-notes` | | Do not include commit notes when comparing patches | Off |
 | `--diff-merges <STYLE>` | | Control how merge commits in the compared ranges are processed (`off`, `none`, `first-parent`, `1`, `m`, `remerge`, `r`) | `off` |
 | `--remerge-diff` | | Shorthand for `--diff-merges=remerge`: diff merges against their remerged parent tree | Off |
-| `-s, --no-patch` | `-s` | Suppress diff-of-diffs output and print only commit correspondence lines | Off |
+| `-s, --no-patch` | `-s` | Suppress diff-of-diffs output and print only commit correspondence lines unless `--stat` is selected | Off |
+| `--stat` | | Replace the patch body with a diffstat comparing the two normalized patches as synthetic paths `a` and `b`; only the bare form is supported | Off |
 | `-q, --quiet` | `-q` | Suppress standard stdout output; keep warnings/errors on stderr | Off |
 | `--json` | `-J` | Emit structured JSON envelope to stdout (`pretty`, `compact`, `ndjson`) | Off |
 | `--machine` | | Strict machine NDJSON mode (`--json=ndjson --no-pager --color=never --quiet`) | Off |
+
+Explicit positive abbreviation widths below `4` are clamped to `4`; widths above the repository hash length are clamped to that full length. The width can still expand when needed to keep displayed IDs unique, and missing-side placeholders contain the same number of hyphens. `--abbrev=0` and `--no-abbrev` show full IDs. Empty or non-numeric values such as `--abbrev=` and `--abbrev=abc` are rejected with exit `129`. Optional stat widths (`--stat=<...>`) and other stat modes are not supported.
 
 ## Examples
 
@@ -54,6 +59,15 @@ libra range-diff base v1 v2
 
 # Prefer pairing divergent commits over delete+add
 libra range-diff --creation-factor=80 v1...v2
+
+# Display ten-character object IDs (and equally wide missing-side hyphens)
+libra range-diff --abbrev=10 v1...v2
+
+# Display full object IDs
+libra range-diff --no-abbrev v1...v2
+
+# Summarize changes between the normalized patches without their patch body
+libra range-diff --stat v1...v2
 
 # Omit commits unique to the right range
 libra range-diff --left-only v1...v2
@@ -91,6 +105,7 @@ With `--json` or `--machine`:
 
 - `entries[].status` is `"equal"`, `"modified"`, `"deleted"`, or `"added"`.
 - `left_index`, `left_commit`, `right_index`, `right_commit` are omitted when `None`; `patch_diff` is omitted when empty (or with `-s`/`--no-patch`).
+- Abbreviation options affect human-readable headers only; structured commit IDs remain full object IDs. `--stat` does not add a diffstat field to the JSON schema.
 
 ## Compatibility
 
@@ -98,6 +113,8 @@ With `--json` or `--machine`:
 |---------|-------|-----|----|
 | `<r1>...<r2>`, `<range1> <range2>`, `<base> <r1> <r2>` | `libra range-diff` | `git range-diff` | N/A |
 | `--creation-factor` bipartite matching | Supported (256 commits/side, 8 MiB/commit & 64 MiB total patch, 32 MiB/commit blob caps) | Supported | N/A |
+| `--abbrev[=<n>]` / `--no-abbrev` | Supported: bare/default, minimum four, full-ID zero/no-abbrev forms, hash-length clamping, uniqueness expansion, and last-option-wins | Supported | N/A |
+| `--stat` | Supported only as a bare flag; compares normalized patches as synthetic `a`/`b`; `--stat=<...>` is rejected | Supported, including optional stat widths | N/A |
 | `--[no-]dual-color`, `--left-only`, `--right-only`, `-s`/`--no-patch` | Supported | Supported | N/A |
 | `--notes[=<REF>]` / `--no-notes` | Supported | Supported | N/A |
 | `--diff-merges` (`off`/`none`, `first-parent`/`1`/`m`, `remerge`/`r`) & `--remerge-diff` | Supported (bounded to 64 parents & 16 MiB/32 MiB parent-commit reads) | Supported | N/A |
@@ -111,4 +128,4 @@ With `--json` or `--machine`:
 | Not inside a Libra repository | `LBR-REPO-001` | `128` |
 | Missing/ambiguous revision, >256 commits per side, patch/blob memory budget exceeded, or corrupt object | `LBR-CLI-003` / `LBR-CLI-002` / `LBR-REPO-002` | `128` |
 | Repository or config read failure | `LBR-IO-001` | `128` |
-| Invalid CLI argument count, invalid `--diff-merges`, or flag conflict | `LBR-CLI-002` | `129` |
+| Invalid CLI argument count, empty/non-numeric `--abbrev`, invalid `--diff-merges`, unsupported `--stat=<...>`, or flag conflict | `LBR-CLI-002` | `129` |

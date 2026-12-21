@@ -274,6 +274,7 @@ porcelain_v2_unmerged_row_from_subdirectory_keeps_real_worktree_mode	lane:cwd	ch
 porcelain_v2_unmerged_u_line	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 prior_chunk_cli_upload_consumes_cached_layout_and_rejects_source_change	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 protocol_object_format_mismatch_error_contract	lane:cwd	B3-07 object-format mismatch stable-code contract across fetch/pull/remote/push; serial(cwd) while spawning CLI subprocesses
+pull_negative_refspecs_filter_configured_and_explicit_fetches	lane:env	reads and forwards LLVM_PROFILE_FILE/LIBRA_STORAGE_BACKEND through PlEnv::run_with_env; explicit serial(env) protects process-environment dependencies
 pull_rejects_sha256_git_source	lane:cwd	B3-12 local Git sha256 pull reject; serial(cwd) while spawning CLI subprocesses
 r2_connection_basic	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
 racily_clean_entry_is_content_compared_not_trusted	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)

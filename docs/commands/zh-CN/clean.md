@@ -15,6 +15,8 @@ libra clean -f [-d] [-x | -X] [-e <pattern> | --exclude <pattern>]... [--json] [
 
 默认情况下，只移除文件，并遵守共享 Git/Libra ignore 来源（忽略文件会被跳过）：`.gitignore`、worktree 本地 `info/exclude`（`.libra/info/exclude`，Git 或双布局树还包括 `.git/info/exclude`）、`core.excludesFile` 与 `.libraignore`——就近目录优先，同目录 `.libraignore` 高于 `.gitignore`；完整优先级见 [check-ignore.md](check-ignore.md)。`-d` 标志选择同时移除未跟踪目录；`-x` 选择移除原本会受 ignore 规则保护的文件；`-X` 会反转规则，使得*只有*被忽略文件会被移除。每个候选路径都会被规范化并验证位于工作树根目录内，然后才删除，从而防止 symlink-escape 攻击。
 
+如果已跟踪 `.gitignore` 被标记为 `skip-worktree`，且其 worktree 副本不存在，`clean` 会把 stage-0 索引 blob 作为该目录的 `.gitignore` 读取。worktree 副本存在时仍优先读取磁盘；若删除已跟踪 `.gitignore` 时**没有** `skip-worktree` 标记，则不会重新启用索引中的规则。普通清理与 `-X` 使用同一套索引规则，`-x` 仍禁用标准 ignore 来源。
+
 可选 pathspec 通过共享 pathspec 引擎限制 clean 候选——与 `ls-files`/`status` 及写命令（`add`/`rm`/`restore`）同一 matcher：glob、`:(exclude)`、`:(top)`、`:(icase)`、`:(literal)`、`:(glob)` 与子目录相对语义。删除面按构造保持安全：候选恒为 untracked-only，exclusion magic 只能收窄集合，`-n` 预览集与 `-f` 实删集完全相同，空字符串 pathspec 被拒绝而不会扩大为全树。
 
 **嵌套仓库**（子目录中自带 `.git` 或 `.libra` 条目）在单 `-f` 下受保护：其文件不会被列为候选，包含它的父目录不会被删除，`-n` 也不会列出它。显式 pathspec 同样受保护：`clean -f foo/`、`clean -f foo/file` 以及包含嵌套仓库的 `clean -f parent/` 都会保留嵌套仓库内的全部文件。这对应 Git 默认的 `REMOVE_DIR_KEEP_NESTED_GIT`（单 force 时保留嵌套工作树）。

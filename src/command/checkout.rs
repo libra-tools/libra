@@ -1104,6 +1104,13 @@ async fn run_checkout(
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         ));
     }
+    if args.orphan_branch.is_some() && args.track.is_some() {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal("'--orphan' cannot be used with '-t'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
     if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
         return Err(CheckoutError::DelegatedCli(
             CliError::command_usage(
@@ -1166,6 +1173,44 @@ async fn run_checkout(
             )
             .with_stable_code(StableErrorCode::CliInvalidArguments),
         ));
+    }
+
+    // Ordinary positional paths cannot be combined with branch switching or
+    // creation. Keep patch, pathspec-from-file, and conflict-stage diagnostics
+    // on their existing paths; this preflight covers only the Git-compatible
+    // switch/path conflicts handled here.
+    if !args.patch && !args.ours && !args.theirs && !args.pathspec.is_empty() {
+        if args.detach {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "git checkout: --detach does not take a path argument '{}'",
+                    args.pathspec[0]
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
+        if args.track.is_some() {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal("'--track' cannot be used with updating paths")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
+        if let Some(branch) = args
+            .new_branch
+            .as_deref()
+            .or(args.force_new_branch.as_deref())
+            .or(args.orphan_branch.as_deref())
+        {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "Cannot update paths and switch to branch '{branch}' at the same time."
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
     }
 
     if args.patch || !args.pathspec.is_empty() || args.pathspec_from_file.is_some() {
@@ -1484,7 +1529,8 @@ async fn run_checkout(
                 restore: None,
             });
         }
-        let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
+        let target_commit =
+            resolve_checkout_branch_create_startpoint(start_point.as_deref(), &new_branch).await?;
         let planned_tracking = branch::plan_checkout_branch_tracking(
             &new_branch,
             start_point.as_deref(),
@@ -1551,7 +1597,8 @@ async fn run_checkout(
                 restore: None,
             });
         }
-        let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
+        let target_commit =
+            resolve_checkout_branch_create_startpoint(start_point.as_deref(), &new_branch).await?;
         let planned_tracking = branch::plan_checkout_branch_tracking(
             &new_branch,
             start_point.as_deref(),
@@ -6497,6 +6544,24 @@ async fn resolve_checkout_new_branch_name(raw: &str) -> Result<String, CheckoutE
         )),
         Err(_) => Ok(raw.to_string()),
     }
+}
+
+async fn resolve_checkout_branch_create_startpoint(
+    start_point: Option<&str>,
+    new_branch: &str,
+) -> Result<ObjectHash, CheckoutError> {
+    resolve_checkout_create_startpoint(start_point)
+        .await
+        .map_err(|error| match error {
+            CheckoutError::InvalidObjectName(start_point) => CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "'{start_point}' is not a commit and a branch '{new_branch}' cannot be created from it"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+            ),
+            other => other,
+        })
 }
 
 async fn resolve_checkout_create_startpoint(

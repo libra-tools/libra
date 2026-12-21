@@ -75,7 +75,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | Count | `-c` | `--count` | 只显示每个文件的匹配行数。 |
 | Files with matches | `-l` | `--files-with-matches` | 只显示包含匹配的文件名。 |
 | Files without matches | `-L` | `--files-without-matches` | 只显示不包含匹配的文件名。 |
-| Line number | `-n` | `--line-number` | 为每个匹配行加上 1-based 行号前缀。 |
+| Line number | `-n` | `--line-number` / `--no-line-number` | 为匹配行加上 1-based 行号前缀，或显式抑制行号。正负开关覆盖 `grep.linenumber`，彼此之间后出现者生效。 |
 | Word regexp | `-w` | `--word-regexp` | 仅匹配模式构成完整单词的行（由单词边界包围）。 |
 | Invert match | `-v` | `--invert-match` | 选择不匹配的行，而不是匹配行。 |
 | Byte offset | `-b` | `--byte-offset` | 显示每行第一个匹配的 0-based 字节偏移（保持各原子命中起点最小值规则，与 `--column` 独立）。 |
@@ -463,7 +463,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | Count | `-c` / `--count` | `-c` / `--count` | N/A |
 | 有匹配的文件 | `-l` / `--files-with-matches` | `-l` / `--files-with-matches` | N/A |
 | 无匹配的文件 | `-L` / `--files-without-matches` | `-L` / `--files-without-match` | N/A |
-| 行号 | `-n` / `--line-number` | `-n` / `--line-number` | N/A |
+| 行号 | `-n` / `--line-number`、`--no-line-number` | `-n` / `--line-number`、`--no-line-number` | N/A |
 | 单词正则 | `-w` / `--word-regexp` | `-w` / `--word-regexp` | N/A |
 | 反向匹配 | `-v` / `--invert-match` | `-v` / `--invert-match` | N/A |
 | 字节偏移 | `-b` / `--byte-offset` | 不支持 | N/A |
@@ -485,6 +485,10 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | JSON 输出 | 内置 JSON 结构 | 不支持 | N/A |
 
 注意：jj 没有内置 grep 命令。用户依赖 `grep`、`rg` 或 `ag` 等外部工具进行文本搜索。
+
+## 行号输出
+
+对于位置修订与 `--tree` 的人读输出，`grep.linenumber=true` 默认启用行号前缀；未配置或配置为 false 时，既有无行号输出保持不变。显式 `-n` / `--line-number` 与 `--no-line-number` 优先于配置；正负开关同时出现时，后出现者生效。既有 `-b` / `--byte-offset` 格式（包括行号与 0-based 偏移字段）保持不变。
 
 ## 颜色
 

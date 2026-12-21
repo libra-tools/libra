@@ -18,6 +18,8 @@ libra clone [OPTIONS] <REMOTE_REPO> [LOCAL_PATH]
 
 对于裸克隆，不会执行工作树检出，仓库目录本身会直接成为对象存储。裸克隆不会创建 `.libraignore`。
 
+本地 Git 源可以是工作树根目录、其 `.git` 目录，或 separate-gitdir 工作树的 `.git` gitfile。这些形式指向同一个源仓库，并以只读方式打开；路径本身就是 Git 目录时不会去掉其 `.git` 后缀。克隆将广告的 objects 与 refs 导入新的 Libra 仓库，构建目标 index，并物化选中的工作树；不会把源转换成 `.libra`，也不修改源的 index 或工作树。相对 `gitdir:` 指针相对于 gitfile 解析，失效指针会失败且不留下目标目录。使用 `--no-local` transport 语义时，Git 目录源支持协商 `--depth`；这不改变本地 Libra 源独立的 depth 行为。
+
 本地 Git v2 bundle 可作为源：排除仓库目录后依次尝试 `<path>.bundle` 与 `<path>`。默认目标目录名去掉 `.bundle` 后缀。`HEAD` 取自 bundle 的 `HEAD` 行；没有该行时，若 bundle 含默认分支则检出它，否则不创建本地分支。普通路径上的 `--depth` 会按本地克隆警告忽略。`remote.origin.url` 记录 bundle 的绝对路径。
 
 ## 全局配置 Schema 保护
@@ -128,6 +130,8 @@ libra clone --ref-storage-format=sqlite git@github.com:user/repo.git
 ### `-l, --local` / `--no-local`
 
 对齐 Git：对**普通本地 Git 路径**选择「本地克隆」还是传输。非浅源的普通路径默认走本地克隆（`-l`/`--local` 也恢复该语义）：`--depth`、`--shallow-since`、`--shallow-exclude`、`--filter` 被忽略，并输出 Git 原文警告（`warning: --depth is ignored in local clones; use file:// instead.` 及其对应行）。已有浅边界的 Git 源走传输，以保留边界。`--no-local` 或 `file://` 走传输并尊重 `--depth`。Libra 仍从不硬链接，始终复制对象。两 flag 互相覆盖，最后出现者生效。本地 Libra 源不变：普通路径与 `file://` 上的 `--depth` 都以 `LBR-REPO-002` fail-closed。
+
+若本地 Libra 源目录同时包含有效的 `.libra` 工作树存储和位于根目录的另一套裸存储，refs、HEAD 与对象均以 `.libra` 存储为准。根目录裸存储不会覆盖工作树，也不会被修改。该选择适用于默认本地克隆、`--bare`、`--no-local` 以及后续本地 fetch。
 
 ```bash
 libra clone -l /path/to/source /path/to/dest

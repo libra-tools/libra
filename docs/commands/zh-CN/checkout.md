@@ -60,11 +60,11 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | `-b` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 创建新分支并切换到它。在尚无提交的 unborn orphan 分支上且未给 `<start-point>` 时，只将 unborn `HEAD` 改指向 `<name>` 并保留索引与工作树，原 unborn 分支不留引用。 |
 | `-B` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 强制创建/重置分支并切换到它；已有分支会被重置到该提交，并保留可与目标树安全合并的已暂存/未暂存改动（冲突时以 `LBR-CONFLICT-002` 拒绝）。 |
 | | `[<start-point>]` | 位置参数 | 与 `-b`、`-B` 或 `--orphan` 搭配使用的可选提交、标签或分支 |
-| | `--orphan` | `<new-branch> [<start-point>]` | 创建 unborn orphan 分支并把 `HEAD` 切到该分支（首个提交无 parent）。不带 `<start-point>` 时保留当前索引与工作树；带 `<start-point>` 时按起点树填充索引与工作树（无效起点返回 `LBR-CLI-003`），覆盖保护会在已暂存/未暂存/未跟踪冲突时以 `LBR-CONFLICT-002` 拒绝并列出冲突路径，写入中途失败时原子回滚（`LBR-IO-002`）。 |
+| | `--orphan` | `<new-branch> [<start-point>]` | 创建 unborn orphan 分支并把 `HEAD` 切到该分支（首个提交无 parent）。不带 `<start-point>` 时保留当前索引与工作树；带 `<start-point>` 时按起点树填充索引与工作树（无效起点返回 `LBR-CLI-003`），覆盖保护会在已暂存/未暂存/未跟踪冲突时以 `LBR-CONFLICT-002` 拒绝并列出冲突路径，写入中途失败时原子回滚（`LBR-IO-002`）。显式 `-t`/`--track` 在任何状态改变前以 `fatal: '--orphan' cannot be used with '-t'`（`LBR-CLI-002`）拒绝。 |
 | `-f` | `--force` | | 即使索引或工作树与 `HEAD` 有差异仍强制切换：丢弃已跟踪修改、删除挡路普通文件或前导目录符号链接（不触碰符号链接目标）、替换含未跟踪文件的非空普通目录（如 `destdir/`），并将未合并冲突阶段消解为 stage 0。删除路径时绝不跟随前导符号链接。与 `-m`/`--merge` 互斥（`LBR-CLI-002`）。 |
 | `-m` | `--merge` | | 切换分支时对当前分支、工作树/索引与目标分支执行三方合并。无冲突时直接切换并保留合并结果；有冲突时切换到目标分支、写入冲突标记并在索引记录 stage 1/2/3（可用 `checkout -f <branch>` 消解为 stage 0）。写入失败时原子回滚（`LBR-IO-002`）。与 `-f`/`--force` 互斥（`LBR-CLI-002`）。 |
-| `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128）。与 `-b/-B/--orphan` 及 `--pathspec-from-file` 互斥（`LBR-CLI-002`）。不输出上游追踪状态。 |
-| `-t` | `--track` | `[=direct\|inherit]` | 通过 `-b` / `-B` 创建或重置分支时设置上游追踪，或在不带 `-b` / `-B` 时从 `<remote>/<branch>` 自动推导本地分支名并创建切换（如 `libra checkout --track origin/main`）。不带值的 `-t` / `--track` 等同 `--track=direct`（直接追踪起点，本地分支使用 `remote = .`）；`--track=inherit` 复制本地起点分支的上游配置；非法值以 `LBR-CLI-002` 拒绝。未显式指定 `--track` 或 `--no-track` 时按 `branch.autoSetupMerge`（默认 `true`，支持 `always`/`inherit`/`false`/`simple`）决定是否自动配置上游。与 `--no-track` 互覆盖（后出现者生效）。 |
+| `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128）。与 `-b/-B/--orphan` 及 `--pathspec-from-file` 互斥（`LBR-CLI-002`）。普通位置 pathspec（无论是否带 `--`）均在修改状态前以 `fatal: git checkout: --detach does not take a path argument '<path>'`（`LBR-CLI-002`）拒绝。不输出上游追踪状态。 |
+| `-t` | `--track` | `[=direct\|inherit]` | 通过 `-b` / `-B` 创建或重置分支时设置上游追踪，或在不带 `-b` / `-B` 时从 `<remote>/<branch>` 自动推导本地分支名并创建切换（如 `libra checkout --track origin/main`）。不带值的 `-t` / `--track` 等同 `--track=direct`（直接追踪起点，本地分支使用 `remote = .`）；`--track=inherit` 复制本地起点分支的上游配置；非法值以 `LBR-CLI-002` 拒绝。显式 tracking 与更新位置 path 联用时，在修改状态前以 `fatal: '--track' cannot be used with updating paths`（`LBR-CLI-002`）拒绝。未显式指定 `--track` 或 `--no-track` 时按 `branch.autoSetupMerge`（默认 `true`，支持 `always`/`inherit`/`false`/`simple`）决定是否自动配置上游。与 `--no-track` 互覆盖（后出现者生效）。 |
 | | `--no-track` | | 创建或重置分支时不设置上游追踪配置，覆盖 `branch.autoSetupMerge` 及更早出现的 `--track`。 |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
 | | `--progress` | | 显示进度状态。为 Git 兼容而接受（包括 `--quiet --progress` 组合）；no-op，Libra 的 checkout 从不渲染进度条。与 `--no-progress` 互为最后出现者生效。 |
@@ -331,12 +331,17 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 | 本地分支/detached 切换（包括显式 `-b` / `-B` 创建/重置分支）需要移除或替换已跟踪 gitlink 的非空目录 | `LBR-CONFLICT-002` | "refusing to replace non-empty worktree directory '{path}'"；请先将目录内文件安全移到其他位置再重试。 | 128 |
 | 内部分支被阻止 | `LBR-CLI-003` | "checking out '{name}' branch is not allowed" | 128 |
 | 创建内部分支被阻止 | `LBR-CLI-003` | "creating/switching to '{name}' branch is not allowed" | 128 |
-| 找不到分支或 start-point（无远程匹配） | `LBR-CLI-003` | "path specification '{name}' did not match any files known to libra" | 129 |
+| 找不到分支（无远程匹配） | `LBR-CLI-003` | "path specification '{name}' did not match any files known to libra" | 129 |
 | 没有可解析的上一 checkout 目标 | `LBR-CLI-003` | "no previous checkout target is available" | 129 |
 | 读取上一 checkout reflog 失败 | `LBR-IO-001` | "failed to read the current worktree HEAD reflog: ..." | 128 |
 | 上一 checkout 记录损坏或目标 commit 不可读 | `LBR-REPO-002` | "the current worktree HEAD navigation record is invalid: ..." | 128 |
 | Path 模式中 pathspec 不匹配 | `LBR-CLI-003` | "pathspec '{path}' did not match any files" | 128 |
-| `-b` 与 path 模式组合 | `LBR-CLI-002` | "checkout path mode cannot be combined with -b" | 128 |
+| patch 或 `--pathspec-from-file` 与 `-b`/`-B`/`--orphan` 组合 | `LBR-CLI-002` | "checkout path mode cannot be combined with {flag}" | 128 |
+| `--detach` 与位置 path 组合 | `LBR-CLI-002` | "git checkout: --detach does not take a path argument '{path}'" | 128 |
+| `--orphan` 与显式 tracking 组合 | `LBR-CLI-002` | "'--orphan' cannot be used with '-t'" | 128 |
+| 显式 tracking 与更新 paths 组合 | `LBR-CLI-002` | "'--track' cannot be used with updating paths" | 128 |
+| `-b`/`-B`/`--orphan` 同时给出 start point 与额外 path | `LBR-CLI-002` | "Cannot update paths and switch to branch '{name}' at the same time." | 128 |
+| `-b`/`-B` 的 start point 不是 commit | `LBR-CLI-003` | "'{start-point}' is not a commit and a branch '{name}' cannot be created from it" | 128 |
 | 当前分支（no-op） | N/A | 打印 "Already on {branch}" 并成功 | 0 |
 | 分支存储查询失败 | `LBR-IO-001` | "failed to resolve checkout target: {detail}" | 128 |
 | 分支引用损坏 | `LBR-REPO-002` | "failed to resolve checkout target: {detail}" | 128 |

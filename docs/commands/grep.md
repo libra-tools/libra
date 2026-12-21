@@ -76,7 +76,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Count | `-c` | `--count` | Show only the number of matching lines for each file. |
 | Files with matches | `-l` | `--files-with-matches` | Show only the names of files that contain matches. |
 | Files without matches | `-L` | `--files-without-matches` | Show only the names of files that do not contain matches. |
-| Line number | `-n` | `--line-number` | Prefix each matching line with its 1-based line number. |
+| Line number | `-n` | `--line-number` / `--no-line-number` | Prefix matching lines with their 1-based line numbers, or explicitly suppress them. The positive and negative flags override `grep.linenumber` and each other (last wins). |
 | Word regexp | `-w` | `--word-regexp` | Match only lines where the pattern forms a complete word (surrounded by word boundaries). |
 | Invert match | `-v` | `--invert-match` | Select non-matching lines instead of matching lines. |
 | Byte offset | `-b` | `--byte-offset` | Show the 0-based byte offset of the first match on each line. |
@@ -467,7 +467,7 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Count | `-c` / `--count` | `-c` / `--count` | N/A |
 | Files with matches | `-l` / `--files-with-matches` | `-l` / `--files-with-matches` | N/A |
 | Files without matches | `-L` / `--files-without-matches` | `-L` / `--files-without-match` | N/A |
-| Line number | `-n` / `--line-number` | `-n` / `--line-number` | N/A |
+| Line number | `-n` / `--line-number`, `--no-line-number` | `-n` / `--line-number`, `--no-line-number` | N/A |
 | Word regexp | `-w` / `--word-regexp` | `-w` / `--word-regexp` | N/A |
 | Invert match | `-v` / `--invert-match` | `-v` / `--invert-match` | N/A |
 | Byte offset | `-b` / `--byte-offset` | Not supported | N/A |
@@ -488,6 +488,10 @@ jj does not have a built-in grep command. Users are expected to use external too
 | JSON output | Built-in JSON structure | Not supported | N/A |
 
 Note: jj does not have a built-in grep command. Users rely on external tools like `grep`, `rg`, or `ag` for text search.
+
+## Line-number output
+
+For human output from positional revisions and `--tree`, `grep.linenumber=true` enables line-number prefixes by default. If the setting is absent or false, the existing output without line numbers is unchanged. Explicit `-n` / `--line-number` and `--no-line-number` take precedence over the setting; when both positive and negative flags are present, the last one wins. The existing `-b` / `--byte-offset` format, including its line-number and 0-based offset fields, is unchanged.
 
 ## Color Output
 

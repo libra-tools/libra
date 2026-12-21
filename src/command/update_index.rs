@@ -144,10 +144,11 @@ pub struct UpdateIndexArgs {
 
     /// Re-stat the index against the working tree (git's `--refresh`):
     /// entries whose stat changed but whose content still matches are
-    /// re-statted silently; modified files print `<path>: needs update` and
-    /// the command exits 1. Entries marked assume-unchanged (`CE_VALID`) are
-    /// skipped without clearing the bit. `-q`/`--ignore-missing`/`--unmerged`
-    /// must precede `--refresh`, exactly as in git (options are processed in order).
+    /// re-statted silently; modified files print `<path>: needs update` to
+    /// stderr and the command exits 1. Entries marked assume-unchanged
+    /// (`CE_VALID`) are skipped without clearing the bit.
+    /// `-q`/`--ignore-missing`/`--unmerged` must precede `--refresh`, exactly
+    /// as in git (options are processed in order).
     #[clap(long)]
     pub refresh: bool,
 
@@ -1336,7 +1337,8 @@ fn process_one_path(
     let has_higher_stages = [1u8, 2, 3]
         .iter()
         .any(|stage| index.get(path_str, *stage).is_some());
-    let tracked = index.tracked(path_str, 0) || has_higher_stages;
+    let has_stage0 = index.get(path_str, 0).is_some();
+    let tracked = has_stage0 || has_higher_stages;
     if !tracked && !ctx.add {
         return Err(usage(format!(
             "cannot add '{path_str}' to the index without --add (it is not already tracked)"
@@ -1344,7 +1346,14 @@ fn process_one_path(
     }
 
     let absolute = resolve_within_worktree(path_str, workdir).map_err(usage)?;
-    let entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
+    let mut entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
+    if file_mode
+        && ctx.chmod.is_some()
+        && let Some(previous) = index.get(path_str, 0)
+        && previous.mode & 0o170000 == entry.mode & 0o170000
+    {
+        entry.mode = previous.mode;
+    }
     if has_higher_stages {
         if let Some(undo) = capture_resolve_undo_for_path(
             index,
@@ -2048,14 +2057,15 @@ fn all_refresh_candidates(index: &Index) -> Vec<PathBuf> {
     names.into_iter().collect()
 }
 
-/// Render the git-matching refresh lines in index order: `<path>: needs
+/// Render human refresh diagnostics in index order: `<path>: needs
 /// update` and `<path>: needs merge` (missing files render as needs-update,
-/// exactly like git's `deleted_fmt`).
+/// exactly like git's `deleted_fmt`). Issue #1272 requires stderr so stdout
+/// remains empty for machine consumers.
 fn render_refresh_report(report: &refresh::RefreshReport, output: &OutputConfig) {
     if output.is_json() || output.quiet {
         return;
     }
-    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
     for (path, kind) in &report.events {
         let suffix = match kind {
             refresh::RefreshEventKind::NeedsMerge => "needs merge",
@@ -2063,7 +2073,7 @@ fn render_refresh_report(report: &refresh::RefreshReport, output: &OutputConfig)
                 "needs update"
             }
         };
-        let _ = writeln!(stdout, "{}: {suffix}", path.display());
+        let _ = writeln!(stderr, "{}: {suffix}", path.display());
     }
 }
 

@@ -188,6 +188,10 @@ pub struct CommitArgs {
     )]
     pub file: Option<String>,
 
+    #[doc(hidden)]
+    #[arg(skip)]
+    pub prefetched_file_bytes: Option<Vec<u8>>,
+
     /// Use the contents of FILE as the initial commit message (seeds the editor,
     /// or is used directly with --no-edit), matching `git commit -t`. Falls back
     /// to the `commit.template` config when unset. Ignored when a message source
@@ -787,6 +791,9 @@ pub enum CommitError {
     #[error("failed to read message file '{path}': {detail}")]
     MessageFileRead { path: String, detail: String },
 
+    #[error("a NUL byte in commit log message not allowed")]
+    NulInCommitMessage,
+
     #[error("could not read commit template '{path}': {detail}")]
     TemplateRead { path: String, detail: String },
 
@@ -996,6 +1003,9 @@ impl From<CommitError> for CliError {
             CommitError::MessageFileRead { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            CommitError::NulInCommitMessage => CliError::failure(error.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             CommitError::MessageFileWrite { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
             }
@@ -3888,7 +3898,12 @@ async fn resolve_final_message(
     } else if args.has_message() {
         Some(join_message_paragraphs(&args.effective_messages()))
     } else if let Some(file_path) = &args.file {
-        let (text, had_non_utf8) = read_message_file_arg(file_path, commit_encoding).await?;
+        let (text, had_non_utf8) = read_message_file_arg(
+            file_path,
+            commit_encoding,
+            args.prefetched_file_bytes.as_deref(),
+        )
+        .await?;
         if had_non_utf8 {
             eprintln!("{NON_UTF8_COMMIT_MESSAGE_WARNING}");
         }
@@ -5082,16 +5097,9 @@ async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
     Ok(buf)
 }
 
-/// Read `-F <file>` or `-F -` (stdin) as bounded raw bytes. When
-/// `commit_encoding` is configured (non-UTF-8), decode using that encoding
-/// without triggering the UTF-8 warning; otherwise validate/normalize per Git's
-/// `ensure_utf8`.
-async fn read_message_file_arg(
-    file_path: &str,
-    commit_encoding: Option<&str>,
-) -> Result<(String, bool), CommitError> {
-    let raw_bytes = if file_path == "-" {
-        read_bounded_bytes(tokio::io::stdin(), "-").await?
+async fn read_message_file_bytes(file_path: &str) -> Result<Vec<u8>, CommitError> {
+    if file_path == "-" {
+        read_bounded_bytes(tokio::io::stdin(), "-").await
     } else {
         let file = tokio::fs::File::open(file_path).await.map_err(|error| {
             CommitError::MessageFileRead {
@@ -5099,15 +5107,45 @@ async fn read_message_file_arg(
                 detail: error.to_string(),
             }
         })?;
-        read_bounded_bytes(file, file_path).await?
+        read_bounded_bytes(file, file_path).await
+    }
+}
+
+pub(crate) async fn preflight_before_operation_boundary(args: &mut CommitArgs) -> CliResult<()> {
+    let Some(file_path) = args.file.as_deref() else {
+        return Ok(());
     };
+    let raw_bytes = read_message_file_bytes(file_path).await?;
+    if raw_bytes.contains(&0) {
+        return Err(CommitError::NulInCommitMessage.into());
+    }
+    args.prefetched_file_bytes = Some(raw_bytes);
+    Ok(())
+}
+
+/// Read bounded `-F` bytes, rejecting NUL before decoding or UTF-8 normalization.
+async fn read_message_file_arg(
+    file_path: &str,
+    commit_encoding: Option<&str>,
+    prefetched_bytes: Option<&[u8]>,
+) -> Result<(String, bool), CommitError> {
+    let owned_bytes;
+    let raw_bytes = if let Some(bytes) = prefetched_bytes {
+        bytes
+    } else {
+        owned_bytes = read_message_file_bytes(file_path).await?;
+        &owned_bytes
+    };
+    if raw_bytes.contains(&0) {
+        return Err(CommitError::NulInCommitMessage);
+    }
     if let Some(enc) = commit_encoding {
         Ok((
-            libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+            libra_core::utils::i18n::decode_to_utf8(raw_bytes, Some(enc)),
             false,
         ))
     } else {
-        Ok(ensure_commit_message_utf8(&raw_bytes))
+        Ok(ensure_commit_message_utf8(raw_bytes))
     }
 }
 

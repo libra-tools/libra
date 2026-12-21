@@ -39,6 +39,185 @@ fn setup_rebased_ranges_repo() -> tempfile::TempDir {
     repo
 }
 
+fn rev_parse(repo: &Path, revision: &str) -> String {
+    let output = run_libra_command(&["rev-parse", revision], repo);
+    assert_cli_success(&output, &format!("rev-parse {revision}"));
+    String::from_utf8(output.stdout)
+        .expect("rev-parse stdout is UTF-8")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn range_diff_issue1276_abbrev_width_and_last_wins() {
+    let repo = setup_rebased_ranges_repo();
+    let p = repo.path();
+    let left_same = rev_parse(p, "v1~2");
+    let left_edit = rev_parse(p, "v1~1");
+    let left_dropped = rev_parse(p, "v1");
+    let right_same = rev_parse(p, "v2~2");
+    let right_edit = rev_parse(p, "v2~1");
+    let right_added = rev_parse(p, "v2");
+
+    let default = run_libra_command(&["range-diff", "v1...v2"], p);
+    assert_cli_success(&default, "range-diff default abbreviation");
+    let bare = run_libra_command(&["range-diff", "--abbrev", "v1...v2"], p);
+    assert_cli_success(&bare, "range-diff bare --abbrev");
+    assert_eq!(bare.stdout, default.stdout);
+
+    let assert_headers = |stdout: &[u8], width: usize| {
+        let text = String::from_utf8_lossy(stdout);
+        let headers: Vec<String> = text
+            .lines()
+            .filter(|line| !line.starts_with(' '))
+            .map(ToString::to_string)
+            .collect();
+        let missing = "-".repeat(width);
+        let expected = vec![
+            format!(
+                "1:  {} = 1:  {} feat: unchanged",
+                &left_same[..width],
+                &right_same[..width]
+            ),
+            format!(
+                "2:  {} ! 2:  {} feat: edit v2",
+                &left_edit[..width],
+                &right_edit[..width]
+            ),
+            format!(
+                "3:  {} < -:  {missing} feat: dropped",
+                &left_dropped[..width]
+            ),
+            format!("-:  {missing} > 3:  {} feat: added", &right_added[..width]),
+        ];
+        assert_eq!(headers, expected);
+    };
+
+    assert_headers(&default.stdout, 7);
+    for option in ["--abbrev=1", "--abbrev=3", "--abbrev=4"] {
+        let output = run_libra_command(&["range-diff", option, "v1...v2"], p);
+        assert_cli_success(&output, &format!("range-diff {option}"));
+        assert_headers(&output.stdout, 4);
+    }
+    for (options, width) in [
+        (vec!["--abbrev=10"], 10),
+        (vec!["--abbrev=0"], 40),
+        (vec!["--abbrev=40"], 40),
+        (vec!["--abbrev=41"], 40),
+        (vec!["--abbrev=100"], 40),
+        (vec!["--no-abbrev"], 40),
+        (vec!["--no-abbrev", "--abbrev=10"], 10),
+        (vec!["--abbrev=10", "--no-abbrev"], 40),
+    ] {
+        let mut args = vec!["range-diff"];
+        args.extend(options);
+        args.push("v1...v2");
+        let output = run_libra_command(&args, p);
+        assert_cli_success(&output, &format!("range-diff {args:?}"));
+        assert_headers(&output.stdout, width);
+    }
+}
+
+#[test]
+fn range_diff_issue1276_abbrev_invalid_values() {
+    let repo = setup_rebased_ranges_repo();
+    for value in ["", "abc"] {
+        let option = format!("--abbrev={value}");
+        let output = run_libra_command(&["range-diff", &option, "v1...v2"], repo.path());
+        assert_eq!(output.status.code(), Some(129), "range-diff {option}");
+        assert!(output.stdout.is_empty(), "range-diff {option} stdout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("option `abbrev' expects a numerical value"),
+            "range-diff {option} stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn range_diff_issue1276_stat_exact_output() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\n";
+    commit_file(p, "file.txt", base, "base");
+
+    assert_cli_success(&run_libra_command(&["switch", "-c", "v1"], p), "create v1");
+    commit_file(
+        p,
+        "file.txt",
+        &base.replace("line 6", "old change"),
+        "shared subject for a sufficiently similar patch",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "back to main");
+    assert_cli_success(&run_libra_command(&["switch", "-c", "v2"], p), "create v2");
+    commit_file(
+        p,
+        "file.txt",
+        &base.replace("line 6", "new change"),
+        "shared subject for a sufficiently similar patch",
+    );
+
+    let left = rev_parse(p, "v1");
+    let right = rev_parse(p, "v2");
+    let output = run_libra_command(&["range-diff", "--stat", "main..v1", "main..v2"], p);
+    assert_cli_success(&output, "range-diff --stat");
+    let header = format!(
+        "1:  {} ! 1:  {} shared subject for a sufficiently similar patch\n",
+        &left[..7],
+        &right[..7]
+    );
+    let expected =
+        format!("{header}     a => b | 2 +-\n     1 file changed, 1 insertion(+), 1 deletion(-)\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+    let suppressed = run_libra_command(
+        &["range-diff", "--stat", "--no-patch", "main..v1", "main..v2"],
+        p,
+    );
+    assert_cli_success(&suppressed, "range-diff --stat --no-patch");
+    assert_eq!(String::from_utf8_lossy(&suppressed.stdout), header);
+
+    let restored = run_libra_command(
+        &["range-diff", "--no-patch", "--stat", "main..v1", "main..v2"],
+        p,
+    );
+    assert_cli_success(&restored, "range-diff --no-patch --stat");
+    assert_eq!(String::from_utf8_lossy(&restored.stdout), expected);
+}
+
+#[test]
+fn range_diff_issue1276_existing_option_controls() {
+    let repo = setup_rebased_ranges_repo();
+    let p = repo.path();
+    for options in [
+        vec!["--no-color"],
+        vec!["--creation-factor=60"],
+        vec!["--notes=review"],
+        vec!["--notes=review", "--no-notes"],
+    ] {
+        let mut args = vec!["range-diff"];
+        args.extend(options);
+        args.push("v1...v2");
+        let output = run_libra_command(&args, p);
+        assert_cli_success(&output, &format!("range-diff control {args:?}"));
+    }
+
+    for option in ["--range-diff-notes=review", "--stat=80,40"] {
+        let output = run_libra_command(&["range-diff", option, "v1...v2"], p);
+        assert_eq!(output.status.code(), Some(129), "range-diff {option}");
+        assert!(output.stdout.is_empty(), "range-diff {option} stdout");
+    }
+
+    let singular = run_libra_command(&["diff", "--no-rename", "HEAD"], p);
+    assert_eq!(singular.status.code(), Some(129));
+    assert!(singular.stdout.is_empty());
+    assert_cli_success(
+        &run_libra_command(&["diff", "--no-renames", "HEAD"], p),
+        "diff --no-renames control",
+    );
+}
+
 #[test]
 fn range_diff_supports_one_two_and_three_arg_invocation_forms() {
     let repo = setup_rebased_ranges_repo();

@@ -5,12 +5,14 @@
 ## 概要
 
 ```
-libra fetch [OPTIONS] [<repository> [<refspec>]]
+libra fetch [OPTIONS] [<repository> [<refspec>...]]
 ```
 
 ## 说明
 
 命令行 refspec 的目标按 Git `get_local_ref` 规则补全：`refs/…` 原样，`heads/`、`tags/`、`remotes/` 前缀补 `refs/`，其余补为 `refs/heads/<name>`（因此 `main:origin` 写入 `refs/heads/origin`）。匿名 fetch（路径、`./dir` 或裸目录名）会写入该显式目标；不带目标时仍只写 `FETCH_HEAD`；`refs/tags/…` 目标现已支持：tag source 写入 tag object，branch 目标写入 peeled commit；短 source 依次按同名分支、同名 tag、广告的完整对象 id 解析。
+
+本地 Git 源可以是工作树根目录、其 `.git` 目录，或 separate-gitdir 工作树的 `.git` gitfile；这些形式也可用于 `remote.<name>.url`。Libra 只读打开这些源，包括相对于 gitfile 解析的相对 `gitdir:` 指针，并只把所需 objects 导入目标仓库。匿名 fetch 写 `FETCH_HEAD`（以及显式 refspec 目标），不创建 remote-tracking refs；目标 index 与工作树保持不变，源也不会被转换成 `.libra`。
 
 未配置为 remote、且指向一个 Libra 仓库的**裸目录名**会按匿名本地仓库解析：先看当前目录，再看其父目录（同级仓库）。此时与 `libra fetch ./<dir>` 完全一致——只写 `FETCH_HEAD`，不创建远端跟踪引用、不写 `remote.<name>` 配置；既非配置 remote 也不是 Libra 仓库的名字仍以 `remote '<name>' not found`（`LBR-CLI-003`）拒绝。
 
@@ -46,6 +48,34 @@ libra config set --add remote.origin.fetch \
   +refs/heads/*:refs/remotes/origin/*
 ```
 
+source-side 负向 refspec 写作 `^<pattern>`，模式可以是精确名称或含一个 `*`。
+正向与负向 refspec 可以任意混合并出现多次。Libra 先展开所有正向项，再用所有
+负向项过滤远端通告的 **source** 全名，因此参数顺序不会改变选择结果：
+
+```bash
+libra fetch origin \
+  '+refs/heads/*:refs/remotes/origin/*' \
+  '^refs/heads/alternate' '^refs/heads/topic-*'
+```
+
+负向项没有 destination，也不能用 `+` 强制。它匹配通告的 source 全名而不是本地
+destination；短负向名称不会经过 DWIM 展开：`^alternate` 虽被接受，但不匹配
+`refs/heads/alternate`（Git 2.52.0 行为相同）。排除分支时应使用
+`^refs/heads/alternate` 或完整的单 `*` source 模式。
+
+`remote.<name>.fetch` 可同时包含正向与负向值。可重复的
+`fetch.negativeRefSpec=^<pattern>` 会为配置／默认 fetch 追加负向项，且其值本身必须
+以 `^` 开头；该键是 Issue #1265 的 Libra 扩展，并非 Git 2.52.0 支持的配置键。
+显式命令行 source 会覆盖配置中的负向项，而显式命令行负向项会过滤显式正向项。
+
+被排除的 source 在对象 want、tracking-ref 更新与 `FETCH_HEAD` 记录之前移除。
+在默认 tag 处理下，只有负向项的 fetch 会成功，不下载所选对象、不写 remote-tracking
+ref、不自动跟随 tag，并在未指定 `--dry-run` 或 `--no-write-fetch-head` 时写入空
+`FETCH_HEAD`；`--tags` 或 `remote.<name>.tagOpt=--tags` 的独立全 tag 选择仍然生效。
+只有负向项的 fetch 与 `--set-upstream` 同用时会警告必须恰好指定一个分支，且不写
+branch upstream 配置。fetch prune 与 `remote prune` 会保留反向映射后 source 被排除的 destination，即使
+该 source 已从远端删除；配置只有负向映射时，保留该 remote 的现有 tracking 集合。
+
 显式 refspec 覆盖配置映射。形如 `fetch origin dev` 的裸源仍会下载该引用并写入 `FETCH_HEAD`；若已配置的 `remote.<name>.fetch` 并不映射 `dev`，则不会新建远程跟踪分支（对齐单分支克隆；issues/474 CL-05）。`remote add -t` 与 `remote set-branches` 写入的具体 `remote.<name>.fetch` 会被后续 fetch 严格执行；配置变量名大小写不敏感，因此 `remote.origin.Fetch` 之类的拼写也会生效。目标可为 `refs/heads/*`、`refs/remotes/<remote>/*` 或其它合法 `refs/*`（如 `refs/tags/*`；保留 `HEAD` 目标会被拒绝）；`+refs/*:refs/*` 的 mirror refspec 还会映射其它合法的 `refs/*` 名称。多个目标引用、对应 reflog 与 `refs/remotes/<name>/HEAD` 在同一个 SQLite 事务中提交；任何目标被拒绝都会回滚整批引用更新。非快进需要映射前导 `+` 或 `--force`；写入任一 linked worktree 正在 checkout 的本地分支会被拒绝（`core.bare=true` 的裸仓库跳过该检查）。完整 fetch 的有效映射不再包含远端默认 source 分支时，会删除失效的缓存 remote HEAD。显式 `refs/tags/…:<dst>` refspec 会抓取 tag object（及 peeled commit）；全局标签自动跟随仍由 `--tags` / `--no-tags` 控制。
 
 `refs/tags/*` 目标 refspec（精确形式 `refs/tags/<name>:refs/tags/<name>` 或单通配 `refs/tags/*:refs/tags/*`）要求源也位于 `refs/tags/*` 下；把非 tag 源映射到 `refs/tags/*`（如 `+refs/heads/main:refs/tags/x`）会以 `LBR-CLI-002` 拒绝（`a refs/tags/* destination requires a refs/tags/* source`）。新建 tag 始终允许，而更新已有 tag 必须带 `+` 或 `--force`；否则在引用事务内原子拒绝（`LBR-CONFLICT-002`，退出码 `128`，消息 `would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`）：同批所有其它分支/tag、reflog 与 `FETCH_HEAD` 均不写入，仅保留事务前已安装的 pack 对象（与 Git 逐 ref 拒绝并退出 `1` 属有意差异）。若需在配置了 `refs/tags/*` 目标的仓库上降级回旧版本二进制，请先执行 `libra config unset --all remote.origin.fetch`。
@@ -62,7 +92,7 @@ libra config set --add remote.origin.fetch \
 
 refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:refs/rd/*`），不再限于 `refs/heads/` 与 `refs/remotes/<remote>/`；这类引用可被 `show-ref` 列出、也可用 `rev-parse` 解析。若 `refs/remotes/<name>/...` 的 `<name>` 不是已配置 remote，则按全名存储（保持可见），不再挂到未配置的 remote 名下。`refs/tags/*` 目标现已支持（tag source 写 tag object，branch 目标写 peeled commit），保留名 `refs/heads/HEAD` / `refs/remotes/<remote>/HEAD` 仍拒绝。
 
-一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，随后按命令行顺序逐个抓取，`FETCH_HEAD` 也按该顺序记录。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或显式 `--tags` 带回的引用仍带该标记，而自动跟随的标签仅更新 `refs/tags/*`、不写入 `FETCH_HEAD`。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
+一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，正向项按命令行顺序展开，再由所有负向项过滤组合后的集合（与负向项位置无关），`FETCH_HEAD` 按原顺序记录存活的正向项。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或显式 `--tags` 带回的引用仍带该标记，而自动跟随的标签仅更新 `refs/tags/*`、不写入 `FETCH_HEAD`。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
 
 非 `--dry-run` 的成功 fetch 会在命令级维护锁释放后运行与 `libra gc --auto` 相同的判定：触发时（stderr 输出 `Auto packing the repository for optimum performance.`）重整本次取回的 pack，不触发时不输出任何额外内容。`--no-auto-gc` 关闭该步骤；`--dry-run` 不触发。`pull`/`clone` 不触发自动维护（有意差异）。
 

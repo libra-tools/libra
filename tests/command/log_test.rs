@@ -12960,6 +12960,66 @@ fn log_show_signature_and_config_toggle() {
     );
 }
 
+/// I1261-01: byte-exact Git controls for `%w`; decorations remain in LSD-10.
+#[test]
+fn log_pretty_wrap_matches_git_issue_1261() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+    std::fs::write(repo.join("a.txt"), "one\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "This is the sixth commit.", "--no-verify"],
+            &repo,
+        ),
+        "commit",
+    );
+
+    let assert_log = |format: &str, expected: &[u8]| {
+        let output = run_libra_command(&["log", "-1", "--color=never", format], &repo);
+        assert_eq!(output.status.code(), Some(0), "format: {format}");
+        assert!(
+            output.stderr.is_empty(),
+            "format {format} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.as_slice(), expected, "format: {format}");
+    };
+
+    assert_log(
+        "--format=%w(11,1,2)This is the sixth commit.",
+        b" This is\n  the sixth\n  commit.\n",
+    );
+    assert_log(
+        "--format=%w(11,1,2)%s",
+        b" This is\n  the sixth\n  commit.\n",
+    );
+    assert_log("--format=%w(11,,)%s", b"This is the\nsixth\ncommit.\n");
+    assert_log("--format=%w(0,1,2)%s", b" This is the sixth commit.\n");
+    assert_log(
+        "--format=%w(-1,1,2)%s",
+        b"%w(-1,1,2)This is the sixth commit.\n",
+    );
+    assert_log(
+        "--format=format:%w(11,1,2)%s",
+        b" This is\n  the sixth\n  commit.",
+    );
+    assert_log(
+        "--format=tformat:%w(11,1,2)%s",
+        b" This is\n  the sixth\n  commit.\n",
+    );
+}
+
 /// LSD-10 (TC-1727 / TC-1728 / t4202#78,#79): hidden ref namespaces via
 /// `update-ref` (`refs/hidden/*`, `refs/rewritten/*`, `refs/prefetch/*`),
 /// `--clear-decorations` CLI ordering (clearing earlier `--decorate-refs` /

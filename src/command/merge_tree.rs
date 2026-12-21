@@ -11,11 +11,14 @@ use clap::Parser;
 use git_internal::{
     errors::GitError,
     hash::ObjectHash,
-    internal::object::{
-        blob::Blob,
-        commit::Commit,
-        tree::{Tree, TreeItemMode},
-        types::ObjectType,
+    internal::{
+        index::{Index, IndexEntry},
+        object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItemMode},
+            types::ObjectType,
+        },
     },
 };
 use serde::Serialize;
@@ -50,6 +53,7 @@ use crate::{
             read_cascaded_config_value_strict,
         },
         merge_base::{MergeBaseError, merge_bases},
+        tree_plumbing,
     },
     utils::{
         attributes::AttributeSourceKind,
@@ -325,10 +329,16 @@ pub async fn execute_safe(args: MergeTreeArgs, output: &OutputConfig) -> CliResu
     } else {
         args.merge_base.as_deref()
     };
-    let outcome =
-        run_single_write_tree(&args.targets[0], &args.targets[1], merge_base_spec, &ctx).await?;
-
     let quiet = args.quiet || output.quiet;
+    let outcome = run_single_write_tree(
+        &args.targets[0],
+        &args.targets[1],
+        merge_base_spec,
+        !quiet,
+        &ctx,
+    )
+    .await?;
+
     if output.is_json() {
         emit_json_data(
             "merge-tree",
@@ -606,7 +616,8 @@ async fn execute_stdin(
     let mut record_buf = Vec::new();
 
     for (base_spec, branch1, branch2) in requests {
-        let outcome = run_single_write_tree(&branch1, &branch2, base_spec.as_deref(), ctx).await?;
+        let outcome =
+            run_single_write_tree(&branch1, &branch2, base_spec.as_deref(), !quiet, ctx).await?;
         if emit_json {
             try_push_json_batch_outcome(
                 &mut batch,
@@ -855,6 +866,7 @@ async fn run_single_write_tree(
     branch1: &str,
     branch2: &str,
     explicit_merge_base: Option<&str>,
+    persist: bool,
     env: &MergeTreeEnv,
 ) -> CliResult<WriteTreeOutcome> {
     let mut virtual_blobs: HashMap<ObjectHash, Vec<u8>> = HashMap::new();
@@ -998,7 +1010,7 @@ async fn run_single_write_tree(
         &their_snap,
         &passthrough_gitlinks,
         MergeRunParams {
-            persist: true,
+            persist,
             depth: 0,
             favor: env.strategy.favor,
             whitespace: env.strategy.whitespace,
@@ -1740,8 +1752,20 @@ fn merge_snapshots(
         );
     }
 
-    let tree_oid = create_tree_from_items_map(&final_items)
-        .map_err(|err| CliError::from(PullMergeError::TreeCreate(err)))?;
+    let tree_oid = if params.persist {
+        create_tree_from_items_map(&final_items)
+            .map_err(|err| CliError::from(PullMergeError::TreeCreate(err)))?
+    } else {
+        // Compute the result ID without persisting the ephemeral index or tree objects.
+        let mut index = Index::new();
+        for (path, entry) in &final_items {
+            let mut index_entry = IndexEntry::new_from_blob(path_to_posix(path), entry.hash, 0);
+            index_entry.mode = entry_mode_bits(entry.mode);
+            index.add(index_entry);
+        }
+        tree_plumbing::compute_tree_id_from_index(&index)
+            .map_err(|err| CliError::from(PullMergeError::TreeCreate(err.to_string())))?
+    };
 
     let name_only_paths: Vec<String> = raw
         .name_only_paths

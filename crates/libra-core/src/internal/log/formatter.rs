@@ -463,6 +463,7 @@ impl CommitFormatter {
         let filename_subject = subject_line.replace(' ', "-");
 
         let mut result = String::new();
+        let mut wrap_directives = Vec::new();
         let mut idx = 0;
         while idx < template.len() {
             let Some(next) = template[idx..].chars().next() else {
@@ -482,6 +483,11 @@ impl CommitFormatter {
             }
             if let Some((consumed, rendered)) = render_hex_placeholder(rest) {
                 result.push_str(&rendered);
+                idx += 1 + consumed;
+                continue;
+            }
+            if let Some((consumed, spec)) = parse_wrap_placeholder(rest) {
+                wrap_directives.push((result.len(), spec));
                 idx += 1 + consumed;
                 continue;
             }
@@ -560,6 +566,7 @@ impl CommitFormatter {
             }
         }
 
+        let result = wrap_custom_output(result, &wrap_directives);
         format!("{}{}", ctx.graph_prefix, result)
     }
 
@@ -654,6 +661,109 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct WrapSpec {
+    width: usize,
+    indent1: usize,
+    indent2: usize,
+}
+
+fn parse_wrap_component(component: Option<&str>) -> Option<usize> {
+    match component {
+        None | Some("") => Some(0),
+        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => value.parse().ok(),
+        Some(_) => None,
+    }
+}
+
+/// Parse `%w` arguments; malformed and negative components remain literal.
+fn parse_wrap_placeholder(rest: &str) -> Option<(usize, WrapSpec)> {
+    let after_open = rest.strip_prefix("w(")?;
+    let close = after_open.find(')')?;
+    let mut components = after_open[..close].split(',');
+    let width = parse_wrap_component(components.next())?;
+    let indent1 = parse_wrap_component(components.next())?;
+    let indent2 = parse_wrap_component(components.next())?;
+    if components.next().is_some() {
+        return None;
+    }
+
+    Some((
+        "w(".len() + close + 1,
+        WrapSpec {
+            width,
+            indent1,
+            indent2,
+        },
+    ))
+}
+
+/// Apply `%w` after placeholder expansion, retaining text before the first directive.
+fn wrap_custom_output(rendered: String, directives: &[(usize, WrapSpec)]) -> String {
+    if directives.is_empty() {
+        return rendered;
+    }
+
+    let mut output = String::with_capacity(rendered.len());
+    let mut line = String::new();
+    let mut active = None;
+    let mut next_directive = 0;
+    let mut column = 0usize;
+    let mut pending_indent = 0usize;
+    let mut last_space = None;
+
+    for (offset, ch) in rendered.char_indices() {
+        while let Some((directive_offset, spec)) = directives.get(next_directive).copied() {
+            if directive_offset != offset {
+                break;
+            }
+            active = Some(spec);
+            next_directive += 1;
+            last_space = None;
+            pending_indent = if column == 0 { spec.indent1 } else { 0 };
+        }
+
+        if ch == '\n' {
+            line.push('\n');
+            output.push_str(&line);
+            line.clear();
+            column = 0;
+            last_space = None;
+            pending_indent = active.map_or(0, |spec| spec.indent2);
+            continue;
+        }
+
+        if pending_indent > 0 && column == 0 {
+            line.extend(std::iter::repeat_n(' ', pending_indent));
+            column = pending_indent;
+        }
+        pending_indent = 0;
+
+        if ch == ' ' && active.is_some_and(|spec| spec.width > 0) {
+            last_space = Some(line.len());
+        }
+        line.push(ch);
+        column += 1;
+
+        let should_wrap = active.is_some_and(|spec| spec.width > 0 && column > spec.width);
+        if should_wrap && let Some(space) = last_space.take() {
+            let tail = line[space + 1..].to_string();
+            line.truncate(space);
+            output.push_str(&line);
+            output.push('\n');
+            line.clear();
+            if let Some(spec) = active {
+                line.extend(std::iter::repeat_n(' ', spec.indent2));
+            }
+            line.push_str(&tail);
+            column = line.chars().count();
+        }
+    }
+
+    output.push_str(&line);
+    output
 }
 
 fn pretty_message_body(message: &str) -> String {
@@ -958,6 +1068,51 @@ mod tests {
         let out = formatter.format(&commit, &ctx);
         assert!(out.contains(" - Test subject"));
         assert!(out.split_whitespace().next().unwrap().len() <= 8);
+    }
+
+    #[test]
+    fn custom_wrap_matches_git_controls() {
+        let commit = build_commit("This is the sixth commit.");
+        let render = |template: &str| {
+            let formatter = CommitFormatter::new(FormatType::Custom {
+                template: template.into(),
+                terminator: Terminator::Newline,
+            });
+            let ctx = FormatContext {
+                graph_prefix: "",
+                decoration: "",
+                decoration_wrapped: "",
+                commit_color: None,
+                abbrev_len: 7,
+                notes: "",
+                extra_hashes: "",
+            };
+            formatter.format(&commit, &ctx)
+        };
+
+        // Git 2.52.0.windows.1, captured in an isolated repository (I1261-01).
+        let cases = [
+            (
+                "%w(11,1,2)This is the sixth commit.",
+                " This is\n  the sixth\n  commit.",
+            ),
+            ("%w(11,1,2)%s", " This is\n  the sixth\n  commit."),
+            ("%w(11,,)%s", "This is the\nsixth\ncommit."),
+            ("%w(11,1,)%s", " This is\nthe sixth\ncommit."),
+            ("%w(0,1,2)%s", " This is the sixth commit."),
+            ("%w()%s", "This is the sixth commit."),
+            ("%w(-1,1,2)%s", "%w(-1,1,2)This is the sixth commit."),
+            ("%w(11,-1,2)%s", "%w(11,-1,2)This is the sixth commit."),
+            ("%w(foo,1,2)%s", "%w(foo,1,2)This is the sixth commit."),
+            ("abc %w(5)def ghi", "abc def\nghi"),
+            ("%w(5)one two%w()three four", "one\ntwothree four"),
+            ("%w()one two%w(5)three four", "one twothree\nfour"),
+            ("%q", "%q"),
+        ];
+
+        for (template, expected) in cases {
+            assert_eq!(render(template), expected, "template: {template}");
+        }
     }
 
     #[test]

@@ -214,8 +214,14 @@ pub struct GrepArgs {
     files_without_matches: bool,
 
     /// Show line numbers for matching lines.
-    #[clap(short = 'n', long)]
+    /// Paired with `--no-line-number`; the last one given wins.
+    #[clap(short = 'n', long, overrides_with = "no_line_number")]
     line_number: bool,
+
+    /// Do not show line numbers, overriding `grep.linenumber`.
+    /// Paired with `-n`/`--line-number`; the last one given wins.
+    #[clap(long = "no-line-number", overrides_with = "line_number")]
+    no_line_number: bool,
 
     /// Select only those lines containing matches that form whole words.
     #[clap(short = 'w', long)]
@@ -1135,6 +1141,11 @@ pub(crate) async fn execute_safe_with_resolution(
             .await
             .map_err(|error| error.with_exit_code(2))?;
         return run_open_files_in_pager(&pager_cmd, &result.pager_files);
+    }
+    // Resolve the human-output default only after search has established whether
+    // this is a positional-revision or `--tree` search. Explicit CLI flags win.
+    if !output.is_json() && !output.quiet {
+        args.line_number = resolve_grep_line_number(&args, &result.context).await?;
     }
     let has_selected_results = has_selected_results(&args, &result);
     render_grep_output(
@@ -5261,6 +5272,37 @@ fn format_entry_display_human(
         maybe_quote(&rel)
     } else {
         maybe_quote(path)
+    }
+}
+
+async fn resolve_grep_line_number(args: &GrepArgs, context: &str) -> CliResult<bool> {
+    if args.line_number {
+        return Ok(true);
+    }
+    if args.no_line_number {
+        return Ok(false);
+    }
+    if context != "revisions" && !context.starts_with("tree:") {
+        return Ok(false);
+    }
+
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "grep.linenumber",
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!("failed to read config 'grep.linenumber': {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match raw {
+        Some(raw) => crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+            CliError::fatal(format!(
+                "bad boolean config value '{raw}' for 'grep.linenumber'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        }),
+        None => Ok(false),
     }
 }
 

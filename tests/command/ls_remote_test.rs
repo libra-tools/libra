@@ -200,6 +200,172 @@ fn ls_remote_tags_lists_local_libra_tags() {
     );
 }
 
+fn issue1263_storage_backends() -> Vec<&'static str> {
+    let backends = vec![
+        #[cfg(feature = "storage-sqlite")]
+        "sqlite",
+        #[cfg(feature = "storage-redb")]
+        "redb",
+    ];
+    assert!(!backends.is_empty(), "a storage backend must be compiled");
+    backends
+}
+
+fn run_issue1263_command(args: &[&str], cwd: &Path, backend: &str) -> std::process::Output {
+    run_libra_command_with_env(args, cwd, &[("LIBRA_STORAGE_BACKEND", backend)])
+}
+
+fn create_issue1263_committed_repo(backend: &str) -> tempfile::TempDir {
+    let repo = tempdir().expect("failed to create Issue 1263 repository");
+    assert_cli_success(
+        &run_issue1263_command(&["init"], repo.path(), backend),
+        "init Issue 1263 repository",
+    );
+    assert_cli_success(
+        &run_issue1263_command(&["config", "user.name", "Test User"], repo.path(), backend),
+        "configure Issue 1263 user.name",
+    );
+    assert_cli_success(
+        &run_issue1263_command(
+            &["config", "user.email", "test@example.com"],
+            repo.path(),
+            backend,
+        ),
+        "configure Issue 1263 user.email",
+    );
+    std::fs::write(repo.path().join("tracked.txt"), "tracked\n")
+        .expect("failed to write Issue 1263 tracked file");
+    assert_cli_success(
+        &run_issue1263_command(&["add", "tracked.txt"], repo.path(), backend),
+        "add Issue 1263 tracked file",
+    );
+    assert_cli_success(
+        &run_issue1263_command(
+            &["commit", "-m", "base", "--no-verify"],
+            repo.path(),
+            backend,
+        ),
+        "commit Issue 1263 base",
+    );
+    repo
+}
+
+fn issue1263_head_oid(repo: &Path, backend: &str) -> String {
+    let output = run_issue1263_command(&["rev-parse", "HEAD"], repo, backend);
+    assert_cli_success(&output, "resolve Issue 1263 HEAD");
+    String::from_utf8(output.stdout)
+        .expect("HEAD OID should be UTF-8")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn ls_remote_issue1263_default_tag_order_is_bytewise() {
+    for backend in issue1263_storage_backends() {
+        let remote = create_issue1263_committed_repo(backend);
+        for tag in ["mark", "mark1.1", "mark1.2", "mark1.10"] {
+            assert_cli_success(
+                &run_issue1263_command(&["tag", tag], remote.path(), backend),
+                "create Issue 1263 tag",
+            );
+        }
+        let head_oid = issue1263_head_oid(remote.path(), backend);
+        let remote_path = remote.path().to_string_lossy().to_string();
+        let outside = tempdir().expect("failed to create Issue 1263 caller directory");
+
+        let output = run_issue1263_command(
+            &["ls-remote", "--tags", &remote_path],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 default tag order");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = ["mark", "mark1.1", "mark1.10", "mark1.2"]
+            .map(|tag| format!("{head_oid}\trefs/tags/{tag}\n"))
+            .concat();
+        assert_eq!(stdout, expected, "default order on {backend}");
+
+        let output = run_issue1263_command(
+            &[
+                "ls-remote",
+                "--tags",
+                "--sort=version:refname",
+                &remote_path,
+            ],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 explicit version order");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = ["mark", "mark1.1", "mark1.2", "mark1.10"]
+            .map(|tag| format!("{head_oid}\trefs/tags/{tag}\n"))
+            .concat();
+        assert_eq!(stdout, expected, "explicit version order on {backend}");
+    }
+}
+
+#[tokio::test]
+async fn ls_remote_issue1263_filtered_symref_matches_git() {
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
+
+    for backend in issue1263_storage_backends() {
+        let remote = create_issue1263_committed_repo(backend);
+        let head_oid = issue1263_head_oid(remote.path(), backend);
+        assert_cli_success(
+            &run_issue1263_command(&["tag", "unrelated"], remote.path(), backend),
+            "create filtered-out Issue 1263 tag",
+        );
+
+        let store = open_git_store_read_write(&remote.path().join(".libra"))
+            .await
+            .expect("open Issue 1263 git store");
+        store
+            .update_ref_cas(
+                &RefKey::RemoteHead {
+                    remote: "origin".to_string(),
+                },
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("insert Issue 1263 remote HEAD");
+        store
+            .update_ref_cas(
+                &RefKey::RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: "refs/remotes/origin/main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(head_oid.clone())),
+                &[],
+            )
+            .await
+            .expect("insert Issue 1263 remote branch");
+        drop(store);
+
+        let remote_path = remote.path().to_string_lossy().to_string();
+        let outside = tempdir().expect("failed to create Issue 1263 caller directory");
+        let output = run_issue1263_command(
+            &["ls-remote", "--symref", &remote_path, "HEAD"],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 filtered symrefs");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = format!(
+            "ref: refs/heads/main\tHEAD\n\
+             {head_oid}\tHEAD\n\
+             ref: refs/remotes/origin/main\trefs/remotes/origin/HEAD\n\
+             {head_oid}\trefs/remotes/origin/HEAD\n"
+        );
+        assert_eq!(stdout, expected, "filtered symref output on {backend}");
+    }
+}
+
 #[test]
 fn ls_remote_tags_lists_peeled_annotated_tag_for_local_libra_remote() {
     let remote = create_committed_repo_via_cli();
@@ -1133,6 +1299,116 @@ fn ls_remote_issue1044_upload_pack_idle_timeout_kills_child() {
     assert!(
         !process_exists_via_kill_zero(&pid),
         "silent helper pid {pid} must not exist after ls-remote returns"
+    );
+}
+
+#[test]
+fn issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0() {
+    let fixture = tempdir().expect("issue1264 ls-remote fixture");
+    let root = fixture.path();
+    let src = root.join("src");
+    git_success(root, &["init", "-b", "main", "src"]);
+    git_success(&src, &["config", "user.name", "Issue1264 Tester"]);
+    git_success(&src, &["config", "user.email", "issue1264@example.invalid"]);
+    git_success(&src, &["config", "commit.gpgsign", "false"]);
+    fs::write(src.join("f.txt"), "content\n").expect("write source file");
+    git_success(&src, &["add", "f.txt"]);
+    git_success(&src, &["commit", "-m", "source"]);
+    git_success(&src, &["tag", "v1"]);
+    git_success(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git_success(
+        &src,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git_success(
+        root,
+        &[
+            "clone",
+            "--separate-git-dir",
+            "realgitdir",
+            "src",
+            "separate",
+        ],
+    );
+    let separate = root.join("separate");
+
+    let git_bytes = |repo: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run Git source assertion");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let snapshot = |repo: &Path| {
+        (
+            git_bytes(repo, &["rev-parse", "HEAD"]),
+            git_bytes(repo, &["for-each-ref", "--format=%(objectname) %(refname)"]),
+            git_bytes(repo, &["count-objects", "-v"]),
+            git_bytes(repo, &["ls-files", "--stage"]),
+            git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
+            fs::read(repo.join("f.txt")).expect("read source worktree file"),
+        )
+    };
+    let src_before = snapshot(&src);
+    let separate_before = snapshot(&separate);
+    let gitfile_before = fs::read(separate.join(".git")).expect("read source gitfile");
+
+    for source in [
+        "./src/.git".to_string(),
+        separate.join(".git").to_string_lossy().into_owned(),
+    ] {
+        let expected = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "protocol.version=0", "ls-remote", "--symref", &source])
+            .output()
+            .expect("run Git ls-remote oracle");
+        assert!(
+            expected.status.success(),
+            "Git oracle rejected {source}: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let actual = run_libra_command(&["ls-remote", "--symref", &source], root);
+        assert_cli_success(&actual, &format!("issue1264 ls-remote {source}"));
+        assert_eq!(
+            actual.stdout, expected.stdout,
+            "local Git source must match Git v0 HEAD ordering and resolved symbolic refs"
+        );
+    }
+
+    let broken = root.join("broken");
+    fs::create_dir_all(&broken).expect("create broken gitfile worktree");
+    fs::write(broken.join(".git"), "gitdir: ../missing-gitdir\n").expect("write broken gitfile");
+    let broken_before = collect_relative_files(&broken);
+    let failed = run_libra_command(&["ls-remote", "./broken/.git"], root);
+    assert!(
+        !failed.status.success(),
+        "broken gitfile ls-remote must fail"
+    );
+    assert_eq!(
+        collect_relative_files(&broken),
+        broken_before,
+        "ls-remote must not create or convert anything in its source"
+    );
+
+    assert_eq!(snapshot(&src), src_before, "direct Git source mutated");
+    assert_eq!(
+        snapshot(&separate),
+        separate_before,
+        "separate-gitdir source mutated"
+    );
+    assert_eq!(
+        fs::read(separate.join(".git")).expect("reread source gitfile"),
+        gitfile_before
     );
 }
 

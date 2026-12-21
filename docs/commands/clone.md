@@ -51,6 +51,17 @@ compares content.
 For bare clones, no working tree checkout is performed and the repository directory itself
 becomes the object store. Bare clones do not create `.libraignore`.
 
+A local Git source may be the worktree root, its `.git` directory, or the
+`.git` gitfile of a separate-gitdir worktree. These forms name the same source
+repository and are opened read-only; a path that is itself a Git directory does
+not lose its `.git` suffix. Clone imports the advertised objects and refs into
+the new Libra repository, builds the destination index, and materializes the
+selected worktree. It neither converts the source to `.libra` nor changes its
+index or worktree. Relative `gitdir:` pointers are resolved relative to the
+gitfile, and a broken pointer fails without leaving a destination. With
+`--no-local` transport semantics, Git-directory sources also support negotiated
+`--depth`; this does not change the separate local-Libra-source depth behavior.
+
 A local Git v2 bundle is a valid source: after a repository directory is ruled
 out, `clone` tries `<path>.bundle` and then `<path>`. The default destination
 name drops a `.bundle` suffix. `HEAD` is taken from the bundle's `HEAD` line;
@@ -267,6 +278,12 @@ An already shallow Git source uses transport so its boundaries are preserved.
 A local Libra source now hard-links its object store when source and destination share a filesystem (copy fallback after the first hard-link failure; explicit `--local` fails closed with `LBR-IO-002`), while `--no-local` keeps the copied transport path. The two flags override
 each other; the last one given wins. A local Libra source is unchanged: `--depth`
 fails closed with `LBR-REPO-002` on both a plain path and `file://`.
+
+If a local Libra source directory contains both a valid `.libra` worktree store
+and a separate bare store at its root, the `.libra` store supplies the refs,
+HEAD, and objects. The root bare store does not override the worktree and is not
+modified. This selection applies to default local clones, `--bare`,
+`--no-local`, and subsequent local fetches.
 
 ```bash
 libra clone -l /path/to/source /path/to/dest

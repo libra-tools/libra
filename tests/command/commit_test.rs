@@ -7241,6 +7241,116 @@ fn commit_file_message_utf8_conformance() {
     );
 }
 
+/// Reject NUL-containing `-F` messages without changing repository state.
+#[test]
+fn commit_file_message_rejects_nul_without_state_changes() {
+    const NUL_DIAGNOSTIC: &str = "a NUL byte in commit log message not allowed";
+    const UTF8_WARNING: &str = "Warning: commit message did not conform to UTF-8.";
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "stage base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "create base commit",
+    );
+
+    fs::write(root.join("tracked.txt"), "staged change\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "stage change before rejected commits",
+    );
+
+    let objects_before = super::count_objects_snapshot(root);
+    let head_before = cs_head_oid(root);
+    let head_file_before = fs::read(root.join(".libra/HEAD")).ok();
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+    let refs_before = run_libra_command(&["show-ref"], root);
+    assert_cli_success(&refs_before, "show-ref before rejected commits");
+    let refs_before = refs_before.stdout;
+
+    let assert_state_unchanged = |label: &str| {
+        super::assert_no_objects_written(root, &objects_before, label);
+        assert_eq!(cs_head_oid(root), head_before, "{label}: HEAD changed");
+        assert_eq!(
+            fs::read(root.join(".libra/HEAD")).ok(),
+            head_file_before,
+            "{label}: HEAD file changed"
+        );
+        assert_eq!(
+            fs::read(root.join(".libra/index")).unwrap(),
+            index_before,
+            "{label}: index changed"
+        );
+        let refs_after = run_libra_command(&["show-ref"], root);
+        assert_cli_success(&refs_after, "show-ref after rejected commit");
+        assert_eq!(refs_after.stdout, refs_before, "{label}: refs changed");
+    };
+
+    for (label, bom, little_endian) in [
+        ("utf16le", [0xff, 0xfe], true),
+        ("utf16be", [0xfe, 0xff], false),
+    ] {
+        let mut message = bom.to_vec();
+        for unit in "Commit summary.\n".encode_utf16() {
+            let bytes = if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            message.extend_from_slice(&bytes);
+        }
+        assert!(message.contains(&0), "{label}: fixture must contain NUL");
+
+        let path = root.join(format!(".msg-{label}.bin"));
+        fs::write(&path, message).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let out = run_libra_command(&["commit", "--no-verify", "-F", &path], root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(128), "{label}: {stderr}");
+        assert!(
+            stderr.contains(NUL_DIAGNOSTIC),
+            "{label}: missing NUL diagnostic: {stderr}"
+        );
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{label}: wrong error classification: {stderr}"
+        );
+        assert!(
+            !stderr.contains(UTF8_WARNING),
+            "{label}: NUL must be rejected before UTF-8 recoding: {stderr}"
+        );
+        assert_state_unchanged(label);
+    }
+
+    let out = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-F", "-"],
+        root,
+        "stdin\0message\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(128), "stdin NUL: {stderr}");
+    assert!(
+        stderr.contains(NUL_DIAGNOSTIC),
+        "stdin NUL: missing diagnostic: {stderr}"
+    );
+    assert_state_unchanged("stdin NUL");
+
+    let valid_message = root.join(".msg-valid.txt");
+    fs::write(&valid_message, "valid control\n").unwrap();
+    let valid_message = valid_message.to_string_lossy().into_owned();
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-F", &valid_message], root),
+        "NUL-free control commit",
+    );
+    assert_ne!(cs_head_oid(root), head_before, "control must advance HEAD");
+    assert_eq!(cs_head_msg_bytes(root), b"valid control");
+}
+
 /// CS-15h AC1–AC3 (#757): partial commit removes a tracked file deleted in the
 /// worktree from both the commit tree and the main index while leaving
 /// unselected staged entries (`b` with B1) and unchanged files (`d`) intact.

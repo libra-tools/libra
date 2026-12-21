@@ -413,6 +413,8 @@ pub enum TagOutput {
         message: Option<String>,
         #[serde(skip_serializing)]
         previous_hash: Option<String>,
+        #[serde(skip_serializing)]
+        nested_target: Option<String>,
     },
     #[serde(rename = "delete")]
     Delete {
@@ -1291,7 +1293,7 @@ async fn create_tag(tag_name: &str, message: Option<String>, force: bool) {
 
 #[cfg(test)]
 async fn create_tag_safe(tag_name: &str, message: Option<String>, force: bool) -> CliResult<()> {
-    run_create_tag(tag_name, message, force, false, None, None, false)
+    run_create_tag(tag_name, message, force, false, None, None, None, false)
         .await
         .map(|_| ())
         .map_err(CliError::from)?;
@@ -1453,6 +1455,10 @@ async fn run_tag_with_raw(
         Some(spec) => Some(resolve_tag_target(spec).await?),
         None => None,
     };
+    let nested_target = match (args.create_target(), target.as_ref()) {
+        (Some(spec), Some(resolved)) if resolved.kind == ObjectType::Tag => Some(spec.to_string()),
+        _ => None,
+    };
     // Check whether the tag already exists before reading the message file or
     // launching an editor (TG-14), and load any existing ref so `-f` with an
     // editor can seed the template from the previous annotated tag's body.
@@ -1505,6 +1511,7 @@ async fn run_tag_with_raw(
         should_sign,
         args.local_user.as_deref(),
         target,
+        nested_target,
         create_reflog,
     )
     .await
@@ -1635,6 +1642,32 @@ fn tag_color_enabled(output: &OutputConfig) -> bool {
     }
 }
 
+/// Return nested-tag advice enablement and whether to include its disable hint.
+async fn nested_tag_advice_config() -> (bool, bool) {
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "advice.nestedTag",
+    )
+    .await
+    {
+        Ok(Some(raw)) => (
+            crate::internal::config::parse_git_config_bool(raw.trim()).unwrap_or(true),
+            false,
+        ),
+        Ok(None) | Err(_) => (true, true),
+    }
+}
+
+fn emit_nested_tag_advice(name: &str, target: &str, show_disable: bool) {
+    eprintln!("hint: You have created a nested tag. The object referred to by your new tag is");
+    eprintln!("hint: already a tag. If you meant to tag the object that it points to, use:");
+    eprintln!("hint:");
+    eprintln!("hint: \tgit tag -f {name} {target}^{{}}");
+    if show_disable {
+        eprintln!("hint: Disable this message with \"git config set advice.nestedTag false\"");
+    }
+}
+
 async fn render_tag_output(
     result: &TagOutput,
     raw_tags: &[tag::Tag],
@@ -1690,6 +1723,7 @@ async fn render_tag_output(
             hash,
             tag_type,
             previous_hash,
+            nested_target,
             ..
         } => {
             if let Some(prev) = previous_hash.as_deref()
@@ -1701,6 +1735,14 @@ async fn render_tag_output(
                     "Created {tag_type} tag '{name}' at {}",
                     short_display_hash(hash)
                 );
+            }
+            if tag_type == "annotated"
+                && let Some(target) = nested_target.as_deref()
+            {
+                let (enabled, show_disable) = nested_tag_advice_config().await;
+                if enabled {
+                    emit_nested_tag_advice(name, target, show_disable);
+                }
             }
         }
         TagOutput::Delete { tags, .. } => {
@@ -1809,6 +1851,7 @@ async fn delete_tag_safe(tag_name: &str, output: &OutputConfig) -> CliResult<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_create_tag(
     tag_name: &str,
     message: Option<String>,
@@ -1816,6 +1859,7 @@ async fn run_create_tag(
     sign: bool,
     local_user: Option<&str>,
     target: Option<tag::TagTarget>,
+    nested_target: Option<String>,
     create_reflog: bool,
 ) -> Result<TagOutput, TagError> {
     let prebuilt_tag = if sign && let Some(ref msg) = message {
@@ -1844,6 +1888,7 @@ async fn run_create_tag(
         },
         message: created.message,
         previous_hash: created.previous_target,
+        nested_target,
     })
 }
 

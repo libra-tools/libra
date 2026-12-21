@@ -797,6 +797,46 @@ fn path_has_conflict_stages(index: &Index, name: &str) -> bool {
     (1..=3).any(|stage| index.tracked(key.as_ref(), stage))
 }
 
+/// Stage a worktree entry, applying Git's `ce_mode_from_stat` rules to an
+/// unmerged path before its conflict stages are removed. Git selects the
+/// existing entry in stage order 2, 1, 3. Ordinary stage-0 and new paths keep
+/// using the shared helper unchanged.
+fn update_add_entry_preserving_unmerged_mode(
+    index: &mut Index,
+    mut entry: IndexEntry,
+    file_mode: bool,
+    symlinks_enabled: bool,
+) {
+    let key = crate::utils::index_path::normalize(&entry.name);
+    let conflict_mode = [2, 1, 3]
+        .into_iter()
+        .find_map(|stage| index.get(key.as_ref(), stage).map(|existing| existing.mode));
+    let Some(conflict_mode) = conflict_mode else {
+        crate::utils::index_ext::update_preserving_file_mode_except_intent(index, entry, file_mode);
+        return;
+    };
+
+    const FILE_TYPE: u32 = 0o170000;
+    const REGULAR_FILE: u32 = 0o100000;
+    const SYMLINK: u32 = 0o120000;
+    if entry.mode & FILE_TYPE == REGULAR_FILE {
+        if !symlinks_enabled && conflict_mode & FILE_TYPE == SYMLINK {
+            entry.mode = conflict_mode;
+        } else if !file_mode {
+            entry.mode = if conflict_mode & FILE_TYPE == REGULAR_FILE {
+                conflict_mode
+            } else {
+                0o100644
+            };
+        }
+    }
+    crate::utils::index_ext::update_preserving(
+        index,
+        entry,
+        crate::utils::index_ext::FlagPreservation::ExceptIntentToAdd,
+    );
+}
+
 fn clear_conflict_stages(
     index: &mut Index,
     name: &str,
@@ -935,6 +975,7 @@ fn stage_resolved_path(
     index: &mut Index,
     workdir: &Path,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<StagedAction, AddError> {
     let rel = Path::new(file);
     let index_key = crate::utils::index_path::normalize(file);
@@ -986,12 +1027,10 @@ fn stage_resolved_path(
                         path: rel.to_path_buf(),
                         source,
                     })?;
+            update_add_entry_preserving_unmerged_mode(index, entry, file_mode, symlinks_enabled);
             for stage in 1..=3 {
                 index.remove(index_key.as_ref(), stage);
             }
-            crate::utils::index_ext::update_preserving_file_mode_except_intent(
-                index, entry, file_mode,
-            );
             Ok(StagedAction::Modified)
         }
     }
@@ -2466,6 +2505,7 @@ async fn run_add_resolved(
     pathspec_ctx: PathspecMatchContext<'_>,
     mut index: Index,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> CliResult<AddOutput> {
     let pathspecs = PathspecSet::from_workdir_with_default_icase(
         &args.pathspec,
@@ -2557,7 +2597,7 @@ async fn run_add_resolved(
     }
 
     for file in &files {
-        match stage_resolved_path(file, &mut index, workdir, file_mode) {
+        match stage_resolved_path(file, &mut index, workdir, file_mode, symlinks_enabled) {
             Ok(action) => match action {
                 StagedAction::Modified => add_output.modified.push(file.clone()),
                 StagedAction::Removed => add_output.removed.push(file.clone()),
@@ -2952,6 +2992,7 @@ async fn run_add_with_invocation(
             pathspec_ctx,
             index,
             file_mode,
+            symlinks_enabled,
         )
         .await;
     }
@@ -3411,6 +3452,7 @@ async fn run_add_with_invocation(
             &normalized_workdir,
             &batch_storage,
             file_mode,
+            symlinks_enabled,
             args.ignore_errors,
             &head_oid_for_resolve_undo,
             &mut parent_symlink_cache,
@@ -3430,6 +3472,7 @@ async fn run_add_with_invocation(
                     &normalized_workdir,
                     &batch_storage,
                     file_mode,
+                    symlinks_enabled,
                     &head_oid_for_resolve_undo,
                     &mut parent_symlink_cache,
                     &mut resolve_undo_records,
@@ -4412,6 +4455,7 @@ async fn stage_files_batch(
     normalized_workdir: &Path,
     storage: &crate::utils::client_storage::ClientStorage,
     file_mode: bool,
+    symlinks_enabled: bool,
     ignore_errors: bool,
     head_oid: &str,
     parent_symlink_cache: &mut std::collections::HashMap<PathBuf, bool>,
@@ -4567,6 +4611,7 @@ async fn stage_files_batch(
                     normalized_workdir,
                     storage,
                     file_mode,
+                    symlinks_enabled,
                     head_oid,
                     parent_symlink_cache,
                     resolve_undo_records,
@@ -4622,6 +4667,7 @@ async fn stage_a_file_with_context(
     normalized_workdir: &Path,
     storage: &crate::utils::client_storage::ClientStorage,
     file_mode: bool,
+    symlinks_enabled: bool,
     head_oid: &str,
     parent_symlink_cache: &mut std::collections::HashMap<PathBuf, bool>,
     resolve_undo_records: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
@@ -4693,9 +4739,7 @@ async fn stage_a_file_with_context(
                         path: file.to_path_buf(),
                         source,
                     })?;
-            crate::utils::index_ext::update_preserving_file_mode_except_intent(
-                index, entry, file_mode,
-            );
+            update_add_entry_preserving_unmerged_mode(index, entry, file_mode, symlinks_enabled);
             if let Some((stage1, stage2, stage3)) = clear_conflict_stages(index, file_str)
                 && let Some(stage0) = index.get(file_str, 0)
             {
@@ -4742,8 +4786,11 @@ async fn stage_a_file_with_context(
                             path: file.to_path_buf(),
                             source,
                         })?;
-                crate::utils::index_ext::update_preserving_file_mode_except_intent(
-                    index, entry, file_mode,
+                update_add_entry_preserving_unmerged_mode(
+                    index,
+                    entry,
+                    file_mode,
+                    symlinks_enabled,
                 );
             }
             if let Some((stage1, stage2, stage3)) = clear_conflict_stages(index, file_str)

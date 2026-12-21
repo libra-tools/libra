@@ -5,7 +5,7 @@ Download objects and update remote-tracking refs from another repository.
 ## Synopsis
 
 ```
-libra fetch [OPTIONS] [<repository> [<refspec>]]
+libra fetch [OPTIONS] [<repository> [<refspec>...]]
 ```
 
 ## Description
@@ -24,6 +24,15 @@ all advertised branches use the default `refs/remotes/<name>/*` mapping.
 
 A `<repository>` may also be an anonymous local repository spec — a `file://` URL,
 absolute path, or a relative path such as `.` — which fetches into `FETCH_HEAD`
+only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote
+transport. A local Git source may be the worktree root, its `.git` directory, or
+the `.git` gitfile of a separate-gitdir worktree. The same forms work in
+`remote.<name>.url`. Libra opens that source read-only, including relative `gitdir:`
+pointers resolved from the gitfile, and imports only the required objects into
+the destination. An anonymous fetch writes `FETCH_HEAD` (and any explicit
+refspec destination), not remote-tracking refs; it leaves the destination index
+and worktree unchanged and never converts the source to `.libra`.
+
 A command-line refspec's destination is completed the way Git's `get_local_ref`
 does: `refs/…` is kept, `heads/`, `tags/` and `remotes/` gain a `refs/` prefix, and
 anything else becomes `refs/heads/<name>` (so `main:origin` writes `refs/heads/origin`).
@@ -39,9 +48,9 @@ and no `remote.<name>` configuration. In `--json`, an anonymous fetch reports th
 path/URL in `remotes[].remote` and omits `remotes[].name`. A name that is neither configured nor a Libra
 repository still fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
-only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote
-transport. A configured remote name always wins over a same-named directory. A
-requested remote ref that does not exist reports `couldn't find remote ref
+A configured remote name always wins over a same-named directory. A requested
+remote ref that does not exist reports
+`couldn't find remote ref
 <name>`, matching Git.
 
 Fetch supports SSH, HTTPS, local file, Git v2 bundle files, and `git://`
@@ -166,6 +175,42 @@ libra config set --add remote.origin.fetch \
   +refs/heads/*:refs/remotes/origin/*
 ```
 
+A source-side negative refspec has the form `^<pattern>`, where the pattern is
+exact or contains one `*`. Any number of negatives may be mixed with positive
+refspecs. Libra expands every positive first, then applies every negative to the
+advertised **source** names, so argument order does not change the selection:
+
+```bash
+libra fetch origin \
+  '+refs/heads/*:refs/remotes/origin/*' \
+  '^refs/heads/alternate' '^refs/heads/topic-*'
+```
+
+Negatives have no destination and cannot be forced with `+`. They match full
+advertised source names rather than local destinations, and short negatives are
+not DWIM-expanded: `^alternate` is accepted but does not match
+`refs/heads/alternate` (Git 2.52.0 behaves the same). Use
+`^refs/heads/alternate` or a full single-`*` source pattern to exclude a branch.
+
+`remote.<name>.fetch` may contain positive and negative values. Repeatable
+`fetch.negativeRefSpec=^<pattern>` values add negatives to configured/default
+fetches and must themselves be negative; this key is an Issue #1265 Libra
+extension, not a key honored by Git 2.52.0. An explicitly requested command-line
+source overrides configured negatives, while explicit command-line negatives
+filter explicit positives.
+
+Excluded sources are removed before object wants, tracking-ref updates, and
+`FETCH_HEAD` records. With default tag handling, a negative-only fetch succeeds
+without downloading selected objects, writing remote-tracking refs, or
+auto-following tags, and writes an empty `FETCH_HEAD` unless `--dry-run` or
+`--no-write-fetch-head` applies. An independent all-tags selection through
+`--tags` or `remote.<name>.tagOpt=--tags` still applies. With `--set-upstream`,
+a negative-only fetch warns that exactly one branch is required and writes no
+branch upstream configuration. Fetch pruning and `remote prune` preserve
+destinations whose reverse-mapped sources are excluded, even after those
+sources disappear; a configured negative-only mapping preserves that remote's
+existing tracking set.
+
 Explicit refspecs override configured mappings. A bare source such as `fetch origin dev`
 still downloads that ref and records it in `FETCH_HEAD`, but when `remote.<name>.fetch`
 is already set and does not map `dev`, no new remote-tracking branch is created
@@ -227,8 +272,10 @@ remote-tracking row. `refs/tags/*` destinations remain refused, and the reserved
 `refs/heads/HEAD` / `refs/remotes/<remote>/HEAD` names stay rejected.
 
 Several refspecs may be given in one invocation (`libra fetch origin left right`).
-Every refspec is parsed before anything is fetched, each is fetched in order, and
-`FETCH_HEAD` records them in command-line order. Refs selected by a command-line
+Every refspec is parsed before anything is fetched. Positive refspecs are expanded
+in command-line order, all negatives then filter the combined set regardless of
+position, and `FETCH_HEAD` records the surviving positives in their original order.
+Refs selected by a command-line
 refspec are merge candidates and carry no `not-for-merge` marker; refs brought in
 by the configured refspec or explicit `--tags` keep `not-for-merge`, while
 auto-followed tags update `refs/tags/*` without writing `FETCH_HEAD` entries. `--json` reports the

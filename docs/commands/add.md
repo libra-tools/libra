@@ -390,6 +390,18 @@ Unmerged (conflict) paths are part of the same candidate set: `add`, `add -A`,
 conflict markers (`--resolved` does). Resolved unmerged paths are reported as
 modified, not as new files.
 
+For both ordinary resolution and `--resolved`, the conflict entry used as the
+index-mode source is selected in stage order 2, 1, 3. For a regular worktree
+file, `core.filemode=false` preserves a selected regular-file mode (`100644` or
+`100755`); if the selected entry is not regular and its symlink mode is not
+preserved, the fallback is `100644`. Independently, `core.symlinks=false`
+preserves a selected `120000` mode; `core.symlinks=true` does not. With
+`core.filemode=true`, a selected regular-file mode does not override the
+worktree-derived executable bit. The stage-0 OID always identifies
+the newly staged working-tree content, not the old conflict blob. Preserving
+`120000` changes only index metadata: it does not create a symlink or convert
+the regular worktree file into one.
+
 ## Human Output
 
 When stdout is a terminal, default human mode for a plain `add` writes the staging summary.

@@ -29,6 +29,13 @@ removed. Every candidate path is canonicalized and verified to reside
 inside the worktree root before deletion, preventing symlink-escape
 attacks.
 
+If a tracked `.gitignore` is marked `skip-worktree` and its worktree copy is
+absent, `clean` reads the stage-0 index blob as that directory's `.gitignore`.
+A present worktree copy remains disk-first; deleting a tracked `.gitignore`
+without `skip-worktree` does **not** resurrect its indexed rules. The same
+indexed rules apply to ordinary cleaning and `-X`, while `-x` continues to
+disable standard ignore sources.
+
 Optional pathspecs limit cleaning through the shared pathspec engine — the
 same matcher `ls-files`/`status` and the write commands (`add`/`rm`/`restore`)
 use: glob patterns, `:(exclude)`, `:(top)`, `:(icase)`, `:(literal)`,

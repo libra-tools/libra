@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
 };
 
@@ -614,6 +614,303 @@ fn repack_matrix_r4_local_skips_alternate_objects() {
         pack_files(alt.path()).len(),
         0,
         "the alternate's store must stay untouched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1266: kept-pack selection, writer failure probes, and packed alternates.
+// ---------------------------------------------------------------------------
+
+const ISSUE1266_KEEP_SENTINEL: &[u8] = b"issue1266: retain this exact sentinel\n";
+
+struct Issue1266SplitKeepRepo {
+    repo: tempfile::TempDir,
+    unkept_pack: PathBuf,
+    kept_pack: PathBuf,
+    kept_oid: String,
+}
+
+/// Whether the verbose index listing contains the exact object id, rather than
+/// an object id that merely shares a prefix or substring with it.
+fn issue1266_pack_contains(repo: &Path, pack: &Path, oid: &str) -> bool {
+    let idx = pack.with_extension("idx");
+    let output = run_libra_command(
+        &["verify-pack", "-v", idx.to_str().expect("UTF-8 index path")],
+        repo,
+    );
+    assert_cli_success(&output, "verify-pack -v issue1266 pack");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .any(|candidate| candidate == oid)
+}
+
+/// Reproduce the first t7700-repack setup: one pack has every reachable object
+/// except file2, and a second pack has only file2 and a non-empty .keep file.
+fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
+    let repo = create_committed_repo_via_cli();
+    fs::write(repo.path().join("file1"), "one\n").expect("write file1");
+    fs::write(repo.path().join("file2"), "two\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1"], repo.path()),
+        "add file1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "file2"], repo.path()),
+        "add file2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "issue1266 split packs", "--no-verify"],
+            repo.path(),
+        ),
+        "commit file1 and file2",
+    );
+
+    let kept_oid_out = run_libra_command(&["rev-parse", "HEAD:file2"], repo.path());
+    assert_cli_success(&kept_oid_out, "resolve file2 blob");
+    let kept_oid = String::from_utf8_lossy(&kept_oid_out.stdout)
+        .trim()
+        .to_string();
+
+    let objects_out = run_libra_command(&["rev-list", "--objects", "--all"], repo.path());
+    assert_cli_success(&objects_out, "rev-list --objects --all");
+    let objects = String::from_utf8(objects_out.stdout).expect("UTF-8 rev-list output");
+    let mut without_file2 = String::new();
+    let mut file2_only = String::new();
+    for line in objects.lines() {
+        if line.contains("file2") {
+            file2_only.push_str(line);
+            file2_only.push('\n');
+        } else {
+            without_file2.push_str(line);
+            without_file2.push('\n');
+        }
+    }
+    assert!(!without_file2.is_empty(), "the unkept pack needs objects");
+    assert_eq!(
+        file2_only.lines().count(),
+        1,
+        "only the file2 blob belongs in the kept pack"
+    );
+
+    let first = run_libra_with_stdin(&["pack-objects"], repo.path(), without_file2.as_bytes());
+    assert_cli_success(&first, "pack all objects except file2");
+    let unkept_pack = {
+        let packs = pack_files(repo.path());
+        assert_eq!(packs.len(), 1, "first split pack was published");
+        packs[0].clone()
+    };
+
+    let second = run_libra_with_stdin(&["pack-objects"], repo.path(), file2_only.as_bytes());
+    assert_cli_success(&second, "pack only file2");
+    let kept_pack = pack_files(repo.path())
+        .into_iter()
+        .find(|pack| pack != &unkept_pack)
+        .expect("second split pack was published");
+    assert!(unkept_pack.with_extension("idx").exists());
+    assert!(kept_pack.with_extension("idx").exists());
+    assert!(issue1266_pack_contains(repo.path(), &kept_pack, &kept_oid));
+    fs::write(kept_pack.with_extension("keep"), ISSUE1266_KEEP_SENTINEL)
+        .expect("write issue1266 .keep sentinel");
+
+    Issue1266SplitKeepRepo {
+        repo,
+        unkept_pack,
+        kept_pack,
+        kept_oid,
+    }
+}
+
+/// Assert the Git-compatible result shared by `repack -a -d` and the pinned
+/// t7700 `repack -A -d -l` case. In particular, the kept object must not be
+/// duplicated into the replacement pack.
+fn issue1266_assert_split_keep_result(
+    fixture: &Issue1266SplitKeepRepo,
+    output: &Output,
+    command: &str,
+    kept_pack_bytes: &[u8],
+    kept_idx_bytes: &[u8],
+) {
+    assert_cli_success(output, command);
+    assert_eq!(
+        fs::read(&fixture.kept_pack).expect("read retained kept pack"),
+        kept_pack_bytes,
+        "the kept pack bytes must not be rewritten"
+    );
+    assert_eq!(
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read retained kept index"),
+        kept_idx_bytes,
+        "the kept index bytes must not be rewritten"
+    );
+    assert_eq!(
+        fs::read(fixture.kept_pack.with_extension("keep")).expect("read retained .keep"),
+        ISSUE1266_KEEP_SENTINEL,
+        "the .keep sentinel must survive with unchanged contents"
+    );
+
+    let packs = pack_files(fixture.repo.path());
+    assert_eq!(
+        packs.len(),
+        2,
+        "one kept pack and one replacement pack must remain"
+    );
+    let replacement = packs
+        .iter()
+        .find(|pack| pack.as_path() != fixture.kept_pack.as_path())
+        .expect("replacement pack exists");
+    assert!(
+        replacement.with_extension("idx").exists(),
+        "replacement index must be published"
+    );
+    // Pack names are content-derived. If the replacement has exactly the first
+    // split pack's contents, the shared writer deliberately reuses that path.
+    if replacement.as_path() != fixture.unkept_pack.as_path() {
+        assert!(
+            !fixture.unkept_pack.exists(),
+            "a distinct fully covered unkept pack must be removed"
+        );
+        assert!(
+            !fixture.unkept_pack.with_extension("idx").exists(),
+            "a distinct fully covered unkept index must be removed"
+        );
+    }
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &fixture.kept_pack,
+        &fixture.kept_oid,
+    ));
+    assert!(
+        !issue1266_pack_contains(fixture.repo.path(), replacement, &fixture.kept_oid),
+        "the kept object must not occur in any other pack (t7700-repack.sh#1)"
+    );
+
+    let readable = run_libra_command(&["cat-file", "-p", &fixture.kept_oid], fixture.repo.path());
+    assert_cli_success(&readable, "kept object remains readable");
+    assert_eq!(readable.stdout, b"two\n");
+    assert_cli_success(
+        &run_libra_command(&["log", "--oneline"], fixture.repo.path()),
+        "reachable history remains readable",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], fixture.repo.path()),
+        "object store remains consistent",
+    );
+}
+
+#[test]
+fn issue1266_repack_all_delete_keep_pack_and_sentinel_survive() {
+    let fixture = issue1266_split_keep_repo();
+    let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+    let kept_idx_bytes =
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read original kept index");
+    let output = run_libra_command(&["repack", "-a", "-d"], fixture.repo.path());
+    issue1266_assert_split_keep_result(
+        &fixture,
+        &output,
+        "issue1266 repack -a -d with .keep",
+        &kept_pack_bytes,
+        &kept_idx_bytes,
+    );
+}
+
+#[test]
+fn issue1266_t7700_keep_pack_object_is_not_duplicated() {
+    let fixture = issue1266_split_keep_repo();
+    let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+    let kept_idx_bytes =
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read original kept index");
+    let output = run_libra_command(&["repack", "-A", "-d", "-l"], fixture.repo.path());
+    issue1266_assert_split_keep_result(
+        &fixture,
+        &output,
+        "issue1266 t7700 repack -A -d -l",
+        &kept_pack_bytes,
+        &kept_idx_bytes,
+    );
+}
+
+/// Snapshot every regular file below the local object store, including packs,
+/// indexes, alternates metadata, and borrower registrations.
+fn issue1266_object_store_snapshot(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, directory: &Path, snapshot: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut entries = fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+            .map(|entry| entry.expect("read object-store directory entry"))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let file_type = entry.file_type().expect("object-store entry type");
+            if file_type.is_dir() {
+                visit(root, &path, snapshot);
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("snapshot entry is below the object store")
+                    .to_path_buf();
+                snapshot.push((relative, fs::read(&path).expect("read object-store file")));
+            }
+        }
+    }
+
+    let objects = repo.join(".libra").join("objects");
+    let mut snapshot = Vec::new();
+    visit(&objects, &objects, &mut snapshot);
+    snapshot
+}
+
+#[test]
+fn issue1266_repack_all_delete_packed_alternate_is_read_only() {
+    let alt = repo_with_history();
+    let alt_head_out = run_libra_command(&["rev-parse", "HEAD"], alt.path());
+    assert_cli_success(&alt_head_out, "resolve packed alternate HEAD");
+    let alt_head = String::from_utf8_lossy(&alt_head_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], alt.path()),
+        "pack the alternate before registering it",
+    );
+    assert_eq!(pack_files(alt.path()).len(), 1);
+    assert!(loose_object_ids(alt.path()).is_empty());
+
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "alternates",
+                "add",
+                alt.path().to_str().expect("UTF-8 alt path"),
+            ],
+            repo.path(),
+        ),
+        "register packed alternate",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/from-alt", &alt_head],
+            repo.path(),
+        ),
+        "reference packed alternate history",
+    );
+    let before = issue1266_object_store_snapshot(alt.path());
+
+    let output = run_libra_command(&["repack", "-a", "-d"], repo.path());
+    assert_cli_success(&output, "issue1266 repack -a -d with packed alternate");
+    let local_packs = pack_files(repo.path());
+    assert_eq!(local_packs.len(), 1, "borrower writes one local pack");
+    assert!(
+        issue1266_pack_contains(repo.path(), &local_packs[0], &alt_head),
+        "without -l, the borrowed commit is included in the local pack"
+    );
+    let readable = run_libra_command(&["cat-file", "-t", &alt_head], repo.path());
+    assert_cli_success(&readable, "borrowed packed object remains readable");
+    assert_eq!(String::from_utf8_lossy(&readable.stdout).trim(), "commit");
+    assert_eq!(
+        issue1266_object_store_snapshot(alt.path()),
+        before,
+        "repack must not create, rewrite, or remove any alternate object-store file"
     );
 }
 

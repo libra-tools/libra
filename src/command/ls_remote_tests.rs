@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 use super::{
     LsRemoteArgs, LsRemoteEntry, LsRemoteError, LsRemoteOutput, LsRemoteSymref,
-    ls_remote_filter::{CompiledPattern, include_reference},
+    ls_remote_filter::{CompiledPattern, include_reference, sort_entries},
     ls_remote_redaction::{
         sanitize_discovery_error, sanitize_remote_error_reason, visible_remote_display,
         visible_remote_url,
@@ -303,6 +303,48 @@ fn entry(hash: &str, refname: &str) -> LsRemoteEntry {
     }
 }
 
+#[test]
+fn sort_entries_default_is_bytewise() {
+    let mut entries = vec![
+        entry("1", "refs/tags/mark1.2"),
+        entry("1", "refs/tags/mark"),
+        entry("1", "refs/tags/mark1.10"),
+        entry("1", "refs/tags/mark1.1"),
+    ];
+    sort_entries(&mut entries, None).expect("default refname sort is supported");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.refname.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "refs/tags/mark",
+            "refs/tags/mark1.1",
+            "refs/tags/mark1.10",
+            "refs/tags/mark1.2",
+        ]
+    );
+
+    let mut version_entries = vec![
+        entry("1", "refs/tags/mark1.10"),
+        entry("1", "refs/tags/mark1.2"),
+        entry("1", "refs/tags/mark1.1"),
+    ];
+    sort_entries(&mut version_entries, Some("version:refname"))
+        .expect("explicit version sort remains supported");
+    assert_eq!(
+        version_entries
+            .iter()
+            .map(|entry| entry.refname.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "refs/tags/mark1.1",
+            "refs/tags/mark1.2",
+            "refs/tags/mark1.10",
+        ]
+    );
+}
+
 fn output_with(entries: Vec<LsRemoteEntry>, symrefs: Vec<LsRemoteSymref>) -> LsRemoteOutput {
     LsRemoteOutput {
         remote: "origin".to_string(),
@@ -356,8 +398,8 @@ fn resolve_output_symrefs_empty_when_not_requested_or_no_capability() {
         )
         .is_empty()
     );
-    // Requested but the remote advertised no `symref=` capability (e.g. a local
-    // Libra repo; local Git repos via git-upload-pack do advertise it).
+    // Requested but the source advertised no `symref=` capability. The local
+    // Libra HEAD fallback for that case is covered separately below.
     assert!(resolve_output_symrefs(&[], &entries, &[disc_ref("HEAD")], true).is_empty());
 }
 

@@ -21,11 +21,14 @@ GIT_INDEX_FILE 等价物）合成离线修订组合环路。发布走 `update-re
   resolver，支持 commit/tag/ref 与 `^{tree}` 等 typed peel（Libra 超集）。
   签名身份与日期复用 `commit::create_commit_signatures`，已支持
   `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 与 `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE`。
-- 有意差异：空消息拒绝（D-empty-message 全库规则；git plumbing 接受——
-  重放含空消息的外部历史暂不可行，已注明）；v1 恒不签名（git 此处尊重
-  commit.gpgsign——vault 签名为后续项；注意 `CS-02` 起 `libra init` 不再默认写入 `vault.signing=true`，新仓库默认不签名
-  下 porcelain 全签而 plumbing 不签的不对称已文档化）；
-  TTY 无消息源即 usage 错误（agent 安全：绝不挂起等输入）。
+- 空消息与仅含空白的消息均与 Git plumbing 一致地接受并精确保留字节：零字节
+  消息可来自裸空 stdin、`-m ""`、空 `-F -` 或空普通 `-F <file>`，raw object
+  以 `\n\n` 头/体分隔符结束且分隔符后 0 字节；裸 `"\n"`、`"   \n"`、
+  `-m "\n"` 与换行 `-F <file>` 同样保留各自原始消息体。有意差异：v1 恒不签名
+  （git 此处尊重 commit.gpgsign——vault 签名为后续项；注意 `CS-02` 起 `libra init`
+  不再默认写入 `vault.signing=true`，新仓库默认不签名下 porcelain 全签而
+  plumbing 不签的不对称已文档化）；TTY 无消息源即 usage 错误（agent 安全：
+  绝不挂起等输入）。
 
 ## 设计要点
 
@@ -55,6 +58,7 @@ revision_tree_open/update/write/seal 覆于服务持有的 Index map）；
 
 - 2026-07-03（lore.md Phase 1 / 1.15，Phase 1 收官）：初版 + 3 e2e。
 - 2026-12-04（`CS-21` / #1032）：消息拼装对齐 Git `builtin/commit-tree.c:60-90,140-145`——单源 `-F <file>` 与裸 stdin 原样读取不追加 `\n`，`-m` 经 `complete_line` 补齐行尾且多段 `-m` 保留已有尾随换行（不再 `trim_end_matches('\n')`）；`-F <file>` 改为 `O_NONBLOCK` + 打开描述符 `is_file()` 校验并增加 16 MiB 累计上限。回归：`command::commit_tree_test::commit_tree_exact_message_bytes`（AC1–AC6）与 `command::commit_tree::tests::*`。
+- 2026-12-19（`I1267-01` / #1267，本地补丁，验收未完成）：初版仅豁免零字节消息；07:00:08 UTC 主 Agent review 以 Git 2.52.0.windows.1 实跑结果纠正该设计，现删除整个空/空白消息拒绝 guard。裸空 stdin、`-m ""`、空 `-F -` 与空普通 `-F <file>` 由 `commit_tree_empty_message_routes` 检查 raw object 以 `\n\n` 结束且消息体为 0 字节；`commit_tree_whitespace_messages_preserve_exact_raw_bodies` 覆盖裸换行、裸空格加换行、`-m` 换行与 `-F` 换行的成功路径及精确消息体。共享 cleanup、porcelain `commit` 与 serializer 未改；所有 Cargo 聚焦测试仍由主 Agent 后续执行。
 
 ## 维护要求
 

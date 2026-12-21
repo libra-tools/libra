@@ -6,9 +6,10 @@
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。heads/tags/refs filtering、patterns、`--get-url`、`--sort=refname` / `--sort=version:refname`、`--exit-code` 和 `--symref` 已支持。`--symref` 优先解析 discovery capabilities（`symref=<from>:<to>`，通常为 `HEAD`）；capability 缺失时（尤其本地 Libra 源），复用 fetch 的默认分支解析器按 HEAD OID / branch tips 合成可见的 `HEAD` 符号行。
+- 兼容级别：`partial`。heads/tags/refs filtering、patterns、`--get-url`、`--sort=refname` / `--sort=version:refname`、`--exit-code` 和 `--symref` 已支持。未指定 `--sort` 时，`ls_remote_filter.rs::sort_entries` 按完整 refname 做 bytewise 升序；只有显式 version key 才调用共享 `version_refname_cmp`，本 Issue 不改变其前导零语义。`--symref` 优先解析 discovery capabilities（`symref=<from>:<to>`）；v2 与本地 Git/Libra discovery 均保留匹配的 remote HEAD symref/OID。只有 capability 缺失时才复用 fetch 的默认分支解析器按 HEAD OID / branch tips 合成可见的 `HEAD` 符号行。
 
 - P1-06 现状复核确认 `--symref` 已正确从 Git upload-pack capability 输出 `ref: refs/heads/<branch>\tHEAD`，无需重写；`compat_fetch_remote_refspec::ls_remote_symref_matches_git_advertised_head_shape` 以真实本地 Git bare remote 固定该契约。
+- Issue #1264 的进程内 Git 源修复位于 `LocalClient::read_git_repo_refs`：合并 loose 与 packed refs 后，以有界、检测循环的方式解析 symbolic refs；未解析或悬空目标不广告为 OID。`HEAD` 置于普通 ref 列表首位，匹配本地 transport 的 Git protocol v0 输出；`refs/remotes/origin/HEAD` 等 loose symref 以解析后的 OID 出现，但只有 `HEAD` 由 `git_repo_head_symref` 产生 symbolic-target capability。工作树根目录、真实 `.git` 目录和 gitfile 都由既有 resolver 只读打开。回归 `issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0` 对直接目录和绝对 gitfile 路径逐字比较 `git -c protocol.version=0 ls-remote --symref` 与 Libra stdout；没有加入 protocol v2 本地 transport 或任意目录发现。
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 
 
@@ -48,7 +49,7 @@ flowchart TD
 
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/ls-remote.md`。
-- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`--upload-pack <EXEC>`、`[<repository>]`、`[patterns]...`。省略仓库参数时，ls-remote without a repository uses the only remote or origin（ADR-I1044-01）：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，在 discovery 成功后向 stderr 输出经 `visible_remote_url` 脱敏的 `From <url>`；无可用 remote 时返回 `LBR-REPO-003` 并退出 128。与 Git 的差异：Libra 的 `-q` 是全局 quiet，同时抑制 stdout 引用列表，Git 的 `-q` 仅抑制 `From` 行。`--upload-pack=<program>`（ADR-I1044-02 / I1044-02）仅对本地路径与 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 129），直接以参数向量 `[<program>, <绝对仓库路径>]` 启动且不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），先写 `0000` flush 并关闭 stdin 再读取上限 `16777216` 字节的 pkt-line 广告（与 Git 读完广告再写 flush 不同），超限或坏 pkt-line 以 `LBR-NET-002` 退出 128。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>`；若 capability 缺失，则从 discovery 的 HEAD / heads 解析默认分支。本地 Libra 因而也可输出 `HEAD`；无可解析符号引用时 JSON 省略 `symrefs`。
+- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`--upload-pack <EXEC>`、`[<repository>]`、`[patterns]...`。省略仓库参数时，ls-remote without a repository uses the only remote or origin（ADR-I1044-01）：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，在 discovery 成功后向 stderr 输出经 `visible_remote_url` 脱敏的 `From <url>`；无可用 remote 时返回 `LBR-REPO-003` 并退出 128。与 Git 的差异：Libra 的 `-q` 是全局 quiet，同时抑制 stdout 引用列表，Git 的 `-q` 仅抑制 `From` 行。`--upload-pack=<program>`（ADR-I1044-02 / I1044-02）仅对本地路径与 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 129），直接以参数向量 `[<program>, <绝对仓库路径>]` 启动且不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），先写 `0000` flush 并关闭 stdin 再读取上限 `16777216` 字节的 pkt-line 广告（与 Git 读完广告再写 flush 不同），超限或坏 pkt-line 以 `LBR-NET-002` 退出 128。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。未指定 key 时统一按完整 refname 做 bytewise 升序，不能依赖 local discovery 的拼接顺序。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>` 并紧邻其 OID 行。v2 `LsRefsResult` 保留全部 `symref-target`；本地 Libra 用 `Head::list_all_remote_heads_result` 与 `Branch::resolve_full_ref_oid_result` 提供 stored remote HEAD；本地 Git 以有界、检测循环的 reader 解析 loose symref，并保留 loose-over-packed 优先级。普通 pattern `HEAD` 因而同时选择顶层 HEAD 与 remote HEAD，各输出 annotation + OID；真正 v0 wire 不合成非 HEAD annotation。只有 HEAD capability 缺失时才从 discovery 的 HEAD / heads 解析默认分支；无可解析符号引用时 JSON 省略 `symrefs`。
 
 upload-pack is a program path plus the resolved repository, not a shell command
 
@@ -71,7 +72,7 @@ fetch and push still fail on a missing .git path
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 设计取舍 | `--symref` 在传输不通告 `symref=` 时需要推断默认分支。 | capability 始终优先；fallback 按 HEAD OID 匹配，再按 `main`、`master`、首个分支，复用 fetch 解析器；无可解析结果时 JSON 省略 `symrefs`。 |
+| 设计取舍 | `--symref` 在传输不通告 HEAD `symref=` 时仍需要确定性的默认分支推断；普通 `HEAD` pattern 会同时选择顶层 HEAD 与 slash-tail remote HEAD。 | capability 始终优先；v2 与本地 Git/Libra discovery 保留 remote HEAD capability。无 HEAD capability 时 fallback 按 HEAD OID 匹配，再按 `main`、`master`、首个分支，复用 fetch 解析器；真正 v0 wire 的非 HEAD capability suppression 保持不变；无可解析结果时 JSON 省略 `symrefs`。 |
 
 ## 维护要求
 

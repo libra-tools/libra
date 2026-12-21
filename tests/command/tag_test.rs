@@ -732,6 +732,238 @@ fn test_tag_cli_duplicate_tag_returns_conflict_exit_code_without_stdout() {
     assert!(stderr.contains("Error-Code: LBR-CONFLICT-002"));
 }
 
+fn create_annotated_target(repo: &Path) {
+    let output = run_libra_command(&["tag", "-m", "annotated target", "annotated"], repo);
+    assert_cli_success(&output, "failed to create annotated target");
+    assert!(
+        output.stderr.is_empty(),
+        "non-tag target emitted unexpected advice: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn create_nested_tag_via_cli(repo: &Path, name: &str) -> Output {
+    run_libra_command(&["tag", "-m", "nested message", name, "annotated"], repo)
+}
+
+fn nested_tag_advice(name: &str, target: &str, show_disable: bool) -> String {
+    let mut advice = format!(
+        concat!(
+            "hint: You have created a nested tag. The object referred to by your new tag is\n",
+            "hint: already a tag. If you meant to tag the object that it points to, use:\n",
+            "hint:\n",
+            "hint: \tgit tag -f {} {}^{{}}\n"
+        ),
+        name, target
+    );
+    if show_disable {
+        advice.push_str(
+            "hint: Disable this message with \"git config set advice.nestedTag false\"\n",
+        );
+    }
+    advice
+}
+
+#[test]
+fn tag_nested_advice_default_matches_git() {
+    let repo = create_committed_repo_via_cli();
+    create_annotated_target(repo.path());
+
+    let output = create_nested_tag_via_cli(repo.path(), "nested");
+    assert_cli_success(&output, "failed to create default nested tag");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("Created annotated tag 'nested' at ") && stdout.ends_with('\n'),
+        "existing success confirmation changed: {stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 1, "unexpected stdout: {stdout}");
+    let expected = nested_tag_advice("nested", "annotated", true);
+    assert_eq!(output.stderr.as_slice(), expected.as_bytes());
+}
+
+#[test]
+fn tag_nested_advice_persistent_true_and_false() {
+    let repo = create_committed_repo_via_cli();
+    create_annotated_target(repo.path());
+
+    let configured = run_libra_command(&["config", "set", "advice.nestedTag", "true"], repo.path());
+    assert_cli_success(&configured, "failed to enable nested-tag advice");
+    let enabled = create_nested_tag_via_cli(repo.path(), "persistent_true");
+    assert_cli_success(&enabled, "failed to create persistent-true nested tag");
+    let expected = nested_tag_advice("persistent_true", "annotated", false);
+    assert_eq!(enabled.stderr.as_slice(), expected.as_bytes());
+
+    let configured =
+        run_libra_command(&["config", "set", "advice.nestedTag", "false"], repo.path());
+    assert_cli_success(&configured, "failed to disable nested-tag advice");
+    let disabled = create_nested_tag_via_cli(repo.path(), "persistent_false");
+    assert_cli_success(&disabled, "failed to create persistent-false nested tag");
+    assert!(
+        disabled.stderr.is_empty(),
+        "persistent false emitted advice: {}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+}
+
+#[test]
+fn tag_nested_advice_cli_config_and_precedence() {
+    let repo = create_committed_repo_via_cli();
+    create_annotated_target(repo.path());
+
+    let cli_true = run_libra_command(
+        &[
+            "-c",
+            "advice.nestedTag=true",
+            "tag",
+            "-m",
+            "nested message",
+            "cli_true",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&cli_true, "failed to create CLI-true nested tag");
+    let expected = nested_tag_advice("cli_true", "annotated", false);
+    assert_eq!(cli_true.stderr.as_slice(), expected.as_bytes());
+
+    let cli_false = run_libra_command(
+        &[
+            "-c",
+            "advice.nestedTag=false",
+            "tag",
+            "-m",
+            "nested message",
+            "cli_false",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&cli_false, "failed to create CLI-false nested tag");
+    assert!(cli_false.stderr.is_empty(), "CLI false emitted advice");
+
+    let configured =
+        run_libra_command(&["config", "set", "advice.nestedTag", "false"], repo.path());
+    assert_cli_success(&configured, "failed to persist nested-tag false");
+    let override_true = run_libra_command(
+        &[
+            "-c",
+            "advice.nestedTag=true",
+            "tag",
+            "-m",
+            "nested message",
+            "override_true",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&override_true, "failed to override persistent false");
+    let expected = nested_tag_advice("override_true", "annotated", false);
+    assert_eq!(override_true.stderr.as_slice(), expected.as_bytes());
+
+    let configured = run_libra_command(&["config", "set", "advice.nestedTag", "true"], repo.path());
+    assert_cli_success(&configured, "failed to persist nested-tag true");
+    let override_false = run_libra_command(
+        &[
+            "-c",
+            "advice.nestedTag=false",
+            "tag",
+            "-m",
+            "nested message",
+            "override_false",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&override_false, "failed to override persistent true");
+    assert!(
+        override_false.stderr.is_empty(),
+        "CLI false did not override persistent true: {}",
+        String::from_utf8_lossy(&override_false.stderr)
+    );
+}
+
+#[test]
+fn tag_nested_advice_silent_targets_json_quiet_and_failure() {
+    let repo = create_committed_repo_via_cli();
+
+    let non_tag = run_libra_command(
+        &["tag", "-m", "non-tag target", "non_tag", "HEAD"],
+        repo.path(),
+    );
+    assert_cli_success(&non_tag, "failed to create non-tag-target tag");
+    assert!(non_tag.stderr.is_empty(), "non-tag target emitted advice");
+
+    create_annotated_target(repo.path());
+
+    let peeled = run_libra_command(
+        &["tag", "-m", "peeled target", "peeled", "annotated^{}"],
+        repo.path(),
+    );
+    assert_cli_success(&peeled, "failed to create peeled-target tag");
+    assert!(peeled.stderr.is_empty(), "peeled target emitted advice");
+
+    let lightweight = run_libra_command(&["tag", "lightweight", "annotated"], repo.path());
+    assert_cli_success(&lightweight, "failed to create lightweight nested tag");
+    assert!(
+        lightweight.stderr.is_empty(),
+        "lightweight nested tag emitted advice"
+    );
+
+    let json = run_libra_command(
+        &[
+            "--json",
+            "tag",
+            "-m",
+            "nested message",
+            "json_nested",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&json, "failed to create JSON nested tag");
+    assert!(json.stderr.is_empty(), "JSON mode emitted advice");
+    let json = parse_json_stdout(&json);
+    assert_eq!(json["data"]["action"], "create");
+    assert!(
+        json["data"].get("nested_target").is_none(),
+        "internal nested state leaked into JSON: {json}"
+    );
+
+    let quiet = run_libra_command(
+        &[
+            "--quiet",
+            "tag",
+            "-m",
+            "nested message",
+            "quiet_nested",
+            "annotated",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&quiet, "failed to create quiet nested tag");
+    assert!(quiet.stdout.is_empty(), "quiet mode emitted stdout");
+    assert!(quiet.stderr.is_empty(), "quiet mode emitted advice");
+
+    let created = create_nested_tag_via_cli(repo.path(), "duplicate");
+    assert_cli_success(&created, "failed to create initial duplicate tag");
+    let duplicate = create_nested_tag_via_cli(repo.path(), "duplicate");
+    assert_eq!(duplicate.status.code(), Some(128));
+    assert!(
+        duplicate.stdout.is_empty(),
+        "failed creation emitted stdout"
+    );
+    let stderr = String::from_utf8_lossy(&duplicate.stderr);
+    assert!(stderr.contains("fatal: tag 'duplicate' already exists"));
+    assert!(stderr.contains("Error-Code: LBR-CONFLICT-002"));
+    assert!(
+        !stderr.contains("hint: You have created a nested tag.")
+            && !stderr.contains("hint: \tgit tag -f duplicate annotated^{}")
+            && !stderr.contains("hint: Disable this message with"),
+        "failed creation emitted success advice: {stderr}"
+    );
+}
+
 #[test]
 fn test_tag_cli_unborn_head_returns_repo_state_error() {
     let repo = tempdir().expect("failed to create repository root");
