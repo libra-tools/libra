@@ -10397,9 +10397,21 @@ fn gaw02_tc0077_am_gitattributes_reset_hard_main() {
         &run_libra_command(&["am", patch_file.to_string_lossy().as_ref()], root),
         "am patch with .gitattributes",
     );
+    let expected_worktree = if cfg!(windows) {
+        "line1\r\nline2\r\n"
+    } else {
+        "line1\nline2\n"
+    };
     assert_eq!(
         fs::read_to_string(root.join("file.txt")).expect("read patched file.txt"),
-        "line1\nline2\n"
+        expected_worktree
+    );
+    let head_file = run_libra_command(&["show", "HEAD:file.txt"], root);
+    assert_cli_success(&head_file, "show HEAD:file.txt after am");
+    assert_eq!(
+        String::from_utf8_lossy(&head_file.stdout),
+        "line1\nline2\n",
+        "am must store the canonical LF blob even when the worktree is CRLF-smudged"
     );
 
     // `reset --hard main` (the exact TC-0077 failure point) must succeed cleanly.
@@ -10414,6 +10426,162 @@ fn gaw02_tc0077_am_gitattributes_reset_hard_main() {
     assert_eq!(
         fs::read_to_string(root.join("file.txt")).expect("read reset file.txt"),
         "line1\n"
+    );
+}
+
+/// EOL conversion for `apply`/`am`: CRLF-smudged worktree bytes must be
+/// cleaned before patch matching, written back with the configured smudge,
+/// while the index and committed blobs stay canonical LF.
+#[test]
+fn apply_and_am_eol_crlf_keep_lf_index_and_clean_status() {
+    let init_crlf_repo = || {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["init", "-q", "--initial-branch=main"], root),
+            "init",
+        );
+        configure_identity_via_cli(root);
+        fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n")
+            .expect("write .gitattributes");
+        fs::write(root.join("file.txt"), "line1\n").expect("write file.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitattributes", "file.txt"], root),
+            "add base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+            "commit initial",
+        );
+        repo
+    };
+    let assert_index_blob = |root: &std::path::Path, expected: &[u8]| {
+        let listing = run_libra_command(&["ls-files", "-s", "file.txt"], root);
+        assert_cli_success(&listing, "ls-files -s file.txt");
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        let oid = listing
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing index oid in: {listing}"));
+        let blob = run_libra_command(&["cat-file", "-p", oid], root);
+        assert_cli_success(&blob, "cat-file -p indexed file.txt");
+        assert_eq!(
+            blob.stdout.as_slice(),
+            expected,
+            "index must store canonical LF bytes"
+        );
+    };
+
+    // `apply` must clean the CRLF worktree base before matching the LF
+    // patch and smudge the result on write.
+    let apply_repo = init_crlf_repo();
+    let apply_root = apply_repo.path();
+    fs::write(apply_root.join("file.txt"), "line1\r\n").expect("write CRLF worktree file");
+    let clean_before_apply = run_libra_command(&["status", "--porcelain"], apply_root);
+    assert_cli_success(&clean_before_apply, "status before apply");
+    assert!(
+        clean_before_apply.stdout.is_empty(),
+        "CRLF-smudged file must match its LF index entry"
+    );
+    let apply_patch_dir = tempdir().expect("apply patch dir");
+    let apply_patch = apply_patch_dir.path().join("apply.patch");
+    fs::write(
+        &apply_patch,
+        concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " line1\n",
+            "+line2\n",
+        ),
+    )
+    .expect("write apply patch");
+    assert_cli_success(
+        &run_libra_command(
+            &["apply", apply_patch.to_string_lossy().as_ref()],
+            apply_root,
+        ),
+        "apply with CRLF worktree",
+    );
+    assert_eq!(
+        fs::read(apply_root.join("file.txt")).expect("read applied file.txt"),
+        b"line1\r\nline2\r\n"
+    );
+    assert_index_blob(apply_root, b"line1\n");
+    let apply_status = run_libra_command(&["status", "--porcelain"], apply_root);
+    assert_cli_success(&apply_status, "status after apply");
+    assert_eq!(
+        String::from_utf8_lossy(&apply_status.stdout),
+        " M file.txt\n",
+        "unstaged apply must keep the LF index and report only a worktree change"
+    );
+
+    // `am` uses the same preparation/write path, then stages and commits the
+    // canonical LF blob; the committed tree and index must both stay LF.
+    let am_repo = init_crlf_repo();
+    let am_root = am_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "patch-src"], am_root),
+        "checkout -b patch-src",
+    );
+    fs::write(am_root.join("file.txt"), "line1\nline2\n").expect("write patch source");
+    assert_cli_success(
+        &run_libra_command(&["add", "file.txt"], am_root),
+        "add patch source",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add line2", "--no-verify"], am_root),
+        "commit patch source",
+    );
+    let am_patch_dir = tempdir().expect("am patch dir");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "-o",
+                am_patch_dir.path().to_string_lossy().as_ref(),
+            ],
+            am_root,
+        ),
+        "format-patch",
+    );
+    let am_patch = fs::read_dir(am_patch_dir.path())
+        .expect("read am patch dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("patch"))
+        .expect("generated patch file");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "apply-target", "main"], am_root),
+        "checkout -b apply-target main",
+    );
+    fs::write(am_root.join("file.txt"), "line1\r\n").expect("write CRLF worktree file");
+    let clean_before_am = run_libra_command(&["status", "--porcelain"], am_root);
+    assert_cli_success(&clean_before_am, "status before am");
+    assert!(
+        clean_before_am.stdout.is_empty(),
+        "CRLF-smudged file must match its LF index entry before am"
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", am_patch.to_string_lossy().as_ref()], am_root),
+        "am with CRLF worktree",
+    );
+    assert_eq!(
+        fs::read(am_root.join("file.txt")).expect("read am file.txt"),
+        b"line1\r\nline2\r\n"
+    );
+    assert_index_blob(am_root, b"line1\nline2\n");
+    let head_blob = run_libra_command(&["show", "HEAD:file.txt"], am_root);
+    assert_cli_success(&head_blob, "show HEAD:file.txt after am");
+    assert_eq!(head_blob.stdout.as_slice(), b"line1\nline2\n");
+    let am_status = run_libra_command(&["status", "--porcelain"], am_root);
+    assert_cli_success(&am_status, "status after am");
+    assert!(
+        am_status.stdout.is_empty(),
+        "am must leave a clean status, got: {:?}",
+        String::from_utf8_lossy(&am_status.stdout)
     );
 }
 

@@ -373,6 +373,40 @@ pub fn worktree_smudge_policy(
     Ok(resolve_smudge_policy(&attributes, config))
 }
 
+/// Clean worktree bytes for `relative` using attributes read through the
+/// already-open worktree root descriptor. This handles EOL conversion only
+/// and deliberately does not reject content filters such as LFS.
+pub fn clean_worktree_eol_bytes_beneath(
+    workdir: &Path,
+    root: &std::fs::File,
+    relative: &Path,
+    bytes: Vec<u8>,
+    config: EolConfig,
+) -> io::Result<Vec<u8>> {
+    let attributes = attributes::try_all_attribute_states_beneath(workdir, root, relative)?;
+    let policy = effective_clean_policy(&attributes, config);
+    let stats = if policy == CleanPolicy::Auto {
+        TextStats::from_bytes(&bytes)
+    } else {
+        TextStats::default()
+    };
+    let resolved = resolve_policy(policy, &stats, CleanMode::Normal, || Ok(false))?;
+    Ok(clean_bytes(bytes, resolved))
+}
+
+/// Smudge blob bytes for `relative` using attributes read through the
+/// already-open worktree root descriptor.
+pub fn smudge_worktree_bytes_beneath(
+    workdir: &Path,
+    root: &std::fs::File,
+    relative: &Path,
+    bytes: Vec<u8>,
+    config: EolConfig,
+) -> io::Result<Vec<u8>> {
+    let attributes = attributes::try_all_attribute_states_beneath(workdir, root, relative)?;
+    Ok(smudge_bytes(bytes, &attributes, config))
+}
+
 /// Smudge already-materialized blob bytes for a path beneath `workdir`.
 pub fn smudge_worktree_bytes(
     workdir: &Path,
@@ -381,8 +415,7 @@ pub fn smudge_worktree_bytes(
     config: EolConfig,
 ) -> io::Result<Vec<u8>> {
     let root = beneath::open_root(workdir)?;
-    let attributes = attributes::try_all_attribute_states_beneath(workdir, &root, relative)?;
-    Ok(smudge_bytes(bytes, &attributes, config))
+    smudge_worktree_bytes_beneath(workdir, &root, relative, bytes, config)
 }
 
 /// Compact in place so converting an add input does not allocate a second copy.
@@ -1539,6 +1572,63 @@ mod tests {
         let smudged = smudge_bytes(cleaned.clone(), &bat_attributes, config);
         assert_eq!(smudged, b"echo hi\r\necho bye\r\n");
         assert_eq!(clean_for_test(&smudged, &bat_attributes, config), cleaned);
+    }
+
+    #[test]
+    fn beneath_eol_helpers_use_pinned_root_attributes() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join(".gitattributes"),
+            "*.txt text eol=crlf\n*.raw -text\n",
+        )
+        .unwrap();
+        let root = beneath::open_root(temp.path()).unwrap();
+        let config = EolConfig::from_values(Some("false"), None);
+
+        let cleaned = clean_worktree_eol_bytes_beneath(
+            temp.path(),
+            &root,
+            Path::new("nested/file.txt"),
+            b"one\r\ntwo\r\n".to_vec(),
+            config,
+        )
+        .unwrap();
+        assert_eq!(cleaned, b"one\ntwo\n");
+        assert_eq!(
+            smudge_worktree_bytes_beneath(
+                temp.path(),
+                &root,
+                Path::new("nested/file.txt"),
+                cleaned,
+                config,
+            )
+            .unwrap(),
+            b"one\r\ntwo\r\n"
+        );
+
+        let raw = b"one\r\ntwo\r\n".to_vec();
+        assert_eq!(
+            clean_worktree_eol_bytes_beneath(
+                temp.path(),
+                &root,
+                Path::new("raw.raw"),
+                raw.clone(),
+                config,
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(
+            smudge_worktree_bytes_beneath(
+                temp.path(),
+                &root,
+                Path::new("raw.raw"),
+                raw.clone(),
+                config,
+            )
+            .unwrap(),
+            raw
+        );
     }
 
     #[test]
