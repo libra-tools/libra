@@ -22,10 +22,15 @@ exist), or deletes it with `-d`. The optional `<oldvalue>` is a
 
 - an object id or revision — the ref must currently point there, or the command
   fails;
-- `0000…0000` (the all-zero id) — the ref must **not** already exist
-  (create-only).
+- `0000…0000` (the all-zero id) for create/update — the ref must **not** already
+  exist (create-only).
 
 When `<oldvalue>` is omitted, the ref is created or overwritten unconditionally.
+Zero old values have command-specific delete semantics: argv `-d <ref> 0000…0000`
+performs no CAS and succeeds for both existing and missing refs, while stdin
+`delete <ref> 0000…0000` is rejected with exit `128` and `delete <ref>: zero
+<old-oid>` whether the ref exists or not. An empty or omitted stdin delete old
+value is different from an explicit zero and performs no CAS.
 
 ### Supported reference namespaces
 
@@ -70,8 +75,14 @@ When `<oldvalue>` is omitted, the ref is created or overwritten unconditionally.
   `--stdin` supports `symref-update`, `symref-create`, `symref-delete`, and
   `symref-verify` as well as Git C-style quoted tokens on non-`-z` input.
 
-Every successful update writes an `update-ref` reflog entry for the ref. The
-`<oldvalue>` you pass for the compare-and-swap is **never** recorded in the
+Every successful update writes an `update-ref` reflog entry for the ref. When
+its effective target is the branch named by an attached `HEAD`, the same reason
+is also written to that worktree's `HEAD` reflog. This includes direct updates
+of the current branch (with or without `--no-deref`) and updates dereferenced
+through another symref. In contrast, `--no-deref` on a symref replaces that
+symref itself and does not add branch or `HEAD` entries. Detached `HEAD` never
+gains an entry for a direct branch update.
+The `<oldvalue>` you pass for the compare-and-swap is **never** recorded in the
 reflog message; only the actual before/after object ids are.
 
 ### Batch transactions (`--stdin`)
@@ -94,11 +105,13 @@ terminates whole records.)
 - `update <ref> <newvalue> [<oldvalue>]` — update with optional CAS;
   under `-z` the `<oldvalue>` field is required;
 - `create <ref> <newvalue>` — create-only (the ref must not exist);
-- `delete <ref> [<oldvalue>]` — delete with optional CAS (`delete HEAD` is
-  rejected with zero writes);
+- `delete <ref> [<oldvalue>]` — delete with optional CAS; `delete HEAD`
+  dereferences an attached `HEAD`, or deletes detached `HEAD` under
+  `option no-deref`;
 - `verify <ref> [<oldvalue>]` — assert the current value without writing;
-- `option no-deref` — accepted on non-symbolic refs; rejected on `HEAD` and
-  symbolic remote HEADs (`option deref` remains an unknown option, exit `128`);
+- `option no-deref` — accepted on non-symbolic refs; on `HEAD` and symbolic
+  remote HEADs, operates on the symref itself instead of dereferencing it
+  (`option deref` remains an unknown option, exit `128`);
 - `start` / `prepare` / `commit` / `abort` — Git's transaction protocol.
 
 Every update in the batch applies atomically: a CAS mismatch, an invalid
@@ -119,14 +132,14 @@ to every ref the batch updates.
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `-d`, `--delete` | Delete the ref instead of updating it (rejected for `HEAD`). | `libra update-ref -d refs/heads/old` |
+| `-d`, `--delete` | Delete the ref instead of updating it. `-d HEAD` dereferences an attached `HEAD`, or deletes detached `HEAD` under `--no-deref`. | `libra update-ref -d refs/heads/old` |
 | `-m <reason>` | Reflog reason recorded with the update. | `libra update-ref -m "reset tip" refs/heads/main <oid>` |
 | `--create-reflog` | Accepted as a Git compatibility no-op: Libra always writes reflog entries on successful ref updates and does not expose a separate reflog toggle engine. | `libra update-ref --create-reflog -m "reason" HEAD <oid>` |
 | `<newvalue>` | The new object, as an object id or revision expression (omit with `-d`). | `libra update-ref refs/heads/main HEAD~1` |
-| `<oldvalue>` | Expected current value for a compare-and-swap, as an id or revision (`0{40}`/`0{64}` = must not exist). | `libra update-ref -d refs/heads/topic HEAD` |
+| `<oldvalue>` | Expected current value for a compare-and-swap, as an id or revision. Zero means must-not-exist for create/update, no CAS for argv delete, and is rejected for stdin delete. | `libra update-ref -d refs/heads/topic HEAD` |
 | `--stdin` | Read a batch of `update`/`create`/`delete`/`verify`/`option`/`start`/`prepare`/`commit`/`abort` commands from stdin; all updates commit atomically. | `printf 'create refs/heads/x <oid>\n' \| libra update-ref --stdin` |
 | `-z`, `--null` | With `--stdin`, separate the command's arguments with NUL (so values may contain spaces, e.g. `:/fix bug`). | `libra update-ref -z --stdin` |
-| `--no-deref` | Accepted on non-symbolic refs; rejected on `HEAD` and symbolic remote HEADs. | `libra update-ref --no-deref refs/heads/x <oid>` |
+| `--no-deref` | Accepted on non-symbolic refs; on `HEAD` and symbolic remote HEADs, operates on the symref itself instead of dereferencing it. | `libra update-ref --no-deref refs/heads/x <oid>` |
 | `--json` / `--machine` | Structured output: `{ ref, old, new, deleted }` (stdin: `{ refs, committed }`). | `libra --json update-ref refs/heads/main <oid>` |
 
 A symbolic value (`ref:refs/heads/…`) and the null object id as `<newvalue>` are
@@ -148,16 +161,17 @@ abbreviated object ids all work.
   without buffering, while oversized (`> 1 MiB` single tag / `> 4 MiB` chain),
   cyclic, over-deep, malformed, or dangling tag objects are rejected.
 - `<oldvalue>` uses the same bounded resolver with **no object-type check**: it
-  states what the ref currently points at and is compared verbatim. The
-  all-zero id means "must not exist".
+  states what the ref currently points at and is compared verbatim. For
+  create/update, the all-zero id means "must not exist"; the delete-specific
+  exceptions are described above.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | `0` | The ref(s) were updated, created, verified, or deleted. |
-| `128` | Not inside a repository, invalid/unsupported argv ref, rejected `HEAD` form (`--no-deref`, `-d`/`delete`, `unborn`), symbolic remote HEAD, unresolvable/invalid `<newvalue>`, compare-and-swap mismatch, duplicate ref / `HEAD` alias, policy or cross-worktree refusal, or storage error. |
-| `129` | Unsupported `--stdin` target namespace (for example `refs/notes/v1`) or `symref-*` command (`LBR-CLI-003`); entire batch left untouched. |
+| `128` | Not inside a repository, invalid/unsupported argv ref, unresolvable/invalid `<newvalue>`, compare-and-swap mismatch, duplicate ref / `HEAD` alias, policy or cross-worktree refusal, or storage error. |
+| `129` | Invalid `--stdin` ref or namespace (`LBR-CLI-003`); entire batch left untouched. |
 
 ## Examples
 

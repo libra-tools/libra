@@ -5205,7 +5205,7 @@ impl GitStore for RedbGitStore {
                 .commands
                 .iter()
                 .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
-            let scoped_head = if has_head {
+            let mut scoped_head = if has_head {
                 match read_scoped_head_opt_in_ref_table(
                     &ref_table,
                     req_owned.worktree_id.as_deref(),
@@ -5225,6 +5225,7 @@ impl GitStore for RedbGitStore {
             } else {
                 None
             };
+            let mut scoped_head_loaded = has_head;
             let remote_heads = load_remote_heads_in_ref_table(&ref_table, &req_owned.commands)?;
 
             if let Err(rejection) = update_ref_check_canonical_aliases(
@@ -5638,7 +5639,56 @@ impl GitStore for RedbGitStore {
                     }
                 };
 
+                if matches!(&effective_target, UpdateRefBatchTarget::LocalBranch { .. })
+                    && !scoped_head_loaded
+                {
+                    scoped_head = match read_scoped_head_opt_in_ref_table(
+                        &ref_table,
+                        req_owned.worktree_id.as_deref(),
+                        req_owned.hash_kind,
+                    )? {
+                        Ok(head) => head,
+                        Err(rejection) => {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                    };
+                    scoped_head_loaded = true;
+                }
+
                 let eff_full_ref = effective_target.full_ref_name();
+                let via_attached_head = via_attached_head
+                    || match (&effective_target, scoped_head.as_ref()) {
+                        (
+                            UpdateRefBatchTarget::LocalBranch { .. },
+                            Some(RefTarget::Symbolic(_)),
+                        ) => match deref_target_in_tables(
+                            &ref_table,
+                            sym_table_opt.as_ref(),
+                            pseudo_table_opt.as_ref(),
+                            generic_table_opt.as_ref(),
+                            &UpdateRefBatchTarget::Head,
+                            req_owned.worktree_id.as_deref(),
+                            req_owned.hash_kind,
+                        )? {
+                            Ok((head_target, _, _)) => head_target == effective_target,
+                            Err(rejection) => {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                        },
+                        _ => false,
+                    };
 
                 // If `--no-deref` targets a ref that is currently a `symbolic_reference` row:
                 // verify CAS against dereferenced OID, schedule symref removal, and either

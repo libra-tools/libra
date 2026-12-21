@@ -2790,7 +2790,7 @@ impl GitStore for SqliteGitStore {
             .commands
             .iter()
             .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
-        let scoped_head = if has_head {
+        let mut scoped_head = if has_head {
             match sqlite_read_scoped_head_opt(&txn, req.worktree_id.as_deref(), req.hash_kind)
                 .await?
             {
@@ -2806,6 +2806,7 @@ impl GitStore for SqliteGitStore {
         } else {
             None
         };
+        let mut scoped_head_loaded = has_head;
         let remote_heads = sqlite_load_remote_heads_map(&txn, &req.commands).await?;
 
         if let Err(rejection) =
@@ -3222,8 +3223,52 @@ impl GitStore for SqliteGitStore {
                 }
             };
 
-            let eff_full_ref = effective_target.full_ref_name();
+            if matches!(&effective_target, UpdateRefBatchTarget::LocalBranch { .. })
+                && !scoped_head_loaded
+            {
+                scoped_head = match sqlite_read_scoped_head_opt(
+                    &txn,
+                    req.worktree_id.as_deref(),
+                    req.hash_kind,
+                )
+                .await?
+                {
+                    Ok(head) => head,
+                    Err(rejection) => {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                };
+                scoped_head_loaded = true;
+            }
 
+            let eff_full_ref = effective_target.full_ref_name();
+            let via_attached_head = via_attached_head
+                || match (&effective_target, scoped_head.as_ref()) {
+                    (UpdateRefBatchTarget::LocalBranch { .. }, Some(RefTarget::Symbolic(_))) => {
+                        match sqlite_deref_target(
+                            &txn,
+                            &UpdateRefBatchTarget::Head,
+                            req.worktree_id.as_deref(),
+                            req.hash_kind,
+                        )
+                        .await?
+                        {
+                            Ok((head_target, _, _)) => head_target == effective_target,
+                            Err(rejection) => {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                        }
+                    }
+                    _ => false,
+                };
             // If `--no-deref` targets a ref that is currently a `symbolic_reference` row:
             // check CAS against the dereferenced OID, remove the symref row, and either
             // stop (for delete) or fall through to insert the direct ref row!

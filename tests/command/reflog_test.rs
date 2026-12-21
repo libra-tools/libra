@@ -1013,7 +1013,7 @@ fn reflog_update_ref_subjects_are_exactly_the_reason() {
                 "update-ref",
                 "-m",
                 "manual update",
-                "HEAD",
+                "refs/heads/main",
                 &base,
             ],
             p,
