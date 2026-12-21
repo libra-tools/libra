@@ -541,7 +541,9 @@ impl LocalClient {
                 absolute.display()
             )));
         }
-        if absolute.join("objects").try_exists().unwrap_or(false) {
+        if absolute.join("objects").try_exists().unwrap_or(false)
+            && !is_libra_storage_dir(&absolute.join(".libra"))
+        {
             let is_libra_repo = is_libra_storage_dir(&absolute);
             let is_git_repo = absolute.join("HEAD").try_exists().unwrap_or(false);
             match (is_libra_repo, is_git_repo) {

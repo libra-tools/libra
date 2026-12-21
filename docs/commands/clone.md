@@ -279,6 +279,12 @@ A local Libra source now hard-links its object store when source and destination
 each other; the last one given wins. A local Libra source is unchanged: `--depth`
 fails closed with `LBR-REPO-002` on both a plain path and `file://`.
 
+If a local Libra source directory contains both a valid `.libra` worktree store
+and a separate bare store at its root, the `.libra` store supplies the refs,
+HEAD, and objects. The root bare store does not override the worktree and is not
+modified. This selection applies to default local clones, `--bare`,
+`--no-local`, and subsequent local fetches.
+
 ```bash
 libra clone -l /path/to/source /path/to/dest
 ```

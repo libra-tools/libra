@@ -391,9 +391,20 @@ The in-process local Git transport retains its protocol-v0 contract. Its ref
 advertisement puts `HEAD` first and resolves loose symbolic refs after merging
 loose and packed refs, so entries such as `refs/remotes/origin/HEAD` carry an
 object ID rather than the literal `ref:` directive. Dangling or cyclic symbolic
-refs are omitted. Only `HEAD` supplies a `--symref` target line, matching Git
-protocol v0; other resolved symbolic refs retain their ordinary OID lines. This
-does not add protocol-v2 support to the local transport.
+refs are omitted. Advertised `symref=` capabilities supply `--symref` target
+lines for `HEAD` and other discovered symbolic refs. This does not add
+protocol-v2 support to the local transport.
+### Mixed local Libra source precedence (Issue #1280)
+
+When a local source directory contains both a valid `.libra` worktree store and
+a separate bare store at its root, local clone and fetch select `.libra` for
+refs, HEAD, and objects. The root bare store is shadowed and left unchanged.
+This applies to default local clones, `--bare`, `--no-local`, and later local
+fetches without changing ordinary-worktree or pure-bare behavior. It does not
+change `.git`/gitfile handling, remote transports, command options, output
+schemas, or stable error codes; an invalid source still fails with exit 128 and
+`LBR-REPO-001`. The focused regression and its current verification status are
+recorded in `docs/development/plan/issues/1280.md`.
 
 Diff prefix configuration is part of the `diff` compatibility surface:
 `diff.noPrefix`, `diff.mnemonicPrefix`, `diff.srcPrefix`, and `diff.dstPrefix`

@@ -1483,6 +1483,389 @@ fn test_clone_local_flag_accepted_for_local_source() {
     );
 }
 
+/// Issue #1280: a valid `.libra` worktree store must shadow a second bare
+/// store at the source root. Otherwise discovery advertises worktree refs while
+/// object transfer walks the unrelated root `objects/` directory.
+#[test]
+fn clone_mixed_libra_worktree_shadows_root_bare_store() {
+    use crate::command::{
+        assert_cli_success, assert_no_objects_written, count_objects_snapshot,
+        parse_cli_error_stderr, repo_storage_db_path, run_libra_command,
+    };
+
+    let root = tempdir().expect("Issue 1280 fixture root");
+
+    let rev_parse = |repo: &Path, spec: &str| {
+        let out = run_libra_command(&["rev-parse", spec], repo);
+        assert_cli_success(&out, &format!("rev-parse {spec}"));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let assert_objects = |repo: &Path, spec: &str, expected_contents: &str, context: &str| {
+        let commit_spec = spec.to_string();
+        let tree_spec = format!("{spec}^{{tree}}");
+        let blob_spec = format!("{spec}:f.txt");
+        for (object_spec, expected_type) in [
+            (commit_spec.as_str(), "commit"),
+            (tree_spec.as_str(), "tree"),
+            (blob_spec.as_str(), "blob"),
+        ] {
+            let oid = rev_parse(repo, object_spec);
+            let exists = run_libra_command(&["--offline", "cat-file", "-e", &oid], repo);
+            assert_cli_success(
+                &exists,
+                &format!("{context}: {expected_type} {oid} is present locally"),
+            );
+            let object_type = run_libra_command(&["cat-file", "-t", object_spec], repo);
+            assert_cli_success(
+                &object_type,
+                &format!("{context}: cat-file -t {object_spec}"),
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&object_type.stdout).trim(),
+                expected_type,
+                "{context}: object type for {object_spec}"
+            );
+        }
+        let contents = run_libra_command(&["cat-file", "-p", &blob_spec], repo);
+        assert_cli_success(&contents, &format!("{context}: read source blob"));
+        assert_eq!(
+            String::from_utf8_lossy(&contents.stdout),
+            expected_contents,
+            "{context}: blob contents"
+        );
+    };
+    let assert_clone = |repo: &Path,
+                        expected_head: &str,
+                        expected_contents: &str,
+                        origin_tracking: bool,
+                        context: &str| {
+        assert_eq!(
+            rev_parse(repo, "HEAD"),
+            expected_head,
+            "{context}: cloned HEAD"
+        );
+        assert_eq!(
+            rev_parse(repo, "refs/heads/main"),
+            expected_head,
+            "{context}: cloned main ref"
+        );
+        let symbolic_head = run_libra_command(&["symbolic-ref", "HEAD"], repo);
+        assert_cli_success(&symbolic_head, &format!("{context}: symbolic-ref HEAD"));
+        assert_eq!(
+            String::from_utf8_lossy(&symbolic_head.stdout).trim(),
+            "refs/heads/main",
+            "{context}: symbolic HEAD"
+        );
+        if origin_tracking {
+            assert_eq!(
+                rev_parse(repo, "refs/remotes/origin/main"),
+                expected_head,
+                "{context}: origin tracking ref"
+            );
+        }
+        assert_objects(repo, "HEAD", expected_contents, context);
+    };
+    let create_source = |name: &str, contents: &str| {
+        let source = root.path().join(name);
+        fs::create_dir(&source).expect("create source directory");
+        assert_cli_success(
+            &run_libra_command(&["init", "-b", "main"], &source),
+            "init source",
+        );
+        for (key, value) in [("user.name", "Issue 1280"), ("user.email", "i1280@test")] {
+            assert_cli_success(
+                &run_libra_command(&["config", "set", key, value], &source),
+                "configure source identity",
+            );
+        }
+        fs::write(source.join("f.txt"), contents).expect("write source file");
+        assert_cli_success(
+            &run_libra_command(&["add", "f.txt"], &source),
+            "add source file",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "source commit", "--no-verify"], &source),
+            "commit source file",
+        );
+        source
+    };
+
+    // Ordinary-worktree and pure-bare controls retain their existing behavior.
+    let ordinary = create_source("ordinary", "ordinary\n");
+    let ordinary_head = rev_parse(&ordinary, "HEAD");
+    let ordinary_clone = root.path().join("ordinary-clone");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                ordinary.to_str().expect("ordinary source"),
+                ordinary_clone.to_str().expect("ordinary clone"),
+            ],
+            root.path(),
+        ),
+        "ordinary worktree control clone",
+    );
+    assert_clone(
+        &ordinary_clone,
+        &ordinary_head,
+        "ordinary\n",
+        true,
+        "ordinary worktree control",
+    );
+
+    let pure_bare = root.path().join("pure-bare");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                ordinary.to_str().expect("ordinary source"),
+                pure_bare.to_str().expect("pure bare"),
+            ],
+            root.path(),
+        ),
+        "create pure bare control",
+    );
+    assert_clone(
+        &pure_bare,
+        &ordinary_head,
+        "ordinary\n",
+        false,
+        "pure bare control",
+    );
+    let pure_bare_clone = root.path().join("pure-bare-clone");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                pure_bare.to_str().expect("pure bare source"),
+                pure_bare_clone.to_str().expect("pure bare clone"),
+            ],
+            root.path(),
+        ),
+        "clone from pure bare control",
+    );
+    assert_clone(
+        &pure_bare_clone,
+        &ordinary_head,
+        "ordinary\n",
+        true,
+        "pure bare source control",
+    );
+
+    // Add a distinct bare store at the worktree root. Its marker and objects/
+    // directory are required to make this a discriminating mixed-layout test.
+    let mixed = create_source("mixed", "mixed\n");
+    let mixed_head = rev_parse(&mixed, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", "."], &mixed),
+        "add root bare store to mixed source",
+    );
+    assert!(mixed.join(".libra/objects").is_dir());
+    assert!(mixed.join("objects").is_dir());
+    let root_db = repo_storage_db_path(&mixed);
+    assert!(
+        root_db.exists(),
+        "mixed fixture must have root bare metadata: {}",
+        root_db.display()
+    );
+    let (object_prefix, object_suffix) = mixed_head.split_at(2);
+    let loose_object = Path::new(object_prefix).join(object_suffix);
+    assert!(
+        mixed.join(".libra/objects").join(&loose_object).is_file(),
+        "worktree commit must be in .libra/objects"
+    );
+    assert!(
+        !mixed.join("objects").join(&loose_object).exists(),
+        "root bare store must not contain the advertised worktree commit"
+    );
+    let root_sentinel = mixed.join("objects/i1280-root-bare-sentinel");
+    fs::write(&root_sentinel, "root bare store must remain unchanged\n")
+        .expect("write root bare sentinel");
+
+    let source_refs = run_libra_command(&["show-ref"], &mixed);
+    assert_cli_success(&source_refs, "snapshot mixed source refs");
+    let source_refs = source_refs.stdout;
+    let source_symbolic_head = run_libra_command(&["symbolic-ref", "HEAD"], &mixed);
+    assert_cli_success(&source_symbolic_head, "snapshot mixed symbolic HEAD");
+    let source_symbolic_head = source_symbolic_head.stdout;
+    let source_object_snapshot = count_objects_snapshot(&mixed);
+    let mixed_source = mixed.to_str().expect("mixed source path");
+
+    let default_clone = root.path().join("mixed-default");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", ".", default_clone.to_str().expect("default clone")],
+            &mixed,
+        ),
+        "relative default clone from mixed source",
+    );
+    assert_clone(
+        &default_clone,
+        &mixed_head,
+        "mixed\n",
+        true,
+        "mixed relative default clone",
+    );
+
+    let bare_clone = root.path().join("mixed-bare");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                mixed_source,
+                bare_clone.to_str().expect("mixed bare clone"),
+            ],
+            root.path(),
+        ),
+        "absolute bare clone from mixed source",
+    );
+    assert_clone(
+        &bare_clone,
+        &mixed_head,
+        "mixed\n",
+        false,
+        "mixed absolute bare clone",
+    );
+
+    // This is the exact setup used by upstream t0001-init.sh#37.
+    let relative_bare_clone = root.path().join("mixed-relative-bare");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                ".",
+                relative_bare_clone
+                    .to_str()
+                    .expect("mixed relative bare clone"),
+            ],
+            &mixed,
+        ),
+        "relative bare clone from mixed source",
+    );
+    assert_clone(
+        &relative_bare_clone,
+        &mixed_head,
+        "mixed\n",
+        false,
+        "mixed relative bare clone",
+    );
+
+    let no_local_clone = root.path().join("mixed-no-local");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--no-local",
+                mixed_source,
+                no_local_clone.to_str().expect("mixed no-local clone"),
+            ],
+            root.path(),
+        ),
+        "absolute no-local clone from mixed source",
+    );
+    assert_clone(
+        &no_local_clone,
+        &mixed_head,
+        "mixed\n",
+        true,
+        "mixed absolute no-local clone",
+    );
+
+    for objects_dir in [
+        default_clone.join(".libra/objects"),
+        bare_clone.join("objects"),
+        relative_bare_clone.join("objects"),
+        no_local_clone.join(".libra/objects"),
+    ] {
+        assert!(
+            !objects_dir.join("i1280-root-bare-sentinel").exists(),
+            "clone must not adopt root bare objects: {}",
+            objects_dir.display()
+        );
+    }
+
+    // The same source selection is used by a later fetch in a third repository.
+    let fetcher = root.path().join("fetcher");
+    fs::create_dir(&fetcher).expect("create fetcher");
+    assert_cli_success(
+        &run_libra_command(&["init", "-b", "main"], &fetcher),
+        "init third repository",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "mixed", mixed_source], &fetcher),
+        "add mixed remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "mixed"], &fetcher),
+        "fetch from mixed source",
+    );
+    assert_eq!(
+        rev_parse(&fetcher, "refs/remotes/mixed/main"),
+        mixed_head,
+        "fetch uses the mixed worktree main ref"
+    );
+    assert_objects(
+        &fetcher,
+        "refs/remotes/mixed/main",
+        "mixed\n",
+        "mixed fetch",
+    );
+
+    // Preserve the existing invalid-source classification and zero destination.
+    let invalid = root.path().join("invalid");
+    fs::create_dir(&invalid).expect("create invalid source");
+    let invalid_dest = root.path().join("invalid-dest");
+    let invalid_clone = run_libra_command(
+        &[
+            "--json",
+            "clone",
+            invalid.to_str().expect("invalid source"),
+            invalid_dest.to_str().expect("invalid destination"),
+        ],
+        root.path(),
+    );
+    assert_eq!(invalid_clone.status.code(), Some(128), "{invalid_clone:?}");
+    let (_, report) = parse_cli_error_stderr(&invalid_clone.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-001", "{report:?}");
+    assert_eq!(report.category, "repo", "{report:?}");
+    assert_eq!(report.exit_code, 128, "{report:?}");
+    assert!(!invalid_dest.exists(), "invalid clone creates no destination");
+
+    // Clone/fetch are source-read-only, including the shadowed root bare store.
+    let after_refs = run_libra_command(&["show-ref"], &mixed);
+    assert_cli_success(&after_refs, "read mixed refs after clone/fetch");
+    assert_eq!(after_refs.stdout, source_refs, "mixed refs are unchanged");
+    assert_eq!(
+        rev_parse(&mixed, "HEAD"),
+        mixed_head,
+        "mixed HEAD is unchanged"
+    );
+    let after_symbolic_head = run_libra_command(&["symbolic-ref", "HEAD"], &mixed);
+    assert_cli_success(&after_symbolic_head, "read mixed symbolic HEAD after clone/fetch");
+    assert_eq!(
+        after_symbolic_head.stdout, source_symbolic_head,
+        "mixed symbolic HEAD is unchanged"
+    );
+    assert_no_objects_written(
+        &mixed,
+        &source_object_snapshot,
+        "mixed worktree source after clone/fetch",
+    );
+    assert_eq!(
+        fs::read(&root_sentinel).expect("read root bare sentinel"),
+        b"root bare store must remain unchanged\n",
+        "mixed root bare store is unchanged"
+    );
+    assert_eq!(
+        fs::read(mixed.join("f.txt")).expect("read mixed worktree file"),
+        b"mixed\n",
+        "mixed worktree file is unchanged"
+    );
+}
+
 /// `--reject-shallow` allows cloning a non-shallow source (even when `--depth`
 /// produces a shallow destination) and rejects cloning from a shallow local
 /// Libra source before creating the destination directory (CFP-08).

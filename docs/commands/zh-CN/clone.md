@@ -131,6 +131,8 @@ libra clone --ref-storage-format=sqlite git@github.com:user/repo.git
 
 对齐 Git：对**普通本地 Git 路径**选择「本地克隆」还是传输。非浅源的普通路径默认走本地克隆（`-l`/`--local` 也恢复该语义）：`--depth`、`--shallow-since`、`--shallow-exclude`、`--filter` 被忽略，并输出 Git 原文警告（`warning: --depth is ignored in local clones; use file:// instead.` 及其对应行）。已有浅边界的 Git 源走传输，以保留边界。`--no-local` 或 `file://` 走传输并尊重 `--depth`。Libra 仍从不硬链接，始终复制对象。两 flag 互相覆盖，最后出现者生效。本地 Libra 源不变：普通路径与 `file://` 上的 `--depth` 都以 `LBR-REPO-002` fail-closed。
 
+若本地 Libra 源目录同时包含有效的 `.libra` 工作树存储和位于根目录的另一套裸存储，refs、HEAD 与对象均以 `.libra` 存储为准。根目录裸存储不会覆盖工作树，也不会被修改。该选择适用于默认本地克隆、`--bare`、`--no-local` 以及后续本地 fetch。
+
 ```bash
 libra clone -l /path/to/source /path/to/dest
 ```
