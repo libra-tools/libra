@@ -1688,6 +1688,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | 计划 | Issue 主题 | 状态 | 任务卡 |
 |---|---|---|---|
 | [`issues/1260.md`](issues/1260.md) | `grep -w` revision search lacks line-number prefixes | **实施中（2026-12-19 06:48:20 UTC）**；指定 worktree detached HEAD `2408fe88ddaf981e21289545dc8ced0510aa872b`；本地实现、5 个 focused 用例与文档已编辑；Cargo 验证待主 Agent 串行执行，未运行不得验收 | `I1260-01` `in-progress` / 验收空；AC=5/8、VER=7/8、S、无依赖；写集为 `src/command/grep.rs`、`tests/command/grep_test.rs`、grep EN/zh-CN/dev 文档、`COMPATIBILITY.md`、本计划与本状态表；未来 independent patch，当前未 bump、未提交、未发布 |
+| [`issues/1264.md`](issues/1264.md) | Git directory/gitfile 作为 clone/fetch/ls-remote 本地源 | **实施中**（2026-12-19 07:51:30 UTC；Git 2.52/安装版 scratch 证明 source 打开基线已存在，窄根因为 local-Git HEAD 排序与 loose symref OID 广告；仅改 `local_client.rs`，新增三命令回归与文档；修改后 Cargo/build/stress/upstream suites 全部 UNRUN，由主代理运行） | I1264-01 `in-progress` / Acceptance 空；只覆盖直接 `.git`、worktree root 与 separate-gitdir gitfile 的精确报告形式；I1044-04/CFP-14 不替代本卡；不做任意仓库发现或 transport 重设计 |
 | [`issues/470.md`](issues/470.md) | 工作树物化丢失可执行位与 mode 变化检测 | 未启动 | FM-01/02/05（3 卡） |
 | [`issues/473.md`](issues/473.md) | `init` 与 Git 对齐 | 对照重开，未再验收 | 活动卡 IN-02、IN-03、IN-13（只补文档）、IN-06、IN-20、IN-07、IN-08、IN-09、IN-18、IN-10、IN-11、IN-19、IN-12 仍 `pending`；IN-01、IN-04、IN-05 为 `landed-frozen` / `no-release`。本行不把旧的已收口句写成 Acceptance |
 | [`issues/474.md`](issues/474.md) | clone 浅克隆完整性、bundle 源、bare 与 mirror 对齐 | **已收口** | CL-01..CL-15 全 `done`/`complete`（`v0.23.47`–`v0.23.54`、`v0.23.57`–`v0.23.63`）；closeout `v0.23.64`（#569）；DEP-CL-07 完成（#474 CLOSED） |

@@ -51,6 +51,17 @@ compares content.
 For bare clones, no working tree checkout is performed and the repository directory itself
 becomes the object store. Bare clones do not create `.libraignore`.
 
+A local Git source may be the worktree root, its `.git` directory, or the
+`.git` gitfile of a separate-gitdir worktree. These forms name the same source
+repository and are opened read-only; a path that is itself a Git directory does
+not lose its `.git` suffix. Clone imports the advertised objects and refs into
+the new Libra repository, builds the destination index, and materializes the
+selected worktree. It neither converts the source to `.libra` nor changes its
+index or worktree. Relative `gitdir:` pointers are resolved relative to the
+gitfile, and a broken pointer fails without leaving a destination. With
+`--no-local` transport semantics, Git-directory sources also support negotiated
+`--depth`; this does not change the separate local-Libra-source depth behavior.
+
 A local Git v2 bundle is a valid source: after a repository directory is ruled
 out, `clone` tries `<path>.bundle` and then `<path>`. The default destination
 name drops a `.bundle` suffix. `HEAD` is taken from the bundle's `HEAD` line;

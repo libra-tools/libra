@@ -9,6 +9,7 @@
 - 兼容级别：`partial`。heads/tags/refs filtering、patterns、`--get-url`、`--sort=refname` / `--sort=version:refname`、`--exit-code` 和 `--symref` 已支持。未指定 `--sort` 时，`ls_remote_filter.rs::sort_entries` 按完整 refname 做 bytewise 升序；只有显式 version key 才调用共享 `version_refname_cmp`，本 Issue 不改变其前导零语义。`--symref` 优先解析 discovery capabilities（`symref=<from>:<to>`）；v2 与本地 Git/Libra discovery 均保留匹配的 remote HEAD symref/OID。只有 capability 缺失时才复用 fetch 的默认分支解析器按 HEAD OID / branch tips 合成可见的 `HEAD` 符号行。
 
 - P1-06 现状复核确认 `--symref` 已正确从 Git upload-pack capability 输出 `ref: refs/heads/<branch>\tHEAD`，无需重写；`compat_fetch_remote_refspec::ls_remote_symref_matches_git_advertised_head_shape` 以真实本地 Git bare remote 固定该契约。
+- Issue #1264 的进程内 Git 源修复位于 `LocalClient::read_git_repo_refs`：合并 loose 与 packed refs 后，以有界、检测循环的方式解析 symbolic refs；未解析或悬空目标不广告为 OID。`HEAD` 置于普通 ref 列表首位，匹配本地 transport 的 Git protocol v0 输出；`refs/remotes/origin/HEAD` 等 loose symref 以解析后的 OID 出现，但只有 `HEAD` 由 `git_repo_head_symref` 产生 symbolic-target capability。工作树根目录、真实 `.git` 目录和 gitfile 都由既有 resolver 只读打开。回归 `issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0` 对直接目录和绝对 gitfile 路径逐字比较 `git -c protocol.version=0 ls-remote --symref` 与 Libra stdout；没有加入 protocol v2 本地 transport 或任意目录发现。
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 
 

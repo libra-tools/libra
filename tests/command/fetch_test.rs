@@ -4111,6 +4111,170 @@ async fn test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref() {
     assert!(human.contains("definitely-missing"), "{human}");
 }
 
+#[test]
+fn issue1264_fetch_git_directory_and_gitfile_sources() {
+    use super::{git_rev_parse, git_success};
+
+    let fixture = tempdir().expect("issue1264 fetch fixture");
+    let root = fixture.path();
+    let src = root.join("src");
+    let destination = root.join("destination");
+    git_success(root, &["init", "-b", "main", "src"]);
+    git_success(&src, &["config", "user.name", "Issue1264 Tester"]);
+    git_success(&src, &["config", "user.email", "issue1264@example.invalid"]);
+    git_success(&src, &["config", "commit.gpgsign", "false"]);
+    for number in 1..=2 {
+        fs::write(src.join("f.txt"), format!("c{number}\n")).expect("write source file");
+        git_success(&src, &["add", "f.txt"]);
+        git_success(&src, &["commit", "-m", &format!("c{number}")]);
+    }
+    let source_head = git_rev_parse(&src, "HEAD");
+    git_success(
+        root,
+        &[
+            "clone",
+            "--separate-git-dir",
+            "realgitdir",
+            "src",
+            "separate",
+        ],
+    );
+    let separate = root.join("separate");
+    let relative = root.join("relative");
+    fs::create_dir_all(&relative).expect("create relative gitfile worktree");
+    fs::write(relative.join(".git"), "gitdir: ../realgitdir\n").expect("write relative gitfile");
+    init_repo_via_cli(&destination);
+
+    let git_bytes = |repo: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run Git source assertion");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let snapshot = |repo: &Path| {
+        (
+            git_bytes(repo, &["rev-parse", "HEAD"]),
+            git_bytes(
+                repo,
+                &["for-each-ref", "--format=%(objectname) %(refname)"],
+            ),
+            git_bytes(repo, &["count-objects", "-v"]),
+            git_bytes(repo, &["ls-files", "--stage"]),
+            git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
+            fs::read(repo.join("f.txt")).expect("read source worktree file"),
+        )
+    };
+    let src_before = snapshot(&src);
+    let separate_before = snapshot(&separate);
+    let separate_gitfile_before = fs::read(separate.join(".git")).expect("read absolute gitfile");
+    let relative_gitfile_before = fs::read(relative.join(".git")).expect("read relative gitfile");
+    let fetch_head_path = destination.join(".libra/FETCH_HEAD");
+
+    for source in [
+        "../src/.git",
+        "../separate/.git",
+        "../separate",
+        "../relative/.git",
+    ] {
+        let output = run_libra_command(&["fetch", source], &destination);
+        assert_cli_success(&output, &format!("issue1264 fetch {source}"));
+        let fetch_head = fs::read_to_string(&fetch_head_path).expect("read FETCH_HEAD");
+        assert_eq!(
+            fetch_head.split_whitespace().next(),
+            Some(source_head.as_str()),
+            "FETCH_HEAD for {source}: {fetch_head}"
+        );
+        let object = run_libra_command(&["cat-file", "-t", &source_head], &destination);
+        assert_cli_success(&object, "issue1264 fetched source object");
+        assert_eq!(object.stdout, b"commit\n");
+        let tracking = run_libra_command(
+            &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+            &destination,
+        );
+        assert_cli_success(&tracking, "issue1264 anonymous tracking refs");
+        assert!(
+            tracking.stdout.is_empty(),
+            "anonymous fetch must not create tracking refs for {source}: {}",
+            String::from_utf8_lossy(&tracking.stdout)
+        );
+    }
+
+    let index = run_libra_command(&["ls-files", "--stage"], &destination);
+    assert_cli_success(&index, "issue1264 fetch leaves index empty");
+    assert!(index.stdout.is_empty(), "fetch must not stage source files");
+    assert!(
+        !destination.join("f.txt").exists(),
+        "fetch must not materialize the source worktree"
+    );
+
+    let add_remote = run_libra_command(&["remote", "add", "one", "../src/.git/"], &destination);
+    assert_cli_success(&add_remote, "issue1264 configured direct .git upstream");
+    let named = run_libra_command(
+        &["fetch", "one", "refs/heads/main:refs/heads/one"],
+        &destination,
+    );
+    assert_cli_success(&named, "issue1264 configured upstream fetch");
+    let named_oid = run_libra_command(&["rev-parse", "refs/heads/one"], &destination);
+    assert_cli_success(&named_oid, "issue1264 configured destination ref");
+    assert_eq!(
+        String::from_utf8_lossy(&named_oid.stdout).trim(),
+        source_head.as_str()
+    );
+
+    let broken = root.join("broken");
+    fs::create_dir_all(&broken).expect("create broken gitfile worktree");
+    fs::write(broken.join(".git"), "gitdir: ../missing-gitdir\n").expect("write broken gitfile");
+    let broken_pointer = fs::read(broken.join(".git")).expect("read broken gitfile");
+    let refs_before = run_libra_command(
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+        &destination,
+    );
+    assert_cli_success(&refs_before, "issue1264 destination refs before failure");
+    let fetch_head_before = fs::read(&fetch_head_path).expect("read FETCH_HEAD before failure");
+    let failed = run_libra_command(&["fetch", "../broken/.git"], &destination);
+    assert!(!failed.status.success(), "broken gitfile fetch must fail");
+    let refs_after = run_libra_command(
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+        &destination,
+    );
+    assert_cli_success(&refs_after, "issue1264 destination refs after failure");
+    assert_eq!(refs_after.stdout, refs_before.stdout, "failed fetch changed refs");
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after failure"),
+        fetch_head_before,
+        "Libra's existing failed-path contract preserves FETCH_HEAD"
+    );
+    assert_eq!(
+        fs::read(broken.join(".git")).expect("reread broken gitfile"),
+        broken_pointer
+    );
+    assert!(!broken.join(".libra").exists(), "failed fetch must not convert source");
+    let object = run_libra_command(&["cat-file", "-t", &source_head], &destination);
+    assert_cli_success(&object, "issue1264 object survives failed fetch");
+
+    assert_eq!(snapshot(&src), src_before, "direct Git source mutated");
+    assert_eq!(
+        snapshot(&separate),
+        separate_before,
+        "separate-gitdir source mutated"
+    );
+    assert_eq!(
+        fs::read(separate.join(".git")).expect("reread absolute gitfile"),
+        separate_gitfile_before
+    );
+    assert_eq!(
+        fs::read(relative.join(".git")).expect("reread relative gitfile"),
+        relative_gitfile_before
+    );
+}
+
 #[tokio::test]
 #[serial(cwd)]
 async fn test_fetch_repository_path_and_url_matrix() {

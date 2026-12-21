@@ -2141,6 +2141,10 @@ fn read_git_repo_refs_and_symrefs(
         }
     }
 
+    // Loose refs may be symbolic (for example refs/remotes/origin/HEAD).
+    // Resolve them only after packed refs are merged so a loose symref can
+    // point at either loose or packed storage. Never advertise the literal
+    // `ref: ...` directive as an object id.
     let resolved = symrefs
         .keys()
         .map(|name| {
@@ -2201,16 +2205,22 @@ fn read_git_repo_refs_and_symrefs(
             let target = target.trim();
             capabilities.push(format!("symref=HEAD:{target}"));
             if let Some(hash) = resolve_git_ref_oid(target, &refs, &symrefs) {
-                out.push(DiscRef {
-                    _hash: hash,
-                    _ref: reflog::HEAD.to_string(),
-                });
+                out.insert(
+                    0,
+                    DiscRef {
+                        _hash: hash,
+                        _ref: reflog::HEAD.to_string(),
+                    },
+                );
             }
         } else if !head.is_empty() {
-            out.push(DiscRef {
-                _hash: head.to_string(),
-                _ref: reflog::HEAD.to_string(),
-            });
+            out.insert(
+                0,
+                DiscRef {
+                    _hash: head.to_string(),
+                    _ref: reflog::HEAD.to_string(),
+                },
+            );
         }
     }
 
@@ -2295,7 +2305,8 @@ pub fn read_git_repo_receive_cert_nonce_seed(repo_path: &Path) -> Option<String>
 }
 
 /// Recursively collect loose refs under `dir` into `out`, keyed by their full
-/// `refs/…` name.
+/// `refs/…` name. Symbolic-ref directives remain as values until
+/// `resolve_git_ref_oid` can resolve them against the merged ref set.
 fn collect_loose_refs(
     root: &Path,
     dir: &Path,
@@ -4290,6 +4301,29 @@ mod tests {
         .trim()
         .to_string();
 
+        assert!(
+            run_git(
+                Some(&repo),
+                ["update-ref", "refs/remotes/origin/main", "HEAD"],
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+        assert!(
+            run_git(
+                Some(&repo),
+                [
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+
         let client = LocalClient::from_path(&repo).unwrap();
         let result = client
             .discovery_reference(ServiceType::UploadPack)
@@ -4315,6 +4349,22 @@ mod tests {
                 .iter()
                 .any(|r| r._ref == reflog::HEAD && r._hash == head),
             "discovery should list HEAD at {head}"
+        );
+        assert_eq!(
+            result.refs.first().map(|reference| reference._ref.as_str()),
+            Some(reflog::HEAD),
+            "foreign Git advertisement must put HEAD before sorted refs: {:?}",
+            result.refs
+        );
+        assert_eq!(
+            result
+                .refs
+                .iter()
+                .find(|reference| reference._ref == "refs/remotes/origin/HEAD")
+                .map(|reference| reference._hash.as_str()),
+            Some(head.as_str()),
+            "a loose remote HEAD symref must advertise its resolved OID: {:?}",
+            result.refs
         );
         // HEAD's symref target is advertised so `ls-remote --symref` keeps working.
         assert!(

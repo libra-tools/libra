@@ -18,6 +18,8 @@ libra clone [OPTIONS] <REMOTE_REPO> [LOCAL_PATH]
 
 对于裸克隆，不会执行工作树检出，仓库目录本身会直接成为对象存储。裸克隆不会创建 `.libraignore`。
 
+本地 Git 源可以是工作树根目录、其 `.git` 目录，或 separate-gitdir 工作树的 `.git` gitfile。这些形式指向同一个源仓库，并以只读方式打开；路径本身就是 Git 目录时不会去掉其 `.git` 后缀。克隆将广告的 objects 与 refs 导入新的 Libra 仓库，构建目标 index，并物化选中的工作树；不会把源转换成 `.libra`，也不修改源的 index 或工作树。相对 `gitdir:` 指针相对于 gitfile 解析，失效指针会失败且不留下目标目录。使用 `--no-local` transport 语义时，Git 目录源支持协商 `--depth`；这不改变本地 Libra 源独立的 depth 行为。
+
 本地 Git v2 bundle 可作为源：排除仓库目录后依次尝试 `<path>.bundle` 与 `<path>`。默认目标目录名去掉 `.bundle` 后缀。`HEAD` 取自 bundle 的 `HEAD` 行；没有该行时，若 bundle 含默认分支则检出它，否则不创建本地分支。普通路径上的 `--depth` 会按本地克隆警告忽略。`remote.origin.url` 记录 bundle 的绝对路径。
 
 ## 全局配置 Schema 保护

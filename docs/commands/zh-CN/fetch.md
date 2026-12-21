@@ -12,6 +12,8 @@ libra fetch [OPTIONS] [<repository> [<refspec>]]
 
 命令行 refspec 的目标按 Git `get_local_ref` 规则补全：`refs/…` 原样，`heads/`、`tags/`、`remotes/` 前缀补 `refs/`，其余补为 `refs/heads/<name>`（因此 `main:origin` 写入 `refs/heads/origin`）。匿名 fetch（路径、`./dir` 或裸目录名）会写入该显式目标；不带目标时仍只写 `FETCH_HEAD`；`refs/tags/…` 目标现已支持：tag source 写入 tag object，branch 目标写入 peeled commit；短 source 依次按同名分支、同名 tag、广告的完整对象 id 解析。
 
+本地 Git 源可以是工作树根目录、其 `.git` 目录，或 separate-gitdir 工作树的 `.git` gitfile；这些形式也可用于 `remote.<name>.url`。Libra 只读打开这些源，包括相对于 gitfile 解析的相对 `gitdir:` 指针，并只把所需 objects 导入目标仓库。匿名 fetch 写 `FETCH_HEAD`（以及显式 refspec 目标），不创建 remote-tracking refs；目标 index 与工作树保持不变，源也不会被转换成 `.libra`。
+
 未配置为 remote、且指向一个 Libra 仓库的**裸目录名**会按匿名本地仓库解析：先看当前目录，再看其父目录（同级仓库）。此时与 `libra fetch ./<dir>` 完全一致——只写 `FETCH_HEAD`，不创建远端跟踪引用、不写 `remote.<name>` 配置；既非配置 remote 也不是 Libra 仓库的名字仍以 `remote '<name>' not found`（`LBR-CLI-003`）拒绝。
 
 `libra fetch` 联系远程仓库，协商本地存储缺少哪些对象，将它们作为 pack 文件下载，索引该 pack，并更新对应的远程跟踪引用（例如 `refs/remotes/origin/main`）。它永远不会修改工作树或当前分支；要进行这些操作，请使用 `libra pull` 或 `libra merge`。

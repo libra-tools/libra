@@ -24,6 +24,15 @@ all advertised branches use the default `refs/remotes/<name>/*` mapping.
 
 A `<repository>` may also be an anonymous local repository spec — a `file://` URL,
 absolute path, or a relative path such as `.` — which fetches into `FETCH_HEAD`
+only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote
+transport. A local Git source may be the worktree root, its `.git` directory, or
+the `.git` gitfile of a separate-gitdir worktree. The same forms work in
+`remote.<name>.url`. Libra opens that source read-only, including relative `gitdir:`
+pointers resolved from the gitfile, and imports only the required objects into
+the destination. An anonymous fetch writes `FETCH_HEAD` (and any explicit
+refspec destination), not remote-tracking refs; it leaves the destination index
+and worktree unchanged and never converts the source to `.libra`.
+
 A command-line refspec's destination is completed the way Git's `get_local_ref`
 does: `refs/…` is kept, `heads/`, `tags/` and `remotes/` gain a `refs/` prefix, and
 anything else becomes `refs/heads/<name>` (so `main:origin` writes `refs/heads/origin`).
@@ -39,9 +48,9 @@ and no `remote.<name>` configuration. In `--json`, an anonymous fetch reports th
 path/URL in `remotes[].remote` and omits `remotes[].name`. A name that is neither configured nor a Libra
 repository still fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
-only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote
-transport. A configured remote name always wins over a same-named directory. A
-requested remote ref that does not exist reports `couldn't find remote ref
+A configured remote name always wins over a same-named directory. A requested
+remote ref that does not exist reports
+`couldn't find remote ref
 <name>`, matching Git.
 
 Fetch supports SSH, HTTPS, local file, Git v2 bundle files, and `git://`

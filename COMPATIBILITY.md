@@ -356,6 +356,28 @@ error code changed; the fix only routes local-path fetching through the single,
 correctly-bounded encoder (ADR-CLH-01 / issues/496; supersedes issues/487
 ADR-IG-01's adjacent-scope fix).
 
+### Git-directory and gitfile sources (Issue #1264)
+
+For `clone`, anonymous/configured `fetch`, and `ls-remote`, a local Git source
+may be a worktree root, a path that is itself a `.git` directory, or a
+separate-gitdir `.git` gitfile. Relative `gitdir:` targets are resolved from the
+gitfile. These are explicit source forms, not arbitrary parent-directory
+repository discovery: a real Git directory keeps its `.git` suffix, and opening
+the source does not convert it to `.libra` or mutate its refs, object database,
+index, worktree, or pointer file. Clone writes imported objects/refs, the index,
+and checkout only in the new destination. Anonymous fetch imports required
+objects and writes `FETCH_HEAD` plus any explicit refspec destination, without
+creating remote-tracking refs or changing the destination index/worktree.
+`ls-remote` only performs discovery.
+
+The in-process local Git transport retains its protocol-v0 contract. Its ref
+advertisement puts `HEAD` first and resolves loose symbolic refs after merging
+loose and packed refs, so entries such as `refs/remotes/origin/HEAD` carry an
+object ID rather than the literal `ref:` directive. Dangling or cyclic symbolic
+refs are omitted. Only `HEAD` supplies a `--symref` target line, matching Git
+protocol v0; other resolved symbolic refs retain their ordinary OID lines. This
+does not add protocol-v2 support to the local transport.
+
 Diff prefix configuration is part of the `diff` compatibility surface:
 `diff.noPrefix`, `diff.mnemonicPrefix`, `diff.srcPrefix`, and `diff.dstPrefix`
 honor the strict local → global → system cascade and Git precedence. Mnemonic

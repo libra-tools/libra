@@ -2082,6 +2082,162 @@ fn test_clone_preserves_executable_bit_from_libra_source() {
     );
 }
 
+#[test]
+fn issue1264_clone_git_directory_and_gitfile_sources() {
+    use super::{assert_cli_success, git_rev_parse, git_success, run_libra_command};
+
+    let fixture = tempdir().expect("issue1264 clone fixture");
+    let root = fixture.path();
+    let src = root.join("src");
+    git_success(root, &["init", "-b", "main", "src"]);
+    git_success(&src, &["config", "user.name", "Issue1264 Tester"]);
+    git_success(&src, &["config", "user.email", "issue1264@example.invalid"]);
+    git_success(&src, &["config", "commit.gpgsign", "false"]);
+
+    let mut source_oids = Vec::new();
+    for number in 1..=3 {
+        fs::write(src.join("f.txt"), format!("c{number}\n")).expect("write source file");
+        git_success(&src, &["add", "f.txt"]);
+        git_success(&src, &["commit", "-m", &format!("c{number}")]);
+        source_oids.push(git_rev_parse(&src, "HEAD"));
+    }
+    git_success(
+        root,
+        &[
+            "clone",
+            "--separate-git-dir",
+            "realgitdir",
+            "src",
+            "separate",
+        ],
+    );
+    let separate = root.join("separate");
+    let relative = root.join("relative");
+    fs::create_dir_all(&relative).expect("create relative gitfile worktree");
+    fs::write(relative.join(".git"), "gitdir: ../realgitdir\n").expect("write relative gitfile");
+
+    let git_bytes = |repo: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run Git source assertion");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let snapshot = |repo: &Path| {
+        (
+            git_bytes(repo, &["rev-parse", "HEAD"]),
+            git_bytes(
+                repo,
+                &["for-each-ref", "--format=%(objectname) %(refname)"],
+            ),
+            git_bytes(repo, &["count-objects", "-v"]),
+            git_bytes(repo, &["ls-files", "--stage"]),
+            git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
+            fs::read(repo.join("f.txt")).expect("read source worktree file"),
+        )
+    };
+    let src_before = snapshot(&src);
+    let separate_before = snapshot(&separate);
+    let separate_gitfile_before = fs::read(separate.join(".git")).expect("read absolute gitfile");
+    let relative_gitfile_before = fs::read(relative.join(".git")).expect("read relative gitfile");
+    let expected_index = git_bytes(&src, &["ls-files", "--stage"]);
+    let expected_history = source_oids.iter().rev().fold(String::new(), |mut text, oid| {
+        text.push_str(oid);
+        text.push('\n');
+        text
+    });
+    let mut expected_destination_refs = None;
+
+    for (source, destination_name) in [
+        ("src/.git", "dst-direct"),
+        ("src", "dst-root"),
+        ("separate/.git", "dst-gitfile"),
+        ("relative/.git", "dst-relative-gitfile"),
+    ] {
+        let destination = root.join(destination_name);
+        let output = run_libra_command(&["clone", source, destination_name], root);
+        assert_cli_success(&output, &format!("issue1264 clone {source}"));
+
+        let head = run_libra_command(&["rev-parse", "HEAD"], &destination);
+        assert_cli_success(&head, "issue1264 cloned HEAD");
+        assert_eq!(
+            String::from_utf8_lossy(&head.stdout).trim(),
+            source_oids.last().expect("source head").as_str(),
+            "wrong HEAD for {source}"
+        );
+        let history = run_libra_command(&["rev-list", "HEAD"], &destination);
+        assert_cli_success(&history, "issue1264 cloned history");
+        assert_eq!(history.stdout, expected_history.as_bytes(), "history for {source}");
+        for oid in &source_oids {
+            let object = run_libra_command(&["cat-file", "-t", oid], &destination);
+            assert_cli_success(&object, "issue1264 cloned source object");
+            assert_eq!(object.stdout, b"commit\n", "object {oid} for {source}");
+        }
+        let index = run_libra_command(&["ls-files", "--stage"], &destination);
+        assert_cli_success(&index, "issue1264 cloned index");
+        assert_eq!(index.stdout, expected_index, "index for {source}");
+        assert_eq!(
+            fs::read(destination.join("f.txt")).expect("read cloned worktree file"),
+            b"c3\n",
+            "worktree for {source}"
+        );
+        let refs = run_libra_command(
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+            &destination,
+        );
+        assert_cli_success(&refs, "issue1264 cloned refs");
+        if let Some(expected) = &expected_destination_refs {
+            assert_eq!(&refs.stdout, expected, "equivalent refs for {source}");
+        } else {
+            expected_destination_refs = Some(refs.stdout);
+        }
+    }
+
+    let shallow = run_libra_command(
+        &["clone", "--no-local", "--depth=2", "src/.git", "dst-shallow"],
+        root,
+    );
+    assert_cli_success(&shallow, "issue1264 shallow clone from direct .git");
+    let count = run_libra_command(&["rev-list", "--count", "HEAD"], &root.join("dst-shallow"));
+    assert_cli_success(&count, "issue1264 shallow count");
+    assert_eq!(count.stdout, b"2\n");
+
+    let broken = root.join("broken");
+    fs::create_dir_all(&broken).expect("create broken gitfile worktree");
+    fs::write(broken.join(".git"), "gitdir: ../missing-gitdir\n").expect("write broken gitfile");
+    let broken_pointer = fs::read(broken.join(".git")).expect("read broken gitfile");
+    let failed = run_libra_command(&["clone", "broken/.git", "dst-broken"], root);
+    assert!(!failed.status.success(), "broken gitfile clone must fail");
+    assert!(!root.join("dst-broken").exists(), "failed clone must remove destination");
+    assert_eq!(
+        fs::read(broken.join(".git")).expect("reread broken gitfile"),
+        broken_pointer,
+        "failed clone must not rewrite its source pointer"
+    );
+    assert!(!broken.join(".libra").exists(), "failed clone must not convert source");
+
+    assert_eq!(snapshot(&src), src_before, "Git directory/root source mutated");
+    assert_eq!(
+        snapshot(&separate),
+        separate_before,
+        "separate-gitdir source mutated"
+    );
+    assert_eq!(
+        fs::read(separate.join(".git")).expect("reread absolute gitfile"),
+        separate_gitfile_before
+    );
+    assert_eq!(
+        fs::read(relative.join(".git")).expect("reread relative gitfile"),
+        relative_gitfile_before
+    );
+}
+
 /// M-BOUND: local Git `file://` / `--no-local` shallow clone writes the Git
 /// shortest-distance union boundary. `--single-branch --no-tags` isolates the
 /// walk from CL-05 branch/tag-range work.
