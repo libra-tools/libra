@@ -118,6 +118,92 @@ fn version_output_is_not_treated_as_an_error() {
 }
 
 #[test]
+fn version_subcommand_matches_short_version_outside_repository() {
+    let temp = tempdir().unwrap();
+    let output = run_libra(&["version"], temp.path());
+    let short_output = run_libra(&["-V"], temp.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, short_output.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("libra {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn version_build_options_exposes_upstream_test_lib_keys_outside_repository() {
+    let temp = tempdir().unwrap();
+    let output = run_libra(&["version", "--build-options"], temp.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "libra {}\ndefault-hash: sha1\ndefault-ref-storage-format: files\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn version_subcommand_works_inside_repository() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let init = run_libra(&["init"], &repo);
+    assert!(init.status.success());
+
+    let plain = run_libra(&["version"], &repo);
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        format!("libra {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(plain.stderr.is_empty());
+
+    let build_options = run_libra(&["version", "--build-options"], &repo);
+    assert_eq!(build_options.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&build_options.stdout),
+        format!(
+            "libra {}\ndefault-hash: sha1\ndefault-ref-storage-format: files\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert!(build_options.stderr.is_empty());
+}
+
+#[test]
+fn version_subcommand_rejects_invalid_options() {
+    let temp = tempdir().unwrap();
+
+    for args in [&["version", "--bad"], &["version", "unexpected"]] {
+        let output = run_libra(args, temp.path());
+        assert_eq!(output.status.code(), Some(129));
+        assert!(output.stdout.is_empty());
+
+        let (stderr, report) = parse_cli_error_stderr(&output.stderr);
+        assert!(stderr.starts_with("error: unexpected argument"));
+        assert!(stderr.contains("Error-Code: LBR-CLI-002"));
+        assert!(stderr.contains("Usage: libra"));
+        assert_eq!(report.error_code, "LBR-CLI-002");
+        assert_eq!(report.category, "cli");
+        assert_eq!(report.exit_code, 129);
+    }
+}
+
+#[test]
 fn global_parse_error_uses_exit_code_2() {
     let temp = tempdir().unwrap();
     let output = run_libra(&["--bad"], temp.path());

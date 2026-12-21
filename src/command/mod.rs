@@ -149,6 +149,7 @@ pub mod update_index;
 pub mod update_ref;
 pub mod upload_pack;
 pub mod var;
+pub mod version;
 pub mod verify_commit;
 pub mod verify_pack;
 mod verify_pack_decode;

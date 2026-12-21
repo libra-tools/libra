@@ -60,6 +60,7 @@ Every Libra command accepts the following global flags:
 | `libra clone` | | Clone a remote repository with vault bootstrapping, shallow clone, and single-branch support | [clone.md](clone.md) |
 | `libra config` | `cfg` | Manage repository-local and user-global configuration with vault-backed secret encryption | [config.md](config.md) |
 | `libra completions` | | Generate a shell completion script (`bash`/`zsh`/`fish`/`powershell`/`elvish`) from the live CLI | [completions.md](completions.md) |
+| `libra version` | | Print Libra's version identity and stable default build options | [version.md](version.md) |
 
 ### Staging & Working Tree
 

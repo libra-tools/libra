@@ -54,7 +54,7 @@ macro_rules! media_group_entry {
 const ROOT_AFTER_HELP: &str = concat!(
     "\
 Command Groups:
-  Repository Setup        init, clone, config, completions
+  Repository Setup        init, clone, config, completions, version
   Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, sparse-checkout, hydrate",
     media_group_entry!(),
     ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
@@ -1360,6 +1360,8 @@ enum Commands {
         after_help = command::completions::COMPLETIONS_EXAMPLES
     )]
     Completions(command::completions::CompletionsArgs),
+    #[command(about = "Show Libra version and default build options")]
+    Version(command::version::VersionArgs),
     #[command(
         about = "Create an archive of files from a named tree",
         after_help = command::archive::ARCHIVE_EXAMPLES
@@ -3923,6 +3925,8 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // `completions` renders a shell script from the clap command tree; it
         // reads no objects and works outside a repository.
         | Commands::Completions(_)
+        // `version` reports compile-time identity and stable defaults only.
+        | Commands::Version(_)
         // `logfile` only inspects env-derived tracing configuration.
         | Commands::Logfile(_)
         | Commands::Ui(_)
@@ -4504,6 +4508,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
+        | Commands::Version(_)
         | Commands::Open(_)
         | Commands::Mega2(_)
         | Commands::Whoami(_) => ReadOnly,
@@ -4960,6 +4965,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
+        | Commands::Version(_)
         | Commands::Open(_)
         | Commands::Mega2(_)
         | Commands::Whoami(_)
@@ -5685,6 +5691,7 @@ fn command_uses_ambient_repository(command: &Commands) -> bool {
         Commands::Clone(_)
             | Commands::UploadPack(_)
             | Commands::Completions(_)
+            | Commands::Version(_)
             | Commands::Logfile(_)
             | Commands::Upgrade(_)
             | Commands::Auth(_)
@@ -5890,6 +5897,7 @@ fn command_requires_work_tree(
         | Commands::Bundle(_)
         | Commands::FastImport(_)
         | Commands::Completions(_)
+        | Commands::Version(_)
         | Commands::Archive(_)
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
@@ -8217,6 +8225,7 @@ async fn parse_async_scoped_inner(
                 Commands::Completions(cmd_args) => {
                     command::completions::execute_safe(cmd_args, Cli::command(), &output)?
                 }
+                Commands::Version(cmd_args) => command::version::execute_safe(cmd_args)?,
                 Commands::WriteTree(cmd_args) => {
                     command::write_tree::execute_safe(cmd_args, &output).await?
                 }
