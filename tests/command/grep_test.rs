@@ -1953,6 +1953,8 @@ const GP01_H2: &str = "Use 'libra grep -- <path>...' to specify paths that do no
 
 const GP01_FILE_MMAP_LINES: &str = "file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\nfile:foo mmap bar_mmap\nfile:foo_mmap bar mmap baz\n";
 const GP01_HEAD_FILE_MMAP_LINES: &str = "HEAD:file:foo mmap bar\nHEAD:file:foo_mmap bar\nHEAD:file:foo_mmap bar mmap\nHEAD:file:foo mmap bar_mmap\nHEAD:file:foo_mmap bar mmap baz\n";
+const GP01_HEAD_FILE_WORD_MMAP_LINES: &str = "HEAD:file:foo mmap bar\nHEAD:file:foo_mmap bar mmap\nHEAD:file:foo mmap bar_mmap\nHEAD:file:foo_mmap bar mmap baz\n";
+const GP01_HEAD_FILE_WORD_MMAP_LINE_NUMBERS: &str = "HEAD:file:1:foo mmap bar\nHEAD:file:3:foo_mmap bar mmap\nHEAD:file:4:foo mmap bar_mmap\nHEAD:file:5:foo_mmap bar mmap baz\n";
 
 fn grep_fx(root: &Path) -> PathBuf {
     let repo = root.join("repo");
@@ -2967,6 +2969,142 @@ fn gp01_rev_line_number() {
         out.stdout,
         b"HEAD:file:1:foo mmap bar\nHEAD:file:2:foo_mmap bar\nHEAD:file:3:foo_mmap bar mmap\nHEAD:file:4:foo mmap bar_mmap\nHEAD:file:5:foo_mmap bar mmap baz\n"
     );
+}
+
+#[test]
+fn gp01_rev_linenumber_config_word_regexp() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = gp_run_with_prefix(
+        &repo,
+        &["-c", "grep.linenumber=true"],
+        &["grep", "-w", "-e", "mmap", "HEAD"],
+        &[],
+    );
+    assert_cli_success(&out, "gp01_rev_linenumber_config_word_regexp");
+    assert_eq!(out.stdout, GP01_HEAD_FILE_WORD_MMAP_LINE_NUMBERS.as_bytes());
+}
+
+#[test]
+fn gp01_rev_linenumber_config_tree() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = gp_run_with_prefix(
+        &repo,
+        &["-c", "grep.linenumber=true"],
+        &["grep", "--tree", "HEAD", "-w", "-e", "mmap"],
+        &[],
+    );
+    assert_cli_success(&out, "gp01_rev_linenumber_config_tree");
+    assert_eq!(
+        out.stdout,
+        b"file:1:foo mmap bar\nfile:3:foo_mmap bar mmap\nfile:4:foo mmap bar_mmap\nfile:5:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp01_rev_linenumber_default_and_false() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+
+    let absent = run_libra_command(&["grep", "-w", "-e", "mmap", "HEAD"], &repo);
+    assert_cli_success(&absent, "gp01_rev_linenumber absent");
+    assert_eq!(absent.stdout, GP01_HEAD_FILE_WORD_MMAP_LINES.as_bytes());
+
+    let false_config = gp_run_with_prefix(
+        &repo,
+        &["-c", "grep.linenumber=false"],
+        &["grep", "-w", "-e", "mmap", "HEAD"],
+        &[],
+    );
+    assert_cli_success(&false_config, "gp01_rev_linenumber false");
+    assert_eq!(
+        false_config.stdout,
+        GP01_HEAD_FILE_WORD_MMAP_LINES.as_bytes()
+    );
+}
+
+#[test]
+fn gp01_rev_linenumber_cli_precedence() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let cases: [(&str, &[&str], &[&str], &str); 4] = [
+        (
+            "--line-number overrides false",
+            &["-c", "grep.linenumber=false"],
+            &["grep", "--line-number", "-w", "-e", "mmap", "HEAD"],
+            GP01_HEAD_FILE_WORD_MMAP_LINE_NUMBERS,
+        ),
+        (
+            "--no-line-number overrides true",
+            &["-c", "grep.linenumber=true"],
+            &["grep", "--no-line-number", "-w", "-e", "mmap", "HEAD"],
+            GP01_HEAD_FILE_WORD_MMAP_LINES,
+        ),
+        (
+            "last positive flag wins",
+            &["-c", "grep.linenumber=true"],
+            &[
+                "grep",
+                "--no-line-number",
+                "--line-number",
+                "-w",
+                "-e",
+                "mmap",
+                "HEAD",
+            ],
+            GP01_HEAD_FILE_WORD_MMAP_LINE_NUMBERS,
+        ),
+        (
+            "last negative flag wins",
+            &["-c", "grep.linenumber=false"],
+            &[
+                "grep",
+                "-n",
+                "--no-line-number",
+                "-w",
+                "-e",
+                "mmap",
+                "HEAD",
+            ],
+            GP01_HEAD_FILE_WORD_MMAP_LINES,
+        ),
+    ];
+
+    for (label, prefix, argv, expected) in cases {
+        let out = gp_run_with_prefix(&repo, prefix, argv, &[]);
+        assert_cli_success(&out, label);
+        assert_eq!(out.stdout, expected.as_bytes(), "{label}");
+    }
+}
+
+#[test]
+fn gp01_rev_linenumber_byte_offset_unchanged() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let baseline = run_libra_command(&["grep", "-b", "-w", "-e", "mmap", "HEAD"], &repo);
+    assert_cli_success(&baseline, "gp01_rev_linenumber byte-offset baseline");
+    assert_eq!(
+        baseline.stdout,
+        b"HEAD:file:1:4:foo mmap bar\nHEAD:file:3:13:foo_mmap bar mmap\nHEAD:file:4:4:foo mmap bar_mmap\nHEAD:file:5:13:foo_mmap bar mmap baz\n"
+    );
+
+    let configured = gp_run_with_prefix(
+        &repo,
+        &["-c", "grep.linenumber=true"],
+        &[
+            "grep",
+            "--no-line-number",
+            "-b",
+            "-w",
+            "-e",
+            "mmap",
+            "HEAD",
+        ],
+        &[],
+    );
+    assert_cli_success(&configured, "gp01_rev_linenumber byte-offset override");
+    assert_eq!(configured.stdout, baseline.stdout);
 }
 
 #[test]
