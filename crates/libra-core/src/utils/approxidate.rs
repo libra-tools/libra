@@ -10,7 +10,7 @@
 
 use chrono::{
     DateTime, Datelike, Days, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
-    TimeZone, Timelike, Weekday,
+    Offset, TimeZone, Timelike, Weekday,
 };
 
 /// Parsed local commit timestamp and explicit timezone offset in seconds east of UTC.
@@ -176,6 +176,16 @@ fn parse_naive_iso_datetime(value: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
+/// Resolve an exact Unix epoch to the UTC offset active at that instant in the
+/// Windows `TZ` override when present, otherwise the process local timezone.
+fn commit_date_from_epoch(timestamp: i64, fallback_offset: i32) -> CommitLocalDate {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override() {
+        return commit_date_from_epoch_in_tz(timestamp, fallback_offset, &tz);
+    }
+    commit_date_from_epoch_local(timestamp, fallback_offset)
+}
+
 /// Resolve an exact Unix epoch in the process local timezone to determine the
 /// local UTC offset active at that instant.
 fn commit_date_from_epoch_local(timestamp: i64, fallback_offset: i32) -> CommitLocalDate {
@@ -196,8 +206,27 @@ fn commit_date_from_epoch_local(timestamp: i64, fallback_offset: i32) -> CommitL
     }
 }
 
+#[cfg(windows)]
+fn commit_date_from_epoch_in_tz(
+    timestamp: i64,
+    fallback_offset: i32,
+    tz: &jiff::tz::TimeZone,
+) -> CommitLocalDate {
+    let offset_seconds = match jiff::Timestamp::from_second(timestamp) {
+        Ok(instant) => tz.to_offset(instant).seconds(),
+        Err(_) => fallback_offset,
+    };
+    CommitLocalDate {
+        timestamp,
+        offset_seconds,
+    }
+}
+
 /// Parse `<n>.<unit>.ago` or `<n> <unit> ago` relative expressions anchored to `now`.
-fn parse_commit_relative_ago(lower: &str, now: DateTime<Local>) -> Option<CommitLocalDate> {
+fn parse_commit_relative_ago<Tz: TimeZone>(
+    lower: &str,
+    now: &DateTime<Tz>,
+) -> Option<CommitLocalDate> {
     let stripped = lower
         .strip_suffix(".ago")
         .or_else(|| lower.strip_suffix(" ago"))?;
@@ -215,22 +244,25 @@ fn parse_commit_relative_ago(lower: &str, now: DateTime<Local>) -> Option<Commit
     let unit_secs = unit_seconds(unit_str)?;
     let delta = count.checked_mul(unit_secs)?;
     let timestamp = now.timestamp().checked_sub(delta)?;
-    Some(commit_date_from_epoch_local(
+    Some(commit_date_from_epoch(
         timestamp,
-        now.offset().local_minus_utc(),
+        now.offset().fix().local_minus_utc(),
     ))
 }
 
 /// Parse keyword and weekday approxidate expressions (`now`, `today`,
 /// `yesterday`, `tomorrow`, `noon`, `midnight`, `last <weekday>`, `<weekday>`).
-fn parse_commit_keyword_or_weekday(lower: &str, now: DateTime<Local>) -> Option<CommitLocalDate> {
+fn parse_commit_keyword_or_weekday<Tz: TimeZone>(
+    lower: &str,
+    now: &DateTime<Tz>,
+) -> Option<CommitLocalDate> {
     let today = now.date_naive();
     let now_hms = NaiveTime::from_hms_opt(now.hour(), now.minute(), now.second())?;
     match lower {
         "now" => {
             return Some(CommitLocalDate {
                 timestamp: now.timestamp(),
-                offset_seconds: now.offset().local_minus_utc(),
+                offset_seconds: now.offset().fix().local_minus_utc(),
             });
         }
         "today" | "midnight" => {
@@ -378,14 +410,23 @@ fn parse_commit_english_month_date(lower: &str) -> Option<CommitLocalDate> {
     resolve_commit_local_naive(naive)
 }
 
-/// Resolve a timezone-less commit datetime in the process local timezone,
-/// matching Git `date.c`'s fresh-process `mktime(tm_isdst=-1)` + `local_tzoffset`
-/// behavior deterministically without `libc::mktime`'s cross-call state cache:
+/// Resolve a timezone-less commit datetime in the Windows `TZ` override when
+/// present, otherwise in the process local timezone, matching Git `date.c`'s
+/// fresh-process `mktime(tm_isdst=-1)` + `local_tzoffset` behavior
+/// deterministically without `libc::mktime`'s cross-call state cache:
 /// - Unambiguous wall time: exact local instant and offset.
 /// - DST fall-back fold (ambiguous wall time): first occurrence (earliest instant).
 /// - DST spring-forward gap (nonexistent wall time): roll forward across the
 ///   DST transition gap into the post-transition offset.
 fn resolve_commit_local_naive(naive: NaiveDateTime) -> Option<CommitLocalDate> {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override() {
+        return resolve_commit_local_naive_in_tz(naive, &tz);
+    }
+    resolve_commit_local_naive_local(naive)
+}
+
+fn resolve_commit_local_naive_local(naive: NaiveDateTime) -> Option<CommitLocalDate> {
     let pick_earliest = |res: LocalResult<DateTime<Local>>| -> Option<CommitLocalDate> {
         let dt = match res {
             LocalResult::Single(dt) => dt,
@@ -424,7 +465,32 @@ fn resolve_commit_local_naive(naive: NaiveDateTime) -> Option<CommitLocalDate> {
     pick_earliest(Local.from_local_datetime(&shifted))
 }
 
-fn parse_commit_date_at(value: &str, now: DateTime<Local>) -> Option<CommitLocalDate> {
+#[cfg(windows)]
+fn resolve_commit_local_naive_in_tz(
+    naive: NaiveDateTime,
+    tz: &jiff::tz::TimeZone,
+) -> Option<CommitLocalDate> {
+    let civil = jiff::civil::DateTime::new(
+        i16::try_from(naive.year()).ok()?,
+        i8::try_from(naive.month()).ok()?,
+        i8::try_from(naive.day()).ok()?,
+        i8::try_from(naive.hour()).ok()?,
+        i8::try_from(naive.minute()).ok()?,
+        i8::try_from(naive.second()).ok()?,
+        0,
+    )
+    .ok()?;
+    // Jiff's `Compatible` disambiguation matches Git/glibc
+    // `mktime(tm_isdst=-1)`: earlier occurrence in a fold, and roll forward
+    // with the post-transition offset across a spring-forward gap.
+    let zoned = tz.to_ambiguous_zoned(civil).compatible().ok()?;
+    Some(CommitLocalDate {
+        timestamp: zoned.timestamp().as_second(),
+        offset_seconds: zoned.offset().seconds(),
+    })
+}
+
+fn parse_commit_date_at<Tz: TimeZone>(value: &str, now: DateTime<Tz>) -> Option<CommitLocalDate> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -435,8 +501,8 @@ fn parse_commit_date_at(value: &str, now: DateTime<Local>) -> Option<CommitLocal
         return resolve_commit_local_naive(naive);
     }
     let lower = trimmed.to_ascii_lowercase();
-    parse_commit_keyword_or_weekday(&lower, now)
-        .or_else(|| parse_commit_relative_ago(&lower, now))
+    parse_commit_keyword_or_weekday(&lower, &now)
+        .or_else(|| parse_commit_relative_ago(&lower, &now))
         .or_else(|| parse_commit_english_month_date(&lower))
 }
 
@@ -456,7 +522,41 @@ fn parse_commit_date_at(value: &str, now: DateTime<Local>) -> Option<CommitLocal
 /// Returns `None` for any other format so callers fall back to their existing
 /// signature date parser.
 pub fn parse_commit_date(value: &str) -> Option<CommitLocalDate> {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override()
+        && let Some(now) = commit_now_in_tz(&tz)
+    {
+        return parse_commit_date_at(value, now);
+    }
     parse_commit_date_at(value, Local::now())
+}
+
+#[cfg(windows)]
+fn windows_tz_override() -> Option<jiff::tz::TimeZone> {
+    let value = std::env::var("TZ").ok()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    resolve_windows_timezone(trimmed)
+}
+
+#[cfg(windows)]
+fn resolve_windows_timezone(spec: &str) -> Option<jiff::tz::TimeZone> {
+    let spec = spec.strip_prefix(':').unwrap_or(spec);
+    if spec.is_empty() {
+        return None;
+    }
+    jiff::tz::TimeZone::get(spec)
+        .or_else(|_| jiff::tz::TimeZone::posix(spec))
+        .ok()
+}
+
+#[cfg(windows)]
+fn commit_now_in_tz(tz: &jiff::tz::TimeZone) -> Option<DateTime<FixedOffset>> {
+    let timestamp = jiff::Timestamp::try_from(std::time::SystemTime::now()).ok()?;
+    let offset = FixedOffset::east_opt(tz.to_offset(timestamp).seconds())?;
+    offset.timestamp_opt(timestamp.as_second(), 0).single()
 }
 
 /// The value `now`/`all` maps to: far enough in the future that any real
@@ -690,6 +790,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn commit_date_defer_cs06_approxidate_forms_and_expiry_isolation() {
         // Fixed local reference: Wednesday 2024-05-15 14:30:45 local time.
         let fixed_naive = NaiveDate::from_ymd_opt(2024, 5, 15)
@@ -805,5 +906,104 @@ mod tests {
         // `parse_expiry_date` must NOT be widened by `commit --date` forms.
         assert!(parse_expiry_date("last friday").is_err());
         assert!(parse_expiry_date("Oct 12 1979 00:00:00").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tz_spec_resolution_handles_iana_colon_posix_and_invalid() {
+        assert!(resolve_windows_timezone("Asia/Shanghai").is_some());
+        assert!(resolve_windows_timezone(":America/New_York").is_some());
+        assert!(resolve_windows_timezone("EST5EDT").is_some());
+        assert!(resolve_windows_timezone("UTC0").is_some());
+        assert!(resolve_windows_timezone("CST-8").is_some());
+        assert!(resolve_windows_timezone("").is_none());
+        assert!(resolve_windows_timezone(":").is_none());
+        assert!(resolve_windows_timezone("not/a-real-timezone").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn commit_date_windows_tz_override_matches_git_dst_rules() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let tz = ScopedEnvVar::set("TZ", "Asia/Shanghai");
+        let expected_shanghai = Some(CommitLocalDate {
+            timestamp: 1_714_537_800,
+            offset_seconds: 28_800,
+        });
+        assert_eq!(parse_commit_date("2024-05-01 12:30:00"), expected_shanghai);
+        assert_eq!(parse_commit_date("2024-05-01T12:30:00"), expected_shanghai);
+        let now = parse_commit_date("now").expect("now in Asia/Shanghai");
+        assert_eq!(now.offset_seconds, 28_800);
+        let two_hours = parse_commit_date("2 hours ago").expect("2 hours ago");
+        assert_eq!(two_hours.offset_seconds, 28_800);
+        assert_eq!(now.timestamp - two_hours.timestamp, 2 * 3600);
+        assert_eq!(
+            parse_commit_date("today").expect("today").offset_seconds,
+            28_800
+        );
+        assert_eq!(
+            parse_commit_date("last friday")
+                .expect("last friday")
+                .offset_seconds,
+            28_800
+        );
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", "America/New_York");
+        assert_eq!(
+            parse_commit_date("2024-03-10 02:30:00"),
+            Some(CommitLocalDate {
+                timestamp: 1_710_055_800,
+                offset_seconds: -14_400,
+            })
+        );
+        assert_eq!(
+            parse_commit_date("2024-11-03 01:30:00"),
+            Some(CommitLocalDate {
+                timestamp: 1_730_611_800,
+                offset_seconds: -14_400,
+            })
+        );
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", ":America/New_York");
+        assert_eq!(
+            parse_commit_date("2024-11-03 01:30:00"),
+            Some(CommitLocalDate {
+                timestamp: 1_730_611_800,
+                offset_seconds: -14_400,
+            })
+        );
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", "EST5EDT");
+        assert_eq!(
+            parse_commit_date("2024-05-01 12:30:00"),
+            Some(CommitLocalDate {
+                timestamp: 1_714_581_000,
+                offset_seconds: -14_400,
+            })
+        );
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", "UTC0");
+        assert_eq!(
+            parse_commit_date("2024-05-01 12:30:00"),
+            Some(CommitLocalDate {
+                timestamp: 1_714_566_600,
+                offset_seconds: 0,
+            })
+        );
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", "CST-8");
+        assert_eq!(parse_commit_date("2024-05-01 12:30:00"), expected_shanghai);
+        drop(tz);
+
+        let tz = ScopedEnvVar::set("TZ", "   ");
+        assert!(windows_tz_override().is_none());
+        drop(tz);
     }
 }

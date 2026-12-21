@@ -117,6 +117,7 @@ errno = "0.3"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+jiff = "0.2.38"
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
