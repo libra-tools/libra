@@ -4231,10 +4231,8 @@ fn template_is_untouched(resolved: &str, cleaned_template: &str, mode: CleanupMo
     if rest.is_empty() {
         return true;
     }
-    if let Some(after_newline) = rest.strip_prefix('\n') {
-        return message_is_effectively_empty(after_newline, mode);
-    }
-    false
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    message_is_effectively_empty(rest, mode)
 }
 
 /// Git's `message_is_empty`: blank lines and `Signed-off-by:` trailers do not
@@ -4675,7 +4673,12 @@ fn stripspace(message: &str, comment_char: Option<char>) -> String {
         .unwrap_or(lines.len());
     let mut result: Vec<&str> = lines[start..end].to_vec();
     result.dedup_by(|current, previous| current.is_empty() && previous.is_empty());
-    result.join("\n")
+    let cleaned = result.join("\n");
+    if cleaned.is_empty() {
+        cleaned
+    } else {
+        cleaned + "\n"
+    }
 }
 
 /// Append trailer lines to a commit message the way `git interpret-trailers`
@@ -4700,12 +4703,17 @@ fn append_signoff(message: &str, line: &str) -> String {
 pub(crate) fn append_trailers(message: &str, trailers: &[String]) -> String {
     let trailers_block = trailers.join("\n");
     let trimmed = message.trim_end();
-    if trimmed.is_empty() {
+    let appended = if trimmed.is_empty() {
         trailers_block
     } else if crate::internal::log::trailer::ends_with_trailer_block(trimmed) {
         format!("{trimmed}\n{trailers_block}")
     } else {
         format!("{trimmed}\n\n{trailers_block}")
+    };
+    if appended.is_empty() {
+        appended
+    } else {
+        appended + "\n"
     }
 }
 
@@ -4989,7 +4997,11 @@ fn append_agent_session_trailers(message: &str, session_ids: &[String]) -> Strin
         .map(|session_id| format!("Libra-Agent-Session: {session_id}"))
         .collect();
     if trailers.is_empty() {
-        cleaned
+        if !moved.is_empty() && message.ends_with('\n') && !cleaned.ends_with('\n') {
+            cleaned + "\n"
+        } else {
+            cleaned
+        }
     } else {
         append_trailers(&cleaned, &trailers)
     }
@@ -10217,20 +10229,28 @@ mod test {
         let input = "\n\n  lead line  \n\n\n# y  \n; x  \n\n\nend line \t \n\n";
         assert_eq!(
             cleanup_commit_message_with_comment_char(input, CleanupMode::Whitespace, ';'),
-            "  lead line\n\n# y\n; x\n\nend line"
+            "  lead line\n\n# y\n; x\n\nend line\n"
         );
         assert_eq!(
             cleanup_commit_message_with_comment_char(input, CleanupMode::Strip, ';'),
-            "  lead line\n\n# y\n\nend line"
+            "  lead line\n\n# y\n\nend line\n"
         );
         assert_eq!(
             cleanup_commit_message_with_comment_char(input, CleanupMode::Strip, '#'),
-            "  lead line\n\n; x\n\nend line"
+            "  lead line\n\n; x\n\nend line\n"
         );
         // Comment line between two content lines is removed without inserting a blank line.
         assert_eq!(
             cleanup_commit_message_with_comment_char("a\n; note\nb\n", CleanupMode::Strip, ';'),
-            "a\nb"
+            "a\nb\n"
+        );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char("\n; note\n", CleanupMode::Strip, ';'),
+            ""
+        );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char("raw \n\n", CleanupMode::Verbatim, ';'),
+            "raw \n\n"
         );
         assert_eq!(parse_comment_char(None), '#');
         assert_eq!(parse_comment_char(Some(";")), ';');
@@ -12522,60 +12542,66 @@ mod tests {
     }
 
     #[test]
+    fn agent_session_trailers_preserve_final_newline() {
+        let message =
+            append_agent_session_trailers("subject\n\nbody", &["codex__linked".to_string()]);
+        assert_eq!(
+            message,
+            "subject\n\nbody\n\nLibra-Agent-Session: codex__linked\n"
+        );
+        assert_eq!(append_agent_session_trailers("raw", &[]), "raw");
+        let existing = "raw\n\nLibra-Agent-Session: codex__linked";
+        assert_eq!(
+            append_agent_session_trailers(existing, &["codex__linked".to_string()]),
+            existing
+        );
+    }
+
+    #[test]
     fn template_is_untouched_matches_git_rest_is_empty() {
-        let tmpl = "template line";
-        // Exact match -> untouched.
-        assert!(template_is_untouched(
-            "template line",
-            tmpl,
-            CleanupMode::Default
-        ));
-        // Appended blank lines and Signed-off-by trailer -> untouched (TC-0993).
-        assert!(template_is_untouched(
-            "template line\n\nSigned-off-by: Test User <test@example.com>",
-            tmpl,
-            CleanupMode::Default
-        ));
-        assert!(template_is_untouched(
-            "template line\nSigned-off-by: One <a@b>\n  \nSigned-off-by: Two <c@d>",
-            tmpl,
-            CleanupMode::Strip
-        ));
-        // Replaced with only Signed-off-by -> untouched/empty.
-        assert!(template_is_untouched(
-            "Signed-off-by: Test User <test@example.com>",
-            tmpl,
-            CleanupMode::Default
-        ));
-        // Real text added after template -> touched.
-        assert!(!template_is_untouched(
-            "template line\nreal edit\n\nSigned-off-by: Test User <test@example.com>",
-            tmpl,
-            CleanupMode::Default
-        ));
-        // Template line itself edited (no newline before Signed-off-by) -> touched.
-        assert!(!template_is_untouched(
-            "template lineSigned-off-by: Test User <test@example.com>",
-            tmpl,
-            CleanupMode::Default
-        ));
-        // Pre-hook template rewritten to different subject -> touched (TC-1001).
-        assert!(!template_is_untouched(
-            "template",
-            tmpl,
-            CleanupMode::Default
-        ));
-        // Verbatim mode never flags untouched.
-        assert!(!template_is_untouched(
-            "template line",
-            tmpl,
-            CleanupMode::Verbatim
-        ));
-        assert!(!template_is_untouched(
-            "template line\n\nSigned-off-by: Test User <test@example.com>",
-            tmpl,
-            CleanupMode::Verbatim
-        ));
+        for (resolved, mode, expected) in [
+            ("template line", CleanupMode::Default, true),
+            (
+                "template line\n\nSigned-off-by: Test User <test@example.com>",
+                CleanupMode::Default,
+                true,
+            ),
+            (
+                "template line\nSigned-off-by: One <a@b>\n  \nSigned-off-by: Two <c@d>",
+                CleanupMode::Strip,
+                true,
+            ),
+            (
+                "Signed-off-by: Test User <test@example.com>",
+                CleanupMode::Default,
+                true,
+            ),
+            (
+                "template line\nreal edit\n\nSigned-off-by: Test User <test@example.com>",
+                CleanupMode::Default,
+                false,
+            ),
+            (
+                "template lineSigned-off-by: Test User <test@example.com>",
+                CleanupMode::Default,
+                false,
+            ),
+            ("template", CleanupMode::Default, false),
+            ("template line", CleanupMode::Verbatim, false),
+            (
+                "template line\n\nSigned-off-by: Test User <test@example.com>",
+                CleanupMode::Verbatim,
+                false,
+            ),
+        ] {
+            let cleaned_template = cleanup_commit_message("template line", mode);
+            let resolved = cleanup_commit_message(resolved, mode);
+            assert_eq!(
+                template_is_untouched(&resolved, &cleaned_template, mode),
+                expected,
+                "resolved={resolved:?}, cleaned_template={cleaned_template:?}, mode={mode:?}"
+            );
+        }
     }
 
     #[test]

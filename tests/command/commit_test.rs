@@ -1351,6 +1351,40 @@ async fn test_commit_cleanup_strips_comments() {
 }
 
 #[test]
+fn test_commit_cleanup_nonverbatim_stores_final_newline() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    std::fs::write(root.join("message-newline.txt"), "content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "message-newline.txt"], root),
+        "add message newline fixture",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "subject  \n\n\nbody \t\n\n", "--no-verify"],
+            root,
+        ),
+        "commit with default cleanup",
+    );
+
+    assert_eq!(cs_head_msg_bytes_exact(root), b"subject\n\nbody\n");
+
+    std::fs::write(root.join("message-signoff.txt"), "content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "message-signoff.txt"], root),
+        "add signoff fixture",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-s", "-m", "signed", "--no-verify"], root),
+        "commit with signoff",
+    );
+    assert_eq!(
+        cs_head_msg_bytes_exact(root),
+        b"signed\n\nSigned-off-by: Test User <test@example.com>\n"
+    );
+}
+
+#[test]
 fn test_commit_honors_cleanup_and_verbose_config() {
     // `commit.cleanup` supplies the default cleanup mode when `--cleanup` is unset,
     // and `commit.verbose` makes `-v` the default — both matching Git.
@@ -1769,6 +1803,7 @@ async fn agent_trailer_opt_in_links_scoped_codex_session_and_flag_omits_only_tra
     );
     let enabled_oid = Head::current_commit().await.expect("opt-in commit ID");
     let enabled_commit: Commit = load_object(&enabled_oid).expect("opt-in commit object");
+    assert!(cs_head_msg_bytes_exact(repo.path()).ends_with(b"\n"));
     assert_eq!(
         enabled_commit
             .message
@@ -4280,7 +4315,8 @@ fn commit_signoff_dedup_and_placement() {
         assert_cli_success(&object, "cat-file");
         let object = String::from_utf8_lossy(&object.stdout).into_owned();
         let actual = object.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
-        assert_eq!(actual, expected, "case {index}");
+        let expected = format!("{expected}\n");
+        assert_eq!(actual, expected.as_str(), "case {index}");
     }
 }
 
@@ -6506,14 +6542,18 @@ fn cs_head_raw_commit_bytes(root: &std::path::Path) -> Vec<u8> {
     out.stdout
 }
 
-fn cs_head_msg_bytes(root: &std::path::Path) -> Vec<u8> {
+fn cs_head_msg_bytes_exact(root: &std::path::Path) -> Vec<u8> {
     let raw = cs_head_raw_commit_bytes(root);
     let sep = raw
         .windows(2)
         .position(|w| w == b"\n\n")
         .expect("commit object contains header/body separator");
-    let body = &raw[sep + 2..];
-    body.strip_suffix(b"\n").unwrap_or(body).to_vec()
+    raw[sep + 2..].to_vec()
+}
+
+fn cs_head_msg_bytes(root: &std::path::Path) -> Vec<u8> {
+    let body = cs_head_msg_bytes_exact(root);
+    body.strip_suffix(b"\n").unwrap_or(&body).to_vec()
 }
 
 fn cs_head_oid(root: &std::path::Path) -> String {
