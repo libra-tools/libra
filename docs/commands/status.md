@@ -294,7 +294,12 @@ real HEAD/index/worktree modes and hashes in
 unstaged}`) in `--json` — never as two separate `R`/`1 R` rows for the endpoints. When the
 rename's destination is then modified or deleted in the worktree, that state rides in the
 record's second XY column (`RM` / `RD`, like Git); a deleted destination reports `mW` as
-`000000` in porcelain v2.
+`000000` in porcelain v2. If the source path of a staged rename is recreated, it remains an
+independent untracked entry (`??` in porcelain v1 or `?` in porcelain v2); only an absent
+source endpoint is suppressed to avoid duplicating the rename record. Likewise, recreating a
+path after staging its deletion keeps both the staged deletion (`D ` in short/porcelain v1 or
+`1 D.` in porcelain v2) and the independent untracked record, including a rename source when
+rename detection is disabled.
 
 ```bash
 libra status --find-renames

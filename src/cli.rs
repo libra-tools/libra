@@ -2829,6 +2829,35 @@ fn resolve_am_quiet_from_argv(
     }
 }
 
+fn resolve_symbolic_ref_output_quiet_from_argv(
+    args_quiet: bool,
+    argv: &[std::ffi::OsString],
+) -> CliResult<bool> {
+    if !args_quiet {
+        return Ok(false);
+    }
+    let Some((command_index, from_double_dash)) = find_subcommand_index(argv) else {
+        return Ok(args_quiet);
+    };
+    if !matches!(argv.get(command_index), Some(name) if name == "symbolic-ref") {
+        return Ok(args_quiet);
+    }
+    let root_end = if from_double_dash {
+        command_index - 1
+    } else {
+        command_index
+    };
+    let mut root_argv = argv[..root_end].to_vec();
+    root_argv.push(std::ffi::OsString::from("symbolic-ref"));
+    let root_only = Cli::try_parse_from(root_argv).map_err(|error| {
+        CliError::fatal(format!(
+            "failed to recover root quiet option after successful CLI parsing: {error}"
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+    })?;
+    Ok(root_only.quiet)
+}
+
 fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let subcommand = find_subcommand_index(&args);
     let Some((reset_index, from_double_dash)) = subcommand else {
@@ -7853,10 +7882,14 @@ async fn parse_async_scoped_inner(
         } else {
             args.color.as_deref().unwrap_or("auto")
         };
-        let effective_quiet = if let Commands::Am(ref am_args) = args.command {
-            resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
-        } else {
-            args.quiet
+        let effective_quiet = match args.command {
+            Commands::Am(ref am_args) => {
+                resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
+            }
+            Commands::SymbolicRef(_) => {
+                resolve_symbolic_ref_output_quiet_from_argv(args.quiet, &argv)?
+            }
+            _ => args.quiet,
         };
         let output = OutputConfig::resolve(
             args.json.as_deref(),
@@ -13159,6 +13192,27 @@ mod tests {
             false,
         );
         check(&["libra", "--machine", "am", "--no-quiet"], true);
+    }
+
+    #[test]
+    fn symbolic_ref_output_quiet_only_uses_root_option() {
+        let check = |raw: &[&str], expected_quiet: bool| {
+            let argv = os_vec(raw);
+            let parsed = Cli::try_parse_from(argv.clone()).expect("symbolic-ref argv must parse");
+            assert!(matches!(parsed.command, Commands::SymbolicRef(_)));
+            let actual = resolve_symbolic_ref_output_quiet_from_argv(parsed.quiet, &argv)
+                .expect("resolve symbolic-ref output quiet");
+            assert_eq!(actual, expected_quiet, "argv={raw:?}");
+        };
+        check(&["libra", "symbolic-ref", "-q", "HEAD"], false);
+        check(&["libra", "symbolic-ref", "--quiet", "HEAD"], false);
+        check(&["libra", "--quiet", "symbolic-ref", "HEAD"], true);
+        check(&["libra", "-q", "symbolic-ref", "-q", "HEAD"], true);
+        check(&["libra", "-C", "/tmp", "-q", "symbolic-ref", "HEAD"], true);
+        check(
+            &["libra", "-c", "symbolic-ref=value", "symbolic-ref", "-q"],
+            false,
+        );
     }
 
     #[test]

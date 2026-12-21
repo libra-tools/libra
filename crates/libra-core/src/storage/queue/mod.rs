@@ -43,6 +43,7 @@ use crate::storage::{
 
 /// Whether `code` is the BSD/macOS `EFTYPE` errno. Linux has no such errno, so
 /// the check compiles to `false` there instead of referencing `libc::EFTYPE`.
+#[cfg(unix)]
 pub(crate) fn is_eftype_errno(code: i32) -> bool {
     #[cfg(any(
         target_os = "macos",
@@ -2674,10 +2675,14 @@ pub(super) fn durable_replace_publish_windows(
     tmp_path: &Path,
     target_path: &Path,
 ) -> StorageResult<()> {
-    use std::os::windows::ffi::OsStrExt as _;
+    use std::{
+        os::windows::ffi::OsStrExt as _,
+        time::{Duration, Instant},
+    };
 
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    use windows_sys::Win32::{
+        Foundation::ERROR_ACCESS_DENIED,
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
     };
 
     let source: Vec<u16> = tmp_path
@@ -2690,22 +2695,33 @@ pub(super) fn durable_replace_publish_windows(
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: Both `source` and `destination` are valid NUL-terminated UTF-16
-    // buffers alive for the synchronous `MoveFileExW` call.
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(StorageBackendError::io(
-            "durably replace capture queue metadata with write-through rename",
-            std::io::Error::last_os_error(),
-        ));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        // SAFETY: Both `source` and `destination` are valid NUL-terminated UTF-16
+        // buffers alive for each synchronous `MoveFileExW` call.
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // MoveFileExW can report ERROR_ACCESS_DENIED for a transient open target
+        // handle, even when that handle specifies FILE_SHARE_DELETE.
+        let retryable_access_denied = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            && fs::metadata(target_path).is_ok_and(|metadata| !metadata.permissions().readonly());
+        if !retryable_access_denied || Instant::now() >= deadline {
+            return Err(StorageBackendError::io(
+                "durably replace capture queue metadata with write-through rename",
+                error,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -2725,6 +2741,7 @@ pub(super) fn acquire_append_lock_non_unix(queue_root: &Path) -> StorageResult<s
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|e| StorageBackendError::io("open capture queue append.lock", e))?;
     file.lock()
@@ -2863,6 +2880,7 @@ fn cleanup_windows_staging_spool_dir(staging_dir: &Path) {
     ] {
         let p = staging_dir.join(name);
         if let Ok(mut perms) = fs::metadata(&p).map(|m| m.permissions()) {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(&p, perms);
         }
@@ -2998,6 +3016,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&paths.capacity_lock)
             .map_err(|e| StorageBackendError::io("open capture spool capacity.lock", e))?;
         lock_file
@@ -3086,6 +3105,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 Err(e) => {
                     for p in published_this_call.iter().rev() {
                         if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                            #[allow(clippy::permissions_set_readonly_false)]
                             perms.set_readonly(false);
                             let _ = fs::set_permissions(p, perms);
                         }
@@ -3105,6 +3125,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }
@@ -3120,12 +3141,14 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 enforce_windows_readonly(&tmp_path, "mark capture spool tombstone readonly")
             {
                 if let Ok(mut perms) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&tmp_path, perms);
                 }
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }
@@ -3135,12 +3158,14 @@ fn init_redb_capture_spool_tombstones_non_unix(
             }
             if let Err(err) = durable_no_clobber_publish_windows(&tmp_path, &slot_path) {
                 if let Ok(mut perms) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&tmp_path, perms);
                 }
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }
@@ -3188,6 +3213,158 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn durable_replace_waits_for_short_lived_target_reader() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt as _, thread, time::Duration};
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let dir = tempdir().expect("create rename regression directory");
+        let tmp_path = dir.path().join("tail.meta.tmp");
+        let target_path = dir.path().join("tail.meta");
+        fs::write(&tmp_path, b"new metadata").expect("write replacement metadata");
+        fs::write(&target_path, b"old metadata").expect("write target metadata");
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&target_path)
+            .expect("open target with delete sharing");
+
+        let worker_tmp = tmp_path.clone();
+        let worker_target = target_path.clone();
+        let worker =
+            thread::spawn(move || durable_replace_publish_windows(&worker_tmp, &worker_target));
+        thread::sleep(Duration::from_millis(100));
+        drop(reader);
+
+        worker
+            .join()
+            .expect("rename worker must not panic")
+            .expect("replacement must succeed after the reader closes");
+        assert!(!tmp_path.exists());
+        assert_eq!(
+            fs::read(&target_path).expect("read replaced metadata"),
+            b"new metadata"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn durable_replace_returns_access_denied_for_persistent_target_reader() {
+        use std::{
+            fs::OpenOptions, os::windows::fs::OpenOptionsExt as _, sync::mpsc, thread,
+            time::Duration,
+        };
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let dir = tempdir().expect("create persistent reader regression directory");
+        let tmp_path = dir.path().join("tail.meta.tmp");
+        let target_path = dir.path().join("tail.meta");
+        fs::write(&tmp_path, b"new metadata").expect("write replacement metadata");
+        fs::write(&target_path, b"old metadata").expect("write target metadata");
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&target_path)
+            .expect("open target with delete sharing");
+        let worker_tmp = tmp_path.clone();
+        let worker_target = target_path.clone();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = durable_replace_publish_windows(&worker_tmp, &worker_target);
+            let _ = sender.send(result);
+        });
+
+        let result = match receiver.recv_timeout(Duration::from_secs(3)) {
+            Ok(result) => result,
+            Err(error) => {
+                drop(reader);
+                worker.join().expect("rename worker must not panic");
+                panic!("persistent target reader caused an unbounded wait: {error}");
+            }
+        };
+        drop(reader);
+        worker.join().expect("rename worker must not panic");
+        let error = result.expect_err("persistent target reader must preserve the failure");
+        match error {
+            StorageBackendError::Io {
+                context,
+                kind,
+                raw_os_error,
+            } => {
+                assert_eq!(
+                    context,
+                    "durably replace capture queue metadata with write-through rename"
+                );
+                assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+                assert_eq!(raw_os_error, Some(5));
+            }
+            other => panic!("unexpected persistent reader replacement error: {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&tmp_path).expect("replacement source must remain"),
+            b"new metadata"
+        );
+        assert_eq!(
+            fs::read(&target_path).expect("persistent target contents must remain"),
+            b"old metadata"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn durable_replace_preserves_readonly_target_error_and_contents() {
+        let dir = tempdir().expect("create readonly rename regression directory");
+        let tmp_path = dir.path().join("tail.meta.tmp");
+        let target_path = dir.path().join("tail.meta");
+        fs::write(&tmp_path, b"new metadata").expect("write replacement metadata");
+        fs::write(&target_path, b"old metadata").expect("write target metadata");
+        let mut permissions = fs::metadata(&target_path)
+            .expect("read target permissions")
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target_path, permissions).expect("make target readonly");
+
+        let error = durable_replace_publish_windows(&tmp_path, &target_path)
+            .expect_err("readonly target replacement must fail");
+        let mut permissions = fs::metadata(&target_path)
+            .expect("read target permissions after failure")
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&target_path, permissions).expect("restore target permissions");
+
+        match error {
+            StorageBackendError::Io {
+                context,
+                kind,
+                raw_os_error,
+            } => {
+                assert_eq!(
+                    context,
+                    "durably replace capture queue metadata with write-through rename"
+                );
+                assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+                assert_eq!(raw_os_error, Some(5));
+            }
+            other => panic!("unexpected readonly replacement error: {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&tmp_path).expect("replacement source must remain"),
+            b"new metadata"
+        );
+        assert_eq!(
+            fs::read(&target_path).expect("readonly target contents must remain"),
+            b"old metadata"
+        );
+    }
 
     /// `RB-07b` AC1–AC5:
     /// - AC1: Dual-lane initialization creates `priority/`, `normal/`, and

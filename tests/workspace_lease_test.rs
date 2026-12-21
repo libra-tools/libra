@@ -742,13 +742,15 @@ async fn workspace_lease_canonical_path_alias_rejected() {
     .await
     .expect("first acquire");
 
-    let mut aliases = vec![
+    let aliases = vec![
         root.join("task-copy")
             .join(".")
             .join("..")
             .join("task-copy"),
         std::path::PathBuf::from(format!("{}{}", path.display(), std::path::MAIN_SEPARATOR)),
     ];
+    #[cfg(unix)]
+    let mut aliases = aliases;
     #[cfg(unix)]
     {
         let link = root.join("task-link");

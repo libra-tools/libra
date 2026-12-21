@@ -5513,7 +5513,9 @@ fn ux07_verbose_quiet_stdout() {
 
 #[test]
 fn cfg32_update_index_mode() {
-    use super::{assert_cli_success, create_committed_repo_via_cli};
+    #[cfg(unix)]
+    use super::assert_cli_success;
+    use super::create_committed_repo_via_cli;
 
     let repo = create_committed_repo_via_cli();
     let root = repo.path();

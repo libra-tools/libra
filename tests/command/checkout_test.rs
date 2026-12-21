@@ -984,6 +984,63 @@ fn test_checkout_json_treeish_separator_path_restores_index_and_worktree() {
 }
 
 #[test]
+fn test_checkout_head_rejects_staged_new_path_without_mutation() {
+    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("candidate.txt"), "staged content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "candidate.txt"], p),
+        "add staged-new candidate",
+    );
+
+    let snapshot = || {
+        let status = run_libra_command(&["status", "--porcelain", "-z"], p);
+        assert_cli_success(&status, "snapshot status");
+        let index = run_libra_command(&["ls-files", "--stage"], p);
+        assert_cli_success(&index, "snapshot index");
+        (
+            status.stdout,
+            index.stdout,
+            std::fs::read(p.join("candidate.txt")).unwrap(),
+        )
+    };
+    let before = snapshot();
+
+    let output = run_libra_command(&["checkout", "HEAD", "--", "candidate.txt"], p);
+    assert!(!output.status.success(), "unmatched HEAD path must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pathspec 'candidate.txt' did not match any files"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(snapshot(), before, "failed checkout must not mutate state");
+
+    std::fs::write(p.join("candidate.txt"), "worktree edit\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "candidate.txt"], p),
+        "checkout staged-new path from index",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("candidate.txt")).unwrap(),
+        "staged content\n"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["checkout", "--no-overlay", "HEAD", "--", "candidate.txt"],
+            p,
+        ),
+        "no-overlay removes source-missing staged-new path",
+    );
+    assert!(!p.join("candidate.txt").exists());
+    let index = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&index, "index after no-overlay");
+    assert!(!String::from_utf8_lossy(&index.stdout).contains("candidate.txt"));
+}
+
+#[test]
 fn test_checkout_machine_separator_path_outputs_single_json_line() {
     use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
 
@@ -8169,6 +8226,7 @@ fn csr11_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String) {
 
 /// CSR-11 (V1 / AC1–AC3): `checkout -f HEAD~1` does not follow a leading symlink
 /// when deleting tracked paths absent from the target tree.
+#[cfg(unix)]
 #[test]
 fn force_checkout_does_not_follow_leading_symlink() {
     #[cfg(not(unix))]
@@ -8679,6 +8737,7 @@ fn csr14_setup_pair() -> (
 /// CSR-14 (V1 / AC1–AC3): `checkout --force HEAD` replaces a leading directory
 /// symlink with a real directory without modifying `<ext>`, and non-force
 /// `checkout t` never writes into `<ext>`.
+#[cfg(unix)]
 #[test]
 fn force_replaces_leading_dir_symlink() {
     #[cfg(not(unix))]
@@ -12409,6 +12468,7 @@ fn count_checkout_worker_starts(trace_path: &std::path::Path) -> usize {
 /// tracked filtered files while preserving untracked files, omits
 /// `Filtering content` under `--no-progress`, emits `Filtering content` under
 /// `--quiet --progress`, and fails closed when a required filter crashes.
+#[cfg(unix)]
 #[test]
 fn checkout_delayed_filter_progress_tc0314() {
     #[cfg(not(unix))]
@@ -12786,6 +12846,7 @@ fn checkout_file_to_dir_typechange_tc1901() {
 /// with a real directory `D/`, restores `D/A.t` and `D/B.t` via 2 parallel
 /// checkout workers (recorded in `GIT_TRACE2_EVENT`), and never touches
 /// `untracked/`; non-force checkout fails closed with 0 workers.
+#[cfg(unix)]
 #[test]
 fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
     #[cfg(not(unix))]

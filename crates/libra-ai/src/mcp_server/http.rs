@@ -18,46 +18,56 @@
 //!   `Retry-After: 1`) held through response completion, and serial in-process
 //!   + cross-process write execution.
 
+#[cfg(any(unix, test))]
 use std::{
     collections::HashMap,
-    convert::Infallible,
-    fmt,
-    io::Write as _,
-    net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
-    pin::Pin,
+    net::IpAddr,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
+#[cfg(unix)]
+use std::{convert::Infallible, io::Write as _, pin::Pin};
+use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
+#[cfg(unix)]
+use axum::http::{Method, Request};
+#[cfg(any(unix, test))]
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Response, StatusCode, header},
 };
+#[cfg(unix)]
 use hyper::body::{Body as _, Incoming};
+#[cfg(any(unix, test))]
 use serde::{Deserialize, Serialize};
+#[cfg(any(unix, test))]
 use serde_json::{Map, Value};
+#[cfg(any(unix, test))]
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::AsyncWriteExt,
-    net::TcpListener,
-    sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore},
-};
+#[cfg(any(unix, test))]
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+#[cfg(unix)]
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Mutex as AsyncMutex};
+#[cfg(unix)]
 use zeroize::Zeroize;
 
+use super::protocol::MAX_LINE_BYTES;
+#[cfg(unix)]
 use super::{
     lock::{PrivateLockError, PrivateLockGuard, acquire_private_lock_in_owned_dir},
-    modern,
-    protocol::{
-        self, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
-        JSONRPC_PARSE_ERROR, MAX_LINE_BYTES, Session,
-    },
+    protocol::{JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, Session},
     rate,
-    session::{McpWriteSession, WriteCancelGate, WriteSessionOpenError, with_write_cancel_gate},
+    session::{McpWriteSession, WriteSessionOpenError, with_write_cancel_gate},
     stdio::repository_id_for_storage,
+};
+#[cfg(any(unix, test))]
+use super::{
+    modern,
+    protocol::{self, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST},
+    session::WriteCancelGate,
 };
 
 /// Default loopback listen address (ephemeral port).
@@ -90,7 +100,7 @@ pub const HTTP_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum remaining response-write grace window after SIGTERM/SIGINT starts
 /// draining active connections.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const HTTP_SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum accepted HTTP request body size (256 KiB; MC-13 AC-32).
@@ -100,12 +110,17 @@ pub const HTTP_MAX_BODY_BYTES: usize = MAX_LINE_BYTES;
 pub const TOKEN_RESERVED_PREFIX: &str = ".libra-mcp-token-";
 
 /// Entropy size of each minted bearer token in bytes (256 bits = 64 hex chars).
+#[cfg(unix)]
 const TOKEN_RANDOM_BYTES: usize = 32;
 
+#[cfg(unix)]
 const RETRY_AFTER_SECONDS: &str = "1";
 
+#[cfg(any(unix, test))]
 const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
+#[cfg(any(unix, test))]
 const HEADER_MCP_METHOD: &str = "mcp-method";
+#[cfg(any(unix, test))]
 const HEADER_MCP_NAME: &str = "mcp-name";
 
 /// Pure platform gate for `--transport http` (MC-13 AC-3/4, ADR-MC-07, DEFER-MC-05).
@@ -162,12 +177,14 @@ pub fn parse_loopback_listen_addr(raw: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AllowedHost {
     host: String,
     port: Option<u16>,
 }
 
+#[cfg(any(unix, test))]
 fn parse_allowed_hosts(raw_list: &[String]) -> Result<Vec<AllowedHost>, HttpServeError> {
     let mut parsed = Vec::with_capacity(raw_list.len());
     for raw in raw_list {
@@ -190,6 +207,7 @@ fn parse_allowed_hosts(raw_list: &[String]) -> Result<Vec<AllowedHost>, HttpServ
     Ok(parsed)
 }
 
+#[cfg(any(unix, test))]
 fn parse_allowed_origins(raw_list: &[String]) -> Result<Vec<String>, HttpServeError> {
     let mut parsed = Vec::with_capacity(raw_list.len());
     for raw in raw_list {
@@ -203,6 +221,7 @@ fn parse_allowed_origins(raw_list: &[String]) -> Result<Vec<String>, HttpServeEr
     Ok(parsed)
 }
 
+#[cfg(any(unix, test))]
 fn normalize_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
@@ -227,6 +246,7 @@ fn normalize_origin(raw: &str) -> Option<String> {
 }
 
 /// Parse an HTTP `Host` header value into `(host_without_brackets, optional_port)`.
+#[cfg(any(unix, test))]
 fn parse_host_header_value(raw: &str) -> Option<(&str, Option<u16>)> {
     if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return None;
@@ -254,6 +274,7 @@ fn parse_host_header_value(raw: &str) -> Option<(&str, Option<u16>)> {
     Some((raw, None))
 }
 
+#[cfg(any(unix, test))]
 fn validate_host_header(headers: &HeaderMap, allowed_hosts: &[AllowedHost]) -> bool {
     let mut values = headers.get_all(header::HOST).iter();
     let Some(first) = values.next() else {
@@ -286,6 +307,7 @@ fn validate_host_header(headers: &HeaderMap, allowed_hosts: &[AllowedHost]) -> b
     })
 }
 
+#[cfg(any(unix, test))]
 fn validate_origin_header(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     let mut values = headers.get_all(header::ORIGIN).iter();
     let Some(first) = values.next() else {
@@ -304,6 +326,7 @@ fn validate_origin_header(headers: &HeaderMap, allowed_origins: &[String]) -> bo
     allowed_origins.iter().any(|allowed| allowed == &normalized)
 }
 
+#[cfg(any(unix, test))]
 fn constant_time_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
@@ -312,6 +335,7 @@ fn constant_time_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+#[cfg(any(unix, test))]
 fn verify_bearer_token(headers: &HeaderMap, expected_sha256: &[u8; 32]) -> bool {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let Some(first) = values.next() else {
@@ -338,6 +362,7 @@ fn verify_bearer_token(headers: &HeaderMap, expected_sha256: &[u8; 32]) -> bool 
 
 /// Persisted state recording hashes of tokens published by this server for
 /// crash-safe two-phase creation and rotation (MC-13 AC-54..63).
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct TokenState {
     current: Option<String>,
@@ -346,6 +371,7 @@ struct TokenState {
 
 /// Filesystem operations abstracted so AC-60 and AC-61 unit gates can assert
 /// the exact durability ordering (`state(pending) -> tmp -> fsync -> link/rename -> fsync(dir) -> state(current)`).
+#[cfg(any(unix, test))]
 trait TokenFsOps {
     fn write_state_atomic(
         &mut self,
@@ -361,11 +387,13 @@ trait TokenFsOps {
     fn remove_file(&mut self, path: &Path) -> Result<(), String>;
 }
 
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
 }
 
+#[cfg(unix)]
 fn random_hex(byte_len: usize) -> Result<String, String> {
     use ring::rand::{SecureRandom, SystemRandom};
 
@@ -378,6 +406,7 @@ fn random_hex(byte_len: usize) -> Result<String, String> {
     Ok(encoded)
 }
 
+#[cfg(any(unix, test))]
 fn maybe_trigger_token_crash_point(point: &str) {
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
@@ -393,6 +422,7 @@ fn maybe_trigger_token_crash_point(point: &str) {
 
 /// Execute the two-phase crash-safe token publish (first creation) or atomic
 /// rotation sequence using `fs` (MC-13 AC-56..63).
+#[cfg(any(unix, test))]
 fn publish_or_rotate_token(
     fs: &mut dyn TokenFsOps,
     dir: &Path,
@@ -852,6 +882,7 @@ fn verify_existing_token_file(
     Ok(Some(existing_hash))
 }
 
+#[cfg(unix)]
 struct HttpServerState {
     token_sha256: [u8; 32],
     allowed_hosts: Vec<AllowedHost>,
@@ -868,8 +899,10 @@ struct HttpServerState {
 
 /// JSON-RPC cancellation error code returned when an in-flight request is
 /// cancelled via `notifications/cancelled`.
+#[cfg(unix)]
 const JSONRPC_REQUEST_CANCELLED: i64 = -32800;
 
+#[cfg(any(unix, test))]
 fn request_id_key(id: &Value) -> Option<String> {
     match id {
         Value::String(s) => Some(format!("s:{s}")),
@@ -878,6 +911,7 @@ fn request_id_key(id: &Value) -> Option<String> {
     }
 }
 
+#[cfg(any(unix, test))]
 type ActiveRequestEntry = (
     u64,
     tokio::sync::watch::Sender<bool>,
@@ -887,11 +921,13 @@ type ActiveRequestEntry = (
 /// Tracks active HTTP requests keyed by typed JSON-RPC request ID so
 /// `notifications/cancelled` can deliver cancellation signals before replying
 /// with `202 Accepted`.
+#[cfg(any(unix, test))]
 struct ActiveRequestRegistry {
     next_seq: AtomicU64,
     entries: Mutex<HashMap<String, Vec<ActiveRequestEntry>>>,
 }
 
+#[cfg(any(unix, test))]
 impl ActiveRequestRegistry {
     fn new() -> Self {
         Self {
@@ -964,12 +1000,14 @@ impl ActiveRequestRegistry {
     }
 }
 
+#[cfg(any(unix, test))]
 struct RequestCancelGuard {
     registry: Arc<ActiveRequestRegistry>,
     key: Option<String>,
     seq: u64,
 }
 
+#[cfg(any(unix, test))]
 impl Drop for RequestCancelGuard {
     fn drop(&mut self) {
         let Some(ref key) = self.key else {
@@ -992,11 +1030,13 @@ impl Drop for RequestCancelGuard {
 /// On modern Streamable HTTP (`2026-07-28`), closing the HTTP connection while
 /// a write request is still pre-commit triggers cancellation via the shared
 /// [`WriteCancelGate`].
+#[cfg(unix)]
 struct DisconnectCancelGuard {
     gate: Arc<WriteCancelGate>,
     completed: bool,
 }
 
+#[cfg(unix)]
 impl DisconnectCancelGuard {
     fn new(gate: Arc<WriteCancelGate>) -> Self {
         Self {
@@ -1010,6 +1050,7 @@ impl DisconnectCancelGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DisconnectCancelGuard {
     fn drop(&mut self) {
         if !self.completed {
@@ -1018,6 +1059,7 @@ impl Drop for DisconnectCancelGuard {
     }
 }
 
+#[cfg(unix)]
 async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
@@ -1029,6 +1071,7 @@ async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+#[cfg(unix)]
 fn cancelled_http_response(id: Value) -> Response<Body> {
     json_response(
         StatusCode::OK,
@@ -1040,9 +1083,11 @@ fn cancelled_http_response(id: Value) -> Response<Body> {
 /// lifetime: starts with a read-phase permit (64), and on admission atomically
 /// swaps to an execution-admission permit (80) so the connection stays bounded
 /// until Hyper finishes writing the response and closing the socket.
+#[cfg(any(unix, test))]
 #[derive(Clone)]
 struct ConnectionPermitSlot(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
 
+#[cfg(any(unix, test))]
 impl ConnectionPermitSlot {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self(Arc::new(Mutex::new(Some(permit))))
@@ -1060,11 +1105,13 @@ impl ConnectionPermitSlot {
     }
 }
 
+#[cfg(unix)]
 enum BodyReadError {
     TooLarge,
     Io,
 }
 
+#[cfg(unix)]
 async fn read_body_bounded(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, BodyReadError> {
     let mut buf = Vec::new();
     loop {
@@ -1084,6 +1131,7 @@ async fn read_body_bounded(mut body: Incoming, max_bytes: usize) -> Result<Vec<u
     }
 }
 
+#[cfg(any(unix, test))]
 fn empty_response(status: StatusCode) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -1091,6 +1139,7 @@ fn empty_response(status: StatusCode) -> Response<Body> {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+#[cfg(any(unix, test))]
 fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
@@ -1103,6 +1152,7 @@ fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
         .unwrap_or_else(|_| empty_response(status))
 }
 
+#[cfg(unix)]
 fn retry_after_response(status: StatusCode, json_body: Option<&Value>) -> Response<Body> {
     let mut builder = Response::builder().status(status).header(
         header::RETRY_AFTER,
@@ -1124,6 +1174,7 @@ fn retry_after_response(status: StatusCode, json_body: Option<&Value>) -> Respon
     }
 }
 
+#[cfg(unix)]
 fn unauthorized_response() -> Response<Body> {
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
@@ -1132,6 +1183,7 @@ fn unauthorized_response() -> Response<Body> {
         .unwrap_or_else(|_| empty_response(StatusCode::UNAUTHORIZED))
 }
 
+#[cfg(unix)]
 fn method_not_allowed_response() -> Response<Body> {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -1140,12 +1192,14 @@ fn method_not_allowed_response() -> Response<Body> {
         .unwrap_or_else(|_| empty_response(StatusCode::METHOD_NOT_ALLOWED))
 }
 
+#[cfg(any(unix, test))]
 enum HeaderExtract<'a> {
     Absent,
     Present(&'a str),
     Invalid,
 }
 
+#[cfg(any(unix, test))]
 fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> HeaderExtract<'a> {
     let mut iter = headers.get_all(name).iter();
     let Some(first) = iter.next() else {
@@ -1160,12 +1214,14 @@ fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> HeaderExtract<'a
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteEra {
     Legacy,
     Modern,
 }
 
+#[cfg(unix)]
 fn is_write_tool_call(allow_write: bool, method: &str, params: Option<&Value>) -> bool {
     if !allow_write || method != "tools/call" {
         return false;
@@ -1182,6 +1238,7 @@ fn is_write_tool_call(allow_write: bool, method: &str, params: Option<&Value>) -
         .any(|tool| tool.name == name && !tool.read_only)
 }
 
+#[cfg(unix)]
 async fn handle_http_request(
     state: Arc<HttpServerState>,
     peer_addr: SocketAddr,
@@ -1562,6 +1619,7 @@ async fn handle_http_request(
     json_response(status, &response_value)
 }
 
+#[cfg(unix)]
 fn rate_limited_http_response(id: Value, era: RouteEra) -> Response<Body> {
     let err_result = protocol::tool_error_result(
         "LBR-AGENT-029",
@@ -1576,6 +1634,7 @@ fn rate_limited_http_response(id: Value, era: RouteEra) -> Response<Body> {
     retry_after_response(StatusCode::TOO_MANY_REQUESTS, Some(&body))
 }
 
+#[cfg(any(unix, test))]
 fn handle_http_notification(
     active_requests: &ActiveRequestRegistry,
     headers: &HeaderMap,
@@ -1682,6 +1741,7 @@ fn handle_http_notification(
     empty_response(StatusCode::ACCEPTED)
 }
 
+#[cfg(unix)]
 fn route_http_era(
     headers: &HeaderMap,
     id: &Value,
@@ -1746,6 +1806,7 @@ fn route_http_era(
     }
 }
 
+#[cfg(any(unix, test))]
 fn validate_modern_http_request(
     headers: &HeaderMap,
     id: &Value,
@@ -1816,6 +1877,7 @@ fn validate_modern_http_request(
 
 /// Write an immediate HTTP/1.1 `503 Service Unavailable` response when all 64
 /// read-phase connection slots are occupied, then close the socket (MC-13 AC-73).
+#[cfg(unix)]
 async fn write_connection_busy_503(mut stream: tokio::net::TcpStream) {
     const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -1825,11 +1887,13 @@ async fn write_connection_busy_503(mut stream: tokio::net::TcpStream) {
     .await;
 }
 
+#[cfg(any(unix, test))]
 struct ActiveTaskCounter {
     count: AtomicUsize,
     zero_notify: Notify,
 }
 
+#[cfg(any(unix, test))]
 impl ActiveTaskCounter {
     fn new() -> Self {
         Self {
@@ -1858,8 +1922,10 @@ impl ActiveTaskCounter {
     }
 }
 
+#[cfg(any(unix, test))]
 struct ActiveTaskGuard(Arc<ActiveTaskCounter>);
 
+#[cfg(any(unix, test))]
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
         if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {

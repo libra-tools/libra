@@ -2243,6 +2243,7 @@ fn csr_sw_rev_parse(root: &Path, spec: &str) -> String {
 
 /// CSR-11 (V2 / AC4–AC6): `switch -f old` does not follow a leading symlink
 /// when deleting tracked paths absent from the target tree.
+#[cfg(unix)]
 #[test]
 fn force_switch_does_not_follow_leading_symlink() {
     #[cfg(not(unix))]
@@ -2418,6 +2419,7 @@ fn force_switch_recovers_dir_and_ft() {
 
 /// CSR-14 (V2 / AC4–AC6): `switch -f t` replaces a leading directory symlink
 /// with a real directory without modifying external `<ext>` and switches HEAD.
+#[cfg(unix)]
 #[test]
 fn force_replaces_leading_dir_symlink() {
     #[cfg(not(unix))]

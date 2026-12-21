@@ -848,6 +848,7 @@ fn is_symlink_mode(mode: u32) -> bool {
     (mode & 0o170000) == 0o120000
 }
 
+#[cfg(unix)]
 fn is_executable_mode(mode: u32) -> bool {
     (mode & 0o170000) == 0o100000 && (mode & 0o111) != 0
 }
@@ -2361,7 +2362,7 @@ fn mkdir_in_dir(dir_fd: &fs::File, name: &OsStr) -> io::Result<()> {
             MaximumLength: byte_len,
             Buffer: utf16.as_ptr().cast_mut(),
         };
-        let mut attrs = OBJECT_ATTRIBUTES {
+        let attrs = OBJECT_ATTRIBUTES {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: dir_fd.as_raw_handle() as HANDLE,
             ObjectName: &mut unicode,
@@ -2376,7 +2377,7 @@ fn mkdir_in_dir(dir_fd: &fs::File, name: &OsStr) -> io::Result<()> {
             NtCreateFile(
                 &mut handle,
                 FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                &mut attrs,
+                &attrs,
                 &mut iosb,
                 ptr::null(),
                 FILE_ATTRIBUTE_DIRECTORY,
@@ -2597,7 +2598,10 @@ fn ensure_dir_chain_beneath(root_fd: &fs::File, dir_rel: &Path) -> io::Result<fs
 enum RegularFileMode {
     /// Materializing a Git blob: `0o777` (executable) or `0o666` (regular),
     /// masked by the process umask at creation time (matching Git's `create_file`).
-    UmaskAware { executable: bool },
+    UmaskAware {
+        #[cfg(unix)]
+        executable: bool,
+    },
     /// Rollback restore: exact original Unix permission bits applied via `fchmod`.
     #[cfg(unix)]
     Exact(u32),
@@ -3373,6 +3377,7 @@ fn apply_worktree_plan(
             beneath::create_symlink_beneath(&parent_fd, Path::new(&leaf), &target_bytes)?;
         } else {
             let mode = RegularFileMode::UmaskAware {
+                #[cfg(unix)]
                 executable: is_executable_mode(op.mode),
             };
             if let Some(mut loose_reader) = storage.open_loose_blob_stream(&op.oid)? {
@@ -3566,7 +3571,10 @@ fn restore_fs_node_beneath(
                         #[cfg(unix)]
                         let restore_mode = RegularFileMode::Exact(*mode);
                         #[cfg(not(unix))]
-                        let restore_mode = RegularFileMode::UmaskAware { executable: false };
+                        let restore_mode = RegularFileMode::UmaskAware {
+                            #[cfg(unix)]
+                            executable: false,
+                        };
                         if let Err(err) = write_regular_file_stream_atomic_in_dir(
                             &parent_fd,
                             &leaf,
@@ -4367,7 +4375,9 @@ fn create_ephemeral_cache_outside_storage_from_candidates(
 }
 
 fn create_ephemeral_cache_outside_storage(storage: &Path) -> io::Result<tempfile::TempDir> {
-    let mut candidates = vec![std::env::temp_dir()];
+    let candidates = vec![std::env::temp_dir()];
+    #[cfg(unix)]
+    let mut candidates = candidates;
     #[cfg(unix)]
     {
         candidates.push(PathBuf::from("/tmp"));
@@ -5736,7 +5746,10 @@ mod tests {
                 &root_fd,
                 OsStr::new("write_escape"),
                 &mut payload,
-                RegularFileMode::UmaskAware { executable: false },
+                RegularFileMode::UmaskAware {
+                    #[cfg(unix)]
+                    executable: false
+                },
             )
             .is_err(),
             "atomic beneath writer must refuse symlink leaf"
@@ -6505,7 +6518,9 @@ mod tests {
             "sibling temp dir must be outside storage"
         );
 
-        let mut unsafe_candidates = vec![storage.clone(), inside_tmp.clone()];
+        let unsafe_candidates = vec![storage.clone(), inside_tmp.clone()];
+        #[cfg(unix)]
+        let mut unsafe_candidates = unsafe_candidates;
 
         #[cfg(unix)]
         {

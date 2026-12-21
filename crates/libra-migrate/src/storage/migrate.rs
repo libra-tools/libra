@@ -42,6 +42,8 @@ use std::{
 
 use chrono::Utc;
 use futures::TryStreamExt as _;
+#[cfg(unix)]
+use libra_core::storage::queue::LTM2_MAX_LEN;
 use libra_core::{
     internal::db::schema::{CAPTURE_SCHEMA_NAME, CAPTURE_SCHEMA_VERSION, DatabaseRole},
     storage::{
@@ -111,11 +113,11 @@ use libra_core::{
             CAPTURE_QUEUE_PAYLOAD_SCHEMA_VERSION, CAPTURE_QUEUE_SUBDIR,
             CAPTURE_SPOOL_CAPACITY_LOCK_FILE, CAPTURE_SPOOL_SUBDIR, CAPTURE_SPOOL_TOMBSTONE_NAMES,
             CAPTURE_SPOOL_TOMBSTONE_SENTINEL, CaptureSpoolTombstonePaths, FrameDecodeError,
-            FrameStreamDecoder, FrameStreamItem, LTM2_MAX_LEN, LaneTailMeta,
-            QUEUE_APPEND_LOCK_FILE, QUEUE_LANE_NORMAL_DIR, QUEUE_LANE_PRIORITY_DIR,
-            QUEUE_QUARANTINE_DIR, QUEUE_TAIL_META_BAK_FILE, QUEUE_TAIL_META_FILE,
-            QUEUE_WRITER_LOCK_FILE, crc32c_append, decode_postcard_payload,
-            parse_segment_log_file_name, read_converged_lane_tail_meta, segment_log_file_name,
+            FrameStreamDecoder, FrameStreamItem, LaneTailMeta, QUEUE_APPEND_LOCK_FILE,
+            QUEUE_LANE_NORMAL_DIR, QUEUE_LANE_PRIORITY_DIR, QUEUE_QUARANTINE_DIR,
+            QUEUE_TAIL_META_BAK_FILE, QUEUE_TAIL_META_FILE, QUEUE_WRITER_LOCK_FILE, crc32c_append,
+            decode_postcard_payload, parse_segment_log_file_name, read_converged_lane_tail_meta,
+            segment_log_file_name,
         },
         redb::{
             config_store as redb_cfg, map_redb_commit_err, map_redb_database_err,
@@ -31497,6 +31499,7 @@ pub struct ForwardPhase2FinalizedReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase2FinalizeTestPoint {
     BeforeUnlinkVerifiedSpoolEntry(&'static str),
+    #[cfg(unix)]
     AfterFinalIdentityCheckBeforeIsolate(&'static str),
     AfterRmdirBeforeLinkTombstone(&'static str),
     AfterSpoolTombstonesBeforePersistSpoolFenced,
@@ -33199,6 +33202,8 @@ fn install_single_spool_tombstone_windows(
             if let Ok(meta) = fs::symlink_metadata(&self.path) {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
+                    // Windows requires clearing the read-only attribute before unlinking.
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&self.path, perms);
                 }
@@ -42037,6 +42042,7 @@ fn open_verified_existing_redb_backend_for_reverse(
             });
         }
     };
+    #[cfg(unix)]
     let require_private = role == DatabaseRole::Capture;
 
     #[cfg(unix)]
@@ -49562,6 +49568,8 @@ fn unfence_reverse_spool_tombstones_step26(
                 #[cfg(not(unix))]
                 {
                     let mut perms = meta.permissions();
+                    // Windows requires clearing the read-only attribute before unlinking.
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&p, perms);
                 }
@@ -55576,6 +55584,7 @@ mod tests {
         create_delete_mode_fixture_db(&git_db).await;
         create_delete_mode_fixture_db(&capture_db).await;
 
+        #[cfg(unix)]
         let private_dir = storage.join(PRIVATE_SUBDIR);
         #[cfg(unix)]
         {
@@ -55850,6 +55859,7 @@ mod tests {
             let waiter_child: std::sync::Mutex<
                 Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
             > = std::sync::Mutex::new(None);
+            #[cfg(unix)]
             let created_ino: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
             let spawn_waiting_producer_and_plant_tmp = |s: &Path| {
@@ -61700,6 +61710,7 @@ mod tests {
         // ------------------------------------------------------------------
         // Part 3: Fail-closed negative cases (zero `.tmp` leftovers, zero source mutation)
         // ------------------------------------------------------------------
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut negative_cases = vec![
             "malformed_spool_json",
             "trailing_garbage_spool_json",
@@ -63586,6 +63597,8 @@ mod tests {
                 let mut perms = fs::metadata(&q_prio_dir)
                     .expect("stat invalid lane file")
                     .permissions();
+                // Windows requires clearing read-only before deleting this fixture file.
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 fs::set_permissions(&q_prio_dir, perms)
                     .expect("clear readonly on invalid lane file");
@@ -67164,7 +67177,10 @@ stderr:
         cap_sync: u64,
         git_fresh: u64,
         cap_fresh: u64,
+        // Parsed on every target; only Unix asserts held-inode post-unlink values.
+        #[cfg_attr(not(unix), allow(dead_code))]
         git_post_unlink: u64,
+        #[cfg_attr(not(unix), allow(dead_code))]
         cap_post_unlink: u64,
         git_cantopen: u64,
         cap_cantopen: u64,
@@ -71051,6 +71067,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             )
             .expect("append rb10g queue frame");
 
+            #[cfg(unix)]
             let cap_lock_path = capture_spool_capacity_lock_path(&storage);
             #[cfg(unix)]
             let cap_lock_inode_before = {
@@ -72244,7 +72261,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("lock system config-migration.lock");
 
             let log_path = dir.path().join("subcase_a.log");
-            let (status, stdout, stderr, interpose_log) = run_interposed_child(
+            let (status, stdout, stderr, _interpose_log) = run_interposed_child(
                 "gc13_migrate",
                 &storage,
                 &global_db,
@@ -72259,12 +72276,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                let non_init_hits: Vec<&str> = interpose_log
+                let non_init_hits: Vec<&str> = _interpose_log
                     .lines()
                     .filter(|l| !l.trim().is_empty() && *l != "INIT:LOADED")
                     .collect();
                 assert!(
-                    interpose_log.contains("INIT:LOADED"),
+                    _interpose_log.contains("INIT:LOADED"),
                     "Sub-case A interposer was not active"
                 );
                 assert!(
@@ -72339,7 +72356,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let missing_system_db = missing_system_dir.join("config.db");
 
             let log_path = dir.path().join("subcase_b.log");
-            let (status, stdout, stderr, interpose_log) = run_interposed_child(
+            let (status, stdout, stderr, _interpose_log) = run_interposed_child(
                 "gc13_migrate",
                 &storage,
                 &missing_global_db,
@@ -72354,12 +72371,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             );
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                let non_init_hits: Vec<&str> = interpose_log
+                let non_init_hits: Vec<&str> = _interpose_log
                     .lines()
                     .filter(|l| !l.trim().is_empty() && *l != "INIT:LOADED")
                     .collect();
                 assert!(
-                    interpose_log.contains("INIT:LOADED"),
+                    _interpose_log.contains("INIT:LOADED"),
                     "Sub-case B interposer was not active"
                 );
                 assert!(
@@ -77484,6 +77501,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                         #[cfg(windows)]
                         {
                             if let Ok(mut perms) = fs::metadata(&p).map(|m| m.permissions()) {
+                                // Windows requires clearing read-only before deleting this fixture file.
+                                #[allow(clippy::permissions_set_readonly_false)]
                                 perms.set_readonly(false);
                                 let _ = fs::set_permissions(&p, perms);
                             }
@@ -77834,6 +77853,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                         #[cfg(windows)]
                         {
                             if let Ok(mut perms) = fs::metadata(&p).map(|m| m.permissions()) {
+                                // Windows requires clearing read-only before deleting this fixture file.
+                                #[allow(clippy::permissions_set_readonly_false)]
                                 perms.set_readonly(false);
                                 let _ = fs::set_permissions(&p, perms);
                             }
@@ -81202,9 +81223,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     /// `0644`/`0444` System) with zero data loss.
     #[tokio::test]
     async fn config_forward_crash_hot_journal_torn_sector_global_and_system() {
+        #[cfg(unix)]
+        use libra_core::storage::config_store::config_redb_path_in_scope_dir;
         use libra_core::storage::config_store::{
-            config_redb_path_in_scope_dir, config_sqlite_path_in_scope_dir,
-            open_config_scope_for_read,
+            config_sqlite_path_in_scope_dir, open_config_scope_for_read,
         };
 
         // Isolated OS child mode: spill a genuine SQLite hot rollback journal
@@ -81393,6 +81415,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             assert!(resumed.manifest.legacy_sqlite_tombstone);
             assert_eq!(resumed.manifest.backend, StorageBackendKind::Redb);
 
+            #[cfg(unix)]
             let redb_path = config_redb_path_in_scope_dir(&scope_dir);
             #[cfg(unix)]
             {

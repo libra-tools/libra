@@ -1671,7 +1671,7 @@ pub(crate) async fn reconcile_replace_ref_intent(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_base_dir_no_symlink(
     storage_dir: &Path,
     sanitized_base: &str,
@@ -1710,7 +1710,7 @@ fn validate_replace_base_dir_no_symlink(
     Ok(current)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<()> {
     validate_replace_base_dir_no_symlink(storage_dir, REPLACE_PREFIX.trim_end_matches('/'))
         .map(|_| ())
@@ -1727,7 +1727,7 @@ fn active_replace_bases_for_update_ref() -> Vec<String> {
     bases
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_file_no_symlink(file_path: &Path) -> CliResult<()> {
     match std::fs::symlink_metadata(file_path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CliError::io(format!(
@@ -2962,6 +2962,7 @@ pub async fn execute_safe(args: UpdateRefArgs, output: &OutputConfig) -> CliResu
 
     // Parse the optional compare-and-swap operand.
     let old_spec = match old_spec {
+        Some(value) if args.delete && value == zero => None,
         Some(value) => Some(resolve_old_value(&value, &zero, ref_name).await?),
         None => None,
     };
@@ -3943,6 +3944,13 @@ async fn resolve_stdin_batch(
                 let target = parse_update_ref_target(ref_name, false)
                     .map_err(|msg| stdin_fatal(msg, 129))?;
                 let old = match old_value {
+                    Some(value) if value == zero => {
+                        return Err(stdin_fatal(
+                            format!("delete {ref_name}: zero <old-oid>"),
+                            128,
+                        ));
+                    }
+                    Some(value) if value.is_empty() => None,
                     Some(value) => Some(resolve_old_value(value, zero, ref_name).await?),
                     None => None,
                 };

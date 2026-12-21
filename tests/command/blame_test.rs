@@ -3849,6 +3849,7 @@ fn issue_548_staged_horse_safety() {
 /// `CliInvalidTarget` contract (`DEFER-548-05`).
 #[test]
 fn issue_548_staged_snapshot_races() {
+    #[cfg(unix)]
     use libra::utils::error::StableErrorCode;
 
     let repo = tempdir().expect("tempdir");

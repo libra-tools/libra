@@ -508,23 +508,41 @@ impl Head {
     ) -> Result<Option<ObjectHash>, BranchStoreError> {
         match Self::current_for_scope_result_with_store(store, scope).await? {
             Head::Branch(name) => {
-                let key = crate::storage::RefKey::LocalBranch { name: name.clone() };
-                let Some(target) = store
-                    .get_ref(&key)
+                // A local branch may itself be named `refs/...`.
+                let local_name = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                let local_ref = format!("refs/heads/{local_name}");
+                let mut candidates = vec![local_ref.clone()];
+                if name.starts_with("refs/") && name != local_ref {
+                    candidates.push(name);
+                }
+                let symbolic_targets: std::collections::HashMap<String, String> = store
+                    .list_symbolic_refs(scope.worktree_id())
                     .await
                     .map_err(|err| BranchStoreError::Query(err.to_string()))?
-                else {
-                    return Ok(None);
-                };
-                match target {
-                    crate::storage::RefTarget::Direct(commit) => {
-                        parse_ref_commit(&commit, &name, "branch commit hash").map(Some)
+                    .into_iter()
+                    .collect();
+                for mut current in candidates {
+                    let mut visited = std::collections::HashSet::new();
+                    for _ in 0..32 {
+                        if !visited.insert(current.clone()) {
+                            break;
+                        }
+                        if let Some(target) = symbolic_targets.get(&current) {
+                            current = target.clone();
+                            continue;
+                        }
+                        let Some(branch_name) = current.strip_prefix("refs/heads/") else {
+                            break;
+                        };
+                        if let Some(branch) =
+                            Branch::find_branch_result_with_store(store, branch_name, None).await?
+                        {
+                            return Ok(Some(branch.commit));
+                        }
+                        break;
                     }
-                    crate::storage::RefTarget::Symbolic(sym) => Err(BranchStoreError::Corrupt {
-                        name,
-                        detail: format!("local branch unexpectedly stored symbolic target `{sym}`"),
-                    }),
                 }
+                Ok(None)
             }
             Head::Detached(commit_hash) => Ok(Some(commit_hash)),
         }
@@ -1073,9 +1091,21 @@ impl Head {
         C: ConnectionTrait,
     {
         match Self::current_result_with_conn(db).await? {
-            Head::Branch(name) => Ok(Branch::find_branch_result_with_conn(db, &name, None)
-                .await?
-                .map(|branch| branch.commit)),
+            Head::Branch(name) => {
+                // A local branch may itself be named `refs/...`.
+                let local_name = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                let local_ref = format!("refs/heads/{local_name}");
+                if let Some(commit) =
+                    Branch::resolve_full_ref_oid_result_with_conn(db, &local_ref).await?
+                {
+                    return Ok(Some(commit));
+                }
+                if name.starts_with("refs/") && name != local_ref {
+                    Branch::resolve_full_ref_oid_result_with_conn(db, &name).await
+                } else {
+                    Ok(None)
+                }
+            }
             Head::Detached(commit_hash) => Ok(Some(commit_hash)),
         }
     }

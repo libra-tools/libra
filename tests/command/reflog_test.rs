@@ -897,6 +897,338 @@ fn test_reflog_exists_exit_status() {
     );
 }
 
+#[test]
+fn reflog_custom_format_expands_hex_escapes_without_consuming_invalid_suffixes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_output, "rev-parse HEAD");
+    let head = String::from_utf8(head_output.stdout)
+        .expect("HEAD object id is UTF-8")
+        .trim()
+        .to_owned();
+
+    let output = run_libra_command(
+        &[
+            "reflog",
+            "show",
+            "--format=%x41|%x00|%x80|%xFF|%x0%H|%xGG|%x",
+            "-n",
+            "1",
+        ],
+        p,
+    );
+    assert_cli_success(&output, "reflog custom hexadecimal escapes");
+    let rendered = output
+        .stdout
+        .strip_suffix(b"\n")
+        .expect("custom reflog row ends with a newline");
+    let mut expected = b"A|".to_vec();
+    expected.push(0);
+    expected.extend_from_slice(b"|");
+    expected.push(0x80);
+    expected.extend_from_slice(b"|");
+    expected.push(0xff);
+    expected.extend_from_slice(b"|%x0");
+    expected.extend_from_slice(head.as_bytes());
+    expected.extend_from_slice(b"|%xGG|%x");
+    assert_eq!(rendered, expected);
+
+    let newline = run_libra_command(&["reflog", "show", "--format=%x0A", "-n", "1"], p);
+    assert_cli_success(&newline, "newline-only custom reflog format");
+    assert_eq!(newline.stdout, b"\n\n");
+
+    let trailing_newline = run_libra_command(&["reflog", "show", "--format=%H%x0A", "-n", "1"], p);
+    assert_cli_success(
+        &trailing_newline,
+        "custom reflog format with trailing newline",
+    );
+    assert_eq!(trailing_newline.stdout, format!("{head}\n\n").into_bytes());
+}
+
+#[test]
+fn reflog_root_and_later_commit_subjects_match_git() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "second", "--no-verify"],
+            p,
+        ),
+        "second commit",
+    );
+
+    let custom = run_libra_command(&["reflog", "show", "--format=%gs"], p);
+    assert_cli_success(&custom, "reflog commit subjects");
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["commit: second", "commit (initial): base"]
+    );
+
+    let log_walk = run_libra_command(&["log", "-g", "--format=%gs"], p);
+    assert_cli_success(&log_walk, "log -g commit subjects");
+    assert_eq!(
+        String::from_utf8_lossy(&log_walk.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["commit: second", "commit (initial): base"]
+    );
+
+    let human = run_libra_command(&["reflog", "show"], p);
+    assert_cli_success(&human, "human reflog commit subjects");
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(human.contains("commit: second"), "{human}");
+    assert!(human.contains("commit (initial): base"), "{human}");
+
+    let json = run_libra_command(&["--json", "reflog", "show"], p);
+    assert_cli_success(&json, "JSON reflog commit subjects");
+    let json = parse_json_stdout(&json);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries[0]["summary"], "commit: second");
+    assert_eq!(entries[1]["summary"], "commit (initial): base");
+}
+
+#[test]
+fn reflog_update_ref_subjects_are_exactly_the_reason() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&base_output, "rev-parse base");
+    let base = String::from_utf8(base_output.stdout)
+        .expect("base object id is UTF-8")
+        .trim()
+        .to_owned();
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "second", "--no-verify"],
+            p,
+        ),
+        "second commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "-m",
+                "manual update",
+                "refs/heads/main",
+                &base,
+            ],
+            p,
+        ),
+        "update-ref with reason",
+    );
+
+    for ref_name in ["HEAD", "refs/heads/main"] {
+        let output = run_libra_command(&["reflog", "show", ref_name, "--format=%gs", "-n", "1"], p);
+        assert_cli_success(&output, "update-ref custom subject");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "manual update"
+        );
+    }
+
+    let log_walk = run_libra_command(&["log", "-g", "--format=%gs", "-n", "1"], p);
+    assert_cli_success(&log_walk, "log -g update-ref subject");
+    assert_eq!(
+        String::from_utf8_lossy(&log_walk.stdout).trim(),
+        "manual update"
+    );
+
+    let json = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/main", "-n", "1"],
+        p,
+    );
+    assert_cli_success(&json, "update-ref JSON subject");
+    assert_eq!(
+        parse_json_stdout(&json)["data"]["entries"][0]["summary"],
+        "manual update"
+    );
+
+    let batch = format!("create refs/heads/stdin-note {base}\n");
+    assert_cli_success(
+        &run_libra_command_with_stdin(&["update-ref", "-m", "stdin note", "--stdin"], p, &batch),
+        "stdin update-ref with reason",
+    );
+    let stdin_subject = run_libra_command(
+        &[
+            "reflog",
+            "show",
+            "refs/heads/stdin-note",
+            "--format=%gs",
+            "-n",
+            "1",
+        ],
+        p,
+    );
+    assert_cli_success(&stdin_subject, "stdin update-ref custom subject");
+    assert_eq!(
+        String::from_utf8_lossy(&stdin_subject.stdout).trim(),
+        "stdin note"
+    );
+}
+
+#[test]
+fn reflog_show_distinguishes_missing_refs_from_existing_refs_without_logs() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let missing = run_libra_command(&["reflog", "show", "refs/heads/missing"], p);
+    assert_eq!(missing.status.code(), Some(128));
+    assert!(missing.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("ambiguous argument 'refs/heads/missing': unknown revision")
+            && stderr.contains("Use '--' to separate paths from revisions"),
+        "{stderr}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/no-logs", "HEAD"], p),
+        "create tag with one reflog row",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reflog", "delete", "refs/tags/no-logs@{0}"], p),
+        "remove the tag's only reflog row",
+    );
+    let empty = run_libra_command(&["reflog", "show", "refs/tags/no-logs"], p);
+    assert_cli_success(&empty, "existing tag without reflog rows");
+    assert!(empty.stdout.is_empty());
+    assert!(empty.stderr.is_empty());
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/deleted", "HEAD"], p),
+        "create tag before deletion",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/tags/deleted"], p),
+        "delete tag while retaining stale reflog rows",
+    );
+    let deleted = run_libra_command(&["reflog", "show", "refs/tags/deleted"], p);
+    assert_eq!(deleted.status.code(), Some(128));
+    assert!(deleted.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&deleted.stderr)
+            .contains("ambiguous argument 'refs/tags/deleted': unknown revision")
+    );
+}
+
+#[test]
+fn reflog_show_existing_pseudoref_without_logs() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "ORIG_HEAD", "HEAD"], p),
+        "create ORIG_HEAD without reflog rows",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "ORIG_HEAD"], p),
+        "ORIG_HEAD remains present without reflog rows",
+    );
+
+    let output = run_libra_command(&["reflog", "show", "ORIG_HEAD"], p);
+    assert_cli_success(&output, "existing ORIG_HEAD without reflog rows");
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn reflog_show_existing_ref_with_missing_object_is_not_unknown_revision() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&base_output, "rev-parse dangling base");
+    let base = String::from_utf8(base_output.stdout)
+        .expect("base object id is UTF-8")
+        .trim()
+        .to_owned();
+    assert_cli_success(
+        &run_libra_command(&["branch", "dangling", &base], p),
+        "create branch before removing its object",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "second", "--no-verify"],
+            p,
+        ),
+        "move HEAD beyond the dangling branch",
+    );
+    let object = p
+        .join(".libra")
+        .join("objects")
+        .join(&base[..2])
+        .join(&base[2..]);
+    fs::remove_file(&object).expect("remove the dangling branch target object");
+
+    let output = run_libra_command(&["reflog", "show", "refs/heads/dangling"], p);
+    assert_eq!(output.status.code(), Some(128));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("unknown revision"), "{stderr}");
+    assert!(
+        stderr.contains("failed to resolve reflog ref 'refs/heads/dangling'"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("LBR-REPO-002"), "{stderr}");
+}
+
+#[test]
+fn reflog_show_omits_zero_new_oid_deletions_without_renumbering() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_output, "rev-parse HEAD");
+    let head = String::from_utf8(head_output.stdout)
+        .expect("HEAD object id is UTF-8")
+        .trim()
+        .to_owned();
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "create tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/tags/recreated"], p),
+        "delete tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "recreate tag",
+    );
+
+    let custom = run_libra_command(
+        &["reflog", "show", "refs/tags/recreated", "--format=%gD:%H"],
+        p,
+    );
+    assert_cli_success(&custom, "reflog with a deletion row");
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("refs/tags/recreated@{{0}}:{head}"),
+            format!("refs/tags/recreated@{{2}}:{head}"),
+        ]
+    );
+
+    let json = run_libra_command(&["--json", "reflog", "show", "refs/tags/recreated"], p);
+    assert_cli_success(&json, "JSON reflog with a deletion row");
+    let json = parse_json_stdout(&json);
+    assert_eq!(json["data"]["count"], 2);
+    assert_eq!(json["data"]["total_count"], 2);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["selector"], "refs/tags/recreated@{0}");
+    assert_eq!(entries[0]["new_oid"], head);
+    assert_eq!(entries[1]["index"], 2);
+    assert_eq!(entries[1]["selector"], "refs/tags/recreated@{2}");
+    assert_eq!(entries[1]["new_oid"], head);
+}
+
 #[cfg(feature = "storage-redb")]
 #[test]
 fn test_gc_expires_tag_reflogs_on_redb() {

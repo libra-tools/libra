@@ -273,12 +273,15 @@ pub struct ActivateQuarantinedOutput {
 
 /// Create a private directory atomically with `0o700` mode on Unix (`DirBuilderExt::mode(0o700)`).
 fn create_private_dir_0700(path: &Path) -> ManagedResult<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     builder.create(path).map_err(|e| {
         ManagedCloudError::Generic(format!(
             "failed to create private restore directory '{}': {e}",

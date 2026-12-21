@@ -79,7 +79,7 @@ fn io_blocked_event(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn collect_status_worktree_changes(
     untracked_mode: UntrackedFiles,
     include_ignored: bool,
@@ -188,7 +188,7 @@ impl ScanPathBudget {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn collect_status_worktree_changes_with_snapshot(
     snapshot: &StatusIndexSnapshot,
     untracked_mode: UntrackedFiles,

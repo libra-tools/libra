@@ -1072,22 +1072,27 @@ fn validate_rel_path_safe(rel: &Path) -> CliResult<()> {
 }
 
 fn is_blocked_path_error(err: &io::Error) -> bool {
-    if beneath::is_beneath_reparse_or_escape_error(err)
+    beneath::is_beneath_reparse_or_escape_error(err)
         || matches!(
             err.kind(),
             io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory
         )
-    {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EXDEV) | Some(libc::EISDIR)
-    ) {
-        return true;
-    }
-    false
+        || {
+            #[cfg(unix)]
+            {
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::ELOOP)
+                        | Some(libc::ENOTDIR)
+                        | Some(libc::EXDEV)
+                        | Some(libc::EISDIR)
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
 }
 
 fn map_worktree_io_error(action: &str, rel: &Path, err: io::Error, is_write: bool) -> CliError {

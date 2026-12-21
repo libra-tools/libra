@@ -410,6 +410,7 @@ pub(crate) async fn ingest_fresh_conn() -> (TempDir, DatabaseConnection) {
     (dir, conn)
 }
 
+#[cfg(unix)]
 async fn disable_test_db_fsync(conn: &DatabaseConnection) {
     conn.execute_raw(Statement::from_string(
         conn.get_database_backend(),

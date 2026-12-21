@@ -2224,7 +2224,7 @@ const MAX_ORPHAN_RECOVERY_ENTRIES: usize = 100_000;
 const MAX_ORPHAN_RECOVERY_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
 const ORPHAN_RECOVERY_DIR_NAME: &str = "switch-orphan-recovery";
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const ORPHAN_STAGING_DIR_NAME: &str = "switch-orphan-staging";
 static ORPHAN_ARTIFACT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2259,7 +2259,7 @@ struct OrphanRecoveryManifestRef<'a> {
     entries: &'a [OrphanCapturedEntry],
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 struct OrphanRecoveryManifest {
     previous_branch: Option<String>,
@@ -2369,6 +2369,7 @@ fn json_encoded_str_len(s: &str) -> u64 {
     len
 }
 
+#[cfg(unix)]
 fn json_encoded_u8_slice_len(bytes: &[u8]) -> u64 {
     let mut len: u64 = 2;
     if !bytes.is_empty() {

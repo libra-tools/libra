@@ -782,9 +782,12 @@ fn git_source_with_ignores(root: &Path) -> std::path::PathBuf {
     source
 }
 
+#[cfg(unix)]
 const PAUSE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(unix)]
 const CHILD_WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+#[cfg(unix)]
 fn wait_for_condition(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
@@ -796,6 +799,7 @@ fn wait_for_condition(timeout: std::time::Duration, mut pred: impl FnMut() -> bo
     false
 }
 
+#[cfg(unix)]
 fn wait_child_with_watchdog(
     mut child: super::LimitedChild,
     timeout: std::time::Duration,

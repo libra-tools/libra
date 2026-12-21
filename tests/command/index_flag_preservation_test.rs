@@ -136,10 +136,10 @@ fn test_staging_commands_preserve_skip_worktree_matrix() {
         "mv result: {listed}"
     );
 
-    // A7: rm --cached removes only the named path.
+    // A7: force removal because mv preserves an index blob that differs from the worktree.
     assert_cli_success(
-        &run_libra_command(&["rm", "--cached", "other2"], root),
-        "A7 rm --cached",
+        &run_libra_command(&["rm", "--cached", "-f", "other2"], root),
+        "A7 rm --cached -f",
     );
     assert_bit(root, "A7 rm --cached");
     let list = run_libra_command(&["ls-files"], root);

@@ -1904,6 +1904,7 @@ mod auto_maint_helpers {
             let was_readonly = original_permissions.readonly();
             if was_readonly {
                 let mut writable = original_permissions.clone();
+                #[expect(clippy::permissions_set_readonly_false)]
                 writable.set_readonly(false);
                 fs::set_permissions(path, writable).expect("make file writable for set_modified");
             }

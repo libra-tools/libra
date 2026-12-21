@@ -1410,9 +1410,11 @@ impl libvault::storage::Backend for ClosableVaultBackend {
 }
 
 #[cfg(windows)]
-static ACTIVE_VAULT_BACKENDS: once_cell::sync::Lazy<
-    std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<ClosableVaultBackend>)>>,
-> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(Vec::new()));
+type ActiveVaultBackendRegistry = Vec<(PathBuf, std::sync::Weak<ClosableVaultBackend>)>;
+
+#[cfg(windows)]
+static ACTIVE_VAULT_BACKENDS: once_cell::sync::Lazy<std::sync::Mutex<ActiveVaultBackendRegistry>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(Vec::new()));
 
 #[cfg(windows)]
 fn register_active_vault_backend(backend: &Arc<ClosableVaultBackend>) {

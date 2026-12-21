@@ -15,9 +15,9 @@ libra update-ref --stdin [-z] [--no-deref] [--create-reflog] [-m <reason>]
 `update-ref` 将 `<ref>` 指向 `<newvalue>`（不存在则创建），或用 `-d` 删除它。可选的 `<oldvalue>` 是**比较并交换**守卫：
 
 - 对象 id 或 revision —— ref 当前必须指向该对象，否则命令失败；
-- `0000…0000`（全零 id）—— ref 必须**尚不存在**（仅创建）。
+- 用于创建/更新的 `0000…0000`（全零 id）—— ref 必须**尚不存在**（仅创建）。
 
-省略 `<oldvalue>` 时，ref 会被无条件创建或覆盖。
+省略 `<oldvalue>` 时，ref 会被无条件创建或覆盖。全零 old 在删除时有命令路径差异：argv `-d <ref> 0000…0000` 不执行 CAS，对存在与缺失的 ref 都成功；stdin `delete <ref> 0000…0000` 无论 ref 是否存在都以退出码 `128` 拒绝，并报告 `delete <ref>: zero <old-oid>`。stdin delete 的空 old 或省略 old 与显式全零不同，不执行 CAS。
 
 ### 支持的引用命名空间
 
@@ -33,7 +33,7 @@ libra update-ref --stdin [-z] [--no-deref] [--create-reflog] [-m <reason>]
 - **可写 worktree 作用域伪引用（`RBT-02`，关闭 `DEFER-UR-01`）**：支持 `ORIG_HEAD`、`CHERRY_PICK_HEAD`、`MERGE_HEAD`、`REVERT_HEAD`、`REBASE_HEAD` 与 `FETCH_HEAD` 的原子 worktree 作用域读写删与 CAS。
 - **stdin `symref-*` 命令与 C 风格引号（`RBT-02`，关闭 `DEFER-UR-05`）**：`--stdin` 支持 `symref-update`、`symref-create`、`symref-delete`、`symref-verify` 以及非 `-z` 模式下的 Git C 风格引号记号解码。
 
-每次成功更新都会为对应 ref 写入 `update-ref` reflog 记录。用于比较并交换的 `<oldvalue>` **绝不会**写入 reflog 消息；只记录真实的前后对象 id。
+每次成功更新都会为对应 ref 写入 `update-ref` reflog 记录。当实际目标为 attached `HEAD` 所指向的当前分支时，也会以相同原因写入该 worktree 作用域的 `HEAD` reflog；这包括直接或带 `--no-deref` 更新当前分支，以及经其他符号引用解引用到当前分支的更新。相反，对符号引用本身使用 `--no-deref` 时只替换该符号引用，不新增分支或 `HEAD` 记录；detached `HEAD` 也不会因直接更新分支而新增记录。用于比较并交换的 `<oldvalue>` **绝不会**写入 reflog 消息；只记录真实的前后对象 id。
 
 ### 批量事务（`--stdin`）
 
@@ -50,9 +50,9 @@ verify <ref> NUL [<oldvalue>] NUL
 
 - `update <ref> <newvalue> [<oldvalue>]` —— 带可选 CAS 更新；`-z` 下 `<oldvalue>` 字段必填；
 - `create <ref> <newvalue>` —— 仅创建（ref 必须不存在）；
-- `delete <ref> [<oldvalue>]` —— 带可选 CAS 删除（`delete HEAD` 被拒绝且零写）；
+- `delete <ref> [<oldvalue>]` —— 带可选 CAS 删除；`delete HEAD` 解引用删除 attached `HEAD` 的当前分支，或在 `option no-deref` 下删除 detached `HEAD`；
 - `verify <ref> [<oldvalue>]` —— 只读校验当前值；
-- `option no-deref` —— 对非符号 ref 接受；对 `HEAD` 与符号 remote HEAD 拒绝（`option deref` 仍作为未知选项退出 `128`）；
+- `option no-deref` —— 对非符号 ref 接受；对 `HEAD` 与符号 remote HEAD 直接操作符号引用本身而不解引用（`option deref` 仍作为未知选项退出 `128`）；
 - `start` / `prepare` / `commit` / `abort` —— Git 的事务协议。
 
 批内所有更新保持整体原子性：CAS 不匹配、非法命令、同一 ref 重复更新（含 attached `HEAD` 与当前分支 `refs/heads/<current>` 的别名重复，报错含 `including one via symref 'HEAD'`）、畸形/悬空 tag 目标或范围外 ref 都会让所有 ref 与 reflog 保持不变。`prepare` 预检失败不输出 `prepare: ok`，`commit` 在任何写操作前再次于写事务内执行规范别名去重与校验。
@@ -61,14 +61,14 @@ verify <ref> NUL [<oldvalue>] NUL
 
 | 选项 | 说明 | 示例 |
 |------|------|------|
-| `-d`, `--delete` | 删除 ref 而非更新（对 `HEAD` 拒绝）。 | `libra update-ref -d refs/heads/old` |
+| `-d`, `--delete` | 删除 ref 而非更新。`-d HEAD` 解引用删除 attached `HEAD` 的当前分支，或在 `--no-deref` 下删除 detached `HEAD`。 | `libra update-ref -d refs/heads/old` |
 | `-m <reason>` | 随更新记录的 reflog 原因。 | `libra update-ref -m "重置 tip" refs/heads/main <oid>` |
 | `--create-reflog` | Git 兼容 no-op：Libra 在成功更新 ref 时始终写入 reflog，不实现独立的 reflog 开关引擎。 | `libra update-ref --create-reflog -m "原因" HEAD <oid>` |
 | `<newvalue>` | 新对象，可写对象 id 或 revision 表达式（`-d` 时省略）。 | `libra update-ref refs/heads/main HEAD~1` |
-| `<oldvalue>` | 比较并交换的期望当前值，可写 id 或 revision（`0{40}`/`0{64}` = 必须不存在）。 | `libra update-ref -d refs/heads/topic HEAD` |
+| `<oldvalue>` | 比较并交换的期望当前值，可写 id 或 revision。全零在创建/更新时表示必须不存在，在 argv delete 时表示不执行 CAS，在 stdin delete 中会被拒绝。 | `libra update-ref -d refs/heads/topic HEAD` |
 | `--stdin` | 从 stdin 读取 `update`/`create`/`delete`/`verify`/`option`/`start`/`prepare`/`commit`/`abort` 批量命令并原子提交。 | `printf 'create refs/heads/x <oid>\n' \| libra update-ref --stdin` |
 | `-z`, `--null` | 配合 `--stdin`，用 NUL 分隔参数（值可含空格，如 `:/fix bug`）。 | `libra update-ref -z --stdin` |
-| `--no-deref` | 对非符号 ref 接受；对 `HEAD` 与符号 remote HEAD 拒绝。 | `libra update-ref --no-deref refs/heads/x <oid>` |
+| `--no-deref` | 对非符号 ref 接受；对 `HEAD` 与符号 remote HEAD 直接操作符号引用本身而不解引用。 | `libra update-ref --no-deref refs/heads/x <oid>` |
 | `--json` / `--machine` | 结构化输出：`{ ref, old, new, deleted }`（stdin 为 `{ refs, committed }`）。 | `libra --json update-ref refs/heads/main <oid>` |
 
 符号值（`ref:refs/heads/…`）以及把全零对象 id 作为 `<newvalue>` 均被拒绝 —— 请用 `symbolic-ref` 或 `-d`。
@@ -86,8 +86,8 @@ verify <ref> NUL [<oldvalue>] NUL
 | 退出码 | 含义 |
 |--------|------|
 | `0` | ref 已成功更新、创建、校验或删除。 |
-| `128` | 不在仓库内、不支持/非法的位置参数 ref、被拒绝的 `HEAD` 形式（`--no-deref`/`-d`/`unborn`）、符号 remote HEAD、`<newvalue>` 无效或类型不符、CAS 不匹配、别名重复、策略/跨 worktree 拒绝或存储故障。 |
-| `129` | `--stdin` 中的范围外命名空间（如 `refs/notes/v1`）或 `symref-*` 命令（`LBR-CLI-003`），整批零写。 |
+| `128` | 不在仓库内、不支持/非法的位置参数 ref、`<newvalue>` 无效或类型不符、CAS 不匹配、别名重复、策略/跨 worktree 拒绝或存储故障。 |
+| `129` | `--stdin` 中的非法 ref 或命名空间（`LBR-CLI-003`），整批零写。 |
 
 ## 示例
 

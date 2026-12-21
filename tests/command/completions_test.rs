@@ -3211,6 +3211,7 @@ fn completions_dynamic_worktrees_scope_filters_and_whitespace_paths() {
     if Command::new("bash").arg("--version").output().is_ok() {
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        #[cfg(unix)]
         let libra_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_libra"));
         #[cfg(unix)]
         std::os::unix::fs::symlink(&libra_bin, bin_dir.join("libra")).expect("symlink libra");

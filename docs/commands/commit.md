@@ -588,6 +588,8 @@ cut-line — when an editor opens, Libra inserts the cut-line using `core.commen
 drops the cut-line and everything below it, and keeps comment lines above it; when no
 editor opens such as `-m`, `-F`, or `--no-edit` on `MERGE_MSG`/`SQUASH_MSG`, `scissors`
 degrades to `whitespace` and preserves the cut-line and lines below it).
+Every non-empty result from a non-`verbatim` cleanup ends with exactly one final
+newline; `verbatim` preserves the supplied message bytes without adding one.
 
 ### Notes Rewrite on `--amend`
 

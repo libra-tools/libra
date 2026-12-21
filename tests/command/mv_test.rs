@@ -219,21 +219,18 @@ async fn test_mv_force_overwrites_tracked_destination_and_replaces_index_entry()
 
 #[tokio::test]
 #[serial(cwd)]
-/// Refreshes destination index metadata/hash by rebuilding the entry from the moved file.
-async fn test_mv_rebuilds_index_entry_from_destination_file() {
+async fn test_mv_preserves_staged_blob_when_source_has_unstaged_changes() {
     let temp_path = tempdir().unwrap();
     test::setup_with_new_libra_in(temp_path.path()).await;
     let _guard = ChangeDirGuard::new(temp_path.path());
 
-    stage_file("src.txt", "actual-src-content").await;
-    stage_file("other.txt", "different-content").await;
-
-    let mut index = Index::load(path::index()).unwrap();
-    let stale_hash = index.get("other.txt", 0).unwrap().hash;
-    let mut src_entry = index.remove("src.txt", 0).unwrap();
-    src_entry.hash = stale_hash;
-    index.add(src_entry);
-    index.save(path::index()).unwrap();
+    stage_file("src.txt", "staged-content").await;
+    let staged_hash = Index::load(path::index())
+        .unwrap()
+        .get("src.txt", 0)
+        .unwrap()
+        .hash;
+    fs::write(temp_path.path().join("src.txt"), "unstaged-content").unwrap();
 
     let result = mv::execute_safe(
         MvArgs {
@@ -250,10 +247,56 @@ async fn test_mv_rebuilds_index_entry_from_destination_file() {
     assert!(result.is_ok());
 
     let index = Index::load(path::index()).unwrap();
-    let dst_entry_hash = index.get("dst.txt", 0).unwrap().hash;
-    let expected_hash = calc_file_blob_hash(temp_path.path().join("dst.txt")).unwrap();
+    assert_eq!(index.get("dst.txt", 0).unwrap().hash, staged_hash);
+    assert_eq!(
+        fs::read_to_string(temp_path.path().join("dst.txt")).unwrap(),
+        "unstaged-content"
+    );
+}
 
-    assert_eq!(dst_entry_hash, expected_hash);
+#[tokio::test]
+#[serial(cwd)]
+async fn test_mv_directory_preserves_staged_blobs_with_unstaged_changes() {
+    let temp_path = tempdir().unwrap();
+    test::setup_with_new_libra_in(temp_path.path()).await;
+    let _guard = ChangeDirGuard::new(temp_path.path());
+
+    stage_file("src_dir/a.txt", "staged-a").await;
+    stage_file("src_dir/sub/b.txt", "staged-b").await;
+    let index = Index::load(path::index()).unwrap();
+    let staged_a = index.get("src_dir/a.txt", 0).unwrap().hash;
+    let staged_b = index.get("src_dir/sub/b.txt", 0).unwrap().hash;
+    drop(index);
+    fs::write(temp_path.path().join("src_dir/a.txt"), "unstaged-a").unwrap();
+    fs::write(temp_path.path().join("src_dir/sub/b.txt"), "unstaged-b").unwrap();
+
+    let result = mv::execute_safe(
+        MvArgs {
+            paths: vec!["src_dir".to_string(), "moved".to_string()],
+            verbose: false,
+            dry_run: false,
+            force: false,
+            skip_errors: false,
+            sparse: false,
+        },
+        &OutputConfig::default(),
+    )
+    .await;
+    assert!(result.is_ok());
+
+    let index = Index::load(path::index()).unwrap();
+    assert!(!index.tracked("src_dir/a.txt", 0));
+    assert!(!index.tracked("src_dir/sub/b.txt", 0));
+    assert_eq!(index.get("moved/a.txt", 0).unwrap().hash, staged_a);
+    assert_eq!(index.get("moved/sub/b.txt", 0).unwrap().hash, staged_b);
+    assert_eq!(
+        fs::read_to_string(temp_path.path().join("moved/a.txt")).unwrap(),
+        "unstaged-a"
+    );
+    assert_eq!(
+        fs::read_to_string(temp_path.path().join("moved/sub/b.txt")).unwrap(),
+        "unstaged-b"
+    );
 }
 
 #[tokio::test]
@@ -1676,6 +1719,9 @@ fn csr2_01_mv_sparse_semantics() {
     assert!(super::skip_worktree_set(p, "out_cone/now_sparse.txt"));
 
     // 6. Dirty In -> Out with `--sparse`: moves modified file on disk and keeps skip-worktree=false.
+    let dirty_index_oid = super::index_entry_snapshot(p, "in_cone/dirty.txt")
+        .expect("dirty source index entry")
+        .1;
     fs::write(p.join("in_cone/dirty.txt"), "locally-edited\n").expect("modify dirty");
     let dirty_mv = run_libra_command(
         &[
@@ -1693,6 +1739,13 @@ fn csr2_01_mv_sparse_semantics() {
         "locally-edited\n"
     );
     assert!(!super::skip_worktree_set(p, "out_cone/dirty_moved.txt"));
+    assert_eq!(
+        super::index_entry_snapshot(p, "out_cone/dirty_moved.txt")
+            .expect("dirty destination index entry")
+            .1,
+        dirty_index_oid,
+        "mv must preserve the cached blob instead of staging the worktree edit"
+    );
 
     // 7. Out-of-cone sparse directory move with `--sparse`.
     assert_cli_success(
@@ -1703,6 +1756,67 @@ fn csr2_01_mv_sparse_semantics() {
     let ls = String::from_utf8_lossy(&run_libra_command(&["ls-files"], p).stdout).to_string();
     assert!(!ls.lines().any(|l| l == "out_cone/sub/c.txt"));
     assert!(ls.lines().any(|l| l == "out_cone/sub2/c.txt"));
+
+    // 8. A dirty on-disk entry crossing back into the cone still keeps its cached blob.
+    assert_cli_success(
+        &run_libra_command(&["mv", "--sparse", "out_cone", "in_cone/restored"], p),
+        "mv --sparse dirty out->in directory",
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("in_cone/restored/dirty_moved.txt"))
+            .expect("read dirty directory destination"),
+        "locally-edited\n"
+    );
+    assert_eq!(
+        super::index_entry_snapshot(p, "in_cone/restored/dirty_moved.txt")
+            .expect("restored dirty destination index entry")
+            .1,
+        dirty_index_oid
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn mv_case_only_directory_preserves_staged_blob_with_unstaged_changes() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::create_dir(p.join("CaseDir")).expect("create CaseDir");
+    fs::write(p.join("CaseDir/a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "CaseDir/a.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    fs::write(p.join("CaseDir/a.txt"), "staged\n").expect("write staged");
+    assert_cli_success(
+        &run_libra_command(&["add", "CaseDir/a.txt"], p),
+        "stage content",
+    );
+    let staged_oid = super::index_entry_snapshot(p, "CaseDir/a.txt")
+        .expect("staged source index entry")
+        .1;
+    fs::write(p.join("CaseDir/a.txt"), "unstaged\n").expect("write unstaged");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.ignoreCase", "true"], p),
+        "core.ignoreCase=true",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["mv", "CaseDir", "casedir"], p),
+        "case-only directory rename",
+    );
+    assert_eq!(
+        super::index_entry_snapshot(p, "casedir/a.txt")
+            .expect("case-renamed destination index entry")
+            .1,
+        staged_oid
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("casedir/a.txt")).expect("read renamed worktree file"),
+        "unstaged\n"
+    );
 }
 
 #[cfg(any(unix, windows))]

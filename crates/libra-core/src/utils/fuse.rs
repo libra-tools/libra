@@ -14,7 +14,7 @@ const FUSE_TASK_WORKTREE_PREFIX: &str = "libra-task-worktree-fuse-";
 /// Descriptor-pinned filesystem operations for user-created overlay worktrees.
 /// Keep these separate from legacy task-worktree sweeping: those directories
 /// have a different ownership and cleanup contract.
-#[cfg(feature = "worktree-fuse")]
+#[cfg(all(unix, feature = "worktree-fuse"))]
 pub mod managed {
     use std::{
         ffi::{CString, OsString},
@@ -1043,21 +1043,15 @@ fn decode_mount_escaped(value: &str) -> String {
 
 fn unmount_commands(target: &Path) -> Vec<(&'static str, Vec<OsString>)> {
     let target = target.as_os_str().to_os_string();
-    let mut commands = Vec::new();
-
-    #[cfg(target_os = "linux")]
-    {
-        commands.push(("fusermount3", vec![OsString::from("-u"), target.clone()]));
-        commands.push(("fusermount", vec![OsString::from("-u"), target.clone()]));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        commands.push(("/sbin/umount", vec![target.clone()]));
-    }
-
-    commands.push(("umount", vec![target]));
-    commands
+    vec![
+        #[cfg(target_os = "linux")]
+        ("fusermount3", vec![OsString::from("-u"), target.clone()]),
+        #[cfg(target_os = "linux")]
+        ("fusermount", vec![OsString::from("-u"), target.clone()]),
+        #[cfg(target_os = "macos")]
+        ("/sbin/umount", vec![target.clone()]),
+        ("umount", vec![target]),
+    ]
 }
 
 fn format_command(program: &str, args: &[OsString]) -> String {

@@ -448,7 +448,11 @@ mod cln10_support {
         collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
-        process::{Child, Command, Output, Stdio},
+        process::{Command, Output},
+    };
+    #[cfg(unix)]
+    use std::{
+        process::{Child, Stdio},
         time::{Duration, Instant},
     };
 
@@ -598,6 +602,7 @@ mod cln10_support {
                 .expect("execute libra")
         }
 
+        #[cfg(unix)]
         pub fn spawn_libra(&self, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Child {
             self.libra_command(args, cwd, envs)
                 .stdout(Stdio::piped())
@@ -610,6 +615,7 @@ mod cln10_support {
             repo.join(".libra").join("objects").join("pack")
         }
 
+        #[cfg(unix)]
         pub fn b_lock_path(&self, repo: &Path) -> PathBuf {
             Self::pack_dir(repo).join(format!("pack-{}.install.lock", self.b_checksum))
         }
@@ -639,6 +645,7 @@ mod cln10_support {
         map
     }
 
+    #[cfg(unix)]
     pub fn wait_for_file(path: &Path, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -670,7 +677,9 @@ mod cln10_support {
     }
 }
 
-use cln10_support::{Cln10Fixture, payload_snapshot, wait_for_file};
+#[cfg(unix)]
+use cln10_support::wait_for_file;
+use cln10_support::{Cln10Fixture, payload_snapshot};
 
 #[test]
 fn cln10_unbundle_output_unchanged() {

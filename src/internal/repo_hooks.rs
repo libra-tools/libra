@@ -1122,10 +1122,7 @@ fn resolve_hook_path(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use libra_core::utils::windows_hooks::{
-    WindowsHookCommand, WindowsShebang, parse_windows_shebang, windows_hook_command,
-    windows_hook_command_with_resolver,
-};
+pub(crate) use libra_core::utils::windows_hooks::windows_hook_command;
 
 #[cfg(test)]
 mod tests {

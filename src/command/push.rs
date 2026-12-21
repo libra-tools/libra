@@ -2019,9 +2019,10 @@ fn build_local_receive_pack_command(
 }
 
 #[cfg(not(unix))]
-fn parse_local_receive_pack_command(
-    program: &str,
-) -> Result<(Vec<(String, String)>, String, Vec<String>), PushError> {
+type LocalReceivePackCommand = (Vec<(String, String)>, String, Vec<String>);
+
+#[cfg(not(unix))]
+fn parse_local_receive_pack_command(program: &str) -> Result<LocalReceivePackCommand, PushError> {
     let parts =
         crate::utils::command_line::split_windows_command_line(program).map_err(|error| {
             PushError::LocalPush(format!("invalid receive-pack command '{program}': {error}"))

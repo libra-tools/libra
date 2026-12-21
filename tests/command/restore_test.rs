@@ -65,6 +65,95 @@ fn test_restore_missing_pathspec_returns_cli_invalid_target() {
 }
 
 #[test]
+fn test_restore_staged_source_rejects_staged_new_path_without_mutation() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("candidate.txt"), "staged content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "candidate.txt"], p),
+        "add staged-new candidate",
+    );
+    let before = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&before, "index before rejected restore");
+
+    for args in [
+        &[
+            "restore",
+            "--staged",
+            "--overlay",
+            "--source=HEAD",
+            "--",
+            "candidate.txt",
+        ][..],
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--overlay",
+            "--source=HEAD",
+            "--",
+            "candidate.txt",
+        ][..],
+    ] {
+        let output = run_libra_command(args, p);
+        assert!(!output.status.success(), "{args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("pathspec 'candidate.txt' did not match any files"),
+            "unexpected stderr: {stderr}"
+        );
+        let after = run_libra_command(&["ls-files", "--stage"], p);
+        assert_cli_success(&after, "index after rejected restore");
+        assert_eq!(after.stdout, before.stdout);
+        assert_eq!(
+            std::fs::read_to_string(p.join("candidate.txt")).unwrap(),
+            "staged content\n"
+        );
+    }
+
+    let default = run_libra_command(
+        &[
+            "restore",
+            "--staged",
+            "--source=HEAD",
+            "--",
+            "candidate.txt",
+        ],
+        p,
+    );
+    assert_cli_success(&default, "default no-overlay staged restore");
+    let after = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&after, "index after default staged restore");
+    assert!(!String::from_utf8_lossy(&after.stdout).contains("candidate.txt"));
+    assert_eq!(
+        std::fs::read_to_string(p.join("candidate.txt")).unwrap(),
+        "staged content\n"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "candidate.txt"], p),
+        "re-add staged-new candidate",
+    );
+    let no_overlay = run_libra_command(
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--no-overlay",
+            "--source=HEAD",
+            "--",
+            "candidate.txt",
+        ],
+        p,
+    );
+    assert_cli_success(&no_overlay, "explicit no-overlay staged+worktree restore");
+    let after = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&after, "index after explicit no-overlay restore");
+    assert!(!String::from_utf8_lossy(&after.stdout).contains("candidate.txt"));
+    assert!(!p.join("candidate.txt").exists());
+}
+
+#[test]
 fn test_restore_pathspec_from_file_restores_listed_paths() {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();

@@ -1351,6 +1351,40 @@ async fn test_commit_cleanup_strips_comments() {
 }
 
 #[test]
+fn test_commit_cleanup_nonverbatim_stores_final_newline() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    std::fs::write(root.join("message-newline.txt"), "content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "message-newline.txt"], root),
+        "add message newline fixture",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "subject  \n\n\nbody \t\n\n", "--no-verify"],
+            root,
+        ),
+        "commit with default cleanup",
+    );
+
+    assert_eq!(cs_head_msg_bytes_exact(root), b"subject\n\nbody\n");
+
+    std::fs::write(root.join("message-signoff.txt"), "content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "message-signoff.txt"], root),
+        "add signoff fixture",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-s", "-m", "signed", "--no-verify"], root),
+        "commit with signoff",
+    );
+    assert_eq!(
+        cs_head_msg_bytes_exact(root),
+        b"signed\n\nSigned-off-by: Test User <test@example.com>\n"
+    );
+}
+
+#[test]
 fn test_commit_honors_cleanup_and_verbose_config() {
     // `commit.cleanup` supplies the default cleanup mode when `--cleanup` is unset,
     // and `commit.verbose` makes `-v` the default — both matching Git.
@@ -1769,6 +1803,7 @@ async fn agent_trailer_opt_in_links_scoped_codex_session_and_flag_omits_only_tra
     );
     let enabled_oid = Head::current_commit().await.expect("opt-in commit ID");
     let enabled_commit: Commit = load_object(&enabled_oid).expect("opt-in commit object");
+    assert!(cs_head_msg_bytes_exact(repo.path()).ends_with(b"\n"));
     assert_eq!(
         enabled_commit
             .message
@@ -1833,6 +1868,7 @@ async fn agent_trailer_opt_in_links_scoped_codex_session_and_flag_omits_only_tra
             .expect("read suppressed links"),
         vec!["codex__linked"]
     );
+    #[cfg(unix)]
     let journal_path =
         libra::internal::ai::commit_journal::journal_path(&repo.path().join(".libra"));
     let (records, bad_tail) =
@@ -2538,7 +2574,7 @@ async fn test_commit_reuse_message() {
     let second_obj = load_object::<Commit>(&second).unwrap();
     assert_eq!(
         second_obj.message.trim_start_matches('\n'),
-        "original subject"
+        "original subject\n"
     );
     assert_ne!(first, second);
 }
@@ -2614,7 +2650,7 @@ async fn test_commit_fixup_sets_subject() {
     let commit_obj = load_object::<Commit>(&commit).unwrap();
     assert_eq!(
         commit_obj.message.trim_start_matches('\n'),
-        "fixup! original subject"
+        "fixup! original subject\n"
     );
 }
 
@@ -4280,7 +4316,8 @@ fn commit_signoff_dedup_and_placement() {
         assert_cli_success(&object, "cat-file");
         let object = String::from_utf8_lossy(&object.stdout).into_owned();
         let actual = object.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
-        assert_eq!(actual, expected, "case {index}");
+        let expected = format!("{expected}\n");
+        assert_eq!(actual, expected.as_str(), "case {index}");
     }
 }
 
@@ -6506,14 +6543,18 @@ fn cs_head_raw_commit_bytes(root: &std::path::Path) -> Vec<u8> {
     out.stdout
 }
 
-fn cs_head_msg_bytes(root: &std::path::Path) -> Vec<u8> {
+fn cs_head_msg_bytes_exact(root: &std::path::Path) -> Vec<u8> {
     let raw = cs_head_raw_commit_bytes(root);
     let sep = raw
         .windows(2)
         .position(|w| w == b"\n\n")
         .expect("commit object contains header/body separator");
-    let body = &raw[sep + 2..];
-    body.strip_suffix(b"\n").unwrap_or(body).to_vec()
+    raw[sep + 2..].to_vec()
+}
+
+fn cs_head_msg_bytes(root: &std::path::Path) -> Vec<u8> {
+    let body = cs_head_msg_bytes_exact(root);
+    body.strip_suffix(b"\n").unwrap_or(&body).to_vec()
 }
 
 fn cs_head_oid(root: &std::path::Path) -> String {
@@ -8330,6 +8371,7 @@ fn cs_write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> std::p
     path
 }
 
+#[cfg(unix)]
 fn cs_require_host_tool(tool: &str) {
     let ok = std::process::Command::new("sh")
         .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
@@ -8338,6 +8380,7 @@ fn cs_require_host_tool(tool: &str) {
     assert!(ok, "required host tool '{tool}' is not installed");
 }
 
+#[cfg(unix)]
 fn cs_extract_gpgsig_and_unsigned_payload(raw_commit: &[u8]) -> (String, Vec<u8>) {
     let raw_str = String::from_utf8(raw_commit.to_vec()).expect("utf8 raw commit");
     let (headers, body) = raw_str
@@ -8723,6 +8766,7 @@ fn cs_start_isolated_ssh_agent(sock_path: &std::path::Path) -> TestSshAgentGuard
     );
 }
 
+#[cfg(unix)]
 fn cs_ssh_keygen_ed25519(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, String) {
     let priv_path = dir.join(name);
     let out = std::process::Command::new("ssh-keygen")
@@ -8749,6 +8793,7 @@ fn cs_ssh_keygen_ed25519(dir: &std::path::Path, name: &str) -> (std::path::PathB
     (priv_path, pub_text)
 }
 
+#[cfg(unix)]
 fn cs_git_verify_commit_ssh(raw_commit: &[u8], allowed_pub: &str) -> std::process::Output {
     let td = tempdir().expect("temp git verify dir");
     let git_repo = td.path().join("repo");

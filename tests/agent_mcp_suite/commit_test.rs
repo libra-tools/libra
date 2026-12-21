@@ -7,13 +7,19 @@
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
+};
+#[cfg(unix)]
+use std::{
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
 use libra::internal::ai::mcp_server::session::inspect_mcp_store;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 fn isolated_command(args: &[&str], cwd: &Path) -> Command {
@@ -72,6 +78,7 @@ fn init_committed_repo() -> tempfile::TempDir {
     repo
 }
 
+#[cfg(unix)]
 fn rev_parse(cwd: &Path, spec: &str) -> String {
     let out = run_libra(cwd, &["rev-parse", spec]);
     String::from_utf8(out.stdout)
@@ -80,6 +87,7 @@ fn rev_parse(cwd: &Path, spec: &str) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 fn commit_parents(cwd: &Path, oid: &str) -> Vec<String> {
     let out = run_libra(cwd, &["--json", "log", "-n", "1", oid]);
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse log json");
@@ -100,6 +108,7 @@ fn init_prefix() -> &'static str {
     )
 }
 
+#[cfg(unix)]
 fn write_mcp_args(actor: &str) -> Vec<String> {
     vec![
         "agent".to_string(),
@@ -157,6 +166,7 @@ fn run_mcp_calls(
     frames(&output)
 }
 
+#[cfg(unix)]
 fn tool_call(id: i64, name: &str, arguments: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -169,6 +179,7 @@ fn tool_call(id: i64, name: &str, arguments: Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn status_snapshot(cwd: &Path) -> Value {
     let res = run_mcp_calls(
         cwd,
@@ -181,6 +192,7 @@ fn status_snapshot(cwd: &Path) -> Value {
     result["structuredContent"].clone()
 }
 
+#[cfg(unix)]
 fn staged_diff_snapshot(cwd: &Path) -> Value {
     let res = run_mcp_calls(
         cwd,
@@ -206,6 +218,7 @@ fn install_marker_hook(repo: &Path, hook_name: &str, marker_rel: &str) -> PathBu
     repo.join(marker_rel)
 }
 
+#[cfg(unix)]
 fn wait_for_file(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !path.exists() {
@@ -218,6 +231,7 @@ fn wait_for_file(path: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);

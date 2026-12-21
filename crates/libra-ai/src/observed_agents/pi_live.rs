@@ -142,7 +142,7 @@ pub async fn read_pi_session_source_until(
     #[cfg(not(unix))]
     {
         let _ = control;
-        return PiSessionSourceRead::Failed;
+        PiSessionSourceRead::Failed
     }
     #[cfg(unix)]
     {

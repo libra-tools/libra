@@ -336,6 +336,7 @@ const WRITE_GATE_COMMITTING: u8 = 1;
 const WRITE_GATE_CANCELLED: u8 = 2;
 
 impl WriteCancelGate {
+    #[cfg(any(unix, test))]
     pub(crate) fn new() -> Self {
         Self(AtomicU8::new(WRITE_GATE_PENDING))
     }
@@ -343,6 +344,7 @@ impl WriteCancelGate {
     /// Attempt to cancel this write before it crosses its commit boundary.
     /// Returns `true` iff cancellation took effect (or was already cancelled)
     /// and the write is guaranteed not to mutate the repository.
+    #[cfg(any(unix, test))]
     pub(crate) fn try_cancel(&self) -> bool {
         match self.0.compare_exchange(
             WRITE_GATE_PENDING,
@@ -391,6 +393,7 @@ impl Drop for WriteCancelGateScopeGuard {
 }
 
 /// Bind `gate` to the current thread for the duration of `f`.
+#[cfg(unix)]
 pub(crate) fn with_write_cancel_gate<R>(gate: Arc<WriteCancelGate>, f: impl FnOnce() -> R) -> R {
     let prev = ACTIVE_WRITE_CANCEL_GATE.with(|slot| slot.borrow_mut().replace(gate));
     let _guard = WriteCancelGateScopeGuard(prev);

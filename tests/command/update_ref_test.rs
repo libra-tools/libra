@@ -7,7 +7,7 @@ use std::{fs, process::Output};
 use tempfile::TempDir;
 
 use super::{
-    create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
     run_libra_command_with_env, run_libra_command_with_stdin,
 };
 
@@ -180,6 +180,29 @@ fn deleting_a_missing_ref_is_a_noop() {
         "stderr: {}",
         String::from_utf8_lossy(&cas.stderr)
     );
+}
+
+#[test]
+fn argv_delete_zero_old_ignores_cas_for_existing_and_missing_refs() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/zero-delete", &c1], repo.path()),
+        "create zero-delete fixture",
+    );
+
+    let existing = run_libra_command(
+        &["update-ref", "-d", "refs/heads/zero-delete", ZERO_SHA1],
+        repo.path(),
+    );
+    assert_cli_success(&existing, "argv delete existing ref with zero old");
+    assert!(!ref_exists(&repo, "refs/heads/zero-delete"));
+
+    let missing = run_libra_command(
+        &["update-ref", "-d", "refs/heads/zero-missing", ZERO_SHA1],
+        repo.path(),
+    );
+    assert_cli_success(&missing, "argv delete missing ref with zero old");
+    assert!(!ref_exists(&repo, "refs/heads/zero-missing"));
 }
 
 #[test]
@@ -1331,6 +1354,89 @@ fn update_ref_stdin_z_empty_oldvalue_field() {
     );
     assert!(!ref_exists(&repo, "refs/heads/e1"), "e1 must be deleted");
     assert!(ref_exists(&repo, "refs/heads/e2"), "e2 must be created");
+}
+
+#[test]
+fn update_ref_stdin_delete_rejects_explicit_zero_old() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-zero-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin zero-delete fixture",
+    );
+
+    let cases = vec![
+        (
+            vec![],
+            format!("delete refs/heads/stdin-zero-existing {ZERO_SHA1}\n"),
+            "refs/heads/stdin-zero-existing",
+            true,
+        ),
+        (
+            vec!["-z"],
+            format!("delete refs/heads/stdin-zero-existing\0{ZERO_SHA1}\0"),
+            "refs/heads/stdin-zero-existing",
+            true,
+        ),
+        (
+            vec![],
+            format!("delete refs/heads/stdin-zero-missing {ZERO_SHA1}\n"),
+            "refs/heads/stdin-zero-missing",
+            false,
+        ),
+        (
+            vec!["-z"],
+            format!("delete refs/heads/stdin-zero-missing\0{ZERO_SHA1}\0"),
+            "refs/heads/stdin-zero-missing",
+            false,
+        ),
+    ];
+
+    for (args, body, ref_name, originally_present) in cases {
+        let output = stdin_batch(&repo, &args, &body);
+        assert_eq!(output.status.code(), Some(128), "stdin: {body:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("delete {ref_name}: zero <old-oid>")),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(ref_exists(&repo, ref_name), originally_present);
+    }
+
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-empty-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin empty-old fixture",
+    );
+    for ref_name in [
+        "refs/heads/stdin-empty-existing",
+        "refs/heads/stdin-empty-missing",
+    ] {
+        let output = stdin_batch(&repo, &["-z"], &format!("delete {ref_name}\0\0"));
+        assert_cli_success(&output, "stdin -z delete with empty old");
+        assert!(!ref_exists(&repo, ref_name));
+    }
+
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-quoted-empty-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin quoted-empty-old fixture",
+    );
+    for ref_name in [
+        "refs/heads/stdin-quoted-empty-existing",
+        "refs/heads/stdin-quoted-empty-missing",
+    ] {
+        let output = stdin_batch(&repo, &[], &format!("delete {ref_name} \"\"\n"));
+        assert_cli_success(&output, "stdin LF delete with quoted empty old");
+        assert!(!ref_exists(&repo, ref_name));
+    }
 }
 
 /// An ABSENT field is end-of-input, which Git treats as fatal.
@@ -4353,6 +4459,221 @@ fn urh01_attached_head_writes_two_reflogs() {
         branch_log.contains("urh01 dual log reason"),
         "refs/heads/main reflog missing reason:\n{branch_log}"
     );
+}
+
+#[test]
+fn update_ref_effective_current_branch_writes_head_reflog() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let assert_dual = |reason: &str| {
+        let head_log = reflog_of_ref(&repo, "HEAD");
+        let branch_log = reflog_of_ref(&repo, "refs/heads/main");
+        assert!(
+            head_log.contains(reason),
+            "HEAD reflog missing {reason:?}:\n{head_log}"
+        );
+        assert!(
+            branch_log.contains(reason),
+            "branch reflog missing {reason:?}:\n{branch_log}"
+        );
+    };
+
+    let direct = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "direct current branch",
+            "refs/heads/main",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(direct.status.code(), Some(0), "{}", stderr_of(&direct));
+    assert_dual("direct current branch");
+
+    let no_deref = run_libra_command(
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "no-deref current branch",
+            "refs/heads/main",
+            &c2,
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(no_deref.status.code(), Some(0), "{}", stderr_of(&no_deref));
+    assert_dual("no-deref current branch");
+
+    assert!(
+        run_libra_command(
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            repo.path(),
+        )
+        .status
+        .success()
+    );
+    let alias = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "alias current branch",
+            "refs/heads/alias",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(alias.status.code(), Some(0), "{}", stderr_of(&alias));
+    assert_dual("alias current branch");
+
+    let stdin = run_libra_command_with_stdin(
+        &["update-ref", "-m", "stdin current branch", "--stdin"],
+        repo.path(),
+        &format!("update refs/heads/main {c2} {c1}\n"),
+    );
+    assert_eq!(stdin.status.code(), Some(0), "{}", stderr_of(&stdin));
+    assert_dual("stdin current branch");
+
+    let no_op = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "direct current no-op",
+            "refs/heads/main",
+            &c2,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(no_op.status.code(), Some(0), "{}", stderr_of(&no_op));
+    assert_dual("direct current no-op");
+}
+
+#[test]
+fn update_ref_multi_hop_head_writes_current_branch_and_head_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            repo.path(),
+        ),
+        "alias to current branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/heads/alias"], repo.path()),
+        "HEAD through multi-hop alias",
+    );
+    assert_eq!(head_oid_at(repo.path()), c2);
+
+    let out = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "multi-hop current branch",
+            "refs/heads/main",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(head_oid_at(repo.path()), c1);
+    assert!(
+        reflog_of_ref(&repo, "HEAD").contains("multi-hop current branch"),
+        "HEAD reflog must include the multi-hop update"
+    );
+    assert!(
+        reflog_of_ref(&repo, "refs/heads/main").contains("multi-hop current branch"),
+        "current branch reflog must include the direct update"
+    );
+    assert!(
+        !reflog_of_ref(&repo, "refs/heads/alias").contains("multi-hop current branch"),
+        "intermediate symbolic refs must not gain direct-update logs"
+    );
+}
+
+#[test]
+fn update_ref_detached_and_no_deref_alias_do_not_write_head() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert!(
+        run_libra_command(
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            repo.path(),
+        )
+        .status
+        .success()
+    );
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    let alias = run_libra_command(
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "replace alias itself",
+            "refs/heads/alias",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(alias.status.code(), Some(0), "{}", stderr_of(&alias));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/alias")), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+
+    let detach = run_libra_command(&["switch", "--detach", &c2], repo.path());
+    assert!(detach.status.success(), "{}", stderr_of(&detach));
+    let detached_head_log = reflog_of_ref(&repo, "HEAD");
+    let branch = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "detached direct branch",
+            "refs/heads/main",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(branch.status.code(), Some(0), "{}", stderr_of(&branch));
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c1);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), detached_head_log);
+    assert!(reflog_of_ref(&repo, "refs/heads/main").contains("detached direct branch"));
+}
+
+#[test]
+fn update_ref_linked_worktree_direct_branch_head_reflog_is_scoped() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let wt_parent = add_linked_worktree(&repo, "wt-direct-scoped");
+    let wt_dir = wt_parent.path().join("wt-direct-scoped");
+    let main_head_log_before = reflog_at(repo.path(), "HEAD");
+
+    let output = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "linked direct current branch",
+            "refs/heads/wt-direct-scoped",
+            &c1,
+            &c2,
+        ],
+        &wt_dir,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(head_oid_at(&wt_dir), c1);
+    assert!(reflog_at(&wt_dir, "HEAD").contains("linked direct current branch"));
+    assert!(
+        reflog_at(&wt_dir, "refs/heads/wt-direct-scoped").contains("linked direct current branch")
+    );
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_head_log_before);
 }
 
 #[test]

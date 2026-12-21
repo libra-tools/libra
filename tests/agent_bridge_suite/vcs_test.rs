@@ -2375,6 +2375,7 @@ async fn vcs_commit_replay_keeps_a_published_result_after_failure() {
 }
 
 /// A mode-only change between the two reads is not staged.
+#[cfg(unix)]
 #[tokio::test]
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
 #[serial(cwd, env, hash_kind)]
@@ -2420,6 +2421,7 @@ async fn vcs_stage_rejects_a_mode_change_between_reads() {
 }
 
 /// Replacing a file after its bytes are reread invalidates the stage fence.
+#[cfg(unix)]
 #[tokio::test]
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
 #[serial(cwd, env, hash_kind)]
@@ -2465,6 +2467,7 @@ async fn vcs_stage_rejects_a_file_replaced_after_reading() {
 }
 
 /// A file replacement during stage preparation refuses publication rather than staging stale bytes.
+#[cfg(unix)]
 #[tokio::test]
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
 #[serial(cwd, env, hash_kind)]
@@ -5901,9 +5904,11 @@ async fn vcs_status_answers_in_a_read_only_repository() {
     // The repository metadata becomes read-only, so the observation cannot
     // write its scratch index beside the live one.
     let metadata = dir.path().join(".libra");
-    let mut permissions = std::fs::metadata(&metadata)
+    let permissions = std::fs::metadata(&metadata)
         .expect("metadata")
         .permissions();
+    #[cfg(unix)]
+    let mut permissions = permissions;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

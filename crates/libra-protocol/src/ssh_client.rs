@@ -1628,7 +1628,7 @@ impl SshClient {
         Ok(self)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_ssh_command(mut self, ssh_command: std::path::PathBuf) -> Self {
         self.ssh_command_override = Some(ssh_command);
         self

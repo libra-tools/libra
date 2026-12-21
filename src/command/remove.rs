@@ -626,14 +626,16 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
 }
 
 fn is_beneath_symlink_error(err: &io::Error) -> bool {
-    if beneath::is_beneath_reparse_or_escape_error(err) {
-        return true;
+    beneath::is_beneath_reparse_or_escape_error(err) || {
+        #[cfg(unix)]
+        {
+            matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
-    #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV)) {
-        return true;
-    }
-    false
 }
 
 /// Prune empty parent directories strictly beneath `workdir_root` without
@@ -693,6 +695,7 @@ fn handle_broken_pipe() -> CliResult<()> {
     }
 }
 
+#[cfg(any(unix, test))]
 const fn broken_pipe_exit_code() -> i32 {
     #[cfg(unix)]
     {

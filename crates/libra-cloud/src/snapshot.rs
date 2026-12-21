@@ -2244,7 +2244,7 @@ pub(super) fn owner_exited(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = probe;
-        return Err("this platform cannot prove that the run's owner has exited".to_string());
+        Err("this platform cannot prove that the run's owner has exited".to_string())
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

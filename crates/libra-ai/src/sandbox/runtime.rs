@@ -957,7 +957,7 @@ pub(crate) mod windows_sandbox {
                 cwd.join(candidate)
             };
             if path.is_file() {
-                return Ok(absolute_program_path(path)?);
+                return absolute_program_path(path);
             }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

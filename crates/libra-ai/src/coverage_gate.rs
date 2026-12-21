@@ -92,6 +92,7 @@ pub const REASONING_IDENTITY_CONFLICT_REASON: &str = "reasoning_identity_changed
 #[derive(Clone, Copy)]
 enum LiveReservationTurnDelay {
     Duration(std::time::Duration),
+    #[cfg(unix)]
     Until(std::time::Instant),
 }
 
@@ -141,7 +142,7 @@ where
 /// Test-only deadline-anchored sleep after each live reservation decision so
 /// tests can advance past `deadline` cleanly without drifting into fixed grace
 /// windows under load.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn with_live_reservation_turn_sleep_until<F>(
     target: std::time::Instant,
     future: F,
@@ -2764,6 +2765,7 @@ async fn reserve_turn_claims_with_reasoning_inner_versioned(
         {
             match delay {
                 LiveReservationTurnDelay::Duration(duration) => tokio::time::sleep(duration).await,
+                #[cfg(unix)]
                 LiveReservationTurnDelay::Until(target) => {
                     tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
                 }

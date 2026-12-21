@@ -43,7 +43,8 @@ fn otlp_exports_the_error_span_on_failed_commands() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     // `status` outside a repository fails with LBR-REPO-001.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    command
         .args(["status"])
         .current_dir(dir.path())
         .env_clear()
@@ -52,9 +53,13 @@ fn otlp_exports_the_error_span_on_failed_commands() {
         .env(
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
             format!("http://{addr}/v1/traces"),
-        )
-        .output()
-        .expect("run libra status");
+        );
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("SystemRoot on Windows"),
+    );
+    let output = command.output().expect("run libra status");
     assert!(!output.status.success(), "status outside a repo fails");
     server.join().expect("server thread");
     let body = captured.lock().expect("captured").clone();
@@ -98,7 +103,8 @@ fn otlp_exports_only_the_vetted_span() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    command
         .args(["init"])
         .current_dir(dir.path())
         .env_clear()
@@ -107,9 +113,13 @@ fn otlp_exports_only_the_vetted_span() {
         .env(
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
             format!("http://{addr}/v1/traces"),
-        )
-        .output()
-        .expect("run libra init");
+        );
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("SystemRoot on Windows"),
+    );
+    let output = command.output().expect("run libra init");
     assert!(output.status.success(), "init: {output:?}");
 
     server.join().expect("server thread");

@@ -10442,6 +10442,51 @@ fn log_issue1040_reflog_branch_selector() {
 }
 
 #[test]
+fn log_walk_reflogs_omits_zero_new_oid_deletions_without_renumbering() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_output, "rev-parse HEAD");
+    let head = String::from_utf8(head_output.stdout)
+        .expect("HEAD object id is UTF-8")
+        .trim()
+        .to_owned();
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "create tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/tags/recreated"], p),
+        "delete tag",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/recreated", &head], p),
+        "recreate tag",
+    );
+
+    let out = run_libra_command(&["log", "-g", "refs/tags/recreated"], p);
+    assert_cli_success(&out, "log -g with a hidden deletion row");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let commits = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("commit "))
+        .collect::<Vec<_>>();
+    assert_eq!(commits, vec![head.as_str(), head.as_str()]);
+    let selectors = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Reflog: "))
+        .map(|line| line.split(" (").next().unwrap_or(line))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selectors,
+        vec!["refs/tags/recreated@{0}", "refs/tags/recreated@{2}"]
+    );
+}
+
+#[test]
 fn log_issue1040_reflog_header_line() {
     use super::{assert_cli_success, run_libra_command};
 

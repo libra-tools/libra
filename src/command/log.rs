@@ -4308,7 +4308,11 @@ async fn execute_walk_reflogs(
     let mut matched_seen: usize = 0;
 
     if max_count > 0 {
+        let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
         for (reflog_idx, entry) in logs.into_iter().enumerate() {
+            if entry.new_oid == zero_oid {
+                continue;
+            }
             let oid =
                 crate::internal::object_format::parse_repo_oid(&entry.new_oid).map_err(|e| {
                     CliError::fatal(format!(
@@ -4346,7 +4350,7 @@ async fn execute_walk_reflogs(
     let total = selected.len();
 
     for (pos, (reflog_idx, entry, commit)) in selected.into_iter().enumerate() {
-        let summary = format!("{}: {}", entry.action, entry.message.trim_end());
+        let summary = crate::command::reflog::reflog_subject(&entry, entry.message.trim_end());
         let full_hash_len = commit.id.to_string().len();
         let abbrev_len = if args.no_abbrev_commit || args.no_abbrev {
             full_hash_len

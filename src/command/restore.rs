@@ -1353,6 +1353,15 @@ async fn run_restore_with_progress(
     // never removes tracked paths absent from it; the default (`--no-overlay`)
     // removes them so the target matches the source exactly.
     let overlay = args.overlay;
+    if overlay && source.is_some() {
+        ensure_positive_pathspecs_match(
+            &pathspecs,
+            target_blobs
+                .iter()
+                .map(|(path, _)| path)
+                .chain(skipped_unmerged_paths.iter()),
+        )?;
+    }
     let sparse_rules = load_sparse_rules_for_restore().await?;
     let empty_preserve = HashSet::new();
     let (worktree_targets, extra_allowed_unmatched) =

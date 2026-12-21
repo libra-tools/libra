@@ -856,6 +856,7 @@ test_merge_same_file_non_overlapping_edits_merges_without_conflict	lane:cwd	chan
 test_multi_promisor_sequential_fetch_and_lazy_fetch_redb	lane:cwd	R261209-02: mutates process cwd (ChangeDirGuard)
 test_multi_promisor_sequential_fetch_and_lazy_fetch_sqlite	lane:cwd	R261209-02: mutates process cwd (ChangeDirGuard)
 test_mv_bad_source_output_matches_command_text	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_mv_directory_preserves_staged_blobs_with_unstaged_changes	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_dry_run_output_matches_command_text	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_dry_run_writes_no_objects	lane:cwd	retains the classifier-required cwd lane for upstream issue 483 preview and operation-recording checks in isolated repositories
 test_mv_force_overwrites_tracked_destination_and_replaces_index_entry	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
@@ -866,7 +867,7 @@ test_mv_moves_directory_without_tracked_files	lane:cwd	changes the process worki
 test_mv_moves_mixed_directory_and_updates_only_tracked_index_entries	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_moves_tracked_file_into_directory	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_moves_tracked_file_to_new_path	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
-test_mv_rebuilds_index_entry_from_destination_file	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_mv_preserves_staged_blob_when_source_has_unstaged_changes	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_rejects_conflicted_source_file	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_rejects_destination_path_outside_workdir	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_mv_rejects_directory_to_non_directory_destination	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)

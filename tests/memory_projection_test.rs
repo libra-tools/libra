@@ -137,7 +137,7 @@ async fn commit_golden_row_matches_mapping() {
         commit.title, "golden subject",
         "subject must be the first line"
     );
-    assert_eq!(commit.body, "body text", "body must be the remainder");
+    assert_eq!(commit.body, "body text\n", "body must be the remainder");
     assert!(!commit.episode_id.is_empty());
     assert!(!commit.content_digest.is_empty());
     assert!(commit.change_id.is_some());

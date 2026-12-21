@@ -758,7 +758,7 @@ impl WorkspaceSnapshotter {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn persist_files(
         &self,
         storage: &ClientStorage,

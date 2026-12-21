@@ -8,9 +8,11 @@ use git_internal::{
     hash::ObjectHash,
     internal::index::{Index, IndexEntry},
 };
+#[cfg(unix)]
+use libra::internal::gitmodules::SubmoduleEntry;
 use libra::{
     command::submodule::{self, SubmoduleArgs},
-    internal::gitmodules::{Gitmodules, SubmoduleEntry},
+    internal::gitmodules::Gitmodules,
     utils::{error::StableErrorCode, output::OutputConfig, test::ChangeDirGuard},
 };
 use serial_test::serial;

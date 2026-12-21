@@ -2330,6 +2330,7 @@ fn set_mtime(path: &std::path::Path, mtime: std::time::SystemTime) -> std::io::R
         let was_readonly = original_permissions.readonly();
         if was_readonly {
             let mut writable = original_permissions.clone();
+            #[expect(clippy::permissions_set_readonly_false)]
             writable.set_readonly(false);
             std::fs::set_permissions(path, writable)?;
         }

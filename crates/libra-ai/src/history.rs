@@ -8278,7 +8278,7 @@ impl HistoryManager {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, all(unix, feature = "test-support")))]
 impl HistoryManager {
     /// Run doctor's marker-repair entry point under the in-process index
     /// snapshot seam that library tests use instead of the private helper

@@ -261,7 +261,7 @@ fn sync_directory(storage_root: &Path) -> Result<()> {
         // Initial creation and compaction use the write-through atomic move
         // above/below; Windows has no reliable directory sync equivalent.
         let _ = storage_root;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     File::open(storage_root)
