@@ -38,6 +38,26 @@ flowchart TD
 - 配置 schema 保护（MIG-04，更新 P0-12 的 CLI preflight 描述）：dispatch 前通过 `utils::client_storage::inspect_configuration_schema_issues` 只读检查 GlobalConfig 与 SystemConfig 的角色化元数据。当前 manifest 已知的 Repository-only receipt 不造成配置 future；真正配置 future 或未注册／名称不匹配的 receipt 在命令需要该作用域时以 `LBR-CONFIG-001`（category `config`，exit 128）fail-closed。完整 process/repo-local storage 配置可使 GlobalConfig 不再必需（`cloud` 还需满足 D1 配置），但不能豁免 SystemConfig 问题。`--offline` 或 `LIBRA_READ_POLICY=offline|local` 仅用于明确的本地对象访问，warning 一次，不授权远端同步。诊断保留二进制路径／版本、配置 DB 路径、当前／支持版本和升级命令，并标明 scope/ledger/reason，不输出配置值、未信任 receipt 名称或 `vault.env.*` secret。回归测试：`compat_global_config_schema_future`。完整契约见 [config 设计](config.md)、[role map](../internal/database-migration-scope.md) 与[用户 fetch 文档](../../commands/fetch.md)；旧 Global helper 仍用于既有 cascade 路径，不代表 CLI preflight 仍是 Global-only。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
 
+### Issue #1265：source-side 负向 refspec
+
+- `FetchRefspec` 把 `^` 前缀保存在独立的 `negative` 状态；精确模式和单个 `*`
+  仍由 refspec 解析与校验负责，短名称保持字面匹配，不隐式补成 `refs/heads/*`。
+- 配置式 fetch 先展开所有正向 `remote.<name>.fetch`，再应用配置负向项与
+  Issue 专用的 `fetch.negativeRefSpec`。缺少 `remote.<name>.fetch` 时保留调用方既有
+  默认选择（CLI 的 HEAD-only 或 pull/prune 的 heads/MR）再过滤；显式配置为负向-only
+  则没有正向包含，保持空选择。显式 CLI source 不继承配置负向项；显式多 refspec
+  先按命令行顺序展开正向项，再由全部负向项过滤组合结果，负向项的参数位置不影响结果。
+- 过滤发生在 object want、tracking 更新和 `FETCH_HEAD` 构造之前。默认 tag 模式下，
+  空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags 选择不被此次改动扩大。
+  负向-only `--set-upstream` 只发出 Git 兼容警告。
+- prune 使用正向映射产生候选，再通过反向 source-shaped 映射保护负向排除的
+  destination，包括 source 已消失的 stale ref；负向-only 配置不会因此清空 tracking
+  namespace。
+- 聚焦回归位于 `tests/command/fetch_test.rs` 的
+  `fetch_negative_refspecs_filter_refs_objects_and_prune` 与
+  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`。当前文档只记录
+  实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
+
 ## 实现历史
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。

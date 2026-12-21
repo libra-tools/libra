@@ -37,6 +37,26 @@ flowchart TD
 - Hook 边界（P1-10）：merge 路径复用完整 merge lifecycle；rebase 路径在 fetch 后、本地 history/ref 改写前运行 required-sandbox `pre-rebase`，成功重写后运行 `post-rewrite rebase`。pull 的 child `OutputConfig` 在 parent quiet/JSON/machine 下保持静默，hook stdout/stderr 不得污染 parent envelope；无专用 `--no-verify`，仅由 `LIBRA_NO_HOOKS` 显式绕过。回归：`command_test::test_pull_rebase_runs_pre_rebase_before_moving_local_history`。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
 
+### Issue #1265：负向 refspec 与空选择
+
+- `PullArgs.refspec` 保留参数顺序，`resolve_pull_target` 只按 `^` 前缀统计正向项。
+  零/一个正向项加任意数量负向项进入 fetch；第二个正向项在 remote 解析和
+  discovery 前返回 `UnsupportedRefspecCombination`。
+- `fetch_refspec_for_pull(Vec<String>)` 在单正向加负向过滤器时选择多 refspec
+  计划，避免丢弃负向项；实际展开和 source 过滤复用 fetch 管线。
+- `FetchRepositoryResult::has_merge_candidates()` 以实际 `FETCH_HEAD` 记录为准。
+  显式 Branch 与 NegativeOnly 在没有候选时返回 `NoMergeCandidates`，不得回退到
+  `remote_head_oid` 或已有 tracking ref。
+- 无参数 branch-upstream pull 检测到配置负向项时改走 `ConfiguredRemoteDefault`，
+  使完整配置选择先经过 source 过滤；无负向项时保留既有单分支路径，避免改变
+  positive-only 行为。配置式默认分支通过 `resolved_tracking_target(full_merge_ref)`
+  确认本次 fetch 的真实目标；被配置负向项排除时返回 `ConfiguredRefNotFetched`。
+  所有此类集成前错误经 `report_pull_fetch_before_integration_error` 统一写一次
+  `FETCH_HEAD`、释放 pack pin 并输出 fetch 报告，再返回集成错误。
+- 聚焦回归位于 `tests/command/pull_test.rs` 的
+  `pull_negative_refspecs_filter_configured_and_explicit_fetches`。当前文档只记录
+  实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
+
 ## 实现历史
 
 - 2026-07-14（plan-20260708 P1-10）：pull merge/rebase 两条集成路径接入同一 sandboxed repository-hook lifecycle；补齐 `pull --rebase` 在本地历史移动前的 blocking pre hook、JSON child output 隔离与 HEAD 原子性回归。

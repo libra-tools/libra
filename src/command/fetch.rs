@@ -1451,6 +1451,12 @@ impl FetchRepositoryResult {
             .map(|(_, dst)| dst.as_str())
     }
 
+    pub(crate) fn has_merge_candidates(&self) -> bool {
+        self.fetch_head_records
+            .iter()
+            .any(|record| record.merge_candidate)
+    }
+
     /// Release the fetch pack's `.keep` pin — call ONLY after the caller has
     /// recorded every root for this fetch (refs/tags inside `run_fetch`,
     /// plus FETCH_HEAD where the surface writes one). Idempotent.
@@ -1515,6 +1521,9 @@ pub struct FetchOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FetchRefspec {
     source: String,
+    /// Negative refspecs exclude matching advertised source refs after all
+    /// positive refspecs have been expanded. They never have a destination.
+    negative: bool,
     /// Explicit destination ref (`Some(...)` when `<src>:<dst>` was supplied),
     /// or `None` when the refspec omitted `:dst` so the destination is derived
     /// after source resolution (configured refmap / default tracking ref /
@@ -2263,8 +2272,8 @@ fn format_fetch_porcelain(result: &FetchOutput) -> String {
 /// Git parity for `fetch --set-upstream <remote> <branch>`: after a successful
 /// single-branch fetch from a named remote, record the current branch's
 /// upstream (`branch.<name>.remote` / `branch.<name>.merge`). A colon refspec
-/// (`src:dst`) has no single source branch, so Git warns and writes nothing;
-/// omitting the branch writes nothing.
+/// (`src:dst`) or a negative-only refspec has no single source branch, so Git
+/// warns and writes nothing; omitting the branch writes nothing.
 async fn apply_fetch_set_upstream(
     remote: &str,
     refspec: Option<&str>,
@@ -2274,7 +2283,7 @@ async fn apply_fetch_set_upstream(
         // No branch argument: Git does not set an upstream.
         return Ok(());
     };
-    if raw.contains(':') {
+    if raw.starts_with('^') || raw.contains(':') {
         emit_warning(
             "no source branch found; you need to specify exactly one branch with the --set-upstream option",
         );
@@ -3213,6 +3222,33 @@ fn complete_refspec_destination(destination: &str) -> String {
 }
 
 fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchError> {
+    if let Some(pattern) = raw.strip_prefix('^') {
+        let source_was_short = !pattern.starts_with("refs/") && pattern != "HEAD";
+        let short_pattern_ok = source_was_short
+            && !pattern.contains('*')
+            && refspec_ref_is_valid(&format!("refs/heads/{pattern}"));
+        if pattern.is_empty()
+            || pattern.starts_with('^')
+            || pattern.starts_with('+')
+            || pattern.contains(':')
+            || !(refspec_ref_is_valid(pattern) || short_pattern_ok)
+        {
+            return Err(FetchError::InvalidRefspec {
+                refspec: raw.to_string(),
+                reason: "a negative refspec must be '^' followed by one source ref or glob"
+                    .to_string(),
+            });
+        }
+        return Ok(FetchRefspec {
+            source: pattern.to_string(),
+            negative: true,
+            destination: None,
+            force: false,
+            source_was_short,
+            destination_was_short: false,
+        });
+    }
+
     if raw.is_empty() || raw.matches(':').count() > 1 {
         return Err(FetchError::InvalidRefspec {
             refspec: raw.to_string(),
@@ -3264,6 +3300,7 @@ fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchEr
     let Some(destination_raw) = destination_raw else {
         return Ok(FetchRefspec {
             source,
+            negative: false,
             destination: None,
             force,
             source_was_short,
@@ -3295,6 +3332,7 @@ fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchEr
     if is_mirror_wildcard_refspec(&source, &destination) {
         return Ok(FetchRefspec {
             source,
+            negative: false,
             destination: Some(destination),
             force,
             source_was_short,
@@ -3314,6 +3352,7 @@ fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchEr
 
     Ok(FetchRefspec {
         source,
+        negative: false,
         destination: Some(destination),
         force,
         source_was_short,
@@ -3321,7 +3360,14 @@ fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchEr
     })
 }
 
-async fn configured_fetch_refspecs(remote: &str) -> Result<Vec<FetchRefspec>, FetchError> {
+struct ConfiguredFetchRefspecs {
+    specs: Vec<FetchRefspec>,
+    /// Distinguishes an absent remote fetch mapping (which uses the caller's
+    /// existing implicit default) from an explicitly negative-only mapping.
+    has_remote_entries: bool,
+}
+
+async fn configured_fetch_refspecs(remote: &str) -> Result<ConfiguredFetchRefspecs, FetchError> {
     let prefix = format!("remote.{remote}.");
     let key = format!("{prefix}fetch");
     let entries = ConfigKv::get_var_all_case_insensitive(&prefix, "fetch")
@@ -3330,14 +3376,49 @@ async fn configured_fetch_refspecs(remote: &str) -> Result<Vec<FetchRefspec>, Fe
             key: key.clone(),
             message: error.to_string(),
         })?;
-    entries
+    let has_remote_entries = !entries.is_empty();
+    let mut specs = entries
         .into_iter()
         .map(|entry| parse_fetch_refspec(&entry.value, remote))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Issue #1265 explicitly accepts this Libra configuration surface. Git
+    // 2.52.0 ignores the key, so it is intentionally additive rather than a
+    // claim about that installed Git version's behavior.
+    let global_entries = ConfigKv::get_var_all_case_insensitive("fetch.", "negativeRefSpec")
+        .await
+        .map_err(|error| FetchError::ConfigRead {
+            key: "fetch.negativeRefSpec".to_string(),
+            message: error.to_string(),
+        })?;
+    for entry in global_entries {
+        let spec = parse_fetch_refspec(&entry.value, remote)?;
+        if !spec.negative {
+            return Err(FetchError::InvalidRefspec {
+                refspec: entry.value,
+                reason: "fetch.negativeRefSpec requires a negative refspec".to_string(),
+            });
+        }
+        specs.push(spec);
+    }
+    Ok(ConfiguredFetchRefspecs {
+        specs,
+        has_remote_entries,
+    })
 }
 
 pub(crate) async fn validate_configured_fetch_refspecs(remote: &str) -> Result<(), FetchError> {
     configured_fetch_refspecs(remote).await.map(|_| ())
+}
+
+pub(crate) async fn configured_fetch_has_negative_refspecs(
+    remote: &str,
+) -> Result<bool, FetchError> {
+    Ok(configured_fetch_refspecs(remote)
+        .await?
+        .specs
+        .iter()
+        .any(|spec| spec.negative))
 }
 
 /// Resolve a non-wildcard refspec source (ADR-I997-01 / CFP-24):
@@ -3560,6 +3641,25 @@ fn expand_refspec(
     Ok(plans)
 }
 
+fn filter_negative_fetch_ref_plans(
+    plans: Vec<FetchRefPlan>,
+    specs: &[FetchRefspec],
+) -> Vec<FetchRefPlan> {
+    let negative_patterns = specs
+        .iter()
+        .filter(|spec| spec.negative)
+        .map(|spec| spec.source.as_str())
+        .collect::<Vec<_>>();
+    plans
+        .into_iter()
+        .filter(|plan| {
+            !negative_patterns.iter().any(|pattern| {
+                refspec_pattern_matches(pattern, plan.reference.name())
+            })
+        })
+        .collect()
+}
+
 fn remote_head_only_fetch_plans(remote: &str, refs: &[DiscRef]) -> Vec<FetchRefPlan> {
     refs.iter()
         .find(|reference| reference.name() == HEAD)
@@ -3594,43 +3694,45 @@ async fn build_fetch_ref_plans(
         // HEAD into FETCH_HEAD without creating any remote-tracking refs.
         return Ok(remote_head_only_fetch_plans(remote, refs));
     }
-    let specs = if branch.is_some() {
-        Vec::new()
+    let (specs, has_remote_entries) = if branch.is_some() {
+        (Vec::new(), false)
     } else {
-        configured_fetch_refspecs(remote).await?
+        let configured = configured_fetch_refspecs(remote).await?;
+        (configured.specs, configured.has_remote_entries)
     };
 
-    let plans = if specs.is_empty() {
+    let plans = if !has_remote_entries {
         if branch.is_none() && empty_config_fetches_head_only {
             // CFP-16 / Git semantics: when a configured remote has no
             // `remote.<name>.fetch` refspecs (for example after `clone
             // --single-branch` from a detached HEAD), fetch remote `HEAD` into
             // `FETCH_HEAD` only without inventing `refs/remotes/<remote>/*`.
-            return Ok(remote_head_only_fetch_plans(remote, refs));
+            remote_head_only_fetch_plans(remote, refs)
+        } else {
+            refs.iter()
+                .filter_map(|reference| {
+                    default_fetch_destination(remote, reference.name())
+                        .ok()
+                        .map(|destination| FetchRefPlan {
+                            reference: reference.clone(),
+                            destination,
+                            force: true,
+                            extra_wants: Vec::new(),
+                            update_tracking: true,
+                            explicit_destination: false,
+                        })
+                })
+                .collect::<Vec<_>>()
         }
-        refs.iter()
-            .filter_map(|reference| {
-                default_fetch_destination(remote, reference.name())
-                    .ok()
-                    .map(|destination| FetchRefPlan {
-                        reference: reference.clone(),
-                        destination,
-                        force: true,
-                        extra_wants: Vec::new(),
-                        update_tracking: true,
-                        explicit_destination: false,
-                    })
-            })
-            .collect::<Vec<_>>()
     } else {
         let mut expanded = Vec::new();
-        for spec in &specs {
+        for spec in specs.iter().filter(|spec| !spec.negative) {
             expanded.extend(expand_refspec(spec, refs, remote)?);
         }
         expanded
     };
 
-    deduplicate_fetch_ref_plans(plans)
+    deduplicate_fetch_ref_plans(filter_negative_fetch_ref_plans(plans, &specs))
 }
 
 /// `git fetch <remote> <ref>` on a single-branch clone or CLI refspec: when the
@@ -3648,6 +3750,9 @@ async fn single_branch_fetch_plans(
         return Ok(Vec::new());
     };
     let parsed = parse_fetch_refspec(raw, remote)?;
+    if parsed.negative {
+        return Ok(Vec::new());
+    }
     // `--refmap=` (empty) clears the implicit refmap for destination-less CLI
     // refspecs (FETCH_HEAD only), but NEVER suppresses an explicit `src:dst`
     // destination supplied on the command line (Git parity, CFP-06).
@@ -3662,8 +3767,14 @@ async fn single_branch_fetch_plans(
     let configured = match refmap {
         Some(mapping) if !mapping.is_empty() => vec![parse_fetch_refspec(mapping, remote)?],
         Some(_) => Vec::new(),
-        None => configured_fetch_refspecs(remote).await?,
-    };
+        None => configured_fetch_refspecs(remote).await?.specs,
+    }
+    .into_iter()
+    // A configured negative filters a configured/default fetch, but does not
+    // veto an explicitly requested command-line source (Git parity). It is
+    // also not a destination mapping.
+    .filter(|spec| !spec.negative)
+    .collect::<Vec<_>>();
     if configured.is_empty() {
         let mut plans = expand_refspec(&parsed, refs, remote)?;
         if suppress_tracking {
@@ -3788,8 +3899,11 @@ pub(crate) async fn configured_remote_tracking_branch_names(
     remote: &str,
     refs: &[DiscRef],
 ) -> Result<HashSet<String>, FetchError> {
-    let specs = configured_fetch_refspecs(remote).await?;
-    let plans = if specs.is_empty() {
+    let ConfiguredFetchRefspecs {
+        specs,
+        has_remote_entries,
+    } = configured_fetch_refspecs(remote).await?;
+    let plans = if !has_remote_entries {
         refs.iter()
             .filter_map(|reference| {
                 default_fetch_destination(remote, reference.name())
@@ -3806,16 +3920,44 @@ pub(crate) async fn configured_remote_tracking_branch_names(
             .collect()
     } else {
         let mut plans = Vec::new();
-        for spec in &specs {
+        for spec in specs.iter().filter(|spec| !spec.negative) {
             match expand_refspec(spec, refs, remote) {
                 Ok(expanded) => plans.extend(expanded),
                 Err(FetchError::RemoteBranchNotFound { .. }) => {}
                 Err(error) => return Err(error),
             }
         }
-        deduplicate_fetch_ref_plans(plans)?
+        deduplicate_fetch_ref_plans(filter_negative_fetch_ref_plans(plans, &specs))?
     };
-    Ok(mapped_remote_tracking_branch_names(remote, &plans))
+    let mut names = mapped_remote_tracking_branch_names(remote, &plans);
+    if specs.iter().any(|spec| spec.negative) {
+        // `remote prune` must preserve excluded destinations even after their
+        // source disappears, when expanding the negative against the current
+        // advertisement would be too late. Reverse the positive mapping for
+        // each existing local tracking ref, just as fetch --prune does.
+        let has_positive = specs.iter().any(|spec| !spec.negative);
+        let local = Branch::list_branches_result(Some(remote))
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!(
+                    "failed to list remote-tracking refs protected by negative refspecs for '{remote}': {error}"
+                ),
+            })?;
+        let prefix = format!("refs/remotes/{remote}/");
+        for branch in local {
+            let full_ref = if branch.name.starts_with("refs/") {
+                branch.name
+            } else {
+                format!("{prefix}{}", branch.name)
+            };
+            if let Some(name) = full_ref.strip_prefix(&prefix)
+                && (!has_positive || negative_prune_destination_matches(&specs, &full_ref))
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    Ok(names)
 }
 
 pub(crate) fn remote_has_branch(refs: &[DiscRef], branch: &str) -> bool {
@@ -4764,8 +4906,9 @@ pub(crate) async fn fetch_remote_head_for_pull(
     Ok((result, head_oid))
 }
 
-/// Fetch a single explicit refspec for `libra pull` (CFP-24 / MP2-08 /
-/// `DEFER-I997-01`).
+/// Fetch explicit refspecs for `libra pull` (CFP-24 / MP2-08 /
+/// `DEFER-I997-01` / I1265-01): one positive integration target plus optional
+/// negative source filters. The pull layer rejects additional positive targets.
 ///
 /// When `suppress_tracking` is true (anonymous repository pulls),
 /// destination-less refspecs fetch into `FETCH_HEAD` only (`refmap: Some("")`)
@@ -4780,21 +4923,27 @@ pub(crate) async fn fetch_remote_head_for_pull(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_refspec_for_pull(
     remote_config: RemoteConfig,
-    refspec: String,
+    refspecs: Vec<String>,
     suppress_tracking: bool,
     defer_checked_out_branch: Option<&str>,
     depth: Option<usize>,
     notes: bool,
     output: &OutputConfig,
 ) -> Result<(FetchRepositoryResult, Option<String>), FetchError> {
+    let refmap = suppress_tracking.then_some("");
+    let plan_mode = if refspecs.len() == 1 {
+        FetchPlanMode::Standard {
+            branch: refspecs.first().cloned(),
+            single_branch: true,
+            refmap,
+            empty_config_fetches_head_only: false,
+        }
+    } else {
+        FetchPlanMode::MultiRefspec { refspecs, refmap }
+    };
     let (result, untracked_oid, rejection_error) = fetch_repository_with_result_internal(
         remote_config,
-        FetchPlanMode::Standard {
-            branch: Some(refspec),
-            single_branch: true,
-            refmap: suppress_tracking.then_some(""),
-            empty_config_fetches_head_only: false,
-        },
+        plan_mode,
         depth,
         false,
         None,
@@ -5223,6 +5372,9 @@ async fn fetch_repository_with_result_internal(
         }
         if is_multi_refspec {
             for requested in &multi_refspecs {
+                if requested.starts_with('^') {
+                    continue;
+                }
                 let body = requested.strip_prefix('+').unwrap_or(requested);
                 let source = body.split_once(':').map(|(src, _)| src).unwrap_or(body);
                 if !source.contains('*') {
@@ -5239,6 +5391,7 @@ async fn fetch_repository_with_result_internal(
         // refspecs keep the historical "nothing to do" behavior.
         if single_branch
             && let Some(requested) = branch.as_deref()
+            && !requested.starts_with('^')
             && !requested.contains('*')
         {
             let body = requested.strip_prefix('+').unwrap_or(requested);
@@ -5312,7 +5465,13 @@ async fn fetch_repository_with_result_internal(
         }]
     } else if is_multi_refspec {
         let mut combined_plans = Vec::new();
+        let mut negative_specs = Vec::new();
         for spec_raw in &multi_refspecs {
+            let parsed = parse_fetch_refspec(spec_raw, &remote_config.name)?;
+            if parsed.negative {
+                negative_specs.push(parsed);
+                continue;
+            }
             let mut spec_plans = single_branch_fetch_plans(
                 &remote_config.name,
                 &discovery.refs,
@@ -5327,7 +5486,10 @@ async fn fetch_repository_with_result_internal(
             }
             combined_plans.extend(spec_plans);
         }
-        deduplicate_fetch_ref_plans(combined_plans)?
+        deduplicate_fetch_ref_plans(filter_negative_fetch_ref_plans(
+            combined_plans,
+            &negative_specs,
+        ))?
     } else {
         build_fetch_ref_plans(
             &remote_config.name,
@@ -8764,7 +8926,7 @@ fn collect_live_prune_destinations(
     advertised: &[DiscRef],
 ) -> HashSet<String> {
     let mut live = HashSet::new();
-    for spec in active_specs {
+    for spec in active_specs.iter().filter(|spec| !spec.negative) {
         let Some(spec_destination) = spec.destination.as_deref() else {
             continue;
         };
@@ -8792,6 +8954,34 @@ fn collect_live_prune_destinations(
         }
     }
     live
+}
+
+/// Return whether a local destination is protected by a source-side negative
+/// refspec. Reverse the positive mapping for the candidate destination, then
+/// match the negative against that advertised-source-shaped name. This also
+/// protects a stale destination after its source disappears from the remote.
+fn negative_prune_destination_matches(specs: &[FetchRefspec], destination: &str) -> bool {
+    specs
+        .iter()
+        .filter(|spec| !spec.negative)
+        .filter_map(|spec| {
+            let spec_destination = spec.destination.as_deref()?;
+            if let (Some((source_prefix, source_suffix)), Some((dst_prefix, dst_suffix))) =
+                (spec.source.split_once('*'), spec_destination.split_once('*'))
+            {
+                let middle = destination
+                    .strip_prefix(dst_prefix)
+                    .and_then(|value| value.strip_suffix(dst_suffix))?;
+                return Some(format!("{source_prefix}{middle}{source_suffix}"));
+            }
+            (spec_destination == destination).then(|| spec.source.clone())
+        })
+        .any(|source| {
+            specs
+                .iter()
+                .filter(|spec| spec.negative)
+                .any(|negative| refspec_pattern_matches(&negative.source, &source))
+        })
 }
 
 async fn prune_stale_refs_for_specs(
@@ -9011,6 +9201,9 @@ async fn prune_stale_refs_for_specs(
         }
     }
 
+    candidates.retain(|candidate| {
+        !negative_prune_destination_matches(active_specs, &candidate.entry.remote_ref)
+    });
     candidates.sort_by(|a, b| a.entry.remote_ref.cmp(&b.entry.remote_ref));
     let pruned: Vec<FetchPruneEntry> = candidates
         .iter()
@@ -9322,6 +9515,16 @@ async fn prune_stale_refs_for_specs(
     Ok(pruned)
 }
 
+fn collect_live_mirror_refs(advertised: &[DiscRef]) -> HashSet<String> {
+    advertised
+        .iter()
+        .filter(|reference| {
+            reference.name().starts_with("refs/") && !reference.name().ends_with("^{}")
+        })
+        .map(|reference| reference.name().to_string())
+        .collect()
+}
+
 async fn prune_after_fetch(
     remote_name: &str,
     advertised: &[DiscRef],
@@ -9331,15 +9534,22 @@ async fn prune_after_fetch(
     if !cli_refspecs.is_empty() {
         let mut specs = Vec::new();
         for raw in cli_refspecs {
+            let parsed = parse_fetch_refspec(raw, remote_name)?;
+            if parsed.negative {
+                specs.push(parsed);
+                continue;
+            }
             let body = raw.strip_prefix('+').unwrap_or(raw);
             if !body.contains(':') {
                 // A destination-less CLI refspec (e.g. `fetch --prune origin main`)
                 // never prunes any local refs (Git parity).
                 continue;
             }
-            specs.push(parse_fetch_refspec(raw, remote_name)?);
+            specs.push(parsed);
         }
-        if specs.is_empty() {
+        if !specs.iter().any(|spec| !spec.negative) {
+            // Destination-less and negative-only CLI refspecs define no live
+            // positive prune set; preserve every existing destination.
             return Ok(Vec::new());
         }
         if specs.iter().any(|spec| {
@@ -9347,20 +9557,17 @@ async fn prune_after_fetch(
                 .as_deref()
                 .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
         }) {
-            let live = advertised
-                .iter()
-                .filter(|reference| {
-                    reference.name().starts_with("refs/") && !reference.name().ends_with("^{}")
-                })
-                .map(|reference| reference.name().to_string())
-                .collect::<HashSet<_>>();
-            return prune_stale_mirror_refs(&live, dry_run).await;
+            let live = collect_live_mirror_refs(advertised);
+            return prune_stale_mirror_refs(&live, &specs, dry_run).await;
         }
         return prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await;
     }
 
-    let specs = configured_fetch_refspecs(remote_name).await?;
-    if specs.is_empty() {
+    let specs = configured_fetch_refspecs(remote_name).await?.specs;
+    if !specs.iter().any(|spec| !spec.negative) {
+        // An absent or negative-only configured mapping has no positive live
+        // set. In particular, never interpret a negative-only fetch as pruning
+        // every existing tracking ref.
         return Ok(Vec::new());
     }
     if specs.iter().any(|spec| {
@@ -9368,14 +9575,8 @@ async fn prune_after_fetch(
             .as_deref()
             .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
     }) {
-        let live = advertised
-            .iter()
-            .filter(|reference| {
-                reference.name().starts_with("refs/") && !reference.name().ends_with("^{}")
-            })
-            .map(|reference| reference.name().to_string())
-            .collect::<HashSet<_>>();
-        prune_stale_mirror_refs(&live, dry_run).await
+        let live = collect_live_mirror_refs(advertised);
+        prune_stale_mirror_refs(&live, &specs, dry_run).await
     } else {
         prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await
     }
@@ -9383,6 +9584,7 @@ async fn prune_after_fetch(
 
 async fn prune_stale_mirror_refs(
     live: &HashSet<String>,
+    active_specs: &[FetchRefspec],
     dry_run: bool,
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
     let local =
@@ -9412,7 +9614,10 @@ async fn prune_stale_mirror_refs(
         } else {
             format!("refs/heads/{}", branch.name)
         };
-        if !live.contains(&dest) && seen_refs.insert(dest.clone()) {
+        if !live.contains(&dest)
+            && !negative_prune_destination_matches(active_specs, &dest)
+            && seen_refs.insert(dest.clone())
+        {
             to_delete.push((
                 FetchPruneEntry {
                     remote_ref: dest,
@@ -9424,7 +9629,10 @@ async fn prune_stale_mirror_refs(
         }
     }
     for (full_ref, commit) in generic_refs {
-        if !live.contains(&full_ref) && seen_refs.insert(full_ref.clone()) {
+        if !live.contains(&full_ref)
+            && !negative_prune_destination_matches(active_specs, &full_ref)
+            && seen_refs.insert(full_ref.clone())
+        {
             to_delete.push((
                 FetchPruneEntry {
                     remote_ref: full_ref.clone(),

@@ -62,6 +62,23 @@ and a full fetch removes a cached remote HEAD whose default source is no longer 
 `FETCH_HEAD` records selected source
 refs even when already up to date; plain fetch does not touch `ORIG_HEAD`.
 
+Fetch and pull also accept source-side negative refspecs (`^<pattern>`, exact or
+one `*`). All positive refspecs are expanded before every applicable negative
+filters the advertised source names, independently of argument order. Configured
+negatives may appear in `remote.<name>.fetch`; repeatable
+`fetch.negativeRefSpec` values are an Issue #1265 Libra extension (ignored by
+Git 2.52.0). Explicit command-line sources override configured negatives, while
+explicit negatives filter explicit positives. Short negative names remain
+literal (`^alternate` does not match `refs/heads/alternate`). Excluded sources
+do not contribute object wants, tracking updates, or `FETCH_HEAD` records;
+with default tag handling, negative-only fetch succeeds with an empty
+`FETCH_HEAD`, and fetch/remote prune preserve source-excluded destinations,
+including stale ones. Explicit pull accepts at most one positive refspec plus
+any number of negatives. Empty explicit selection with default tag handling
+writes empty `FETCH_HEAD` and fails with Git's no-candidates error without
+integrating stale state; exclusion of the configured merge ref instead reports
+that no such ref was fetched.
+
 `remote update` uses non-empty `remotes.default` when invoked without names,
 then falls back to all remotes. `remote rename` transactionally migrates remote
 config (including refspec destinations), branch upstream values, SSH keys,

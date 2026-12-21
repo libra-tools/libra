@@ -5,7 +5,7 @@ Fetch objects from a remote and integrate the fetched branch into the current br
 ## Synopsis
 
 ```text
-libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
+libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>...]]
 ```
 
 ## Description
@@ -47,6 +47,29 @@ use `LBR-IO-001`. An unreadable or unsupported system config scope is skipped, s
 lower-precedence default or the built-in merge behavior can still be used.
 
 When invoked with no arguments, the command reads the current branch tracking configuration (`branch.<name>.remote` and `branch.<name>.merge`). A configured local upstream (`branch.<name>.remote=.`, written by `libra branch -u <local-branch>`) is supported and integrates the local branch named by `branch.<name>.merge` directly using `FETCH_HEAD`-only semantics without creating `refs/remotes/*` tracking refs ([issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)). When a configured `<repository>` is given alone, the current branch name is used as the remote branch. When an anonymous local-path, `.`, or `file://` `<repository>` is given—either alone (pulling remote `HEAD`) or with a destination-less `<refspec>`—`pull` keeps `FETCH_HEAD`-only semantics without updating `refs/remotes/*` tracking refs, while an explicit `<src>:<dst>` refspec updates `<dst>` and integrates it; if `<dst>` names the currently checked-out branch (`refs/heads/<current>`), `pull` enforces the fast-forward/`+` rule and defers updating that branch, index, and working tree to the integration phase (while still refusing destinations checked out in another linked worktree). For a configured remote, giving `<repository>` alone uses the current branch name and giving both `<repository>` and `<refspec>` fetches and integrates the specified remote ref.
+
+### Source-side negative refspecs
+
+Explicit pull accepts zero or one positive refspec plus any number of
+`^<pattern>` negative filters (exact or one `*`). Positive selection is expanded
+before all explicit negatives filter advertised source names, regardless of
+argument order. More than one positive is still unsupported and fails with
+`LBR-CLI-002` before remote resolution, discovery, object transfer,
+`FETCH_HEAD`, or ref writes. Configured pulls consume negatives from
+`remote.<name>.fetch` and the Issue-specific `fetch.negativeRefSpec` extension;
+an explicit source overrides configured negatives, while explicit negatives
+filter the explicit positive.
+
+With default tag handling, a negative-only explicit pull, or one whose positive
+is also excluded, completes the empty fetch, writes an empty `FETCH_HEAD`, then
+exits 1 with `There are no candidates for merging among the refs that you just fetched.`
+It does not run merge/rebase or change HEAD, refs, the index, or the working tree.
+An independent `remote.<name>.tagOpt=--tags` selection can still fetch tags.
+If a configured negative excludes the ref named by `branch.<name>.merge`, other
+selected refs may still be fetched and recorded as `not-for-merge`, but pull
+exits 1 with `no such ref was fetched` and does not integrate the previous
+tracking value. Neither empty-selection path falls back to a stale tracking ref
+or the advertised remote HEAD.
 
 Before its merge phase starts, pull inherits `libra merge`'s index check. If there is no merge state but unresolved entries remain (for example after a conflicted squash), the merge phase fails with `LBR-CONFLICT-002` (exit 128, `phase: "merge"`) even when the fetched target is already up to date. That phase preserves HEAD, the index and working tree, and directs you to resolve the conflicts, stage them with `libra add`, then make a plain `libra commit`. Existing merge state retains the usual `merge --continue` / `--abort` guidance. Fetch may already have downloaded objects and updated remote-tracking refs before this merge-phase refusal.
 
