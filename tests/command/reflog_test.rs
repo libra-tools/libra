@@ -946,6 +946,50 @@ fn reflog_custom_format_expands_hex_escapes_without_consuming_invalid_suffixes()
     assert_eq!(trailing_newline.stdout, format!("{head}\n\n").into_bytes());
 }
 
+#[test]
+fn reflog_root_and_later_commit_subjects_match_git() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "second", "--no-verify"],
+            p,
+        ),
+        "second commit",
+    );
+
+    let custom = run_libra_command(&["reflog", "show", "--format=%gs"], p);
+    assert_cli_success(&custom, "reflog commit subjects");
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["commit: second", "commit (initial): base"]
+    );
+
+    let log_walk = run_libra_command(&["log", "-g", "--format=%gs"], p);
+    assert_cli_success(&log_walk, "log -g commit subjects");
+    assert_eq!(
+        String::from_utf8_lossy(&log_walk.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["commit: second", "commit (initial): base"]
+    );
+
+    let human = run_libra_command(&["reflog", "show"], p);
+    assert_cli_success(&human, "human reflog commit subjects");
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(human.contains("commit: second"), "{human}");
+    assert!(human.contains("commit (initial): base"), "{human}");
+
+    let json = run_libra_command(&["--json", "reflog", "show"], p);
+    assert_cli_success(&json, "JSON reflog commit subjects");
+    let json = parse_json_stdout(&json);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries[0]["summary"], "commit: second");
+    assert_eq!(entries[1]["summary"], "commit (initial): base");
+}
+
 #[cfg(feature = "storage-redb")]
 #[test]
 fn test_gc_expires_tag_reflogs_on_redb() {

@@ -4346,7 +4346,7 @@ async fn execute_walk_reflogs(
     let total = selected.len();
 
     for (pos, (reflog_idx, entry, commit)) in selected.into_iter().enumerate() {
-        let summary = format!("{}: {}", entry.action, entry.message.trim_end());
+        let summary = crate::command::reflog::reflog_subject(&entry, entry.message.trim_end());
         let full_hash_len = commit.id.to_string().len();
         let abbrev_len = if args.no_abbrev_commit || args.no_abbrev {
             full_hash_len

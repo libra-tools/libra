@@ -521,6 +521,15 @@ fn build_reflog_show_output(
     })
 }
 
+pub(crate) fn reflog_subject(log: &Model, message: &str) -> String {
+    let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
+    if log.action == "commit" && log.old_oid == zero_oid {
+        format!("commit (initial): {message}")
+    } else {
+        format!("{}: {message}", log.action)
+    }
+}
+
 fn build_reflog_entry(
     requested_ref_name: &str,
     idx: usize,
@@ -583,7 +592,7 @@ fn build_reflog_entry(
         },
         action: log.action.clone(),
         message: log.message.clone(),
-        summary: format!("{}: {}", log.action, log.message),
+        summary: reflog_subject(log, &log.message),
         commit: ReflogCommitOutput {
             author: ReflogIdentityOutput {
                 name: commit.author.name.clone(),
@@ -1622,7 +1631,7 @@ impl ReflogFormatter<'_> {
             };
 
             let commit = reflog_entry_commit(&log.new_oid)?;
-            let full_msg = format!("{}: {}", log.action, log.message.trim_end());
+            let full_msg = reflog_subject(log, log.message.trim_end());
 
             let author = format!("{} <{}>", commit.author.name, commit.author.email);
             let committer = format!("{} <{}>", log.committer_name, log.committer_email);
