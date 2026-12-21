@@ -1116,6 +1116,10 @@ fn update_index_refresh_clears_legacy_assume_valid() {
 #[test]
 fn update_index_chmod_matrix_positional() {
     let repo = init_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["config", "set", "core.fileMode", "true"], repo.path()),
+        "enable fileMode",
+    );
     fs::write(repo.path().join("A"), "a\n").expect("write A");
     fs::write(repo.path().join("B"), "b\n").expect("write B");
     let output = run_libra_command(&["add", "A", "B"], repo.path());

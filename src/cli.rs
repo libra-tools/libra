@@ -4530,6 +4530,7 @@ fn command_mutates_worktree_state(command: &Commands) -> bool {
 /// adapter can compile and run.
 async fn operation_class_for_command(
     command: &Commands,
+    output_quiet: bool,
 ) -> crate::internal::operation::MutationClass {
     use crate::internal::operation::MutationClass;
     // Global repair owns its SQLite boundary and never acquires Repository
@@ -4556,6 +4557,12 @@ async fn operation_class_for_command(
         return MutationClass::ReadOnly;
     }
     if matches!(command, Commands::Merge(args) if args.dry_run) {
+        return MutationClass::ReadOnly;
+    }
+    if matches!(
+        command,
+        Commands::MergeTree(args) if args.quiet || output_quiet
+    ) {
         return MutationClass::ReadOnly;
     }
     // M554-12: `merge-file -p`/`--stdout` and read-only `--object-id` slices do
@@ -7702,7 +7709,8 @@ async fn parse_async_scoped_inner(
         // is owned by the command/Agent boundary; keeping this call at the
         // central parse seam prevents a new surface from bypassing classification.
         let schema_doctor = matches!(&args.command, Commands::Config(cfg) if command::config::is_schema_doctor_request(cfg));
-        let operation_class = operation_class_for_command(&args.command).await;
+        let operation_class =
+            operation_class_for_command(&args.command, args.quiet || args.machine).await;
         // Hook callbacks never reach this point: they were dispatched above,
         // before the central operation boundary could open the operation log.
         let use_central_operation_boundary =
@@ -7952,6 +7960,9 @@ async fn parse_async_scoped_inner(
             background_index_scope,
         );
 
+        if use_central_operation_boundary && let Commands::Commit(commit_args) = &mut args.command {
+            command::commit::preflight_before_operation_boundary(commit_args).await?;
+        }
         if use_central_operation_boundary && let Commands::Merge(merge_args) = &args.command {
             command::merge::preflight_before_operation_boundary(merge_args, &output).await?;
         }
@@ -9157,7 +9168,7 @@ mod tests {
             let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
                 panic!("parse {:?}: {e}", argv);
             });
-            let got = operation_class_for_command(&cli.command).await;
+            let got = operation_class_for_command(&cli.command, cli.quiet || cli.machine).await;
             assert_eq!(got, *expected, "operation class for {argv:?}");
         }
     }
@@ -9222,7 +9233,7 @@ mod tests {
                 *expected_scope,
                 "scope for {argv:?}"
             );
-            let got = operation_class_for_command(&cli.command).await;
+            let got = operation_class_for_command(&cli.command, cli.quiet || cli.machine).await;
             assert_eq!(got, MutationClass::ReadOnly, "operation class for {argv:?}");
         }
 
@@ -9245,9 +9256,73 @@ mod tests {
                 panic!("parse non-preview {argv:?}: {e}");
             });
             assert_ne!(
-                operation_class_for_command(&cli.command).await,
+                operation_class_for_command(&cli.command, cli.quiet || cli.machine).await,
                 MutationClass::ReadOnly,
                 "non-preview must stay mutating: {argv:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_tree_output_only_modes_are_read_only() {
+        use crate::internal::operation::MutationClass;
+
+        let cases = [
+            (
+                &[
+                    "libra",
+                    "merge-tree",
+                    "--write-tree",
+                    "--quiet",
+                    "ours",
+                    "theirs",
+                ][..],
+                MutationClass::ReadOnly,
+            ),
+            (
+                &[
+                    "libra",
+                    "--quiet",
+                    "merge-tree",
+                    "--write-tree",
+                    "ours",
+                    "theirs",
+                ][..],
+                MutationClass::ReadOnly,
+            ),
+            (
+                &[
+                    "libra",
+                    "--machine",
+                    "merge-tree",
+                    "--write-tree",
+                    "ours",
+                    "theirs",
+                ][..],
+                MutationClass::ReadOnly,
+            ),
+            (
+                &["libra", "merge-tree", "--write-tree", "ours", "theirs"][..],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &[
+                    "libra",
+                    "merge-tree",
+                    "--trivial-merge",
+                    "base",
+                    "ours",
+                    "theirs",
+                ][..],
+                MutationClass::ReadOnly,
+            ),
+        ];
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(argv).expect("parse merge-tree invocation");
+            assert_eq!(
+                operation_class_for_command(&cli.command, cli.quiet || cli.machine).await,
+                expected,
+                "operation class for {argv:?}"
             );
         }
     }
@@ -9437,7 +9512,7 @@ mod tests {
             let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
                 panic!("parse {argv:?}: {e}");
             });
-            let got = operation_class_for_command(&cli.command).await;
+            let got = operation_class_for_command(&cli.command, cli.quiet || cli.machine).await;
             assert_eq!(got, *expected, "operation class for {argv:?}");
         }
 
@@ -9506,7 +9581,7 @@ mod tests {
                 panic!("parse {argv:?}: {e}");
             });
             assert_eq!(
-                operation_class_for_command(&cli.command).await,
+                operation_class_for_command(&cli.command, cli.quiet || cli.machine).await,
                 *expected,
                 "operation class for {argv:?}"
             );
@@ -9548,7 +9623,7 @@ mod tests {
                 panic!("parse {argv:?}: {e}");
             });
             assert_eq!(
-                operation_class_for_command(&cli.command).await,
+                operation_class_for_command(&cli.command, cli.quiet || cli.machine).await,
                 *expected,
                 "operation class for {argv:?}"
             );
@@ -11771,6 +11846,7 @@ mod tests {
             ("verify-pack", vec!["libra", "verify-pack", "a.idx"], false),
             ("count-objects", vec!["libra", "count-objects"], false),
             ("completions", vec!["libra", "completions", "bash"], false),
+            ("version", vec!["libra", "version"], false),
             ("open", vec!["libra", "open"], false),
             (
                 "mega2",
@@ -12015,7 +12091,7 @@ mod tests {
             let prepared = prepare_config_argv_for_clap(norm, &root_cmd);
             let cli = Cli::try_parse_from(prepared).expect("bare default read parses");
             assert_eq!(
-                operation_class_for_command(&cli.command).await,
+                operation_class_for_command(&cli.command, cli.quiet || cli.machine).await,
                 crate::internal::operation::MutationClass::ReadOnly,
                 "expected MutationClass::ReadOnly for {raw:?}"
             );

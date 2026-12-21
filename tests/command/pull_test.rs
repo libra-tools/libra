@@ -8883,7 +8883,7 @@ fn pull_negative_refspecs_filter_configured_and_explicit_fetches() {
         let mut args = vec!["pull", "--no-rebase", "origin"];
         args.extend(refspecs);
         let out = env.run(&explicit, &args);
-        assert_eq!(out.status.code(), Some(2), "unsupported {args:?}");
+        assert_eq!(out.status.code(), Some(129), "unsupported {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("LBR-CLI-002"), "{args:?}: {stderr}");
         assert!(

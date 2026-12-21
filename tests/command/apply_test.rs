@@ -4804,7 +4804,7 @@ fn issue1274_context_t4104_two_lines_rejected() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("file: patch does not apply"),
+            String::from_utf8_lossy(&out.stderr).contains("patch does not apply to 'file'"),
             "{mode} must report the stale file; stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );

@@ -5374,6 +5374,14 @@ const I1270_UNMERGED_CASES: &[(&str, &[(u32, u8)])] = &[
     ("symlink-stage3", &[(0o120000, 3)]),
 ];
 
+fn i1270_sort_like_ls_files(lines: &mut [String]) {
+    lines.sort_by_key(|line| {
+        let (metadata, path) = line.split_once('\t').unwrap();
+        let stage = metadata.rsplit_once(' ').unwrap().1.parse::<u8>().unwrap();
+        (path.to_owned(), stage)
+    });
+}
+
 fn i1270_seed_unmerged_modes(root: &std::path::Path) -> (String, String) {
     let blob = |body: &str| {
         let output = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, body);
@@ -5406,7 +5414,7 @@ fn i1270_seed_unmerged_modes(root: &std::path::Path) -> (String, String) {
     let listed = run_libra_command(&["ls-files", "-s"], root);
     assert_cli_success(&listed, "list seeded stages");
     let mut before: Vec<_> = info.lines().map(str::to_owned).collect();
-    before.sort();
+    i1270_sort_like_ls_files(&mut before);
     assert_eq!(
         String::from_utf8_lossy(&listed.stdout),
         format!("{}\n", before.join("\n")),
@@ -5468,7 +5476,7 @@ fn i1270_verify_mode_matrix(resolved: bool) {
                 expected.push(format!("{tracked_mode:o} {new} 0\tnormal-tracked"));
                 expected.push(format!("100644 {new} 0\tnormal-new"));
             }
-            expected.sort();
+            i1270_sort_like_ls_files(&mut expected);
 
             let listed = run_libra_command(&["ls-files", "-s"], root);
             assert_cli_success(&listed, "list resolved stage-0 rows");

@@ -1337,7 +1337,8 @@ fn process_one_path(
     let has_higher_stages = [1u8, 2, 3]
         .iter()
         .any(|stage| index.get(path_str, *stage).is_some());
-    let tracked = index.tracked(path_str, 0) || has_higher_stages;
+    let has_stage0 = index.get(path_str, 0).is_some();
+    let tracked = has_stage0 || has_higher_stages;
     if !tracked && !ctx.add {
         return Err(usage(format!(
             "cannot add '{path_str}' to the index without --add (it is not already tracked)"
@@ -1345,7 +1346,14 @@ fn process_one_path(
     }
 
     let absolute = resolve_within_worktree(path_str, workdir).map_err(usage)?;
-    let entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
+    let mut entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
+    if file_mode
+        && ctx.chmod.is_some()
+        && let Some(previous) = index.get(path_str, 0)
+        && previous.mode & 0o170000 == entry.mode & 0o170000
+    {
+        entry.mode = previous.mode;
+    }
     if has_higher_stages {
         if let Some(undo) = capture_resolve_undo_for_path(
             index,

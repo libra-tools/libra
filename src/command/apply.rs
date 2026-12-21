@@ -1082,10 +1082,11 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
             .with_stable_code(StableErrorCode::CliInvalidArguments)
     };
     let map_parse_error = |message: String| -> CliError {
-        let is_corrupt = message.starts_with("corrupt patch at ")
+        let is_git_apply_error = message.starts_with("corrupt patch at ")
             || message.starts_with("corrupt binary patch at ")
-            || message.starts_with("unrecognized binary patch at ");
-        if is_corrupt {
+            || message.starts_with("unrecognized binary patch at ")
+            || (message.starts_with("new file ") && message.ends_with(" depends on old contents"));
+        if is_git_apply_error {
             let json_forced = matches!(
                 std::env::var(crate::utils::error::LIBRA_ERROR_JSON_ENV).as_deref(),
                 Ok("1" | "true" | "yes" | "on" | "always")

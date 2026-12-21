@@ -2115,8 +2115,8 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
 }
 
 /// Read loose `refs/**`, `packed-refs`, and symbolic/detached `HEAD`. Loose refs
-/// win over packed entries of the same name. Symbolic refs advertise their
-/// immediate targets and resolve to a direct OID through at most 32 hops.
+/// win over packed entries of the same name. Symbolic refs resolve to a direct
+/// OID through at most 32 hops; protocol v0 advertises only the HEAD symref.
 fn read_git_repo_refs_and_symrefs(
     repo_path: &Path,
 ) -> std::io::Result<(Vec<DiscRef>, Vec<String>)> {
@@ -2162,10 +2162,7 @@ fn read_git_repo_refs_and_symrefs(
         }
     }
 
-    let mut capabilities = symrefs
-        .iter()
-        .map(|(name, target)| format!("symref={name}:{target}"))
-        .collect::<Vec<_>>();
+    let mut capabilities = Vec::new();
     let mut out: Vec<DiscRef> = refs
         .iter()
         .map(|(name, oid)| DiscRef {
@@ -4457,10 +4454,10 @@ mod tests {
             result.refs
         );
         assert!(
-            result.capabilities.iter().any(|capability| {
+            !result.capabilities.iter().any(|capability| {
                 capability == "symref=refs/remotes/origin/HEAD:refs/remotes/origin/main"
             }),
-            "remote HEAD capability must retain its immediate target: {:?}",
+            "protocol v0 must not advertise a non-HEAD symref capability: {:?}",
             result.capabilities
         );
 

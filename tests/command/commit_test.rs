@@ -7267,7 +7267,7 @@ fn commit_file_message_rejects_nul_without_state_changes() {
 
     let objects_before = super::count_objects_snapshot(root);
     let head_before = cs_head_oid(root);
-    let head_file_before = fs::read(root.join(".libra/HEAD")).unwrap();
+    let head_file_before = fs::read(root.join(".libra/HEAD")).ok();
     let index_before = fs::read(root.join(".libra/index")).unwrap();
     let refs_before = run_libra_command(&["show-ref"], root);
     assert_cli_success(&refs_before, "show-ref before rejected commits");
@@ -7277,7 +7277,7 @@ fn commit_file_message_rejects_nul_without_state_changes() {
         super::assert_no_objects_written(root, &objects_before, label);
         assert_eq!(cs_head_oid(root), head_before, "{label}: HEAD changed");
         assert_eq!(
-            fs::read(root.join(".libra/HEAD")).unwrap(),
+            fs::read(root.join(".libra/HEAD")).ok(),
             head_file_before,
             "{label}: HEAD file changed"
         );
