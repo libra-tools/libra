@@ -22,7 +22,6 @@ async-trait = "0.1.89"
 base64 = "0.22.1"
 bytes = "1.11.1"
 chrono = { version = "0.4.44", features = ["serde"] }
-dirs = "6.0.0"
 futures-util = "0.3.32"
 git-internal = "=0.10.4"
 hex = "0.4.3"

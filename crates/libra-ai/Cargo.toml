@@ -18,7 +18,6 @@ test-support = []
 
 [dependencies]
 libra-core = { path = "../libra-core", default-features = false }
-libra-model = { path = "../libra-model" }
 anyhow = "1.0.102"
 async-trait = "0.1.89"
 axum = "0.8.9"

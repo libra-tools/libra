@@ -17,7 +17,6 @@ storage-redb = [
 storage-queue = ["libra-core/storage-queue", "libra-ai/storage-queue"]
 
 [dependencies]
-libra-model = { path = "../libra-model" }
 libra-core = { path = "../libra-core", default-features = false }
 libra-ai = { path = "../libra-ai", default-features = false }
 anyhow = "1.0.102"
