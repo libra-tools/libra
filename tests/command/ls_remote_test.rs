@@ -200,6 +200,172 @@ fn ls_remote_tags_lists_local_libra_tags() {
     );
 }
 
+fn issue1263_storage_backends() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut backends = Vec::new();
+    #[cfg(feature = "storage-sqlite")]
+    backends.push("sqlite");
+    #[cfg(feature = "storage-redb")]
+    backends.push("redb");
+    assert!(!backends.is_empty(), "a storage backend must be compiled");
+    backends
+}
+
+fn run_issue1263_command(args: &[&str], cwd: &Path, backend: &str) -> std::process::Output {
+    run_libra_command_with_env(args, cwd, &[("LIBRA_STORAGE_BACKEND", backend)])
+}
+
+fn create_issue1263_committed_repo(backend: &str) -> tempfile::TempDir {
+    let repo = tempdir().expect("failed to create Issue 1263 repository");
+    assert_cli_success(
+        &run_issue1263_command(&["init"], repo.path(), backend),
+        "init Issue 1263 repository",
+    );
+    assert_cli_success(
+        &run_issue1263_command(&["config", "user.name", "Test User"], repo.path(), backend),
+        "configure Issue 1263 user.name",
+    );
+    assert_cli_success(
+        &run_issue1263_command(
+            &["config", "user.email", "test@example.com"],
+            repo.path(),
+            backend,
+        ),
+        "configure Issue 1263 user.email",
+    );
+    std::fs::write(repo.path().join("tracked.txt"), "tracked\n")
+        .expect("failed to write Issue 1263 tracked file");
+    assert_cli_success(
+        &run_issue1263_command(&["add", "tracked.txt"], repo.path(), backend),
+        "add Issue 1263 tracked file",
+    );
+    assert_cli_success(
+        &run_issue1263_command(
+            &["commit", "-m", "base", "--no-verify"],
+            repo.path(),
+            backend,
+        ),
+        "commit Issue 1263 base",
+    );
+    repo
+}
+
+fn issue1263_head_oid(repo: &Path, backend: &str) -> String {
+    let output = run_issue1263_command(&["rev-parse", "HEAD"], repo, backend);
+    assert_cli_success(&output, "resolve Issue 1263 HEAD");
+    String::from_utf8(output.stdout)
+        .expect("HEAD OID should be UTF-8")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn ls_remote_issue1263_default_tag_order_is_bytewise() {
+    for backend in issue1263_storage_backends() {
+        let remote = create_issue1263_committed_repo(backend);
+        for tag in ["mark", "mark1.1", "mark1.2", "mark1.10"] {
+            assert_cli_success(
+                &run_issue1263_command(&["tag", tag], remote.path(), backend),
+                "create Issue 1263 tag",
+            );
+        }
+        let head_oid = issue1263_head_oid(remote.path(), backend);
+        let remote_path = remote.path().to_string_lossy().to_string();
+        let outside = tempdir().expect("failed to create Issue 1263 caller directory");
+
+        let output = run_issue1263_command(
+            &["ls-remote", "--tags", &remote_path],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 default tag order");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = ["mark", "mark1.1", "mark1.10", "mark1.2"]
+            .map(|tag| format!("{head_oid}\trefs/tags/{tag}\n"))
+            .concat();
+        assert_eq!(stdout, expected, "default order on {backend}");
+
+        let output = run_issue1263_command(
+            &[
+                "ls-remote",
+                "--tags",
+                "--sort=version:refname",
+                &remote_path,
+            ],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 explicit version order");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = ["mark", "mark1.1", "mark1.2", "mark1.10"]
+            .map(|tag| format!("{head_oid}\trefs/tags/{tag}\n"))
+            .concat();
+        assert_eq!(stdout, expected, "explicit version order on {backend}");
+    }
+}
+
+#[tokio::test]
+async fn ls_remote_issue1263_filtered_symref_matches_git() {
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
+
+    for backend in issue1263_storage_backends() {
+        let remote = create_issue1263_committed_repo(backend);
+        let head_oid = issue1263_head_oid(remote.path(), backend);
+        assert_cli_success(
+            &run_issue1263_command(&["tag", "unrelated"], remote.path(), backend),
+            "create filtered-out Issue 1263 tag",
+        );
+
+        let store = open_git_store_read_write(&remote.path().join(".libra"))
+            .await
+            .expect("open Issue 1263 git store");
+        store
+            .update_ref_cas(
+                &RefKey::RemoteHead {
+                    remote: "origin".to_string(),
+                },
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("insert Issue 1263 remote HEAD");
+        store
+            .update_ref_cas(
+                &RefKey::RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: "refs/remotes/origin/main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(head_oid.clone())),
+                &[],
+            )
+            .await
+            .expect("insert Issue 1263 remote branch");
+        drop(store);
+
+        let remote_path = remote.path().to_string_lossy().to_string();
+        let outside = tempdir().expect("failed to create Issue 1263 caller directory");
+        let output = run_issue1263_command(
+            &["ls-remote", "--symref", &remote_path, "HEAD"],
+            outside.path(),
+            backend,
+        );
+        assert_cli_success(&output, "ls-remote Issue 1263 filtered symrefs");
+        let stdout = String::from_utf8(output.stdout).expect("ls-remote output should be UTF-8");
+        let expected = format!(
+            "ref: refs/heads/main\tHEAD\n\
+             {head_oid}\tHEAD\n\
+             ref: refs/remotes/origin/main\trefs/remotes/origin/HEAD\n\
+             {head_oid}\trefs/remotes/origin/HEAD\n"
+        );
+        assert_eq!(stdout, expected, "filtered symref output on {backend}");
+    }
+}
+
 #[test]
 fn ls_remote_tags_lists_peeled_annotated_tag_for_local_libra_remote() {
     let remote = create_committed_repo_via_cli();

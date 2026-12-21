@@ -15,7 +15,8 @@ libra ls-remote [OPTIONS] [<repository> [patterns...]]
 | `--heads` | 只显示 `refs/heads/*` 分支引用 | `libra ls-remote --heads origin` |
 | `-t`, `--tags` | 只显示 `refs/tags/*` 标签引用 | `libra ls-remote --tags origin` |
 | `--refs` | 省略 `HEAD` 和以 `^{}` 结尾的 peeled 标签引用 | `libra ls-remote --refs origin` |
-| `--symref` | 在对应 OID 行之前打印 symbolic-ref 目标（如 `ref: refs/heads/main\tHEAD`）。远端通告的 `symref=` capability 优先；缺失 capability 时（尤其本地 Libra 源），使用与 fetch 相同的 HEAD OID / 分支 tip 解析器合成 `HEAD`。 | `libra ls-remote --symref origin` |
+| `--sort <KEY>` | 按 `refname`、`-refname`、`version:refname` / `v:refname` 及对应反向形式排序；未指定时按完整 refname 的字节升序排列 | `libra ls-remote --sort=version:refname --tags origin` |
+| `--symref` | 在对应 OID 行之前打印 symbolic-ref 目标（如 `ref: refs/heads/main\tHEAD`）。远端通告的 `symref=` capability 优先；本地 Git/Libra 源也保留 remote HEAD symref，缺失 HEAD capability 时才使用与 fetch 相同的 HEAD OID / 分支 tip 解析器合成 `HEAD`。 | `libra ls-remote --symref origin` |
 | `--upload-pack <EXEC>` | 仅对本地路径或 `file://` 仓库用给定可执行程序代替内置 upload-pack（网络 URL 以退出码 129 拒绝） | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | 匹配完整引用名或尾部路径组件；`*` 和 `?` 遵循 Git 风格 glob 行为，并且可以匹配 `/` | `libra ls-remote origin main 'refs/heads/*'` |
 
@@ -116,6 +117,9 @@ upload-pack kills a helper that hangs or sends a bad advertisement
 a missing .git path opens the sibling Libra repository
 
 fetch and push still fail on a missing .git path
+
+- 未指定 `--sort` 时按完整 refname 的字节升序输出。以 `mark`、`mark1.1`、`mark1.2`、`mark1.10` 的创建顺序为例，默认顺序是 `mark`、`mark1.1`、`mark1.10`、`mark1.2`；只有显式指定 `--sort=version:refname`（或 `v:refname`）才使用版本序。
+- `--symref` 只在 symbolic ref 自身通过过滤时，把 `ref: <target>\t<name>` 紧跟在其 OID 行之前。普通 pattern `HEAD` 同时匹配完整 `HEAD` 和 `refs/remotes/origin/HEAD` 这类斜杠尾部；两者都存在时输出两组 annotation + OID 四行，不输出未匹配的 branch/tag 行。真正的协议 v0 远端广告不会被补出其中不存在的非 HEAD annotation；本地进程内 discovery 不因内部使用 v0 表示而抑制 remote HEAD。JSON 的 `symrefs[]` 使用同一组过滤结果。
 
 ## 畸形 HTTP(S) discovery 响应
 

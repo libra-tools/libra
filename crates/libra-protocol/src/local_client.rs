@@ -829,17 +829,13 @@ impl LocalClient {
                 let hash_kind = git_repo_hash_kind(&self.repo_path)
                     .map_err(|error| GitError::IOError(IoError::other(error)))?;
                 let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
-                let refs = read_git_repo_refs(&self.repo_path).map_err(|error| {
-                    GitError::NetworkError(format!(
-                        "failed to read references from local repository '{}': {error}",
-                        self.repo_path.display()
-                    ))
-                })?;
-                // Advertise `symref=HEAD:<target>` like `git-upload-pack` so
-                // `ls-remote --symref` still prints HEAD's target for Git repos.
-                let mut capabilities = git_repo_head_symref(&self.repo_path)
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                let (refs, mut capabilities) = read_git_repo_refs_and_symrefs(&self.repo_path)
+                    .map_err(|error| {
+                        GitError::NetworkError(format!(
+                            "failed to read references from local repository '{}': {error}",
+                            self.repo_path.display()
+                        ))
+                    })?;
                 if matches!(service, ServiceType::ReceivePack)
                     && let Some(seed) = read_git_repo_receive_cert_nonce_seed(&self.repo_path)
                 {
@@ -882,6 +878,32 @@ impl LocalClient {
                                 .await
                                 .map_err(|error| GitError::CustomError(error.to_string()))?,
                         );
+                    }
+                    let remote_heads = Head::list_all_remote_heads_result()
+                        .await
+                        .map_err(|error| GitError::CustomError(error.to_string()))?;
+                    let mut remote_head_references = Vec::new();
+                    let mut remote_head_capabilities = Vec::new();
+                    for (remote, head) in remote_heads {
+                        let name = format!("refs/remotes/{remote}/HEAD");
+                        let Some(hash) = Branch::resolve_full_ref_oid_result(&name)
+                            .await
+                            .map_err(|error| GitError::CustomError(error.to_string()))?
+                        else {
+                            continue;
+                        };
+                        if let Head::Branch(target) = head {
+                            let target = if target.starts_with("refs/") {
+                                target
+                            } else {
+                                format!("refs/remotes/{remote}/{target}")
+                            };
+                            remote_head_capabilities.push(format!("symref={name}:{target}"));
+                        }
+                        remote_head_references.push(DiscRef {
+                            _hash: hash.to_string(),
+                            _ref: name,
+                        });
                     }
                     let current_head = Head::current_result()
                         .await
@@ -964,6 +986,7 @@ impl LocalClient {
                             libra_core::internal::object_format::as_str(repo_hash_kind)
                         ));
                     }
+                    capabilities.extend(remote_head_capabilities);
                     if matches!(service, ServiceType::ReceivePack)
                         && let Some(seed) = ConfigKv::get("receive.certNonceSeed")
                             .await
@@ -1000,6 +1023,7 @@ impl LocalClient {
                             .into_iter()
                             .chain(remote_branches)
                             .map(Into::into)
+                            .chain(remote_head_references)
                             .chain(generic_refs.into_iter().map(|(name, commit)| DiscRef {
                                 _hash: commit.to_string(),
                                 _ref: name,
@@ -2082,16 +2106,24 @@ pub fn read_git_source_objectformat(
     parse_git_source_objectformat(&text)
 }
 
-/// Read every ref a foreign Git repository advertises: loose `refs/**`,
-/// `packed-refs`, and the symbolic/detached `HEAD`. Loose refs win over packed
-/// entries of the same name. The returned list mirrors what
-/// `git-upload-pack --advertise-refs` would produce, in-process.
+/// Read every ref a foreign Git repository advertises. Tag auto-follow only
+/// needs the refs, while discovery also consumes the symbolic-ref capabilities.
 fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
+    Ok(read_git_repo_refs_and_symrefs(repo_path)?.0)
+}
+
+/// Read loose `refs/**`, `packed-refs`, and symbolic/detached `HEAD`. Loose refs
+/// win over packed entries of the same name. Symbolic refs advertise their
+/// immediate targets and resolve to a direct OID through at most 32 hops.
+fn read_git_repo_refs_and_symrefs(
+    repo_path: &Path,
+) -> std::io::Result<(Vec<DiscRef>, Vec<String>)> {
     // BTreeMap keeps the advertisement deterministic.
     let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut symrefs: BTreeMap<String, String> = BTreeMap::new();
 
     let refs_root = repo_path.join("refs");
-    collect_loose_refs(&refs_root, &refs_root, &mut refs)?;
+    collect_loose_refs(&refs_root, &refs_root, &mut refs, &mut symrefs)?;
 
     if let Ok(text) = fs::read_to_string(repo_path.join("packed-refs")) {
         for line in text.lines() {
@@ -2109,11 +2141,35 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
         }
     }
 
+    let resolved = symrefs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                resolve_git_ref_oid(name, &refs, &symrefs),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (name, oid) in resolved {
+        if let Some(oid) = oid {
+            refs.insert(name, oid);
+        } else {
+            // A loose symref shadows a packed ref even when its target is absent
+            // or cyclic; neither the literal `ref:` text nor the packed OID is
+            // a valid advertisement for it.
+            refs.remove(&name);
+        }
+    }
+
+    let mut capabilities = symrefs
+        .iter()
+        .map(|(name, target)| format!("symref={name}:{target}"))
+        .collect::<Vec<_>>();
     let mut out: Vec<DiscRef> = refs
-        .into_iter()
+        .iter()
         .map(|(name, oid)| DiscRef {
-            _hash: oid,
-            _ref: name,
+            _hash: oid.clone(),
+            _ref: name.clone(),
         })
         .collect();
 
@@ -2137,16 +2193,14 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
         }
     }
 
-    // HEAD: a `ref: <target>` symref resolves to the target's oid; a bare oid is
-    // a detached HEAD.
+    // HEAD: a `ref: <target>` symref resolves through the same bounded chain as
+    // refs/**; a bare oid is a detached HEAD.
     if let Ok(head) = fs::read_to_string(repo_path.join("HEAD")) {
         let head = head.trim();
         if let Some(target) = head.strip_prefix("ref: ") {
-            if let Some(hash) = out
-                .iter()
-                .find(|r| r._ref == target.trim())
-                .map(|r| r._hash.clone())
-            {
+            let target = target.trim();
+            capabilities.push(format!("symref=HEAD:{target}"));
+            if let Some(hash) = resolve_git_ref_oid(target, &refs, &symrefs) {
                 out.push(DiscRef {
                     _hash: hash,
                     _ref: reflog::HEAD.to_string(),
@@ -2160,7 +2214,32 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
         }
     }
 
-    Ok(out)
+    Ok((out, capabilities))
+}
+
+/// Resolve a foreign Git ref without ever exposing symbolic-ref contents as an
+/// object id. A repeated name or more than 32 hops fails closed for that ref.
+fn resolve_git_ref_oid(
+    name: &str,
+    refs: &BTreeMap<String, String>,
+    symrefs: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut current = name;
+    let mut seen = HashSet::new();
+    for _ in 0..32 {
+        if !seen.insert(current.to_string()) {
+            return None;
+        }
+        if let Some(target) = symrefs.get(current) {
+            current = target;
+            continue;
+        }
+        return refs
+            .get(current)
+            .map(|oid| oid.trim().to_string())
+            .filter(|oid| !oid.is_empty());
+    }
+    None
 }
 
 /// Dereference an annotated tag (following nested tags) to its final non-tag
@@ -2179,15 +2258,6 @@ fn peel_tag(storage: &ClientStorage, oid: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// If `HEAD` is a symbolic ref, return the `symref=HEAD:<target>` capability
-/// string `git-upload-pack` would advertise (so `ls-remote --symref` keeps
-/// printing HEAD's target). A detached HEAD has no symref capability.
-fn git_repo_head_symref(repo_path: &Path) -> Option<String> {
-    let head = fs::read_to_string(repo_path.join("HEAD")).ok()?;
-    let target = head.trim().strip_prefix("ref: ")?.trim().to_string();
-    Some(format!("symref=HEAD:{target}"))
 }
 
 /// Read `receive.certNonceSeed` from a foreign Git repository's `config` file.
@@ -2230,6 +2300,7 @@ fn collect_loose_refs(
     root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, String>,
+    symrefs: &mut BTreeMap<String, String>,
 ) -> std::io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -2239,14 +2310,21 @@ fn collect_loose_refs(
     for entry in entries {
         let path = entry?.path();
         if path.is_dir() {
-            collect_loose_refs(root, &path, out)?;
+            collect_loose_refs(root, &path, out, symrefs)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
-            let oid = fs::read_to_string(&path)?.trim().to_string();
-            if oid.is_empty() {
+            let value = fs::read_to_string(&path)?.trim().to_string();
+            if value.is_empty() {
                 continue;
             }
             let name = format!("refs/{}", rel.to_string_lossy().replace('\\', "/"));
-            out.insert(name, oid);
+            if let Some(target) = value.strip_prefix("ref: ") {
+                let target = target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                symrefs.insert(name.clone(), target.to_string());
+            }
+            out.insert(name, value);
         }
     }
     Ok(())
@@ -4246,6 +4324,117 @@ mod tests {
                 .any(|cap| cap.starts_with("symref=HEAD:refs/heads/")),
             "discovery should advertise the HEAD symref: {:?}",
             result.capabilities
+        );
+    }
+
+    #[tokio::test]
+    async fn git_repo_discovery_resolves_remote_head_symref() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("work");
+        assert!(
+            run_git(
+                None,
+                ["init", "--initial-branch=main", repo.to_str().unwrap()]
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+        for (key, value) in [
+            ("user.name", "Local Tester"),
+            ("user.email", "local@test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            assert!(
+                run_git(Some(&repo), ["config", key, value])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(repo.join("a.txt"), "content").unwrap();
+        assert!(
+            run_git(Some(&repo), ["add", "a.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run_git(Some(&repo), ["commit", "-m", "c1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run_git(
+                Some(&repo),
+                ["update-ref", "refs/remotes/origin/main", "HEAD"]
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+        assert!(
+            run_git(
+                Some(&repo),
+                [
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ]
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+        let head = String::from_utf8(
+            run_git(Some(&repo), ["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let client = LocalClient::from_path(&repo).unwrap();
+        let result = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .unwrap();
+        assert!(
+            result.refs.iter().any(|reference| {
+                reference._ref == "refs/remotes/origin/HEAD" && reference._hash == head
+            }),
+            "remote HEAD must resolve to the target OID: {:?}",
+            result.refs
+        );
+        assert!(
+            result.capabilities.iter().any(|capability| {
+                capability
+                    == "symref=refs/remotes/origin/HEAD:refs/remotes/origin/main"
+            }),
+            "remote HEAD capability must retain its immediate target: {:?}",
+            result.capabilities
+        );
+
+        let remote_head = repo.join(".git/refs/remotes/origin/HEAD");
+        std::fs::write(
+            &remote_head,
+            "ref: refs/remotes/origin/HEAD\n",
+        )
+        .unwrap();
+        let cycled = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .unwrap();
+        assert!(
+            !cycled
+                .refs
+                .iter()
+                .any(|reference| reference._ref == "refs/remotes/origin/HEAD"),
+            "a cyclic symref must not advertise its literal contents as an OID: {:?}",
+            cycled.refs
         );
     }
 

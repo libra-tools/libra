@@ -17,7 +17,7 @@ libra ls-remote [OPTIONS] [<repository> [patterns...]]
 | `--refs` | Omit `HEAD` and peeled tag refs ending in `^{}` | `libra ls-remote --refs origin` |
 | `--get-url` | Resolve and print the configured URL without contacting the remote | `libra ls-remote --get-url origin` |
 | `--exit-code` | Exit with status 2 when discovery succeeds but no refs match | `libra ls-remote --exit-code origin main` |
-| `--sort <KEY>` | Sort refs by `refname`, `-refname`, `version:refname`, or `-version:refname` | `libra ls-remote --sort=version:refname --tags origin` |
+| `--sort <KEY>` | Sort refs by `refname`, `-refname`, `version:refname`, or `-version:refname`; without this option, use ascending bytewise full-refname order | `libra ls-remote --sort=version:refname --tags origin` |
 | `--symref` | Print symbolic-ref targets advertised by the remote (e.g. `ref: refs/heads/main\tHEAD`) above the matching ref | `libra ls-remote --symref origin` |
 | `--upload-pack <EXEC>` | Override built-in upload-pack with a local executable for local path or `file://` repositories (rejected with exit 129 on network URLs) | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | Match full ref names or trailing path components; `*` and `?` follow Git-style glob behavior and can match `/` | `libra ls-remote origin main 'refs/heads/*'` |
@@ -136,7 +136,8 @@ a missing .git path opens the sibling Libra repository
 fetch and push still fail on a missing .git path
 - `--get-url` exits before protocol discovery and prints the same redacted URL form used by remote diagnostics.
 - `--exit-code` is a silent script signal: no matches returns status 2 without rendering an error.
-- `--symref` prints a `ref: <target>\t<name>` line above a symbolic ref's own OID line when its name survives the active filters. Advertised `symref=` capabilities remain authoritative. If a transport omits that capability (notably a local Libra source), Libra derives `HEAD` from the advertised HEAD OID and branch tips using the same deterministic resolver as fetch (OID match, then `main`, `master`, first branch). JSON reports the same result in `symrefs[]`.
+- Without `--sort`, entries use ascending bytewise order of the complete refname. For example, tags created as `mark`, `mark1.1`, `mark1.2`, `mark1.10` are listed as `mark`, `mark1.1`, `mark1.10`, `mark1.2`; version-aware ordering applies only when explicitly requested with `--sort=version:refname` (or `v:refname`).
+- `--symref` prints a `ref: <target>\t<name>` line immediately above a symbolic ref's own OID line when its name survives the active filters. Advertised `symref=` capabilities remain authoritative. Local Git and Libra discovery retain remote HEAD symrefs as well as `HEAD`, so the plain pattern `HEAD` matches both `HEAD` and a name such as `refs/remotes/origin/HEAD` and prints both annotation/OID pairs, without unrelated branch or tag rows. A true protocol v0 remote advertisement does not gain non-HEAD annotations that it did not advertise. If a source omits a HEAD capability, Libra retains its deterministic HEAD fallback (OID match, then `main`, `master`, first branch). JSON reports the same selected results in `symrefs[]`.
 
 ## Malformed HTTP(S) discovery responses
 

@@ -65,9 +65,14 @@ refs even when already up to date; plain fetch does not touch `ORIG_HEAD`.
 `remote update` uses non-empty `remotes.default` when invoked without names,
 then falls back to all remotes. `remote rename` transactionally migrates remote
 config (including refspec destinations), branch upstream values, SSH keys,
-tracking refs, remote HEAD, and matching reflogs. `ls-remote --symref` retains
-its capability-derived Git output; local Libra remotes still intentionally do
-not synthesize a symref.
+tracking refs, remote HEAD, and matching reflogs. `ls-remote` uses ascending
+bytewise full-refname order unless an explicit sort key is supplied. Its
+`--symref` output retains capability-derived annotations immediately before the
+matching OID rows; local Git and Libra discovery include stored remote HEAD
+symrefs, so a plain `HEAD` pattern can print both HEAD and remote HEAD pairs.
+True protocol v0 advertisements retain Git's distinction: a non-HEAD remote HEAD
+OID row may be present without a corresponding `ref:` annotation. If no HEAD
+capability is available, Libra's existing deterministic HEAD fallback remains.
 
 ## Cross-command stdout pipeline behavior
 
