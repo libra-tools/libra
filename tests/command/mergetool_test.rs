@@ -11,6 +11,11 @@ use super::{
     run_libra_command_with_stdin_and_env,
 };
 
+/// Explicit future mtime (`touch -t`) used by untrusted-exit-code tests so
+/// fast resolvers cannot finish within the same coarse kernel mtime tick
+/// (e.g., 4ms Linux HZ=250) as temporary-file creation and trip `after == before`.
+const CHANGED_MTIME_STAMP: &str = "203501010000";
+
 fn commit_file(repo: &Path, file: &str, content: &str, message: &str) {
     std::fs::write(repo.join(file), content).expect("write test file");
     assert_cli_success(&run_libra_command(&["add", file], repo), "stage test file");
@@ -85,7 +90,9 @@ fn mergetool_shell_command_gets_all_files_and_stages_its_result() {
     configure_cmd(
         root,
         "capture",
-        "test -f \"$BASE\" && test -f \"$LOCAL\" && test -f \"$REMOTE\" && test -f \"$MERGED\" && printf 'resolved by tool\\n' > \"$MERGED\"",
+        &format!(
+            "test -f \"$BASE\" && test -f \"$LOCAL\" && test -f \"$REMOTE\" && test -f \"$MERGED\" && printf 'resolved by tool\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\""
+        ),
     );
 
     assert_cli_success(
@@ -121,7 +128,9 @@ fn mergetool_uses_mtime_when_exit_code_is_not_trusted() {
     configure_cmd(
         root,
         "mtime",
-        "printf 'mtime result\\n' > \"$MERGED\"; exit 9",
+        &format!(
+            "printf 'mtime result\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\"; exit 9"
+        ),
     );
 
     assert_cli_success(
@@ -220,7 +229,9 @@ fn mergetool_path_overrides_path_lookup_for_a_builtin_tool() {
     let tool = root.join("configured-vimdiff");
     std::fs::write(
         &tool,
-        "#!/bin/sh\nprintf 'path override\\n' > \"$MERGED\"\n",
+        format!(
+            "#!/bin/sh\nprintf 'path override\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\"\n"
+        ),
     )
     .expect("write fake vimdiff");
     let mut permissions = std::fs::metadata(&tool)
@@ -258,7 +269,13 @@ fn mergetool_path_overrides_path_lookup_for_a_builtin_tool() {
 fn mergetool_keep_backup_false_does_not_create_orig() {
     let repo = conflicted_repo();
     let root = repo.path();
-    configure_cmd(root, "no-backup", "printf 'no backup\\n' > \"$MERGED\"");
+    configure_cmd(
+        root,
+        "no-backup",
+        &format!(
+            "printf 'no backup\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\""
+        ),
+    );
     assert_cli_success(
         &run_libra_command(&["config", "mergetool.keepBackup", "false"], root),
         "disable backup",
@@ -281,7 +298,9 @@ fn mergetool_explicit_tool_overrides_merge_tool() {
             &[
                 "config",
                 "mergetool.explicit-tool.cmd",
-                "printf 'explicit tool\\n' > \"$MERGED\"",
+                &format!(
+                    "printf 'explicit tool\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\""
+                ),
             ],
             root,
         ),
@@ -554,7 +573,7 @@ fn mergetool_refuses_a_parent_swapped_to_a_symlink_while_the_tool_runs() {
         root,
         "swap-parent",
         &format!(
-            "rm nested/conflict.txt && rmdir nested && ln -s '{outside_path}' nested && printf 'resolved by tool\\n' > \"$MERGED\""
+            "rm nested/conflict.txt && rmdir nested && ln -s '{outside_path}' nested && printf 'resolved by tool\\n' > \"$MERGED\" && touch -t {CHANGED_MTIME_STAMP} \"$MERGED\""
         ),
     );
 
