@@ -835,7 +835,7 @@ fn update_index_batch_failure_is_atomic() {
     );
 }
 
-/// UI-02 F1: a stat-only change is refreshed silently with exit 0.
+/// UI-02 F1 / I1272-01: a stat-only change is refreshed silently with exit 0.
 #[test]
 fn update_index_refresh_stat_only_change_is_silent() {
     let repo = init_repo();
@@ -857,6 +857,10 @@ fn update_index_refresh_stat_only_change_is_silent() {
         "stat-only refresh must print nothing: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    assert!(
+        output.stderr.is_empty(),
+        "stat-only refresh must not diagnose anything"
+    );
 
     // The refreshed stat must now match the worktree: a content change after
     // the refresh must still be detected.
@@ -867,15 +871,12 @@ fn update_index_refresh_stat_only_change_is_silent() {
         Some(1),
         "content change after refresh must be reported"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("f.txt: needs update"),
-        "expected needs update line: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert!(output.stdout.is_empty(), "refresh stdout must stay empty");
+    assert_eq!(output.stderr, b"f.txt: needs update\n");
 }
 
-/// UI-02 F2/F3: modified content prints `<path>: needs update` and exits 1;
-/// `-q --refresh` suppresses both the line and the exit code.
+/// UI-02 F2/F3 / I1272-01: modified content reports `<path>: needs update`
+/// on stderr and exits 1; `-q --refresh` suppresses the line and exit code.
 #[test]
 fn update_index_refresh_reports_needs_update_and_quiet() {
     let repo = init_repo();
@@ -889,11 +890,8 @@ fn update_index_refresh_reports_needs_update_and_quiet() {
         Some(1),
         "modified content must exit 1"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "f.txt: needs update",
-        "git-matching needs update line"
-    );
+    assert!(output.stdout.is_empty(), "refresh stdout must stay empty");
+    assert_eq!(output.stderr, b"f.txt: needs update\n");
 
     let quiet = run_libra_command(&["update-index", "-q", "--refresh"], repo.path());
     assert_eq!(
@@ -904,12 +902,16 @@ fn update_index_refresh_reports_needs_update_and_quiet() {
     );
     assert!(
         quiet.stdout.is_empty(),
-        "-q must suppress the needs update line"
+        "-q must suppress stdout as well as the diagnostic"
+    );
+    assert!(
+        quiet.stderr.is_empty(),
+        "-q must suppress the needs update diagnostic"
     );
 }
 
-/// UI-02 F4: a missing worktree file reports `needs update` (exit 1);
-/// `--ignore-missing` skips it.
+/// UI-02 F4 / I1272-01: a missing worktree file reports `needs update` on
+/// stderr (exit 1); `--ignore-missing` skips it.
 #[test]
 fn update_index_refresh_missing_file_and_ignore_missing() {
     let repo = init_repo();
@@ -919,11 +921,8 @@ fn update_index_refresh_missing_file_and_ignore_missing() {
 
     let output = run_libra_command(&["update-index", "--refresh"], repo.path());
     assert_eq!(output.status.code(), Some(1), "missing file must exit 1");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("gone.txt: needs update"),
-        "missing file must report needs update: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert!(output.stdout.is_empty(), "refresh stdout must stay empty");
+    assert_eq!(output.stderr, b"gone.txt: needs update\n");
 
     let skipped = run_libra_command(
         &["update-index", "--ignore-missing", "--refresh"],
@@ -936,10 +935,11 @@ fn update_index_refresh_missing_file_and_ignore_missing() {
         String::from_utf8_lossy(&skipped.stderr)
     );
     assert!(skipped.stdout.is_empty(), "nothing to report");
+    assert!(skipped.stderr.is_empty(), "nothing to diagnose");
 }
 
-/// UI-02 F5: unmerged entries report `needs merge` (exit 1); `--unmerged`
-/// suppresses them.
+/// UI-02 F5 / I1272-01: unmerged entries report `needs merge` on stderr;
+/// `-q` suppresses only the diagnostic, while `--unmerged` skips the failure.
 #[test]
 fn update_index_refresh_unmerged_needs_merge() {
     let repo = init_repo();
@@ -957,10 +957,19 @@ fn update_index_refresh_unmerged_needs_merge() {
 
     let output = run_libra_command(&["update-index", "--refresh"], repo.path());
     assert_eq!(output.status.code(), Some(1), "unmerged must exit 1");
+    assert!(output.stdout.is_empty(), "refresh stdout must stay empty");
+    assert_eq!(output.stderr, b"conflict.txt: needs merge\n");
+
+    let quiet = run_libra_command(&["update-index", "-q", "--refresh"], repo.path());
+    assert_eq!(
+        quiet.status.code(),
+        Some(1),
+        "-q must retain the unmerged failure status"
+    );
+    assert!(quiet.stdout.is_empty(), "quiet stdout must be empty");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("conflict.txt: needs merge"),
-        "unmerged must report needs merge: {}",
-        String::from_utf8_lossy(&output.stdout)
+        quiet.stderr.is_empty(),
+        "-q must suppress the needs merge diagnostic"
     );
 
     let allowed = run_libra_command(&["update-index", "--unmerged", "--refresh"], repo.path());
@@ -971,6 +980,7 @@ fn update_index_refresh_unmerged_needs_merge() {
         String::from_utf8_lossy(&allowed.stderr)
     );
     assert!(allowed.stdout.is_empty(), "nothing to report");
+    assert!(allowed.stderr.is_empty(), "nothing to diagnose");
 }
 
 /// UI-02 F6: `--really-refresh` behaves exactly like `--refresh` (Libra has
@@ -988,10 +998,8 @@ fn update_index_really_refresh_equals_refresh() {
         Some(1),
         "modified content must exit 1"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "f.txt: needs update"
-    );
+    assert!(output.stdout.is_empty(), "refresh stdout must stay empty");
+    assert_eq!(output.stderr, b"f.txt: needs update\n");
 }
 
 /// Stage-0 paths whose index entry carries assume-unchanged (`CE_VALID`).
@@ -1071,6 +1079,10 @@ fn update_index_refresh_clears_legacy_assume_valid() {
             .is_empty(),
         "--refresh must not report modified CE_VALID entries"
     );
+    assert!(
+        refresh_out.stderr.is_empty(),
+        "--refresh must not diagnose skipped CE_VALID entries"
+    );
     assert_eq!(
         assume_valid_paths(repo.path()),
         ["a.txt", "b.txt", "c.txt"],
@@ -1086,10 +1098,11 @@ fn update_index_refresh_clears_legacy_assume_valid() {
         "modified c.txt must be reported by --really-refresh: {}",
         String::from_utf8_lossy(&really_out.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&really_out.stdout).trim(),
-        "c.txt: needs update"
+    assert!(
+        really_out.stdout.is_empty(),
+        "really-refresh stdout must stay empty"
     );
+    assert_eq!(really_out.stderr, b"c.txt: needs update\n");
     assert_eq!(
         assume_valid_paths(repo.path()),
         ["a.txt", "b.txt"],

@@ -52,7 +52,7 @@ payload。
 | `--add --remove` | 同时给出两项许可：存在的暂存、消失的移除。 | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | 按对象 id 注册条目，支持逗号形式与旧式三参数形式（可重复；`--cacheinfo=<值>` 以 129 拒绝）。 | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
 | `--again [<pathspec>...]` | 重新暂存与 `HEAD` 不同的 stage-0 索引条目（无 `HEAD` 时全部 stage-0）；消费其后全部参数作为 pathspec（无参数时默认当前目录）；`--again=<值>` 退出 129；`--remove` 仅删除缺失文件；不应用 `--chmod`；`HEAD` 仅本地读取并 fail-closed。 | `libra update-index --remove --again` |
-| `--refresh` | 对照工作树重新 stat index：仅 stat 漂移的条目静默刷新；带 `CE_VALID`（assume-unchanged）位的条目会被跳过且保留标志；内容已修改或文件缺失的条目输出 `<path>: needs update` 并退出 1；未合并条目输出 `<path>: needs merge`。`-q`（抑制输出与退出码）、`--ignore-missing`、`--unmerged` 必须位于 `--refresh` 之前。 | `libra update-index --refresh` |
+| `--refresh` | 对照工作树重新 stat index：仅 stat 漂移的条目静默刷新；带 `CE_VALID`（assume-unchanged）位的条目会被跳过且保留标志。所有 refresh 诊断写 stderr，stdout 保持为空：内容已修改或文件缺失时输出 `<path>: needs update` 并退出 1；未合并条目输出 `<path>: needs merge` 并退出 1。`-q` 抑制 needs-update 诊断及其退出 1 结果；对未合并条目只抑制诊断，refresh 仍退出 1。`--unmerged` 则直接跳过未合并条目。`-q`、`--ignore-missing`、`--unmerged` 必须位于 `--refresh` 之前。 | `libra update-index --refresh` |
 | `--really-refresh` | 与 `--refresh` 类似，但会对带 `CE_VALID`（assume-unchanged）位的条目重新核对工作树，存在差异时清除该位并报告 `needs update`（`PLM-05`）。 | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | 对随后（直至被覆盖）的位置路径与 `--stdin` 路径翻转可执行位；不触碰工作树文件。 | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | 记录对象 id，但暂存路径不写入 blob。 | `libra update-index --add --info-only new.txt` |
@@ -102,7 +102,7 @@ libra update-index --remove --again src/
 
 # 对照工作树刷新 index 的 stat 缓存
 libra update-index --refresh
-libra update-index -q --refresh        # 永不退出 1
+libra update-index -q --refresh        # 静默；未合并条目仍退出 1
 
 # 从 stdin 直接写入未合并 stage 条目
 printf '100644 %s 3\tfoo\n' "$OID" | libra update-index --index-info

@@ -34,7 +34,7 @@ use crate::utils::pathspec::PathspecSet;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RefreshOptions {
     /// `-q`: suppress the `<path>: needs update` report and its exit code.
-    /// Like git, `needs merge` is still reported.
+    /// Also suppress `<path>: needs merge`, but retain the unmerged exit code.
     pub quiet: bool,
     /// `--ignore-missing`: skip entries whose worktree file is gone.
     pub ignore_missing: bool,
@@ -76,7 +76,7 @@ pub struct RefreshReport {
     /// Worktree files that are missing: reported as `needs update` too, but
     /// tracked separately so `--ignore-missing` handling stays explicit.
     pub missing: Vec<PathBuf>,
-    /// Unmerged paths: `<path>: needs merge` (reported even under `-q`).
+    /// Unmerged paths: `<path>: needs merge` (suppressed under `-q`).
     pub needs_merge: Vec<PathBuf>,
     /// Every reportable path in candidate (index) order, so `update-index
     /// --refresh` can render `needs update`/`needs merge` lines interleaved
@@ -1015,8 +1015,9 @@ pub fn filter_refresh_candidates(files: &[PathBuf], pathspecs: &PathspecSet) -> 
 /// `needs_update` / `missing` / `needs_merge` and decides the exit code.
 ///
 /// Boundary conditions:
-/// - Unmerged paths (any stage-1/2/3 entry) are reported once and never
-///   refreshed; `--unmerged` skips them silently.
+/// - Unmerged paths (any stage-1/2/3 entry) are reported once unless quiet and
+///   never refreshed; quiet retains their error status, while `--unmerged`
+///   skips them silently.
 /// - Skip-worktree entries are skipped silently, as git's
 ///   `refresh_cache_ent` does.
 /// - A missing worktree file is reported unless `ignore_missing` is set.
@@ -1049,10 +1050,13 @@ pub fn refresh_candidates(
             if options.allow_unmerged {
                 continue;
             }
-            report.needs_merge.push(candidate.clone());
-            report
-                .events
-                .push((candidate.clone(), RefreshEventKind::NeedsMerge));
+            if !options.quiet {
+                report.needs_merge.push(candidate.clone());
+                report
+                    .events
+                    .push((candidate.clone(), RefreshEventKind::NeedsMerge));
+            }
+            // `-q` hides the diagnostic, not the unmerged failure itself.
             report.has_errors = true;
             continue;
         }

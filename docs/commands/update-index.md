@@ -137,7 +137,7 @@ agent cleanup fail closed while repair remains pending. With
 | `--add --remove` | Both permissions at once: stage what exists, drop what is gone. | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | Register an entry from an object id using either the comma form or legacy 3-argument form (repeatable; `--cacheinfo=<value>` is refused with exit 129). | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
 | `--again [<pathspec>...]` | Re-stage stage-0 index entries to update entries that differ from `HEAD` (or all stage-0 entries when `HEAD` is unborn). Consumes all remaining tokens as pathspecs (defaults to current directory when omitted); `--again=<value>` exits 129; `--remove` drops only missing files; `--chmod` is ignored; `HEAD` reads stay local and fail closed with `LBR-REPO-002`. | `libra update-index --remove --again` |
-| `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; entries marked assume-unchanged (`CE_VALID`) are skipped without clearing the bit; a modified or missing file prints `<path>: needs update` and exits 1. Unmerged entries print `<path>: needs merge`. Options `-q` (suppress output and the exit code), `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
+| `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; entries marked assume-unchanged (`CE_VALID`) are skipped without clearing the bit. All refresh diagnostics go to stderr and stdout stays empty: a modified or missing file prints `<path>: needs update` and exits 1, while an unmerged entry prints `<path>: needs merge` and exits 1. `-q` suppresses needs-update output and its exit-1 result; for an unmerged entry it suppresses only the diagnostic and refresh still exits 1. `--unmerged` skips unmerged entries instead. Options `-q`, `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
 | `--really-refresh` | Like `--refresh`, but re-checks entries marked assume-unchanged (`CE_VALID`) against the working tree, clearing the bit and reporting `needs update` when a file differs (`PLM-05`). | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | Flip the executable bit on the positional (and `--stdin`) paths that follow it until overridden. The working-tree file is untouched. | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | Record object ids without storing the blobs through the staging path. | `libra update-index --add --info-only new.txt` |
@@ -186,7 +186,7 @@ libra update-index --no-skip-worktree s.txt
 
 # Refresh the index stat cache against the working tree
 libra update-index --refresh
-libra update-index -q --refresh        # never exits 1
+libra update-index -q --refresh        # quiet; unmerged entries still exit 1
 
 # Write unmerged stage entries straight from stdin
 printf '100644 %s 3\tfoo\n' "$OID" | libra update-index --index-info
