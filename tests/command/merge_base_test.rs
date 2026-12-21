@@ -470,6 +470,49 @@ fn merge_base_all_three_commits_tc3443() {
     assert_eq!(g_got, g_exp, "Git 2.56.0 reference check");
 }
 
+/// Issue #1262: a single independent tip is already the reduced set.
+#[test]
+fn merge_base_independent_single_commit() {
+    let repo = create_committed_repo_via_cli();
+    let head = rev_parse(&repo, "HEAD");
+    let out = run_libra_command(&["merge-base", "--independent", "HEAD"], repo.path());
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "singleton --independent failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        format!("{head}\n").into_bytes(),
+        "singleton --independent must print exactly the resolved commit"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "singleton --independent stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Issue #1262: Git treats this exact option combination as fatal (128).
+#[test]
+fn merge_base_is_ancestor_all_conflict() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &["merge-base", "--is-ancestor", "--all", "HEAD", "HEAD"],
+        repo.path(),
+    );
+
+    assert_eq!(out.status.code(), Some(128));
+    assert!(out.stdout.is_empty(), "conflict must not print a base");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("error: --is-ancestor and --all cannot be combined"),
+        "conflict diagnostic mismatch:\n{stderr}"
+    );
+}
+
 /// CSR2-10 (#720 / AC4 / `TC-3444..3446`, `TC-3448` / `t6010#13/#14/#15/#17`):
 /// `--is-ancestor` exit codes (0/0/1 for ancestor/self/diverged; 129 for 0 or 1
 /// args; 128 + `"--is-ancestor takes exactly two commits"` for 3+ args), plus

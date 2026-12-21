@@ -51,8 +51,8 @@ pub struct MergeBaseArgs {
     pub fork_point: bool,
 
     /// The commits (branch, tag, `HEAD`, or object id). Two for a plain
-    /// query, two or more for `--octopus`/`--independent`, exactly two for
-    /// `--fork-point`.
+    /// query, two or more for `--octopus`, one or more for `--independent`,
+    /// exactly two for `--fork-point`.
     #[clap(value_name = "COMMIT")]
     pub commits: Vec<String>,
 }
@@ -173,7 +173,8 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
     if args.is_ancestor && args.all {
         return Err(
             CliError::command_usage("--is-ancestor and --all cannot be combined")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
         );
     }
     if args.is_ancestor {
@@ -196,7 +197,9 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-    } else if args.commits.len() < 2 {
+    } else if args.commits.len() < 2
+        && !(args.independent && args.commits.len() == 1)
+    {
         return Err(usage(if args.octopus || args.independent {
             format!(
                 "merge-base {} requires at least two commits, got {}",
