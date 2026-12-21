@@ -53,7 +53,10 @@ When a target ref is missing or not symbolic:
   `ref <name> is not a symbolic ref`.
 - `-q` / `--quiet` exits `1` silently (empty stdout and stderr) in human mode,
   and exits `1` with empty stdout and a structured `LBR-CLI-003` error envelope
-  on stderr in `--json` mode.
+  on stderr in `--json` mode. A successful quiet read still prints the target;
+  this subcommand flag suppresses only unsuccessful-read diagnostics in human
+  mode. The global form `libra --quiet symbolic-ref HEAD` instead suppresses
+  successful stdout.
 - `-d` / `--delete` removes an existing non-`HEAD` symbolic ref silently (exit
   `0`) and refuses direct or missing refs with exit `128` (`Cannot delete
   <name>, not a symbolic ref`) and zero writes.

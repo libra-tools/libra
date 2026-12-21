@@ -17,6 +17,31 @@ fn symbolic_ref_head_prints_full_ref() {
 }
 
 #[test]
+fn symbolic_ref_quiet_success_still_prints_target() {
+    let repo = tempdir().expect("failed to create repository root");
+    init_repo_via_cli(repo.path());
+
+    let output = run_libra_command(&["symbolic-ref", "--quiet", "HEAD"], repo.path());
+    assert_cli_success(&output, "symbolic-ref --quiet HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "refs/heads/main"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn symbolic_ref_global_quiet_suppresses_successful_target() {
+    let repo = tempdir().expect("failed to create repository root");
+    init_repo_via_cli(repo.path());
+
+    let output = run_libra_command(&["--quiet", "symbolic-ref", "HEAD"], repo.path());
+    assert_cli_success(&output, "libra --quiet symbolic-ref HEAD");
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn symbolic_ref_short_head_prints_branch_name() {
     let repo = tempdir().expect("failed to create repository root");
     init_repo_via_cli(repo.path());

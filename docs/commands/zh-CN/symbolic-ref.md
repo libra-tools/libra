@@ -22,7 +22,7 @@ libra symbolic-ref (-d | --delete) <name>
 
 当目标不存在或不是符号引用时：
 - 非 `HEAD` 普通与 `--short` 读取以退出码 `128`（`LBR-CLI-003`）失败，诊断包含 `ref <name> is not a symbolic ref`。
-- `-q` / `--quiet` 在人类模式下静默退出 `1`（stdout 与 stderr 均为空）；在 `--json` 模式下退出 `1`，stdout 为空，stderr 仅输出 `LBR-CLI-003` 结构化错误 envelope。
+- `-q` / `--quiet` 在人类模式下静默退出 `1`（stdout 与 stderr 均为空）；在 `--json` 模式下退出 `1`，stdout 为空，stderr 仅输出 `LBR-CLI-003` 结构化错误 envelope。成功的 quiet 读取仍打印目标；该子命令选项在人类模式下只抑制不成功读取的诊断。全局形式 `libra --quiet symbolic-ref HEAD` 则抑制成功时的 stdout。
 - `-d` / `--delete` 成功删除非 `HEAD` 符号引用时静默退出 `0`；对直接引用或不存在的名称以退出码 `128` 拒绝（`Cannot delete <name>, not a symbolic ref`）且零写入。
 
 ## 选项
