@@ -37,6 +37,35 @@ fn test_rev_parse_head_resolves_commit() {
 }
 
 #[test]
+fn test_rev_parse_head_resolves_multi_hop_symbolic_branch_chain() {
+    let repo = create_committed_repo_via_cli();
+    let expected = run_libra_command(&["rev-parse", "--verify", "HEAD"], repo.path());
+    assert_cli_success(&expected, "rev-parse HEAD before adding symbolic hops");
+    let expected = String::from_utf8_lossy(&expected.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            repo.path(),
+        ),
+        "alias to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/heads/alias"], repo.path()),
+        "HEAD to alias",
+    );
+
+    for args in [
+        &["rev-parse", "HEAD"][..],
+        &["rev-parse", "--verify", "HEAD"][..],
+    ] {
+        let output = run_libra_command(args, repo.path());
+        assert_cli_success(&output, "rev-parse HEAD through a multi-hop chain");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
+#[test]
 fn test_rev_parse_short_head_returns_non_ambiguous_hash() {
     let repo = create_committed_repo_via_cli();
 
