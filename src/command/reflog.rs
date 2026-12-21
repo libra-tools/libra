@@ -23,6 +23,7 @@ use crate::{
         db::get_db_conn_instance,
         log::date_parser::parse_date,
         model::reflog::Model,
+        pseudo_ref::PseudoRef,
         reflog::{
             ExpireCutoff, ExpireOptions, ExpireResult, HEAD, PruneReason, PrunedEntry, Reflog,
             ReflogError, collect_reachable, expire_defaults_with_conn, expire_reflog, is_expired,
@@ -33,6 +34,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
         pager::Pager,
+        util::{self, CommitBaseError},
     },
 };
 
@@ -420,7 +422,28 @@ async fn handle_show(
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
         })?;
 
+    let requested_ref_name = ref_name;
     let ref_name = parse_ref_name(ref_name).await;
+    match util::resolve_object_spec_typed(&ref_name).await {
+        Ok(_) => {}
+        Err(
+            CommitBaseError::HeadUnborn
+            | CommitBaseError::InvalidReference(_)
+            | CommitBaseError::Ambiguous { .. },
+        ) => return Err(unknown_reflog_ref_error(requested_ref_name)),
+        Err(CommitBaseError::ReadFailure(detail)) => {
+            return Err(CliError::fatal(format!(
+                "failed to resolve reflog ref '{requested_ref_name}': {detail}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Err(CommitBaseError::CorruptReference(detail)) => {
+            return Err(CliError::fatal(format!(
+                "failed to resolve reflog ref '{requested_ref_name}': {detail}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+    }
     let logs = match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
         CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
     })? {
@@ -521,6 +544,14 @@ fn build_reflog_show_output(
     })
 }
 
+fn unknown_reflog_ref_error(ref_name: &str) -> CliError {
+    CliError::fatal(format!(
+        "ambiguous argument '{ref_name}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+    ))
+    .with_exit_code(128)
+    .with_stable_code(StableErrorCode::CliInvalidTarget)
+}
+
 pub(crate) fn reflog_subject(log: &Model, message: &str) -> String {
     let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
     if log.action == "commit" && log.old_oid == zero_oid {
@@ -609,8 +640,8 @@ fn build_reflog_entry(
 
 // `partial_ref_name` is the branch name entered by the user.
 async fn parse_ref_name(partial_ref_name: &str) -> String {
-    if partial_ref_name == HEAD {
-        return HEAD.to_string();
+    if partial_ref_name == HEAD || PseudoRef::parse(partial_ref_name).is_some() {
+        return partial_ref_name.to_string();
     }
     if partial_ref_name.starts_with("refs/") {
         return partial_ref_name.to_string();
