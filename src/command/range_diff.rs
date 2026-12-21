@@ -76,6 +76,8 @@ pub(crate) const MAX_RANGE_DIFF_METADATA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_REMERGE_PARENT_COMMIT_BYTES: u64 = 32 * 1024 * 1024;
 /// ANSI reset sequence matching Git output.
 const ANSI_RESET: &str = "\x1b[m";
+/// Sentinel stored by clap when bare `--abbrev` is passed without `=<n>`.
+const BARE_ABBREV_SENTINEL: &str = "\0";
 
 /// `--help` examples shown in `libra range-diff --help` output.
 pub const RANGE_DIFF_EXAMPLES: &str = "\
@@ -85,6 +87,8 @@ EXAMPLES:
     libra range-diff base v1 v2                 Compare base..v1 against base..v2
     libra range-diff --creation-factor=80 v1...v2
                                                 Prefer pairing divergent commits over delete+add
+    libra range-diff --abbrev=10 v1...v2        Show ten-character object IDs
+    libra range-diff --stat v1...v2             Show normalized-patch diffstat only
     libra range-diff --left-only v1...v2        Omit commits unique to the right range
     libra range-diff --no-dual-color v1...v2    Render outer diff colors without dim/bold inner lines";
 
@@ -95,6 +99,21 @@ pub struct RangeDiffArgs {
     /// Weight of creation/deletion cost relative to diff size as a percentage (default: 60).
     #[clap(long = "creation-factor", value_name = "PERCENT", default_value_t = 60)]
     pub creation_factor: u32,
+
+    /// Abbreviate object IDs to at least <n> hex characters (default 7; 0 shows full IDs).
+    #[clap(
+        long = "abbrev",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = BARE_ABBREV_SENTINEL,
+        value_name = "n",
+        overrides_with = "no_abbrev"
+    )]
+    pub abbrev: Option<String>,
+
+    /// Show full object IDs (equivalent to --abbrev=0).
+    #[clap(long = "no-abbrev", overrides_with = "abbrev")]
+    pub no_abbrev: bool,
 
     /// Highlight both outer and inner diff changes with dual colors (default).
     #[clap(long = "dual-color", overrides_with = "no_dual_color")]
@@ -136,12 +155,23 @@ pub struct RangeDiffArgs {
     pub remerge_diff: bool,
 
     /// Suppress diff-of-diffs output and print only commit correspondence lines.
-    #[clap(short = 's', long = "no-patch")]
+    #[clap(short = 's', long = "no-patch", overrides_with = "stat")]
     pub no_patch: bool,
+
+    /// Show a diffstat of the two normalized patches instead of the patch body.
+    #[clap(long = "stat", overrides_with = "no_patch")]
+    pub stat: bool,
 
     /// Revisions or ranges to compare (`<rev1>...<rev2>`, `<range1> <range2>`, or `<base> <rev1> <rev2>`).
     #[clap(value_name = "REV", required = true)]
     pub revisions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeDiffAbbrev {
+    Default,
+    Width(usize),
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +349,7 @@ pub async fn execute(args: RangeDiffArgs) {
 /// Safe entry point returning structured [`CliError`] for unified exit/error handling.
 pub async fn execute_safe(args: RangeDiffArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    let abbrev = parse_range_diff_abbrev(&args)?;
 
     let diff_merge_style = parse_diff_merge_style(&args)?;
     let (left_spec, right_spec) = resolve_range_specs(&args.revisions).await?;
@@ -365,7 +396,7 @@ pub async fn execute_safe(args: RangeDiffArgs, output: &OutputConfig) -> CliResu
         args.creation_factor,
         args.left_only,
         args.right_only,
-        args.no_patch,
+        args.no_patch && !args.stat,
     );
 
     if output.is_json() {
@@ -389,7 +420,7 @@ pub async fn execute_safe(args: RangeDiffArgs, output: &OutputConfig) -> CliResu
         .chain(right_collected.iter())
         .map(|c| c.id)
         .collect();
-    let short_len = compute_short_oid_len(&all_oids);
+    let short_len = compute_oid_display_len(&all_oids, abbrev);
     let idx_width = left_collected
         .len()
         .max(right_collected.len())
@@ -401,14 +432,56 @@ pub async fn execute_safe(args: RangeDiffArgs, output: &OutputConfig) -> CliResu
     for entry in &entries {
         let header = format_entry_header(entry, idx_width, short_len, colors.as_ref());
         pager.write_line(&header)?;
-        for line in &entry.diff_lines {
-            let formatted = format_diff_of_diff_line(line, colors.as_ref(), dual_color);
-            pager.write_line(&formatted)?;
+        if args.stat {
+            let insertions = entry
+                .diff_lines
+                .iter()
+                .filter(|line| matches!(line, DiffOfDiffLine::Insert(_)))
+                .count();
+            let deletions = entry
+                .diff_lines
+                .iter()
+                .filter(|line| matches!(line, DiffOfDiffLine::Delete(_)))
+                .count();
+            let stat = diff::render::format_range_diff_stat_output(insertions, deletions);
+            for line in stat.lines() {
+                pager.write_line(&format!("    {line}"))?;
+            }
+        } else {
+            for line in &entry.diff_lines {
+                let formatted = format_diff_of_diff_line(line, colors.as_ref(), dual_color);
+                pager.write_line(&formatted)?;
+            }
         }
     }
     pager.finish()?;
 
     Ok(())
+}
+
+fn parse_range_diff_abbrev(args: &RangeDiffArgs) -> CliResult<RangeDiffAbbrev> {
+    if args.no_abbrev {
+        return Ok(RangeDiffAbbrev::Full);
+    }
+    let Some(raw) = args.abbrev.as_deref() else {
+        return Ok(RangeDiffAbbrev::Default);
+    };
+    if raw == BARE_ABBREV_SENTINEL {
+        return Ok(RangeDiffAbbrev::Default);
+    }
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CliError::command_usage(
+            "option `abbrev' expects a numerical value",
+        ));
+    }
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        CliError::command_usage("option `abbrev' expects a numerical value")
+    })?;
+    if parsed == 0 {
+        Ok(RangeDiffAbbrev::Full)
+    } else {
+        Ok(RangeDiffAbbrev::Width(parsed))
+    }
 }
 
 fn parse_diff_merge_style(args: &RangeDiffArgs) -> CliResult<DiffMergeStyle> {
@@ -2225,14 +2298,32 @@ fn compute_diff_of_diffs(left: &CollectedCommit, right: &CollectedCommit) -> Vec
     out
 }
 
-fn compute_short_oid_len(oids: &[ObjectHash]) -> usize {
+fn compute_oid_display_len(oids: &[ObjectHash], abbrev: RangeDiffAbbrev) -> usize {
+    let full_len = oids
+        .first()
+        .map(|oid| oid.to_string().len())
+        .unwrap_or(64);
+    match abbrev {
+        RangeDiffAbbrev::Full => full_len,
+        RangeDiffAbbrev::Default => compute_short_oid_len_with_min(oids, full_len, None),
+        RangeDiffAbbrev::Width(width) => {
+            compute_short_oid_len_with_min(oids, full_len, Some(width.max(4).min(full_len)))
+        }
+    }
+}
+
+fn compute_short_oid_len_with_min(
+    oids: &[ObjectHash],
+    full_len: usize,
+    requested_len: Option<usize>,
+) -> usize {
     if oids.is_empty() {
-        return 7;
+        return requested_len.unwrap_or(7).min(full_len);
     }
     let sample = short_display_hash(&oids[0].to_string()).len();
-    let mut min_len = sample.max(7);
+    let mut min_len = requested_len.unwrap_or_else(|| sample.max(7).min(full_len));
     let hexes: Vec<String> = oids.iter().map(ToString::to_string).collect();
-    'len_loop: while min_len < 64 {
+    'len_loop: while min_len < full_len {
         let mut seen: HashMap<&str, &str> = HashMap::new();
         for hex in &hexes {
             let prefix = hex.get(..min_len).unwrap_or(hex.as_str());
