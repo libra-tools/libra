@@ -990,6 +990,86 @@ fn reflog_root_and_later_commit_subjects_match_git() {
     assert_eq!(entries[1]["summary"], "commit (initial): base");
 }
 
+#[test]
+fn reflog_update_ref_subjects_are_exactly_the_reason() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base_output = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&base_output, "rev-parse base");
+    let base = String::from_utf8(base_output.stdout)
+        .expect("base object id is UTF-8")
+        .trim()
+        .to_owned();
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "second", "--no-verify"],
+            p,
+        ),
+        "second commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "-m",
+                "manual update",
+                "HEAD",
+                &base,
+            ],
+            p,
+        ),
+        "update-ref with reason",
+    );
+
+    for ref_name in ["HEAD", "refs/heads/main"] {
+        let output = run_libra_command(&["reflog", "show", ref_name, "--format=%gs", "-n", "1"], p);
+        assert_cli_success(&output, "update-ref custom subject");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "manual update"
+        );
+    }
+
+    let log_walk = run_libra_command(&["log", "-g", "--format=%gs", "-n", "1"], p);
+    assert_cli_success(&log_walk, "log -g update-ref subject");
+    assert_eq!(
+        String::from_utf8_lossy(&log_walk.stdout).trim(),
+        "manual update"
+    );
+
+    let json = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/main", "-n", "1"],
+        p,
+    );
+    assert_cli_success(&json, "update-ref JSON subject");
+    assert_eq!(
+        parse_json_stdout(&json)["data"]["entries"][0]["summary"],
+        "manual update"
+    );
+
+    let batch = format!("create refs/heads/stdin-note {base}\n");
+    assert_cli_success(
+        &run_libra_command_with_stdin(&["update-ref", "-m", "stdin note", "--stdin"], p, &batch),
+        "stdin update-ref with reason",
+    );
+    let stdin_subject = run_libra_command(
+        &[
+            "reflog",
+            "show",
+            "refs/heads/stdin-note",
+            "--format=%gs",
+            "-n",
+            "1",
+        ],
+        p,
+    );
+    assert_cli_success(&stdin_subject, "stdin update-ref custom subject");
+    assert_eq!(
+        String::from_utf8_lossy(&stdin_subject.stdout).trim(),
+        "stdin note"
+    );
+}
+
 #[cfg(feature = "storage-redb")]
 #[test]
 fn test_gc_expires_tag_reflogs_on_redb() {

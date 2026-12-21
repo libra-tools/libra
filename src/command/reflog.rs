@@ -525,6 +525,8 @@ pub(crate) fn reflog_subject(log: &Model, message: &str) -> String {
     let zero_oid = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
     if log.action == "commit" && log.old_oid == zero_oid {
         format!("commit (initial): {message}")
+    } else if log.action == "update-ref" {
+        message.to_string()
     } else {
         format!("{}: {message}", log.action)
     }
