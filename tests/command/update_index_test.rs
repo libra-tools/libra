@@ -1097,17 +1097,44 @@ fn update_index_refresh_clears_legacy_assume_valid() {
     );
 }
 
-/// UI-03 C1/C2: `--chmod=(+|-)x` applies positionally to the paths that
-/// follow it (git t2107:93-97 matrix).
+/// UI-03 C1/C2 and #1269: `--chmod=(+|-)x` applies positionally to the
+/// paths that follow it (git t2107:93-97 matrix). B starts executable so a
+/// dropped second `--chmod` cannot hide behind an already-satisfied mode.
 #[test]
 fn update_index_chmod_matrix_positional() {
     let repo = init_repo();
-    super::configure_identity_via_cli(repo.path());
-    write_and_commit(repo.path(), "a.txt", "a\n");
-    write_and_commit(repo.path(), "b.txt", "b\n");
+    fs::write(repo.path().join("A"), "a\n").expect("write A");
+    fs::write(repo.path().join("B"), "b\n").expect("write B");
+    let output = run_libra_command(&["add", "A", "B"], repo.path());
+    assert!(
+        output.status.success(),
+        "add A B failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Make the second transition observable: both the verbose line and the
+    // 100755 -> 100644 mode change require processing the second --chmod.
+    let output = run_libra_command(&["update-index", "--chmod=+x", "B"], repo.path());
+    assert!(
+        output.status.success(),
+        "B chmod setup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        index_mode_of(repo.path(), "B"),
+        "100755",
+        "B must start executable"
+    );
 
     let output = run_libra_command(
-        &["update-index", "--chmod=+x", "a.txt", "--chmod=-x", "b.txt"],
+        &[
+            "update-index",
+            "--verbose",
+            "--chmod=+x",
+            "A",
+            "--chmod=-x",
+            "B",
+        ],
         repo.path(),
     );
     assert!(
@@ -1115,20 +1142,30 @@ fn update_index_chmod_matrix_positional() {
         "chmod matrix failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let chmod_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("chmod "))
+        .collect();
     assert_eq!(
-        index_mode_of(repo.path(), "a.txt"),
-        "100755",
-        "a.txt must be +x"
+        chmod_lines,
+        vec!["chmod +x 'A'", "chmod -x 'B'"],
+        "both positional chmod actions must be reported; stdout: {stdout}"
     );
     assert_eq!(
-        index_mode_of(repo.path(), "b.txt"),
+        index_mode_of(repo.path(), "A"),
+        "100755",
+        "A must be +x"
+    );
+    assert_eq!(
+        index_mode_of(repo.path(), "B"),
         "100644",
-        "b.txt must be -x"
+        "B must be -x"
     );
 
     // The same flag persists across following paths until overridden.
     let output = run_libra_command(
-        &["update-index", "--chmod=+x", "a.txt", "b.txt"],
+        &["update-index", "--chmod=+x", "A", "B"],
         repo.path(),
     );
     assert!(
@@ -1136,9 +1173,9 @@ fn update_index_chmod_matrix_positional() {
         "chmod persistence failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(index_mode_of(repo.path(), "a.txt"), "100755");
+    assert_eq!(index_mode_of(repo.path(), "A"), "100755");
     assert_eq!(
-        index_mode_of(repo.path(), "b.txt"),
+        index_mode_of(repo.path(), "B"),
         "100755",
         "flag persists"
     );
