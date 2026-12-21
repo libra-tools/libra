@@ -984,6 +984,63 @@ fn test_checkout_json_treeish_separator_path_restores_index_and_worktree() {
 }
 
 #[test]
+fn test_checkout_head_rejects_staged_new_path_without_mutation() {
+    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("candidate.txt"), "staged content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "candidate.txt"], p),
+        "add staged-new candidate",
+    );
+
+    let snapshot = || {
+        let status = run_libra_command(&["status", "--porcelain", "-z"], p);
+        assert_cli_success(&status, "snapshot status");
+        let index = run_libra_command(&["ls-files", "--stage"], p);
+        assert_cli_success(&index, "snapshot index");
+        (
+            status.stdout,
+            index.stdout,
+            std::fs::read(p.join("candidate.txt")).unwrap(),
+        )
+    };
+    let before = snapshot();
+
+    let output = run_libra_command(&["checkout", "HEAD", "--", "candidate.txt"], p);
+    assert!(!output.status.success(), "unmatched HEAD path must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pathspec 'candidate.txt' did not match any files"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(snapshot(), before, "failed checkout must not mutate state");
+
+    std::fs::write(p.join("candidate.txt"), "worktree edit\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "candidate.txt"], p),
+        "checkout staged-new path from index",
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("candidate.txt")).unwrap(),
+        "staged content\n"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["checkout", "--no-overlay", "HEAD", "--", "candidate.txt"],
+            p,
+        ),
+        "no-overlay removes source-missing staged-new path",
+    );
+    assert!(!p.join("candidate.txt").exists());
+    let index = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&index, "index after no-overlay");
+    assert!(!String::from_utf8_lossy(&index.stdout).contains("candidate.txt"));
+}
+
+#[test]
 fn test_checkout_machine_separator_path_outputs_single_json_line() {
     use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
 

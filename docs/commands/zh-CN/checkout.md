@@ -37,7 +37,7 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 路径恢复**有、无** `--` 分隔符都可以，与 Git 一致：
 
 - `libra checkout <path>`：当 `<path>` 不是分支/tag/提交、但命中已跟踪的索引条目时，按 Git 的消歧规则从索引恢复该路径；包含仓库根目录与子目录中的 `.`（只恢复当前目录下的已跟踪文件、保留未跟踪文件且不触碰引用与 reflog）及目录前缀；能解析为分支的 token 仍然按分支处理。
-- `libra checkout <tree-ish> <path>`：从该版本同时恢复索引与工作树。
+- `libra checkout <tree-ish> <path>`：从该版本同时恢复索引与工作树。默认 overlay 模式下，每个正向 pathspec 必须命中来源 tree；仅存在于索引的暂存新增路径不能使来源中缺失的路径生效，拒绝时索引与工作树均保持不变。使用 `--no-overlay` 时，命中且缺失于来源的已跟踪路径会从索引与工作树中删除，与 Git 一致。
 - `libra checkout -- <path>`：**始终**按路径处理，即使存在同名分支（这正是分隔符的作用）。`--` 后的 pathspec 使用与 `libra restore` 相同的共享 Git 风格匹配器：普通前缀、通配符 pathspec，以及 `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic 都会生效；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
 
 如果恢复的路径在来源 tree 中是符号链接，Libra 会在支持 symlink 的平台上恢复为真正的 symlink，而不是写入一个普通文件。链接内容按 blob 字节作为目标路径保存；不会跟随或打开该目标。

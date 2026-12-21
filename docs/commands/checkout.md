@@ -42,6 +42,10 @@ Path restoration works with **or** without the `--` separator, like Git:
   current directory while preserving untracked files and leaving refs/reflog untouched) and
   directory prefixes. A token that *does* resolve to a branch keeps the branch meaning.
 - `libra checkout <tree-ish> <path>` restores the path from that revision (index + worktree).
+  In the default overlay mode, each positive pathspec must match the source tree; an index-only
+  staged addition does not make a path absent from the source valid, and rejection leaves both
+  index and worktree unchanged. With `--no-overlay`, a matching tracked path absent from the
+  source is instead removed from both index and worktree, matching Git.
 - `libra checkout -- <path>` **always** means a path, even when a branch of the same name
   exists — that is what the separator is for. The pathspecs after `--` use the same shared Git-style matcher as `libra restore`: plain prefixes, wildcard pathspecs, and `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic are honored. Wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
 
