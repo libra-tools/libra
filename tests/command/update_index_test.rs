@@ -1110,6 +1110,121 @@ fn update_index_refresh_clears_legacy_assume_valid() {
     );
 }
 
+#[test]
+fn update_index_chmod_verbose_reports_noop() {
+    let repo = init_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["config", "set", "core.fileMode", "true"], repo.path()),
+        "enable fileMode",
+    );
+    fs::write(repo.path().join("A"), "").expect("write A");
+    fs::write(repo.path().join("B"), "").expect("write B");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "A", "B"], repo.path()),
+        "add A B",
+    );
+
+    let output = run_libra_command(
+        &[
+            "update-index",
+            "--verbose",
+            "--chmod=+x",
+            "A",
+            "--chmod=-x",
+            "B",
+        ],
+        repo.path(),
+    );
+    super::assert_cli_success(&output, "chmod fresh A and B");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "add 'A'\nchmod +x 'A'\nadd 'B'\nchmod -x 'B'\n"
+    );
+    assert_eq!(index_mode_of(repo.path(), "A"), "100755");
+    assert_eq!(index_mode_of(repo.path(), "B"), "100644");
+
+    let noop = run_libra_command(
+        &[
+            "update-index",
+            "--verbose",
+            "--chmod=+x",
+            "A",
+            "--chmod=-x",
+            "B",
+        ],
+        repo.path(),
+    );
+    super::assert_cli_success(&noop, "chmod no-op A and B");
+    assert_eq!(
+        String::from_utf8_lossy(&noop.stdout),
+        "add 'A'\nchmod +x 'A'\nadd 'B'\nchmod -x 'B'\n"
+    );
+    assert_eq!(index_mode_of(repo.path(), "A"), "100755");
+    assert_eq!(index_mode_of(repo.path(), "B"), "100644");
+}
+
+#[test]
+fn update_index_chmod_noop_verbose_and_json_boundaries() {
+    let repo = init_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["config", "set", "core.fileMode", "true"], repo.path()),
+        "enable fileMode",
+    );
+    fs::write(repo.path().join("plain"), "").expect("write plain");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "plain"], repo.path()),
+        "add plain",
+    );
+
+    let json = run_libra_command(
+        &["--json", "update-index", "--verbose", "--chmod=-x", "plain"],
+        repo.path(),
+    );
+    super::assert_cli_success(&json, "JSON no-op chmod");
+    let parsed = super::parse_json_stdout(&json);
+    assert_eq!(parsed["data"]["updated"], 1);
+    let quiet = run_libra_command(
+        &["update-index", "-q", "--verbose", "--chmod=-x", "plain"],
+        repo.path(),
+    );
+    super::assert_cli_success(&quiet, "quiet no-op chmod");
+    assert!(quiet.stdout.is_empty());
+
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let repo = init_repo();
+        super::assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "true"], repo.path()),
+            "enable fileMode",
+        );
+        fs::write(repo.path().join("marked"), "").expect("write marked");
+        super::assert_cli_success(
+            &run_libra_command(&["add", "marked"], repo.path()),
+            "add marked",
+        );
+        super::assert_cli_success(
+            &run_libra_command(&["update-index", flag, "marked"], repo.path()),
+            "mark entry",
+        );
+        let output = run_libra_command(
+            &["update-index", "--verbose", "--chmod=-x", "marked"],
+            repo.path(),
+        );
+        super::assert_cli_success(&output, "marked no-op chmod");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "add 'marked'\nchmod -x 'marked'\n"
+        );
+        assert_eq!(index_mode_of(repo.path(), "marked"), "100644");
+
+        let json = run_libra_command(
+            &["--json", "update-index", "--chmod=-x", "marked"],
+            repo.path(),
+        );
+        super::assert_cli_success(&json, "marked JSON no-op chmod");
+        assert_eq!(super::parse_json_stdout(&json)["data"]["updated"], 0);
+    }
+}
+
 /// UI-03 C1/C2 and #1269: `--chmod=(+|-)x` applies positionally to the
 /// paths that follow it (git t2107:93-97 matrix). B starts executable so a
 /// dropped second `--chmod` cannot hide behind an already-satisfied mode.
