@@ -14,7 +14,8 @@ libra merge-tree --stdin [OPTIONS]
 
 `libra merge-tree` 完全在内存中执行三方合并（支持重命名检测、目录重命名推断与 `-X` 策略选项），不会读取或改写工作树、`.libra/index`、`HEAD` 或任何引用。
 
-- **`--write-tree`**（默认模式）：计算共同祖先（或使用 `--merge-base <TREE_ISH>` 指定的基树），在内存中合并 `<branch1>` 与 `<branch2>` 并把结果 blob/tree 写入仓库对象库；无冲突时打印结果顶层 tree OID 并退出 `0`，存在冲突时打印结果 tree OID、冲突阶段条目与冲突消息并退出 `1`。
+- **`--write-tree`**（默认模式）：计算共同祖先（或使用 `--merge-base <TREE_ISH>` 指定的基树），在内存中合并 `<branch1>` 与 `<branch2>`；非 quiet 模式把结果 blob/tree 写入仓库对象库。无冲突时打印结果顶层 tree OID 并退出 `0`，存在冲突时打印结果 tree OID、冲突阶段条目与冲突消息并退出 `1`。
+- **`--quiet`**：执行同一合并，但不持久化新 blob 或 tree。普通人类输出模式下，clean/conflict 结果的 stdout 与 stderr 都为零字节，退出码仍分别为 `0`/`1`；致命参数或仓库错误仍按原有方式诊断。若显式请求结构化输出，结果仍包含确定性计算出的 tree OID，但 quiet 模式不会持久化该树。
 - **`--trivial-merge`**：传统 3 参数（`<base-tree> <branch1> <branch2>`）只读三方合并检查模式，不向对象库写入任何新 tree，退出 `0`。
 - **`--stdin`**：隐含 `-z`，从标准输入读取 `[<base> -- ]<branch1> <branch2>` 合并请求（输入上限 `16 MiB` / `1,024` 条记录，`--json` 模式另限 `32 MiB` 批处理结果留存内存），按 `1\0`/`0\0` NUL 分隔协议流式输出每条合并结果并退出 `0`。
 - 遵循 `merge.renames` / `diff.renames`、`merge.renameLimit` / `diff.renameLimit`、`merge.directoryRenames`、`merge.conflictStyle`、`merge.default`、`merge.renormalize` 与 `core.quotePath` 配置（默认重命名上限 `7000`、单个 blob 上限 `64 MiB`）。
@@ -36,7 +37,7 @@ libra merge-tree --stdin [OPTIONS]
 | `--allow-unrelated-histories` | | 允许合并没有共同历史的两个分支 | 关闭 |
 | `-z` | `-z` | 使用 NUL 字节分隔冲突路径与消息字段替代换行 | 关闭 |
 | `--stdin` | | 从标准输入读取合并请求（`[<base> -- ]<branch1> <branch2>`），隐含 `-z` | 关闭 |
-| `-q, --quiet` | `-q` | 抑制全部标准输出，仅返回合并退出码 | 关闭 |
+| `-q, --quiet` | `-q` | 抑制普通 clean/conflict 输出、不写入新对象，仅返回合并退出码 | 关闭 |
 | `-X, --strategy-option <OPTION>` | `-X` | 向三方合并引擎传递策略选项（`ours`、`theirs`、`ignore-space-change`、`ignore-all-space`、`ignore-space-at-eol`、`ignore-cr-at-eol`、`renormalize`、`no-renormalize`） | 无 |
 | `--no-strategy-option` | | 清除先前指定的 `-X` / `--strategy-option` 选项 | 关闭 |
 | `--json` | `-J` | 向 stdout 输出结构化 JSON 信封（`pretty`、`compact`、`ndjson`） | 关闭 |
@@ -102,7 +103,8 @@ libra --json merge-tree main feature
 
 | 功能 | Libra | Git | jj |
 |------|-------|-----|----|
-| `--write-tree` 纯内存写树合并 | 支持（默认） | 支持（默认） | N/A |
+| `--write-tree` 纯内存写树合并 | 支持（默认；非 quiet 模式持久化合并对象） | 支持（默认） | N/A |
+| `--quiet` 零输出/零写入合并 | 支持；保留 clean/conflict 退出码 0/1 | 支持 | N/A |
 | `--trivial-merge` 传统 3 参数模式 | 支持 | 支持 | N/A |
 | `--merge-base`、`--no-messages`、`--name-only`、`--allow-unrelated-histories` | 支持 | 支持 | N/A |
 | `-X` / `--strategy-option`（`ours`/`theirs`/空白/`[no-]renormalize`） | 支持 | 支持 | N/A |

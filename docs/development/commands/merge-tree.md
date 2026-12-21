@@ -14,20 +14,21 @@
 
 - 入口与分发：公开注册于 `src/cli.rs::Commands::MergeTree(command::merge_tree::MergeTreeArgs)`，由 `src/command/mod.rs` 导出 `pub mod merge_tree;`。
 - 源码分层：主模块 `src/command/merge_tree.rs`（`MergeTreeArgs`、`MERGE_TREE_EXAMPLES`、`StageEntry`、`MergeMessageRecord`、`WriteTreeOutcome`、`MergeTreeJsonOutput`、`execute`、`execute_safe`）。
-- 执行路径：通过共同祖先计算（支持 criss-cross / recursive 虚拟合并基树）或显式 `--merge-base` 解析三方树，在内存中结合内容三方合并、重命名与目录重命名检测构造结果树；`--write-tree` 将新增冲突/合并 blob 与 tree 原子写入对象库并返回顶层 tree OID；`--trivial-merge` 仅执行只读三方比较与传统输出。
+- 执行路径：通过共同祖先计算（支持 criss-cross / recursive 虚拟合并基树）或显式 `--merge-base` 解析三方树，在内存中结合内容三方合并、重命名与目录重命名检测构造结果树；非 quiet `--write-tree` 将新增冲突/合并 blob 与 tree 写入对象库并返回顶层 tree OID；`--trivial-merge` 仅执行只读三方比较与传统输出。
+- Quiet 零写入口径：单次与 `--stdin` 都在执行合并前把 effective quiet 转成 `MergeRunParams.persist=false`，合成 blob 仅进入 `virtual_blobs`。最终条目装入不落盘的临时 `Index`，复用 `tree_plumbing::compute_tree_id_from_index` 计算相同嵌套树 OID；该 API 不打开对象存储、不写 tree，也不保存临时 index。因此普通 clean/conflict 人类输出保持零 stdout/stderr，退出码仍为 0/1，结构化结果仍可报告确定性的虚拟 tree OID。
 
 ```mermaid
 flowchart TD
     A["入口与分发<br/>src/cli.rs::Commands::MergeTree"] --> B["CLI 参数与策略解析<br/>src/command/merge_tree.rs"]
     B --> C["解析基树与双分支树<br/>--merge-base / 递归 LCA"]
     C --> D["纯内存三方合并引擎<br/>重命名 / 冲突消息 / -X 策略"]
-    D --> E["--write-tree: 写出对象库树 OID<br/>--trivial-merge: 只读差异输出"]
+    D --> E["非 quiet --write-tree: 持久化对象并返回 OID<br/>quiet: 只计算 OID，不写对象<br/>--trivial-merge: 只读差异输出"]
     E --> F["人类 / -z --stdin / MergeTreeJsonOutput"]
 ```
 
 - 底层操作对象：`ClientStorage`（SHA-1/SHA-256/BLAKE3 树与 blob 读写，支持 SQLite/Redb）、`internal::merge_base`、`ConfigKv`（`merge.*` / `diff.renames` / `core.quotePath`）。
 - 输出与错误契约：通过 `OutputConfig` / `emit_json_data` 输出 `MergeTreeJsonOutput`；单次 `--write-tree` 冲突退出 `1`，无关历史未传 `--allow-unrelated-histories` 或无效目标退出 `128`，CLI 用法错误映射 `LBR-CLI-002`（`129`）。
-- 副作用边界：`--trivial-merge` 严格零写盘；`--write-tree` 仅向对象库写入合并生成的 blob/tree 对象，绝不修改工作树、`.libra/index`、`HEAD` 或任何 ref。
+- 副作用边界：`--trivial-merge` 与 effective quiet `--write-tree` 严格不写对象；非 quiet `--write-tree` 仅向对象库写入合并生成的 blob/tree 对象。所有模式都绝不修改工作树、`.libra/index`、`HEAD` 或任何 ref。
 
 ## 实现历史
 

@@ -1690,6 +1690,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 |---|---|---|---|
 | [`issues/1260.md`](issues/1260.md) | `grep -w` revision search lacks line-number prefixes | **实施中（2026-12-19 06:48:20 UTC）**；指定 worktree detached HEAD `2408fe88ddaf981e21289545dc8ced0510aa872b`；本地实现、5 个 focused 用例与文档已编辑；Cargo 验证待主 Agent 串行执行，未运行不得验收 | `I1260-01` `in-progress` / 验收空；AC=5/8、VER=7/8、S、无依赖；写集为 `src/command/grep.rs`、`tests/command/grep_test.rs`、grep EN/zh-CN/dev 文档、`COMPATIBILITY.md`、本计划与本状态表；未来 independent patch，当前未 bump、未提交、未发布 |
 | [`issues/1264.md`](issues/1264.md) | Git directory/gitfile 作为 clone/fetch/ls-remote 本地源 | **实施中**（2026-12-19 07:51:30 UTC；Git 2.52/安装版 scratch 证明 source 打开基线已存在，窄根因为 local-Git HEAD 排序与 loose symref OID 广告；仅改 `local_client.rs`，新增三命令回归与文档；修改后 Cargo/build/stress/upstream suites 全部 UNRUN，由主代理运行） | I1264-01 `in-progress` / Acceptance 空；只覆盖直接 `.git`、worktree root 与 separate-gitdir gitfile 的精确报告形式；I1044-04/CFP-14 不替代本卡；不做任意仓库发现或 transport 重设计 |
+| [`issues/1271.md`](issues/1271.md) | `merge-tree --quiet` 零输出、零对象写入与 clean/conflict 对象计数不变 | **实施中（2026-12-19 07:11:56 UTC）**；授权检出 `E:\libra-git-fuzz-windows\agent-worktrees\issue1271` 在 `2408fe88ddaf981e21289545dc8ced0510aa872b` detached HEAD；仅本地编辑与 Git scratch/diff 检查，Cargo、上游 TC、网站、提交、推送、发布与 Issue mutation 均未执行 | `I1271-01` `in-progress` / 验收空；写集为 `src/command/merge_tree.rs`、`tests/command/merge_tree_test.rs`、merge-tree EN/zh-CN/development 文档、`COMPATIBILITY.md` 与本计划/状态文件；clean/conflict Git 2.52.0.windows.1 对照已记录，focused Cargo 与 t4301 #2/#5、TC-2012/2013 保持未验收 |
 | [`issues/470.md`](issues/470.md) | 工作树物化丢失可执行位与 mode 变化检测 | 未启动 | FM-01/02/05（3 卡） |
 | [`issues/473.md`](issues/473.md) | `init` 与 Git 对齐 | 对照重开，未再验收 | 活动卡 IN-02、IN-03、IN-13（只补文档）、IN-06、IN-20、IN-07、IN-08、IN-09、IN-18、IN-10、IN-11、IN-19、IN-12 仍 `pending`；IN-01、IN-04、IN-05 为 `landed-frozen` / `no-release`。本行不把旧的已收口句写成 Acceptance |
 | [`issues/474.md`](issues/474.md) | clone 浅克隆完整性、bundle 源、bare 与 mirror 对齐 | **已收口** | CL-01..CL-15 全 `done`/`complete`（`v0.23.47`–`v0.23.54`、`v0.23.57`–`v0.23.63`）；closeout `v0.23.64`（#569）；DEP-CL-07 完成（#474 CLOSED） |
@@ -2070,6 +2071,8 @@ SBX-01..05 `done/locally-accepted`；**发布步按 DEFER-SBX-06 正式延后**�
 ---
 
 ## 四、当前执行指针（next action）
+
+- **2026-12-19 07:11:56 UTC — Issue #1271：** `issues/1271.md` `I1271-01` 为 `in-progress` / 验收空；唯一活动窗口是指定 worktree 的 detached `2408fe88ddaf981e21289545dc8ced0510aa872b`。先完成 quiet in-memory 实现、clean/conflict 对象计数回归与本地文档；本会话只跑 diff/allowlist 检查，下一授权验证会话必须执行卡内 Cargo、fmt/Clippy、上游 t4301 #2/#5 与 TC-2012/TC-2013，未全绿前不得转 `done` 或声称验收。
 
 - **2026-11-20 20261117 批次：** 15 份计划已登记，586 张活动卡中 `CL-01`、`BR-01`、`CL-02`、`DESC-01`、`MP-01`、`DIFF-01`、`LS-01` 已 `done`/`complete`，除 `WC-11a`/`WC-11b`/`WC-11R` 为 `blocked` 外其余 `pending`。首批可按卡级 DAG 开工：`CSR-01`、`CS-01`、`FP-01`、`WC-04`（均须先取得各自写集——`COMPATIBILITY.md`、`src/cli.rs` 或网站——的串行窗口）。`GR-00` 需先完成 `issues/535` supersede 与 `issues/488` 收口；`GII-01` 等 `issues/529#FP-13`；`PM-01` 等 `issues/1048#I1048-05`；`FPG-01` 等 `issues/529#CLOSE-529`；`SA-01` 等 `REL-CS-00` 与 `issues/1041#I1041-06/07`。`REL-CS-00` 是本批关键汇聚点；`WC-11s -> WC-11 -> WC-11a -> WC-11b -> WC-11R` 排在 worktree 链尾，并因等待跨计划 `src/cli.rs` 写者而接近全批末尾。
 

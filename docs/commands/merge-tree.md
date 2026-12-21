@@ -14,7 +14,8 @@ libra merge-tree --stdin [OPTIONS]
 
 `libra merge-tree` merges two trees or commits completely in memory (ORT-style three-way merge with rename detection, directory-rename detection, and `-X` strategy options) without reading or modifying the working tree, `.libra/index`, `HEAD`, or references.
 
-- **`--write-tree`** (default): computes merge base(s) (or uses `--merge-base <TREE_ISH>`), merges `<branch1>` and `<branch2>`, writes any resulting blobs and tree objects to the repository object store, prints the resulting top-level tree OID on clean merge (or OID + conflicted stage/path list + conflict messages on conflicts), and exits `0` (clean) or `1` (unresolved conflicts).
+- **`--write-tree`** (default): computes merge base(s) (or uses `--merge-base <TREE_ISH>`), merges `<branch1>` and `<branch2>`, writes any resulting blobs and tree objects to the repository object store unless quiet mode is active, prints the resulting top-level tree OID on clean merge (or OID + conflicted stage/path list + conflict messages on conflicts), and exits `0` (clean) or `1` (unresolved conflicts).
+- **`--quiet`**: performs the same merge without persisting new blobs or trees. Ordinary clean and conflicted human-mode invocations emit zero stdout/stderr bytes and retain exit `0`/`1`; fatal usage or repository errors still use their normal diagnostics. A structured-output result, if explicitly requested, contains the deterministic computed tree OID even though quiet mode does not persist that tree.
 - **`--trivial-merge`**: performs the legacy read-only three-way diff/merge inspection over three explicit trees (`<base-tree> <branch1> <branch2>`) without writing any tree object, exiting `0`.
 - **`--stdin`**: implies `-z`, reads line-separated merge requests of the form `[<base> -- ]<branch1> <branch2>` (capped at `16 MiB` input / `1,024` records, plus a `32 MiB` retained batch outcome cap under `--json`), prints `<clean-bit 0|1><tree-oid>...` NUL-delimited records per merge, and exits `0`.
 - Honors `merge.renames` / `diff.renames`, `merge.renameLimit` / `diff.renameLimit`, `merge.directoryRenames`, `merge.conflictStyle`, `merge.default`, `merge.renormalize`, and `core.quotePath` (with bounded rename/blob caps: `7000` default rename limit, `64 MiB` blob rename cap).
@@ -36,7 +37,7 @@ Related commands: [`libra merge`](merge.md), [`libra merge-base`](merge-base.md)
 | `--allow-unrelated-histories` | | Allow merging two branches that share no common history | Off |
 | `-z` | `-z` | Separate conflicted paths and message fields with NUL bytes instead of newlines | Off |
 | `--stdin` | | Read merges from standard input (`[<base> -- ]<branch1> <branch2>`), implying `-z` | Off |
-| `-q, --quiet` | `-q` | Suppress all standard output and return only the merge exit status | Off |
+| `-q, --quiet` | `-q` | Suppress ordinary clean/conflict output, write no new objects, and return only the merge exit status | Off |
 | `-X, --strategy-option <OPTION>` | `-X` | Pass an option through to the three-way merge engine (`ours`, `theirs`, `ignore-space-change`, `ignore-all-space`, `ignore-space-at-eol`, `ignore-cr-at-eol`, `renormalize`, `no-renormalize`) | None |
 | `--no-strategy-option` | | Clear previously specified `-X` / `--strategy-option` values | Off |
 | `--json` | `-J` | Emit structured JSON envelope to stdout (`pretty`, `compact`, `ndjson`) | Off |
@@ -102,7 +103,8 @@ Depending on mode and outcome, `data` may include:
 
 | Feature | Libra | Git | jj |
 |---------|-------|-----|----|
-| `--write-tree` pure in-memory merge | Supported (default) | Supported (default) | N/A |
+| `--write-tree` pure in-memory merge | Supported (default; non-quiet persists merged objects) | Supported (default) | N/A |
+| `--quiet` zero-output/zero-write merge | Supported; clean/conflict exit 0/1 preserved | Supported | N/A |
 | `--trivial-merge` legacy 3-arg mode | Supported | Supported | N/A |
 | `--merge-base`, `--no-messages`, `--name-only`, `--allow-unrelated-histories` | Supported | Supported | N/A |
 | `-X` / `--strategy-option` (`ours`/`theirs`/whitespace/`[no-]renormalize`) | Supported | Supported | N/A |
