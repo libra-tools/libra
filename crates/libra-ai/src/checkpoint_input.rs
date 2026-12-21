@@ -3919,6 +3919,7 @@ mod scoped_io {
                             return;
                         }
                         let mut permissions = metadata.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
                         permissions.set_readonly(false);
                         fs::set_permissions(path, permissions).unwrap();
                         if metadata.is_dir() {

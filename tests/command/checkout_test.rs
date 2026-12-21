@@ -8226,6 +8226,7 @@ fn csr11_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String) {
 
 /// CSR-11 (V1 / AC1–AC3): `checkout -f HEAD~1` does not follow a leading symlink
 /// when deleting tracked paths absent from the target tree.
+#[cfg(unix)]
 #[test]
 fn force_checkout_does_not_follow_leading_symlink() {
     #[cfg(not(unix))]
@@ -8736,6 +8737,7 @@ fn csr14_setup_pair() -> (
 /// CSR-14 (V1 / AC1–AC3): `checkout --force HEAD` replaces a leading directory
 /// symlink with a real directory without modifying `<ext>`, and non-force
 /// `checkout t` never writes into `<ext>`.
+#[cfg(unix)]
 #[test]
 fn force_replaces_leading_dir_symlink() {
     #[cfg(not(unix))]
@@ -12466,6 +12468,7 @@ fn count_checkout_worker_starts(trace_path: &std::path::Path) -> usize {
 /// tracked filtered files while preserving untracked files, omits
 /// `Filtering content` under `--no-progress`, emits `Filtering content` under
 /// `--quiet --progress`, and fails closed when a required filter crashes.
+#[cfg(unix)]
 #[test]
 fn checkout_delayed_filter_progress_tc0314() {
     #[cfg(not(unix))]
@@ -12843,6 +12846,7 @@ fn checkout_file_to_dir_typechange_tc1901() {
 /// with a real directory `D/`, restores `D/A.t` and `D/B.t` via 2 parallel
 /// checkout workers (recorded in `GIT_TRACE2_EVENT`), and never touches
 /// `untracked/`; non-force checkout fails closed with 0 workers.
+#[cfg(unix)]
 #[test]
 fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
     #[cfg(not(unix))]

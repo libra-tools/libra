@@ -4,7 +4,9 @@
 //! a deterministic downloader, so it covers both a fresh install and the
 //! same-version early-return path without contacting the release service.
 
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Command;
 
 #[cfg(unix)]
 #[test]

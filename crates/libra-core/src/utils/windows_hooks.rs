@@ -260,7 +260,7 @@ pub fn parse_windows_shebang(bytes: &[u8]) -> Option<WindowsShebang> {
         let mut env_tokens = args.into_iter();
         let mut target = None;
         let mut target_args = Vec::new();
-        while let Some(token) = env_tokens.next() {
+        for token in env_tokens.by_ref() {
             if token == "-S" || token == "--" || token.starts_with('-') || token.contains('=') {
                 continue;
             }
@@ -355,15 +355,13 @@ fn find_git_for_windows_script_host(executable_name: &str) -> Option<PathBuf> {
     }
     if let Some(git) =
         find_windows_program_on_path("git.exe").or_else(|| find_windows_program_on_path("git"))
+        && let Some(cmd_dir) = git.parent()
+        && cmd_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cmd"))
+        && let Some(root) = cmd_dir.parent()
     {
-        if let Some(cmd_dir) = git.parent()
-            && cmd_dir
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("cmd"))
-            && let Some(root) = cmd_dir.parent()
-        {
-            roots.push(root.to_path_buf());
-        }
+        roots.push(root.to_path_buf());
     }
     roots.push(PathBuf::from(r"C:\Program Files\Git"));
     roots.push(PathBuf::from(r"C:\Program Files (x86)\Git"));

@@ -30,6 +30,8 @@ use std::{
 use flate2::{Compression, write::ZlibEncoder};
 #[cfg(feature = "storage-sqlite")]
 use https_fixture::{LoopbackHttpsFixture, ServerState, SubjectFixture};
+#[cfg(all(unix, feature = "storage-sqlite"))]
+use libra::command::cloud::managed_snapshot::ArchiveCatalogV1;
 use libra::command::cloud::managed_snapshot::{
     ATOMIC_BOUNDARY_MARKER_FILE, AtomicBoundaryMarker, CanonicalManifestPage,
     MANAGED_STAGING_ROOT_DIR, MAX_OCCURRENCES_PER_PAGE, MAX_PAGE_BYTES, MAX_ROWS_PER_PAGE,
@@ -41,8 +43,8 @@ use libra::command::cloud::managed_snapshot::{
 use libra::command::cloud::{
     managed_restore::ManagedRestoreOutput,
     managed_snapshot::{
-        ArchiveCatalogV1, CaptureMode, LogicalDatabaseExport, LogicalSqlValue, ManagedExportReport,
-        ManagedProfile, ManagedSnapshotArgs, QuarantinedControlsManifest, StagedManagedSnapshot,
+        CaptureMode, LogicalDatabaseExport, LogicalSqlValue, ManagedExportReport, ManagedProfile,
+        ManagedSnapshotArgs, QuarantinedControlsManifest, StagedManagedSnapshot,
         atomic_rename_no_overwrite, build_staged_managed_snapshot,
         build_staged_managed_snapshot_with_hooks, is_execution_surface_config_key,
     },

@@ -39,21 +39,24 @@ pub(crate) enum WorkerIdentityError {
 pub(crate) struct PendingAliasConflict;
 
 pub(crate) fn transient_io_failure(error: &std::io::Error) -> bool {
-    if matches!(
+    let standard_transient = matches!(
         error.kind(),
         std::io::ErrorKind::Interrupted
             | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::TimedOut
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    return matches!(
-        error.raw_os_error(),
-        Some(libc::EIO | libc::EBUSY | libc::ENFILE | libc::EMFILE | libc::ENOMEM)
     );
+    #[cfg(unix)]
+    {
+        standard_transient
+            || matches!(
+                error.raw_os_error(),
+                Some(libc::EIO | libc::EBUSY | libc::ENFILE | libc::EMFILE | libc::ENOMEM)
+            )
+    }
     #[cfg(not(unix))]
-    false
+    {
+        standard_transient
+    }
 }
 
 fn transient_identity_error(error: &anyhow::Error, deadline: Instant) -> bool {

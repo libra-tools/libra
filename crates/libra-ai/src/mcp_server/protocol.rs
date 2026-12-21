@@ -521,6 +521,7 @@ struct SpanFields {
 
 /// Build the sanitized `agent.mcp.request` tracing span for raw JSON-RPC bytes
 /// received over HTTP or stdio (MC-22).
+#[cfg(unix)]
 pub(crate) fn request_span_for_bytes(
     bytes: &[u8],
     repository_id: &str,
@@ -724,6 +725,7 @@ fn handle_bytes(session: &mut Session, bytes: &[u8], rate_admitted: Option<bool>
 
 /// Dispatch one stateless legacy HTTP request without requiring a prior
 /// `initialize` handshake (ADR-MC-04).
+#[cfg(unix)]
 pub(crate) fn handle_stateless_legacy(
     session: &Session,
     id: Value,
@@ -739,6 +741,7 @@ pub(crate) fn handle_stateless_legacy(
 
 /// Dispatch one stateless modern (`2026-07-28`) HTTP request after HTTP
 /// routing headers and `_meta` have been validated (ADR-MC-04, MC-14).
+#[cfg(unix)]
 pub(crate) fn handle_stateless_modern(
     session: &Session,
     id: Value,

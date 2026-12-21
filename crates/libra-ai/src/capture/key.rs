@@ -1161,7 +1161,7 @@ const CAPTURE_DEDUP_TEMP_LOCK_MAX_WAIT_WITHOUT_DEADLINE: Duration = Duration::fr
 /// reclaim only released, attributable entries without racing an active one.
 /// Windows uses protected ACLs and handle-relative, no-replace publication.
 /// Other targets fail closed without falling back to path-based key I/O.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, all(unix, feature = "test-support")))]
 pub(crate) fn load_capture_dedup_secret(
     storage_path: &Path,
 ) -> Result<[u8; CAPTURE_DEDUP_SECRET_BYTES]> {

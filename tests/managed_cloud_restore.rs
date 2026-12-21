@@ -5,6 +5,8 @@
 #[path = "helpers/managed_storage_https_server.rs"]
 mod https_fixture;
 
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -13,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,

@@ -14,16 +14,17 @@
 //! reported as needing update (content/mode/type changed). Entries are never
 //! given a hash that does not identify a real blob.
 
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
-use git_internal::internal::{
-    index::{Index, IndexEntry, Time},
-    object::blob::Blob,
-};
+use git_internal::internal::index::{Index, IndexEntry, Time};
+#[cfg(unix)]
+use git_internal::internal::object::blob::Blob;
 
 use crate::utils::pathspec::PathspecSet;
 
@@ -470,6 +471,8 @@ fn refresh_unchanged_tracked_core(
     preserve_assume_valid: bool,
     honor_failpoint: bool,
 ) -> Result<UnchangedRefresh, RefreshBeneathError> {
+    #[cfg(not(unix))]
+    let _ = file_mode;
     let root = crate::utils::beneath::open_root(workdir).map_err(|err| {
         let msg = format!("failed to open working directory: {err}");
         RefreshBeneathError::new(msg, err)
@@ -1192,20 +1195,19 @@ fn stat_matches(metadata: &fs::Metadata, index: &Index, name: &str) -> bool {
     let (disk_ctime, disk_mtime) = stat_times(metadata);
     let entry_ctime = git_internal::internal::index::Time::from_system_time(disk_ctime);
     let entry_mtime = git_internal::internal::index::Time::from_system_time(disk_mtime);
-    if entry.ctime != entry_ctime || entry.mtime != entry_mtime {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        entry.dev == metadata.dev() as u32
-            && entry.ino == metadata.ino() as u32
-            && entry.uid == metadata.uid()
-            && entry.gid == metadata.gid()
-    }
-    #[cfg(not(unix))]
-    {
-        true
+    entry.ctime == entry_ctime && entry.mtime == entry_mtime && {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.dev == metadata.dev() as u32
+                && entry.ino == metadata.ino() as u32
+                && entry.uid == metadata.uid()
+                && entry.gid == metadata.gid()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
 }
 

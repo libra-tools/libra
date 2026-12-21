@@ -5,17 +5,24 @@
 //! Runs against the real `libra` binary in isolated temporary repositories so
 //! all tests execute safely in parallel without `#[serial]`.
 
+#[cfg(unix)]
 use std::{
     collections::HashMap,
-    fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     net::{SocketAddr, TcpStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    path::PathBuf,
+    process::Child,
     sync::mpsc,
     time::Duration,
 };
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
 
+#[cfg(unix)]
 use base64::Engine as _;
 use serde_json::{Value, json};
 

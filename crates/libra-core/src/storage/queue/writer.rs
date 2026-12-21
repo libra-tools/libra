@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
 use super::is_eftype_errno;
 #[cfg(test)]
 use crate::storage::queue::segment::{
@@ -2612,7 +2613,7 @@ mod non_unix_writer {
                 return Err(StorageBackendError::io(context, io::Error::last_os_error()));
             }
             // SAFETY: `handle` is exclusively owned here and validated immediately via handle.
-            let file = unsafe { File::from_raw_handle(handle as *mut std::ffi::c_void) };
+            let file = unsafe { File::from_raw_handle(handle) };
             verify_handle_regular_file(file.as_raw_handle() as HANDLE, subject)?;
             Ok(file)
         }

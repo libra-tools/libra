@@ -6,9 +6,10 @@ use tempfile::{TempDir, tempdir};
 
 use super::{
     assert_cli_success, commit_file, configure_identity_via_cli, create_committed_repo_via_cli,
-    head_commit, init_repo_via_cli, parse_cli_error_stderr, run_libra_command,
-    run_libra_command_with_env, run_libra_command_with_stdin,
+    head_commit, init_repo_via_cli, run_libra_command, run_libra_command_with_stdin,
 };
+#[cfg(unix)]
+use super::{parse_cli_error_stderr, run_libra_command_with_env};
 
 fn divergent_merge_repo(with_vault_key: bool) -> TempDir {
     let repo = tempdir().expect("create merge signing repository");
@@ -439,6 +440,7 @@ fn merge_default_unsigned_with_vault_key() {
     );
 }
 
+#[cfg(unix)]
 fn require_merge_host_tool(tool: &str) {
     let ok = std::process::Command::new("sh")
         .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
@@ -447,6 +449,7 @@ fn require_merge_host_tool(tool: &str) {
     assert!(ok, "required host tool '{tool}' is not installed");
 }
 
+#[cfg(unix)]
 #[cfg(feature = "storage-sqlite")]
 async fn merge_capture_snap_if_sqlite(root: &Path) -> Option<super::super::snapshot::RepoSnapshot> {
     if root.join(".libra/libra.db").exists() {
@@ -460,6 +463,7 @@ async fn merge_capture_snap_if_sqlite(root: &Path) -> Option<super::super::snaps
     }
 }
 
+#[cfg(unix)]
 #[cfg(feature = "storage-sqlite")]
 async fn merge_assert_snap_eq_if_sqlite(
     root: &Path,
@@ -477,6 +481,7 @@ async fn merge_assert_snap_eq_if_sqlite(
     }
 }
 
+#[cfg(unix)]
 fn run_libra_stdin_bytes(args: &[&str], cwd: &Path, stdin_bytes: &[u8]) -> std::process::Output {
     use std::io::Write;
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
@@ -507,6 +512,7 @@ fn run_libra_stdin_bytes(args: &[&str], cwd: &Path, stdin_bytes: &[u8]) -> std::
     child.wait_with_output().expect("wait libra")
 }
 
+#[cfg(unix)]
 fn libra_hash_object_raw(repo: &Path, obj_type: &str, bytes: &[u8]) -> String {
     let out = run_libra_stdin_bytes(
         &["hash-object", "-w", "-t", obj_type, "--stdin"],
@@ -520,12 +526,14 @@ fn libra_hash_object_raw(repo: &Path, obj_type: &str, bytes: &[u8]) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 fn libra_cat_file_raw(repo: &Path, obj_type: &str, spec: &str) -> Vec<u8> {
     let out = run_libra_command(&["cat-file", obj_type, spec], repo);
     assert_cli_success(&out, &format!("libra cat-file {obj_type} {spec}"));
     out.stdout
 }
 
+#[cfg(unix)]
 fn git_hash_object_raw(git_repo: &Path, git_home: &Path, obj_type: &str, bytes: &[u8]) -> String {
     use std::io::Write;
     let mut child = std::process::Command::new("git")
@@ -553,6 +561,7 @@ fn git_hash_object_raw(git_repo: &Path, git_home: &Path, obj_type: &str, bytes: 
         .to_string()
 }
 
+#[cfg(unix)]
 fn assert_head_is_merge_commit(repo: &Path, context: &str) {
     let raw = String::from_utf8(libra_cat_file_raw(repo, "commit", "HEAD")).expect("utf8 commit");
     let parent_count = raw
@@ -570,6 +579,7 @@ fn assert_head_is_merge_commit(repo: &Path, context: &str) {
 
 /// Seed a Libra repo (`--vault false`) with a `base` commit and a diverged
 /// `main` commit; returns `(repo_dir, base_oid, main_oid)`.
+#[cfg(unix)]
 fn init_diverged_unsigned_merge_repo() -> (TempDir, String, String) {
     let repo = tempdir().expect("create merge verify repo");
     let root = repo.path();
@@ -590,6 +600,7 @@ fn init_diverged_unsigned_merge_repo() -> (TempDir, String, String) {
 /// and import the resulting blob/tree/commit objects + branch ref back into
 /// `libra_repo`. Returns the new tip commit OID.
 #[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
 fn import_git_signed_branch(
     libra_repo: &Path,
     base_oid: &str,
@@ -689,6 +700,7 @@ fn import_git_signed_branch(
     tip_oid
 }
 
+#[cfg(unix)]
 fn create_tampered_branch_from(
     libra_repo: &Path,
     src_oid: &str,
@@ -778,6 +790,7 @@ fn setup_gpg_trust_fixture() -> (TempDir, String, String, String) {
     (gnupg_dir, fpr_k, fpr_m, fpr_u)
 }
 
+#[cfg(unix)]
 fn generate_ssh_keypair(dir: &Path, name: &str) -> (std::path::PathBuf, String) {
     let priv_path = dir.join(name);
     let out = std::process::Command::new("ssh-keygen")

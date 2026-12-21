@@ -1899,7 +1899,7 @@ fn read_codex_discovery_directory(
         );
         ensure_before_deadline(deadline)?;
     }
-    entries.sort_unstable_by(|left, right| right.file_name().cmp(&left.file_name()));
+    entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.file_name()));
     Ok(entries)
 }
 

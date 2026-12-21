@@ -231,7 +231,7 @@ impl FilterProcess {
         self.aborted
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_max_available_paths_bytes(&mut self, limit: usize) {
         self.max_available_paths_bytes = limit;
     }
@@ -1124,6 +1124,7 @@ fn build_shell_command(_command: &str) -> io::Result<Command> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
 
     use tempfile::tempdir;

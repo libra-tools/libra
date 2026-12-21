@@ -1868,6 +1868,7 @@ async fn agent_trailer_opt_in_links_scoped_codex_session_and_flag_omits_only_tra
             .expect("read suppressed links"),
         vec!["codex__linked"]
     );
+    #[cfg(unix)]
     let journal_path =
         libra::internal::ai::commit_journal::journal_path(&repo.path().join(".libra"));
     let (records, bad_tail) =
@@ -8370,6 +8371,7 @@ fn cs_write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> std::p
     path
 }
 
+#[cfg(unix)]
 fn cs_require_host_tool(tool: &str) {
     let ok = std::process::Command::new("sh")
         .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
@@ -8378,6 +8380,7 @@ fn cs_require_host_tool(tool: &str) {
     assert!(ok, "required host tool '{tool}' is not installed");
 }
 
+#[cfg(unix)]
 fn cs_extract_gpgsig_and_unsigned_payload(raw_commit: &[u8]) -> (String, Vec<u8>) {
     let raw_str = String::from_utf8(raw_commit.to_vec()).expect("utf8 raw commit");
     let (headers, body) = raw_str
@@ -8763,6 +8766,7 @@ fn cs_start_isolated_ssh_agent(sock_path: &std::path::Path) -> TestSshAgentGuard
     );
 }
 
+#[cfg(unix)]
 fn cs_ssh_keygen_ed25519(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, String) {
     let priv_path = dir.join(name);
     let out = std::process::Command::new("ssh-keygen")
@@ -8789,6 +8793,7 @@ fn cs_ssh_keygen_ed25519(dir: &std::path::Path, name: &str) -> (std::path::PathB
     (priv_path, pub_text)
 }
 
+#[cfg(unix)]
 fn cs_git_verify_commit_ssh(raw_commit: &[u8], allowed_pub: &str) -> std::process::Output {
     let td = tempdir().expect("temp git verify dir");
     let git_repo = td.path().join("repo");

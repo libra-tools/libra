@@ -9620,7 +9620,7 @@ fn apply_index_and_worktree_with_snapshot_locked<'a>(
     Ok(guard)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn apply_index_and_worktree_with_snapshot<'a>(
     root: &'a PinnedWorktreeRoot,
@@ -12964,8 +12964,7 @@ mod tests {
                 &pre,
                 &mut created,
             )
-            .err()
-            .expect("write through junction ancestor must fail");
+            .expect_err("write through junction ancestor must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
             fs::read(&outside_file).expect("outside intact after write attempt"),
@@ -12973,8 +12972,7 @@ mod tests {
         );
         let err = root
             .unlink_file(Path::new("escape/secret.txt"))
-            .err()
-            .expect("unlink through junction ancestor must fail");
+            .expect_err("unlink through junction ancestor must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
             fs::read(&outside_file).expect("outside intact after unlink attempt"),

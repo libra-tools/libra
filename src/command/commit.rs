@@ -8049,6 +8049,7 @@ pub(crate) async fn verify_commit_signature_detailed(
 
 /// Verify the OpenPGP or SSH signature embedded in `commit`'s `gpgsig` header
 /// and return its status (including parsed trust level on `Good`).
+#[cfg(unix)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn verify_commit_signature(
     commit: &Commit,
@@ -11312,6 +11313,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn require_tool_for_signing_test(tool: &str) {
         let ok = std::process::Command::new("sh")
             .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
@@ -11334,6 +11336,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     async fn init_isolated_signing_test_repo(
         repo_dir: &std::path::Path,
         home_dir: &std::path::Path,
@@ -11371,6 +11374,7 @@ mod tests {
         (cwd_guard, home_guard, global_guard, system_guard)
     }
 
+    #[cfg(unix)]
     fn gpg_generate_key_with_ownertrust(
         gnupg_home: &std::path::Path,
         uid: &str,
@@ -11432,6 +11436,7 @@ mod tests {
         fpr
     }
 
+    #[cfg(unix)]
     fn gpg_build_signed_commit(
         gnupg_home: &std::path::Path,
         fpr: &str,
@@ -11471,6 +11476,7 @@ mod tests {
         (commit, raw_bytes)
     }
 
+    #[cfg(unix)]
     fn ssh_generate_ed25519_key(dir: &std::path::Path, name: &str) -> (PathBuf, String) {
         let priv_path = dir.join(name);
         let out = std::process::Command::new("ssh-keygen")
@@ -11497,6 +11503,7 @@ mod tests {
         (priv_path, pub_text)
     }
 
+    #[cfg(unix)]
     fn git_create_ssh_signed_commit_object(
         work_root: &std::path::Path,
         name: &str,
@@ -11547,6 +11554,7 @@ mod tests {
         (commit, raw)
     }
 
+    #[cfg(unix)]
     fn tamper_commit_message_bytes(raw: &[u8], from: &str, to: &str) -> Commit {
         let text = String::from_utf8(raw.to_vec()).expect("utf8 commit");
         let tampered = text.replacen(from, to, 1);

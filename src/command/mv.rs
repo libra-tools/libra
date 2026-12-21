@@ -420,14 +420,16 @@ fn display_rel_path(path: &Path) -> String {
 }
 
 fn is_beneath_symlink_error(err: &io::Error) -> bool {
-    if beneath::is_beneath_reparse_or_escape_error(err) {
-        return true;
+    beneath::is_beneath_reparse_or_escape_error(err) || {
+        #[cfg(unix)]
+        {
+            matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
-    #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV)) {
-        return true;
-    }
-    false
 }
 
 fn reject_path_beyond_symlink(workdir_root: &File, path: &Path, role: &str) -> Result<(), String> {

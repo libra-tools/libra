@@ -18,6 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(unix)]
 use super::is_eftype_errno;
 use crate::storage::{
     capture_store::{CaptureQueueHighwater, CaptureQueueLane, CaptureStore},
@@ -654,9 +655,9 @@ mod non_unix_hw {
         };
 
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
+            Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
             Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+                BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
                 FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
                 FlushFileBuffers, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
@@ -749,7 +750,7 @@ mod non_unix_hw {
                 return Err(StorageBackendError::io(context, io::Error::last_os_error()));
             }
             // SAFETY: `handle` is exclusively owned here and wrapped immediately for RAII cleanup.
-            let file = unsafe { File::from_raw_handle(handle as *mut std::ffi::c_void) };
+            let file = unsafe { File::from_raw_handle(handle) };
             verify_handle_regular_file(file.as_raw_handle() as HANDLE, subject)?;
             Ok(file)
         }

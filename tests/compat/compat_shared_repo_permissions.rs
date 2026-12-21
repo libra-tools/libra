@@ -7,6 +7,8 @@
 //! - No file or directory in `.libra` is world-writable (`mode & 0002 == 0`).
 //! - Owner-only allowlisted files (`vault.db*`) remain strictly owner-only.
 
+#![cfg(unix)]
+
 use std::{fs, path::Path, process::Command};
 
 use tempfile::tempdir;

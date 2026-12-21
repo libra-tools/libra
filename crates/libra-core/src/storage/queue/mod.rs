@@ -43,6 +43,7 @@ use crate::storage::{
 
 /// Whether `code` is the BSD/macOS `EFTYPE` errno. Linux has no such errno, so
 /// the check compiles to `false` there instead of referencing `libc::EFTYPE`.
+#[cfg(unix)]
 pub(crate) fn is_eftype_errno(code: i32) -> bool {
     #[cfg(any(
         target_os = "macos",
@@ -2725,6 +2726,7 @@ pub(super) fn acquire_append_lock_non_unix(queue_root: &Path) -> StorageResult<s
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|e| StorageBackendError::io("open capture queue append.lock", e))?;
     file.lock()
@@ -2863,6 +2865,7 @@ fn cleanup_windows_staging_spool_dir(staging_dir: &Path) {
     ] {
         let p = staging_dir.join(name);
         if let Ok(mut perms) = fs::metadata(&p).map(|m| m.permissions()) {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(&p, perms);
         }
@@ -2998,6 +3001,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&paths.capacity_lock)
             .map_err(|e| StorageBackendError::io("open capture spool capacity.lock", e))?;
         lock_file
@@ -3086,6 +3090,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 Err(e) => {
                     for p in published_this_call.iter().rev() {
                         if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                            #[allow(clippy::permissions_set_readonly_false)]
                             perms.set_readonly(false);
                             let _ = fs::set_permissions(p, perms);
                         }
@@ -3105,6 +3110,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }
@@ -3120,12 +3126,14 @@ fn init_redb_capture_spool_tombstones_non_unix(
                 enforce_windows_readonly(&tmp_path, "mark capture spool tombstone readonly")
             {
                 if let Ok(mut perms) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&tmp_path, perms);
                 }
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }
@@ -3135,12 +3143,14 @@ fn init_redb_capture_spool_tombstones_non_unix(
             }
             if let Err(err) = durable_no_clobber_publish_windows(&tmp_path, &slot_path) {
                 if let Ok(mut perms) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&tmp_path, perms);
                 }
                 let _ = fs::remove_file(&tmp_path);
                 for p in published_this_call.iter().rev() {
                     if let Ok(mut perms) = fs::metadata(p).map(|m| m.permissions()) {
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(p, perms);
                     }

@@ -1060,7 +1060,7 @@ pub(super) enum SegmentCrashPoint {
     AfterReclaimMetaBeforeUnlink,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type BeforeCreateMissingLockHook = Box<dyn FnMut()>;
 
 #[cfg(test)]
@@ -1077,6 +1077,7 @@ pub(super) struct SegmentObserver {
     pub(super) events: Vec<SegmentOpEvent>,
     crash_point: SegmentCrashPoint,
     append_lock_timeout_override: Option<Duration>,
+    #[cfg(unix)]
     before_create_missing_lock: Option<BeforeCreateMissingLockHook>,
     simulate_foreign_reclaim_owner: bool,
     incoming_frame_write_calls: usize,
@@ -1093,6 +1094,7 @@ impl SegmentObserver {
             events: Vec::new(),
             crash_point: SegmentCrashPoint::None,
             append_lock_timeout_override: None,
+            #[cfg(unix)]
             before_create_missing_lock: None,
             simulate_foreign_reclaim_owner: false,
             incoming_frame_write_calls: 0,
@@ -1125,6 +1127,7 @@ impl SegmentObserver {
             .push(SegmentOpEvent::Phase1Classified { lane, kind });
     }
 
+    #[cfg(unix)]
     fn with_before_create_missing_lock(hook: impl FnMut() + 'static) -> Self {
         Self {
             before_create_missing_lock: Some(Box::new(hook)),
@@ -1217,6 +1220,7 @@ impl SegmentObserver {
         }
     }
 
+    #[cfg(unix)]
     fn on_before_create_missing_lock(&mut self) {
         if let Some(hook) = self.before_create_missing_lock.as_mut() {
             hook();
@@ -1620,8 +1624,10 @@ impl SegmentObserver {
     }
 
     #[inline]
+    #[cfg(unix)]
     fn on_before_create_missing_lock(&mut self) {}
 
+    #[cfg(unix)]
     #[inline]
     fn simulate_foreign_reclaim_owner(&self) -> bool {
         false

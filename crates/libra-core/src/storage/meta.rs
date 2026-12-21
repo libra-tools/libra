@@ -496,7 +496,9 @@ fn map_transaction_error(err: TransactionError, context: &'static str) -> Storag
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, path::PathBuf, process::Command, sync::Arc, time::Duration};
+    #[cfg(unix)]
+    use std::fs;
+    use std::{env, path::PathBuf, process::Command, sync::Arc, time::Duration};
 
     use redb::{MultimapTableDefinition, TableDefinition};
     use tempfile::tempdir;

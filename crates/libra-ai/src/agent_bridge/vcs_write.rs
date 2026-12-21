@@ -2485,7 +2485,7 @@ fn read_optional_worktree_bytes(relative: &str) -> Result<Option<(Vec<u8>, u32)>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_bytes_beneath(root: &std::fs::File, relative: &str) -> Result<Vec<u8>, BridgeError> {
     let file = crate::utils::beneath::open_file_beneath_nonblocking(root, Path::new(relative))
         .map_err(|error| {

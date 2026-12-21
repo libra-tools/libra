@@ -4690,7 +4690,9 @@ fn raw_base64_encodes_platform_native_units() {
             .decode(raw_path_base64(Path::new(&name)).expect("encoded"))
             .expect("valid base64");
         let recovered: Vec<u16> = decoded
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(recovered, units, "the exact code units are recoverable");

@@ -2820,7 +2820,7 @@ fn changes_to_be_staged_split_force_with_index(
     Ok((visible, ignored))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use libra_core::internal::status_types::worktree_content_digest;
 pub(crate) use libra_core::internal::status_types::{
     ObservedPath, WorktreeStamp, WorktreeStamps, capture_worktree_entry, capture_worktree_stamp,
@@ -4309,7 +4309,7 @@ mod rename_destination_budget_test {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod capture_budget_test {
     use super::*;
 

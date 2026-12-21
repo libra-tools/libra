@@ -592,7 +592,6 @@ fn upload_pack_default_namespace_works_on_current_backend() {
 struct ExtNamespaceFixture {
     _root: tempfile::TempDir,
     pusher: PathBuf,
-    pushee: PathBuf,
     main_oid: String,
     light_tag_oid: String,
     ann_tag_oid: String,
@@ -664,7 +663,6 @@ fn setup_ext_namespace_fixture() -> ExtNamespaceFixture {
     ExtNamespaceFixture {
         _root: root,
         pusher,
-        pushee,
         main_oid,
         light_tag_oid,
         ann_tag_oid,

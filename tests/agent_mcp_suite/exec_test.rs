@@ -767,6 +767,7 @@ struct ProcessView {
     start: u64,
     state_zombie: bool,
     pgrp: u32,
+    #[cfg(not(windows))]
     ppid: u32,
 }
 
@@ -778,6 +779,7 @@ struct OwnedWorker {
 }
 
 struct PauseCleanupProof {
+    #[cfg_attr(windows, expect(dead_code))]
     own_group: bool,
     worker_not_live: bool,
     worker_reaped: bool,
@@ -1177,7 +1179,6 @@ fn process_view(pid: u32) -> Option<ProcessView> {
             start: ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64),
             state_zombie: exit_code != STILL_ACTIVE as u32,
             pgrp: 0,
-            ppid: 0,
         })
     }
 }

@@ -2305,6 +2305,7 @@ impl Drop for TombstoneTempGuard {
             #[cfg(windows)]
             if let Ok(meta) = fs::metadata(&path) {
                 let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&path, perms);
             }
@@ -2644,6 +2645,7 @@ fn cleanup_stale_fresh_create_temps(scope_dir: &Path) -> StorageResult<bool> {
         #[cfg(windows)]
         if meta.permissions().readonly() {
             let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(&path, perms);
         }
@@ -6750,6 +6752,7 @@ mod tests {
             {
                 if let Ok(meta) = fs::metadata(path) {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                 }
@@ -7681,6 +7684,7 @@ mod tests {
         {
             if let Ok(meta) = fs::metadata(&sqlite_path) {
                 let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&sqlite_path, perms);
             }
@@ -7719,6 +7723,7 @@ mod tests {
                     for f in &self.files {
                         if let Ok(meta) = fs::metadata(f) {
                             let mut perms = meta.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
                             perms.set_readonly(false);
                             let _ = fs::set_permissions(f, perms);
                         }
@@ -9667,6 +9672,7 @@ mod tests {
             {
                 if let Ok(meta) = fs::metadata(path) {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                 }
@@ -9683,6 +9689,7 @@ mod tests {
         let b1_dir = root.path().join("global-boundary-1");
         fs::create_dir_all(&b1_dir).expect("create boundary 1 dir");
         let b1_sqlite = config_sqlite_path_in_scope_dir(&b1_dir);
+        #[cfg(unix)]
         let b1_redb = config_redb_path_in_scope_dir(&b1_dir);
         let b1_stale_tmp = b1_dir.join("config.db.tombstone.99999.0.tmp");
 
@@ -9802,6 +9809,7 @@ mod tests {
         let b2_dir = root.path().join("global-boundary-2");
         fs::create_dir_all(&b2_dir).expect("create boundary 2 dir");
         let b2_sqlite = config_sqlite_path_in_scope_dir(&b2_dir);
+        #[cfg(unix)]
         let b2_redb = config_redb_path_in_scope_dir(&b2_dir);
         let b2_corrupt_tmp = b2_dir.join(format!("{CONFIG_REDB_FILE_NAME}.tmp"));
 
@@ -10257,6 +10265,7 @@ mod tests {
                 {
                     if let Ok(meta) = fs::metadata(path) {
                         let mut perms = meta.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(path, perms);
                     }
@@ -10703,6 +10712,7 @@ mod tests {
             #[cfg(not(unix))]
             if let Ok(meta) = fs::metadata(path) {
                 let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(path, perms);
             }
@@ -11837,6 +11847,7 @@ mod tests {
             #[cfg(not(unix))]
             if let Ok(meta) = fs::metadata(&tomb) {
                 let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&tomb, perms);
             }

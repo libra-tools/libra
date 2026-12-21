@@ -1671,7 +1671,7 @@ pub(crate) async fn reconcile_replace_ref_intent(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_base_dir_no_symlink(
     storage_dir: &Path,
     sanitized_base: &str,
@@ -1710,7 +1710,7 @@ fn validate_replace_base_dir_no_symlink(
     Ok(current)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_dir_no_symlink(storage_dir: &Path) -> CliResult<()> {
     validate_replace_base_dir_no_symlink(storage_dir, REPLACE_PREFIX.trim_end_matches('/'))
         .map(|_| ())
@@ -1727,7 +1727,7 @@ fn active_replace_bases_for_update_ref() -> Vec<String> {
     bases
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_replace_file_no_symlink(file_path: &Path) -> CliResult<()> {
     match std::fs::symlink_metadata(file_path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CliError::io(format!(

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::internal::metadata::{
     ReasoningIdentityKind, ReasoningIdentityRecord, ReasoningIdentityRecordBody,
     ReasoningIdentityRecordContext, ReasoningIdentitySessionMap,

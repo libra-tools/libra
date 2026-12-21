@@ -84,6 +84,7 @@ impl CliFixture {
         output
     }
 
+    #[cfg(unix)]
     fn stdout(&self, args: &[&str]) -> String {
         stdout_text(&self.success(&self.repo, args))
     }
@@ -150,6 +151,7 @@ fn stdout_trim(output: &Output) -> String {
     stdout_text(output).trim().to_string()
 }
 
+#[cfg(unix)]
 fn staged_link_oid(fixture: &CliFixture) -> String {
     let output = fixture.stdout(&["ls-files", "-s", "link"]);
     let line = output

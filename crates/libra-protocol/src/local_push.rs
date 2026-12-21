@@ -350,6 +350,7 @@ fn is_executable_hook(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
+    #[cfg(unix)]
     if !meta.is_file() {
         return false;
     }
@@ -360,7 +361,7 @@ fn is_executable_hook(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
