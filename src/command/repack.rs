@@ -7,7 +7,8 @@
 //! - default: pack the reachable objects that are currently **loose**; existing
 //!   packs are left untouched (an incremental repack).
 //! - `-a` / `--all`: pack **all** reachable objects, including ones already in a
-//!   pack, into a single fresh pack.
+//!   pack, into a single fresh pack, except objects retained in local `.keep`
+//!   packs (the same exclusion applies to `-A`).
 //! - `-d` / `--delete`: after packing, remove the loose objects that now live in
 //!   the new pack; combined with `-a` it also deletes old packs whose objects
 //!   are all covered by the new pack (ADR-MX-08), never before the new pack and
@@ -66,7 +67,8 @@ EXAMPLES:
 #[derive(Parser, Debug)]
 #[command(after_help = REPACK_EXAMPLES)]
 pub struct RepackArgs {
-    /// Pack all reachable objects, including those already stored in a pack.
+    /// Pack all reachable objects, including those already stored in a pack,
+    /// except objects in local packs pinned by a `.keep` sentinel.
     #[arg(short = 'a', long = "all")]
     pub all: bool,
     /// Pack all reachable objects like `-a`, and with `-d` loosen unreachable
@@ -195,7 +197,16 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
     let pack_dir = path::objects().join("pack");
     let pack_all = args.all || args.all_unreachable || args.cruft;
     let to_pack: Vec<ObjectHash> = if pack_all {
-        let mut hashes: Vec<ObjectHash> = reachable.iter().copied().collect();
+        let kept_pack_objects = if args.all || args.all_unreachable {
+            collect_kept_pack_objects(&pack_dir, hash_kind)?
+        } else {
+            HashSet::new()
+        };
+        let mut hashes: Vec<ObjectHash> = reachable
+            .iter()
+            .filter(|hash| !kept_pack_objects.contains(*hash))
+            .copied()
+            .collect();
         if args.local {
             hashes = retain_local_objects(&hashes).await?;
         }
@@ -577,6 +588,78 @@ async fn retain_local_objects(hashes: &[ObjectHash]) -> CliResult<Vec<ObjectHash
         }
     }
     Ok(out)
+}
+
+/// Collect the object ids stored in local packs pinned by a `.keep` sentinel.
+/// `-a` / `-A` exclude this set so their replacement pack does not duplicate
+/// objects that Git requires the kept packs to retain. Only local `pack_dir`
+/// entries are inspected; alternates are never scanned or modified.
+///
+/// A kept pack without a readable, parseable index is an error: continuing
+/// could silently reintroduce its objects into the replacement pack.
+fn collect_kept_pack_objects(
+    pack_dir: &Path,
+    hash_kind: git_internal::hash::HashKind,
+) -> CliResult<HashSet<ObjectHash>> {
+    let entries = match std::fs::read_dir(pack_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HashSet::new());
+        }
+        Err(error) => {
+            return Err(CliError::fatal(format!(
+                "failed to read pack directory '{}': {error}",
+                pack_dir.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    let mut kept_objects = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read pack directory '{}': {error}",
+                pack_dir.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let pack_path = entry.path();
+        if pack_path.extension().is_none_or(|ext| ext != "pack") {
+            continue;
+        }
+
+        let keep_path = pack_path.with_extension("keep");
+        match keep_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to inspect kept-pack sentinel '{}': {error}",
+                    keep_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+
+        let idx_path = pack_path.with_extension("idx");
+        let idx_bytes = std::fs::read(&idx_path).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read kept pack index '{}': {error}",
+                idx_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let hashes = parse_idx_entries(&idx_bytes, hash_kind).ok_or_else(|| {
+            CliError::fatal(format!(
+                "failed to parse kept pack index '{}'",
+                idx_path.display()
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        kept_objects.extend(hashes);
+    }
+    Ok(kept_objects)
 }
 
 /// Delete old packs whose every object is covered by the new pack.

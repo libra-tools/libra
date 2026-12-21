@@ -8,7 +8,7 @@
 
 - 兼容级别：`partial`。
 - Synopsis：`libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet] [--window <N>] [--depth <N>]`。
-- 已支持：`-a`/`--all`（打包全部可达对象；默认只打包 reachable-loose 对象）、`-A`、`-d`/`--delete`（删除已入包的 loose 对象；与 `-a` 组合时删除被完全覆盖的旧 pack，部分覆盖或 `.keep`/borrower 保护时保留）、`-l`/`--local`（跳过 alternates 对象）、`--window`/`--depth`（已接入共享编码器）、`-q`/`--quiet`、`--json`/`--machine`（`data.pack` / `objects_packed` / `loose_removed` / `packs_removed` / `window` / `depth`）。可达性来源与 gc 一致（refs / reflogs / index）。
+- 已支持：`-a`/`--all`（打包全部可达对象，但排除本地 `.keep` packs 中已有的对象；默认只打包 reachable-loose 对象）、`-A`（reachable selection 与 `-a` 相同）、`-d`/`--delete`（删除已入包的 loose 对象；与 `-a` 组合时删除被完全覆盖的旧 pack，部分覆盖或 `.keep`/borrower 保护时保留）、`-l`/`--local`（跳过 alternates 对象）、`--window`/`--depth`（已接入共享编码器）、`-q`/`--quiet`、`--json`/`--machine`（`data.pack` / `objects_packed` / `loose_removed` / `packs_removed` / `window` / `depth`）。可达性来源与 gc 一致（refs / reflogs / index）。
 - `repack -A` 语义（I674-01 / #674）：repack -A is not an alias of -a. With -d it writes unreachable objects from candidate old packs as durable loose objects before deleting the old .pack and .idx. Without -d the packing set matches -a. Failure keeps both old files. A .keep sentinel still retains the pack.
 - 有意收窄（未实现）：几何式 repack（`--geometric`）、bitmap 生成。
 - 退出码：`0`（完成，含「无可打包对象」的 no-op）；非零（仓库外运行、或写包失败）。
@@ -18,7 +18,7 @@
 
 - 入口与分发：`src/cli.rs::Commands::Repack`（可见命令，`after_help = REPACK_EXAMPLES`），分发到 `command::repack::execute_safe`。
 - 源码分层：
-  - `src/command/repack.rs`：参数（`RepackArgs`）、可达集与 loose 集的计算、`-d` 删除、文本/JSON 输出（`RepackOutput`）。
+  - `src/command/repack.rs`：参数（`RepackArgs`）、可达集与 loose 集的计算、`-d` 删除、文本/JSON 输出（`RepackOutput`）。`-a`/`-A` 在本地 `objects/pack` 枚举带 `.keep` 的 `.pack`，用既有 `parse_idx_entries` 一次性构建 kept-object 集合并从 `to_pack` 排除；kept index 缺失、不可读或损坏时 fail closed，且该扫描不进入 alternates。selection 与后续旧 pack 删除是两个独立保护层。
   - `src/internal/pack_writer.rs`：共享写入器。`encode_pack_bytes` 驱动 `git-internal` 的 `PackEncoder`；`encode_hashes_to_pack` 从存储加载对象为 `Entry` 并编码为 pack 字节；`write_pack_with_index` 以自身 trailer checksum 命名 `pack-<sha>.{pack,idx}`，用 `command::index_pack::build_index_v2` 生成索引。
   - 复用 `command::maintenance::{collect_reachable_objects, list_loose_objects, parse_object_hash}`，避免重复实现可达性遍历。
 - 关键正确性：`PackEncoder::new` 在构造时从 thread-local hash kind 播种 trailer hasher，因此必须在 `set_hash_kind` **之后**、于 spawn 的任务内构造，并显式传入 `HashKind`，不依赖跨 `.await` 的 thread-local。这也修复了此前 `maintenance` 手写 writer 的 bug（sha1 硬编码、且把各对象 id 而非 pack 字节混入 trailer，导致产出的包 `index-pack` 校验失败）。
@@ -29,7 +29,7 @@ flowchart TD
     B --> C["collect_reachable_objects<br/>refs/reflogs/index"]
     B --> D["list_loose_objects"]
     C & D --> E{"--all?"}
-    E -->|yes| F["to_pack = 全部可达"]
+    E -->|yes| F["to_pack = 全部可达 − 本地 .keep pack 对象<br/>再应用 -l alternate 过滤"]
     E -->|no| G["to_pack = 可达 ∩ loose"]
     F & G --> H["pack_writer::write_pack_with_index<br/>PackEncoder → pack-<sha>.pack + build_index_v2 → .idx"]
     H --> I{"--delete?"}
