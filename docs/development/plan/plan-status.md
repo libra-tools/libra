@@ -1804,6 +1804,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | [`issues/978.md`](issues/978.md) | `branch.<name>.mergeOptions` 在 `merge` 上生效 | Codex R5 PASS（2026-11-13 17:45:17 UTC）；R1–R4 FAIL 均已修订并保留；未启动且未授权；EX-01 已由 Eli Ma <eli@patch.sh> 批准；**开工门 DEP-I978-06（#817 未完成）未满足，不得开工** | I978-01（1 卡，scope=M，AC=18/8@EX-01，VER=9/8@EX-01） |
 | [`issues/984.md`](issues/984.md) | `merge` 接受 `--no-squash` 取反形式（last-wins） | Codex R1 FAIL（P1×2/P2×1，已修订）、R2 FAIL（P1×1：缺 `--dry-run`/`--restart`/`--quit` 失败用例，已补 AC18–AC20），R3 FAIL（P1×1/P2×2，已修订）、R4 FAIL（P1×1/P2×1：状态行陈旧与 review log 围栏行号已修订），R5 FAIL（P1×1：gpg-sign/no-gpg-sign/signoff 守卫未覆盖，已补 AC21–AC23；P2×1：AC1 描述已修正），R6 FAIL（P2×1：`--quit` 引用更正为 :279-288，已修订），R7 FAIL（P2×1：本行陈旧，已更新），R8 PASS（2026-11-14，P0/P1/P2=0）；未启动且未授权；EX-01 已由 Eli Ma <eli@patch.sh> 批准；**开工门 DEP-I984-03/04 未满足（#974、#978 实现仍未完成），不得开工** | I984-01（1 卡，scope=S，AC=23/8@EX-01，VER=9/8@EX-01） |
 | [`issues/979.md`](issues/979.md) | `--pretty=format:` 不附加终止换行（`%b` 零正文须 0 字节） | Codex R7 PASS（P0=0，P1=0，P2=0）；仅规划、未授权执行；EX-01 仍由 Eli Ma <eli@patch.sh> 于 2026-11-12 批准 | I979-01（1 卡，AC=40/8@EX-01，VER=14/8@EX-01） |
+| [`issues/1267.md`](issues/1267.md) | `commit-tree` 零字节与空白消息精确字节兼容 | **实施中**（2026-12-19 06:48:28 UTC 开工；07:00:08 UTC 主 Agent review correction；隔离 worktree detached at `2408fe88ddaf981e21289545dc8ced0510aa872b`） | `I1267-01` `in-progress` / Acceptance 空；AC=7/8、VER=6/8、scope=S、无依赖/waiver；ADR 已依 Git 2.52.0.windows.1 七项实跑观测改为删除整个消息拒绝 guard，本地测试保留四条零字节路径并新增四条空白成功精确 raw-body 路径。Cargo 验证、实现 review、提交/PR/推送、Issue 修改与发布均未执行，由主 Agent 后续按授权处理 |
 
 ---
 
@@ -1858,6 +1859,13 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | 卡 | Lifecycle / Acceptance | 本地证据与下一动作 |
 |---|---|---|
 | I1262-01 | `in-progress` / 空 | 2026-12-19 06:52:06 UTC；两项最小生产修复与两个 focused 回归按精确四文件写集登记；V1..V4、fmt、严格 Clippy、review、release build、C/D 和最终全量均 UNRUN。主 Agent 须按 `issues/1262.md` 串行验证，未全绿前不得推进 Acceptance 或 Lifecycle。 |
+### issues/1267（`commit-tree` 零字节与空白消息，单卡本地补丁）
+
+2026-12-19 06:48:28 UTC：`I1267-01` 为 `in-progress` / Acceptance 空，基线为隔离 worktree `E:\libra-git-fuzz-windows\agent-worktrees\issue1267` detached at `2408fe88ddaf981e21289545dc8ced0510aa872b`，不得切换分支。Implementation write set=`src/command/commit_tree.rs`、`tests/command/commit_tree_test.rs`、`docs/commands/commit-tree.md`、`docs/commands/zh-CN/commit-tree.md`、`docs/development/commands/commit-tree.md`、`docs/development/gap/lore.md`、`COMPATIBILITY.md`、`docs/development/plan/issues/1267.md`、`docs/development/plan/plan-status.md`。无依赖、无 waiver；本次只做本地编辑，不运行 Cargo，不提交/推送/PR、不修改 Issue、不发布。V1–V6、计划全量、实现 review 与交付全部由主 Agent 后续按授权执行，当前不得标 done/complete。
+
+2026-12-19 07:00:08 UTC review correction：主 Agent 实跑 Git 2.52.0.windows.1 确认裸空/换行/空格加换行 stdin、`-m` 空/换行、空/换行 `-F` 文件全部成功并分别保留零字节、`0a` 或 `2020200a` 消息体，初版非空空白 129 政策不兼容。本地补丁已删除整个 guard，旧换行 129 断言已移除；四条零字节路径仍断言空对象 separator 后 0 字节，新增 `commit_tree_whitespace_messages_preserve_exact_raw_bodies` 对四条空白成功路径断言精确 raw body。ADR、EN/zh-CN 命令文档、开发文档、lore 与 `COMPATIBILITY.md` 已同步；这只是本地源码/测试/文档修正，未运行 Cargo/Libra/stress，Acceptance 继续为空。
+
+2026-12-19 07:11:43 UTC 本地非 Cargo 检查：`git diff --check` PASS；精确 `git status --porcelain=v1` allowlist PASS，仅含本卡八个 tracked 修改路径与新计划文件，HEAD 保持 `2408fe88ddaf981e21289545dc8ced0510aa872b`。上述记录不替代 V1–V6、全量、实现 review 或交付门。
 
 ### plan-20261001-mega-browser-noninteractive（mega2 browser 非交互操作，12 卡全串行）
 

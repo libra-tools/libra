@@ -22,6 +22,26 @@ fn stdout_line(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn assert_raw_commit_message(raw: &[u8], expected_message: &[u8]) {
+    let separator = raw
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .expect("commit header separator");
+    assert_eq!(
+        &raw[separator + 2..],
+        expected_message,
+        "raw commit message bytes differ: {raw:?}"
+    );
+}
+
+fn assert_empty_raw_commit(raw: &[u8]) {
+    assert!(
+        raw.ends_with(b"\n\n"),
+        "raw commit must end at the header separator: {raw:?}"
+    );
+    assert_raw_commit_message(raw, b"");
+}
+
 #[test]
 fn commit_tree_composes_off_worktree() {
     let repo = base_repo();
@@ -149,9 +169,7 @@ fn commit_tree_argument_matrix() {
         "file message\n",
     ));
     assert_eq!(via_f.len(), 40);
-    // Refusals: empty message (D-precedent), bad tree, non-commit parent.
-    let empty = run_libra_command_with_stdin(&["commit-tree", &tree], p, "\n");
-    assert_eq!(empty.status.code(), Some(129), "empty message refused");
+    // Refusals: bad tree and non-commit parent.
     let bad_tree = run_libra_command(&["commit-tree", "deadbeef", "-m", "x"], p);
     assert!(!bad_tree.status.success(), "unresolvable tree refused");
     let blob = stdout_line(&run_libra_command_with_stdin(
@@ -168,6 +186,78 @@ fn commit_tree_argument_matrix() {
         json["data"]["staged"]["new"].as_array().map(Vec::len),
         Some(0),
         "no staged changes appeared: {json}"
+    );
+}
+
+#[test]
+fn commit_tree_empty_message_routes() {
+    let repo = base_repo();
+    let p = repo.path();
+    let tree = stdout_line(&run_libra_command(&["write-tree"], p));
+    let empty_file = p.join("empty-commit-msg.txt");
+    fs::write(&empty_file, b"").expect("write empty message file");
+    let empty_file = empty_file.to_str().expect("UTF-8 message file path");
+
+    let routes = [
+        ("bare empty stdin", vec!["commit-tree", &tree]),
+        ("-m empty string", vec!["commit-tree", &tree, "-m", ""]),
+        ("-F empty stdin", vec!["commit-tree", &tree, "-F", "-"]),
+        (
+            "-F empty regular file",
+            vec!["commit-tree", &tree, "-F", empty_file],
+        ),
+    ];
+
+    for (route, args) in routes {
+        let output = run_libra_command_with_stdin(&args, p, "");
+        assert_cli_success(&output, route);
+        let commit = stdout_line(&output);
+        assert_eq!(commit.len(), 40, "{route} printed a commit OID: {commit}");
+
+        let raw = run_libra_command(&["cat-file", "commit", &commit], p);
+        assert_cli_success(&raw, route);
+        assert_empty_raw_commit(&raw.stdout);
+    }
+}
+
+#[test]
+fn commit_tree_whitespace_messages_preserve_exact_raw_bodies() {
+    let repo = base_repo();
+    let p = repo.path();
+    let tree = stdout_line(&run_libra_command(&["write-tree"], p));
+    let newline_file = p.join("newline-commit-msg.txt");
+    fs::write(&newline_file, b"\n").expect("write newline message file");
+    let newline_file = newline_file.to_str().expect("UTF-8 message file path");
+
+    let assert_route = |route: &str, args: &[&str], stdin: &str, expected_message: &[u8]| {
+        let output = run_libra_command_with_stdin(args, p, stdin);
+        assert_cli_success(&output, route);
+        let commit = stdout_line(&output);
+        assert_eq!(commit.len(), 40, "{route} printed a commit OID: {commit}");
+
+        let raw = run_libra_command(&["cat-file", "commit", &commit], p);
+        assert_cli_success(&raw, route);
+        assert_raw_commit_message(&raw.stdout, expected_message);
+    };
+
+    assert_route("bare newline stdin", &["commit-tree", &tree], "\n", b"\n");
+    assert_route(
+        "bare spaces-plus-newline stdin",
+        &["commit-tree", &tree],
+        "   \n",
+        b"   \n",
+    );
+    assert_route(
+        "-m newline",
+        &["commit-tree", &tree, "-m", "\n"],
+        "",
+        b"\n",
+    );
+    assert_route(
+        "-F newline regular file",
+        &["commit-tree", &tree, "-F", newline_file],
+        "",
+        b"\n",
     );
 }
 

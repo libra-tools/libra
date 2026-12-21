@@ -45,10 +45,16 @@ and all message inputs share a 16 MiB cumulative size limit. Trailer
 blocks from 1.9/1.10 hash verbatim, and `--json` emits
 `{"commit": "<oid>"}`.
 
+Empty and whitespace-only messages are accepted with their exact bytes
+preserved, matching Git plumbing. A zero-byte message is accepted from bare
+empty stdin, `-m ""`, empty `-F -` stdin, or an empty regular `-F <file>`;
+its raw commit object ends at the `\n\n` header/body separator with zero
+message bytes after it. Bare `"\n"` and `"   \n"` stdin, `-m "\n"`, and a
+newline-only `-F <file>` likewise preserve bodies `0a`, `2020200a`, `0a`, and
+`0a` respectively.
+
 ## Intentional differences from Git
 
-- Empty messages are refused (the repo-wide rule; git plumbing accepts them)
-  — replaying foreign history with empty messages is not yet possible.
 - Commits are always unsigned in v1 (git honors `commit.gpgsign` here);
   vault signing is a recorded follow-up.
 - Combining `-m` and `-F` appends all `-m` paragraphs before all `-F`
@@ -62,7 +68,7 @@ blocks from 1.9/1.10 hash verbatim, and `--json` emits
 |------|---------|
 | `0` | Commit object written; OID printed. |
 | `128` | Fatal (unresolvable tree/parent, not a repository, write failure). |
-| `129` | Usage (no/empty message on a TTY, invalid arguments). |
+| `129` | Usage (no message source on a TTY or invalid arguments). |
 
 ## Examples
 
