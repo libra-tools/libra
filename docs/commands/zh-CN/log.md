@@ -175,6 +175,8 @@ libra log --no-abbrev-commit
 
 自定义模板支持 `%H` / `%h`（完整 / 缩写提交哈希）、`%P` / `%p`（完整 / 缩写父提交哈希列表）、`%s` / `%f`（主题 / 清理后的主题）、`%b` / `%B`（正文 / 原始 subject+body）、`%n`、ASCII/control `%xNN`、`%%`、`%an` / `%ae` / `%ad` / `%as` / `%ai` / `%ah` / `%aI` / `%at`（作者）、`%cn` / `%ce` / `%cd` / `%cs` / `%ci` / `%ch` / `%cI` / `%ct`（提交者）、`%d` / `%D`（装饰）、`%m`，以及 `%Cred`、`%C(red)`、`%C(always,red)`、`%Creset` 等常见颜色占位符。未知占位符会按 Git pretty-format 规则原样保留。颜色复位遵循 Git 策略：`%C(always,...)` 即使普通颜色关闭也会强制输出 ANSI，而 `%Creset` 只在颜色输出启用时复位；强制颜色模板若也要强制复位，请使用 `%C(always,reset)`。
 
+`%w(width,indent1,indent2)` 在其它占位符展开后折叠渲染文本。空组件默认为 0；宽度 0 不折行，但仍应用缩进。格式错误或负值组件会让整个 `%w(...)` 保持字面量。例如 `--format='%w(11,1,2)This is the sixth commit.'` 依次输出 ` This is`、`  the sixth`、`  commit.`，随后输出通常的记录终止符。当前逐字节控制覆盖 Issue #1261 的 ASCII 形式并对照 Git 2.52.0.windows.1；其它 pretty 占位符的支持范围不变。
+
 ```bash
 libra log --pretty=short
 libra log --pretty=fuller
@@ -437,7 +439,7 @@ libra log --until 2026-03-01
 
 ### `--pretty <FORMAT>`
 
-自定义 pretty-print 格式字符串。支持上文列出的同一组占位符，包括 `%b`、`%B`、`%n`、ASCII/control `%xNN`、`%%`、严格 ISO 日期 `%aI` / `%cI`、原始时间戳 `%at` / `%ct`、原始装饰 `%D`、`%m` 和颜色占位符。
+自定义 pretty-print 格式字符串。支持上文列出的同一组占位符，包括 `%b`、`%B`、`%n`、ASCII/control `%xNN`、`%%`、严格 ISO 日期 `%aI` / `%cI`、原始时间戳 `%at` / `%ct`、原始装饰 `%D`、`%m`、`%w(width,indent1,indent2)` 和颜色占位符。
 
 ```bash
 libra log --pretty="%h - %s (%an)"

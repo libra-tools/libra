@@ -261,6 +261,15 @@ subject), `%b` / `%B` (body / raw subject+body), `%n`, ASCII/control `%xNN`, `%%
 (committer), `%d` / `%D` (decorations), `%m`, and common color placeholders
 such as `%Cred`, `%C(red)`, `%C(always,red)`, and `%Creset`. Unknown
 placeholders stay literal, matching Git's pretty-format behavior.
+
+`%w(width,indent1,indent2)` wraps the rendered template after the other
+placeholders have expanded. Empty components default to zero; width zero
+keeps text on the current line while still applying indentation. Malformed or
+negative components leave the entire `%w(...)` token literal. For example,
+`--format='%w(11,1,2)This is the sixth commit.'` prints ` This is`, then
+`  the sixth`, then `  commit.`, followed by the usual record terminator.
+The focused byte controls cover the Issue #1261 ASCII forms against Git
+2.52.0.windows.1; support for unrelated pretty placeholders is unchanged.
 Color reset follows Git's color policy: `%C(always,...)` can force an ANSI
 escape even when ordinary colors are disabled, while `%Creset` resets only when
 color output is enabled; use `%C(always,reset)` when a forced-color template
