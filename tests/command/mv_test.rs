@@ -219,21 +219,18 @@ async fn test_mv_force_overwrites_tracked_destination_and_replaces_index_entry()
 
 #[tokio::test]
 #[serial(cwd)]
-/// Refreshes destination index metadata/hash by rebuilding the entry from the moved file.
-async fn test_mv_rebuilds_index_entry_from_destination_file() {
+async fn test_mv_preserves_staged_blob_when_source_has_unstaged_changes() {
     let temp_path = tempdir().unwrap();
     test::setup_with_new_libra_in(temp_path.path()).await;
     let _guard = ChangeDirGuard::new(temp_path.path());
 
-    stage_file("src.txt", "actual-src-content").await;
-    stage_file("other.txt", "different-content").await;
-
-    let mut index = Index::load(path::index()).unwrap();
-    let stale_hash = index.get("other.txt", 0).unwrap().hash;
-    let mut src_entry = index.remove("src.txt", 0).unwrap();
-    src_entry.hash = stale_hash;
-    index.add(src_entry);
-    index.save(path::index()).unwrap();
+    stage_file("src.txt", "staged-content").await;
+    let staged_hash = Index::load(path::index())
+        .unwrap()
+        .get("src.txt", 0)
+        .unwrap()
+        .hash;
+    fs::write(temp_path.path().join("src.txt"), "unstaged-content").unwrap();
 
     let result = mv::execute_safe(
         MvArgs {
@@ -250,10 +247,11 @@ async fn test_mv_rebuilds_index_entry_from_destination_file() {
     assert!(result.is_ok());
 
     let index = Index::load(path::index()).unwrap();
-    let dst_entry_hash = index.get("dst.txt", 0).unwrap().hash;
-    let expected_hash = calc_file_blob_hash(temp_path.path().join("dst.txt")).unwrap();
-
-    assert_eq!(dst_entry_hash, expected_hash);
+    assert_eq!(index.get("dst.txt", 0).unwrap().hash, staged_hash);
+    assert_eq!(
+        fs::read_to_string(temp_path.path().join("dst.txt")).unwrap(),
+        "unstaged-content"
+    );
 }
 
 #[tokio::test]

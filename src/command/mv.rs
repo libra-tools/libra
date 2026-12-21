@@ -1380,7 +1380,7 @@ fn validate_source_file(
             src: src.to_path_buf(),
             dst: target,
             dst_skip_worktree: false,
-            rehash_from_disk: true,
+            rehash_from_disk: false,
             materialize_dst: false,
         }],
         ..MovePlan::default()
