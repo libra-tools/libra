@@ -4432,7 +4432,9 @@ impl PinnedWorktreeRoot {
     fn open_for_repo(workdir: &Path, storage_dir: &Path) -> Result<Self, CherryPickSingleError> {
         #[cfg(unix)]
         {
-            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+            #[cfg(target_os = "linux")]
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
 
             let file = fs::OpenOptions::new()
                 .read(true)
@@ -4479,7 +4481,9 @@ impl PinnedWorktreeRoot {
     fn open(workdir: &Path) -> Result<Self, CherryPickSingleError> {
         #[cfg(unix)]
         {
-            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+            #[cfg(target_os = "linux")]
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
 
             let file = fs::OpenOptions::new()
                 .read(true)

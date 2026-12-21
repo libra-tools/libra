@@ -4720,7 +4720,9 @@ type HeldStorageIdentities = ();
 struct PinnedWorkdir {
     path: PathBuf,
     fd: std::os::fd::OwnedFd,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     identity: DirIdentity,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     parent_identity: DirIdentity,
 }
 
