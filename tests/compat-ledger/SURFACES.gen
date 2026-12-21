@@ -9,7 +9,15 @@
 set -eu
 LIBRA_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 export LIBRA_ROOT
-exec python3 - "$@" <<'SURFACES_GEN_PY'
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+elif command -v python >/dev/null 2>&1; then
+    PYTHON=python
+else
+    echo "SURFACES.gen: python3 or python is required" >&2
+    exit 127
+fi
+exec "$PYTHON" - "$@" <<'SURFACES_GEN_PY'
 """plan-20260729 CT2-02 — generate the surface lock from the surface registry.
 
 The registry (GC-13) is the authoritative, human-maintained table of what
@@ -47,6 +55,9 @@ against a lock that documents nothing.
 import os
 import re
 import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(newline="\n")
 
 STATUSES = {"git-compatible", "intentionally-different", "absent", "deferred"}
 DEFAULT_REGISTRY = "docs/development/gap/surface-registry.tsv"

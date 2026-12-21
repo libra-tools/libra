@@ -5293,11 +5293,10 @@ fn setup_lf08_icase_repo() -> tempfile::TempDir {
     init_repo_via_cli(root);
     configure_identity_via_cli(root);
 
-    fs::create_dir_all(root.join("fOo/BaR")).expect("mkdir fOo/BaR");
-    fs::create_dir_all(root.join("fOo/baz")).expect("mkdir fOo/baz");
-    fs::create_dir_all(root.join("foo/BaR")).expect("mkdir foo/BaR");
-    fs::create_dir_all(root.join("FOO/bar")).expect("mkdir FOO/bar");
-
+    // Case-insensitive filesystems (NTFS by default on Windows) cannot hold
+    // paths that differ only by case. Populate the index directly so the
+    // fixture still exercises the exact 11 case-colliding tracked paths
+    // without writing colliding files into the worktree.
     for rel in [
         "fOo/bar",
         "fOo/BAR2",
@@ -5311,19 +5310,37 @@ fn setup_lf08_icase_repo() -> tempfile::TempDir {
         "bar",
         "BAR",
     ] {
-        fs::write(root.join(rel), format!("{rel}\n")).expect("write fixture file");
+        let blob = run_libra_command_with_stdin(
+            &["hash-object", "-w", "--stdin"],
+            root,
+            &format!("{rel}\n"),
+        );
+        assert_cli_success(&blob, &format!("hash-object {rel}"));
+        let oid = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+        let cacheinfo = format!("100644,{oid},{rel}");
+        let staged = run_libra_command(&["update-index", "--add", "--cacheinfo", &cacheinfo], root);
+        assert_cli_success(&staged, &format!("update-index {rel}"));
     }
-
-    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add lf08 files");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "lf08 fixture", "--no-verify"], root),
         "commit lf08 fixture",
     );
 
+    // Keep the working directories non-colliding: fOo/BaR is the cwd for the
+    // deep-path assertions, and UNTR is untracked. On case-sensitive
+    // filesystems also create foo/UNTR so :(icase)untr must keep the literal
+    // cwd prefix and report only the fOo/ directory.
+    fs::create_dir_all(root.join("fOo/BaR")).expect("mkdir fOo/BaR");
     fs::create_dir_all(root.join("fOo/UNTR")).expect("mkdir fOo/UNTR");
-    fs::create_dir_all(root.join("foo/UNTR")).expect("mkdir foo/UNTR");
     fs::write(root.join("fOo/UNTR/f1"), "u1\n").expect("write fOo/UNTR/f1");
-    fs::write(root.join("foo/UNTR/f2"), "u2\n").expect("write foo/UNTR/f2");
+    let case_probe = root.join(".lf08-case-probe");
+    fs::create_dir(&case_probe).expect("create case probe dir");
+    let case_insensitive = root.join(".LF08-CASE-PROBE").exists();
+    fs::remove_dir(&case_probe).expect("remove case probe dir");
+    if !case_insensitive {
+        fs::create_dir_all(root.join("foo/UNTR")).expect("mkdir foo/UNTR");
+        fs::write(root.join("foo/UNTR/f2"), "u2\n").expect("write foo/UNTR/f2");
+    }
 
     repo
 }

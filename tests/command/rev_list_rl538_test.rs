@@ -3156,11 +3156,12 @@ fn assert_branch_named_refs_prefix(backend: &str) {
         &run_libra_command_with_env(&["commit", "-m", "review", "--no-verify"], &repo_dir, &env),
         "commit review",
     );
-    let review_c = String::from_utf8_lossy(
-        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
-    )
-    .trim()
-    .to_string();
+    let review_head = run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env);
+    assert_cli_success(&review_head, "rev-parse review HEAD");
+    let review_c = String::from_utf8_lossy(&review_head.stdout)
+        .trim()
+        .to_string();
+    assert!(!review_c.is_empty(), "rev-parse HEAD returned an empty OID");
 
     assert_cli_success(
         &run_libra_command_with_env(&["switch", "main"], &repo_dir, &env),

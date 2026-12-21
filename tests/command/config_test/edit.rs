@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
+#[cfg(not(windows))]
 fn editor_script(dir: &std::path::Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -15,6 +16,16 @@ fn editor_script(dir: &std::path::Path, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    path.to_str().unwrap().to_string()
+}
+
+#[cfg(windows)]
+fn editor_script(dir: &std::path::Path, name: &str, powershell: &str) -> String {
+    let path = dir.join(name).with_extension("cmd");
+    let script = format!(
+        "@echo off\r\nset \"LIBRA_EDIT_FILE=%~1\"\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"{powershell}\"\r\n"
+    );
+    fs::write(&path, script).unwrap();
     path.to_str().unwrap().to_string()
 }
 
@@ -29,10 +40,17 @@ fn test_cf_94_predicates() {
         &run_libra_command(&["config", "--local", "a.b", "c"], &repo),
         "seed",
     );
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "bad-editor.sh",
         "printf '[a]\\nbad line\\n' > \"$1\"",
+    );
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "bad-editor.sh",
+        "[IO.File]::WriteAllText($env:LIBRA_EDIT_FILE, '[a]' + [string][char]10 + 'bad line' + [string][char]10)",
     );
     let out = run_libra_command_with_env(
         &["config", "--edit"],
@@ -80,7 +98,14 @@ fn test_config_edit_roundtrip_matrix() {
         &run_libra_command(&["config", "--local", "user.name", "Before"], &repo),
         "seed",
     );
+    #[cfg(not(windows))]
     let script = editor_script(temp.path(), "edit.sh", "sed -i 's/Before/After/' \"$1\"");
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "edit.sh",
+        "$p=$env:LIBRA_EDIT_FILE; $t=[IO.File]::ReadAllText($p); [IO.File]::WriteAllText($p, $t.Replace('Before','After'))",
+    );
     let envs = [("GIT_EDITOR", script.as_str())];
     for args in [
         vec!["config", "--edit"],
@@ -112,6 +137,7 @@ fn test_config_edit_tempfile_mode() {
     );
     let log = temp.path().join("mode.log");
     let temp_log = temp.path().join("path.log");
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "mode.sh",
@@ -121,13 +147,26 @@ fn test_config_edit_tempfile_mode() {
             temp_log.display()
         ),
     );
-    let out = run_libra_command_with_env(
-        &["config", "--edit"],
-        &repo,
-        &[("GIT_EDITOR", script.as_str())],
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "mode.sh",
+        "if ([IO.File]::Exists($env:LIBRA_EDIT_FILE)) { [IO.File]::WriteAllText($env:LIBRA_MODE_LOG, 'exists') } else { [IO.File]::WriteAllText($env:LIBRA_MODE_LOG, 'missing') }; [IO.File]::WriteAllText($env:LIBRA_TEMP_LOG, $env:LIBRA_EDIT_FILE)",
     );
+    #[cfg(not(windows))]
+    let envs = [("GIT_EDITOR", script.as_str())];
+    #[cfg(windows)]
+    let envs = [
+        ("GIT_EDITOR", script.as_str()),
+        ("LIBRA_MODE_LOG", log.to_str().unwrap()),
+        ("LIBRA_TEMP_LOG", temp_log.to_str().unwrap()),
+    ];
+    let out = run_libra_command_with_env(&["config", "--edit"], &repo, &envs);
     assert_cli_success(&out, "edit");
+    #[cfg(unix)]
     assert_eq!(fs::read_to_string(&log).unwrap().trim(), "600");
+    #[cfg(windows)]
+    assert_eq!(fs::read_to_string(&log).unwrap().trim(), "exists");
     let success_temp = fs::read_to_string(&temp_log).unwrap();
     assert!(
         !std::path::Path::new(&success_temp).exists(),
@@ -135,16 +174,26 @@ fn test_config_edit_tempfile_mode() {
     );
 
     let fail_log = temp.path().join("fail-path.log");
+    #[cfg(not(windows))]
     let failing = editor_script(
         temp.path(),
         "fail.sh",
         &format!("printf '%s' \"$1\" > {}; exit 1", fail_log.display()),
     );
-    let out = run_libra_command_with_env(
-        &["config", "--edit"],
-        &repo,
-        &[("GIT_EDITOR", failing.as_str())],
+    #[cfg(windows)]
+    let failing = editor_script(
+        temp.path(),
+        "fail.sh",
+        "[IO.File]::WriteAllText($env:LIBRA_FAIL_LOG, $env:LIBRA_EDIT_FILE); exit 1",
     );
+    #[cfg(not(windows))]
+    let fail_envs = [("GIT_EDITOR", failing.as_str())];
+    #[cfg(windows)]
+    let fail_envs = [
+        ("GIT_EDITOR", failing.as_str()),
+        ("LIBRA_FAIL_LOG", fail_log.to_str().unwrap()),
+    ];
+    let out = run_libra_command_with_env(&["config", "--edit"], &repo, &fail_envs);
     assert!(!out.status.success(), "failing editor propagates");
     let failed_temp = fs::read_to_string(&fail_log).unwrap();
     assert!(
@@ -163,10 +212,17 @@ fn test_t1300_edit() {
         &run_libra_command(&["init", "--vault=false"], &repo),
         "init",
     );
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "add.sh",
         "printf '\\n[t1300]\\n\\tedit = works\\n' >> \"$1\"",
+    );
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "add.sh",
+        "$p=$env:LIBRA_EDIT_FILE; $nl=[string][char]10; [IO.File]::AppendAllText($p, $nl + '[t1300]' + $nl + [string][char]9 + 'edit = works' + $nl)",
     );
     let out = run_libra_command_with_env(
         &["config", "--edit"],
@@ -202,6 +258,7 @@ fn test_cf_95_predicates() {
         "encrypted seed",
     );
     let capture = temp.path().join("capture.log");
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "delete-placeholder.sh",
@@ -210,11 +267,20 @@ fn test_cf_95_predicates() {
             capture.display()
         ),
     );
-    let out = run_libra_command_with_env(
-        &["config", "--edit"],
-        &repo,
-        &[("GIT_EDITOR", script.as_str())],
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "delete-placeholder.sh",
+        "$lines=[IO.File]::ReadAllLines($env:LIBRA_EDIT_FILE); $hit=[string[]]@(); $keep=[string[]]@(); foreach($line in $lines){if($line.Contains('REDACTED')){$hit+=$line}else{$keep+=$line}}; [IO.File]::WriteAllLines($env:LIBRA_CAPTURE,$hit); [IO.File]::WriteAllLines($env:LIBRA_EDIT_FILE,$keep)",
     );
+    #[cfg(not(windows))]
+    let envs = [("GIT_EDITOR", script.as_str())];
+    #[cfg(windows)]
+    let envs = [
+        ("GIT_EDITOR", script.as_str()),
+        ("LIBRA_CAPTURE", capture.to_str().unwrap()),
+    ];
+    let out = run_libra_command_with_env(&["config", "--edit"], &repo, &envs);
     assert_cli_success(&out, "edit with placeholder deletion");
     let captured = fs::read_to_string(&capture).unwrap();
     assert!(
@@ -243,10 +309,17 @@ fn test_cf_97_predicates() {
         &run_libra_command(&["init", "--vault=false"], &repo),
         "init",
     );
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "core-editor.sh",
         r#"printf '\n[core "editor"]\n\tran = yes\n' >> "$1""#,
+    );
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "core-editor.sh",
+        "$p=$env:LIBRA_EDIT_FILE; $nl=[string][char]10; $q=[string][char]34; [IO.File]::AppendAllText($p, $nl + '[core ' + $q + 'editor' + $q + ']' + $nl + [string][char]9 + 'ran = yes' + $nl)",
     );
     assert_cli_success(
         &run_libra_command(&["config", "--local", "core.editor", &script], &repo),
@@ -262,6 +335,14 @@ fn test_cf_97_predicates() {
     assert_cli_success(&value, "core.editor script ran");
     assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "yes");
 
+    // On Unix, `build_shell_command` looks up `sh` through PATH, so an
+    // isolated PATH fails even while `core.editor` is set. Windows dispatches
+    // through the system cmd.exe instead, so explicitly unset the configured
+    // editor to exercise the same fail-closed no-editor path there.
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "--unset", "core.editor"], &repo),
+        "unset core.editor before missing-editor check",
+    );
     let before = run_libra_command(&["config", "--local", "--list"], &repo);
     let missing = run_libra_command_with_env(
         &["config", "--edit"],
@@ -290,7 +371,14 @@ fn test_cf_96_predicates() {
     );
     let cfg = repo.join("explicit.cfg");
     fs::write(&cfg, "[a]\nb = c\n").unwrap();
+    #[cfg(not(windows))]
     let script = editor_script(temp.path(), "file-edit.sh", "sed -i 's/= c/= d/' \"$1\"");
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "file-edit.sh",
+        "$p=$env:LIBRA_EDIT_FILE; $t=[IO.File]::ReadAllText($p); [IO.File]::WriteAllText($p, $t.Replace('= c','= d'))",
+    );
     let out = run_libra_command_with_env(
         &["config", "--file", "explicit.cfg", "--edit"],
         &repo,
@@ -330,16 +418,26 @@ fn test_cf_98_predicates() {
         "seed upgrade mode",
     );
     let capture = temp.path().join("capture.log");
+    #[cfg(not(windows))]
     let cat = editor_script(
         temp.path(),
         "capture.sh",
         &format!("cat \"$1\" > {}", capture.display()),
     );
-    let out = run_libra_command_with_env(
-        &["config", "--global", "--edit"],
-        &repo,
-        &[("GIT_EDITOR", cat.as_str())],
+    #[cfg(windows)]
+    let cat = editor_script(
+        temp.path(),
+        "capture.sh",
+        "[IO.File]::Copy($env:LIBRA_EDIT_FILE, $env:LIBRA_CAPTURE, $true)",
     );
+    #[cfg(not(windows))]
+    let envs = [("GIT_EDITOR", cat.as_str())];
+    #[cfg(windows)]
+    let envs = [
+        ("GIT_EDITOR", cat.as_str()),
+        ("LIBRA_CAPTURE", capture.to_str().unwrap()),
+    ];
+    let out = run_libra_command_with_env(&["config", "--global", "--edit"], &repo, &envs);
     assert_cli_success(&out, "global edit");
     assert!(
         !fs::read_to_string(&capture)
@@ -347,10 +445,17 @@ fn test_cf_98_predicates() {
             .contains("upgrade.mode")
     );
 
+    #[cfg(not(windows))]
     let add = editor_script(
         temp.path(),
         "add-upgrade.sh",
         "printf '\\n[upgrade]\\n\\tmode = manual\\n' >> \"$1\"",
+    );
+    #[cfg(windows)]
+    let add = editor_script(
+        temp.path(),
+        "add-upgrade.sh",
+        "$nl=[string][char]10; [IO.File]::AppendAllText($env:LIBRA_EDIT_FILE, $nl + '[upgrade]' + $nl + [string][char]9 + 'mode = manual' + $nl)",
     );
     let rejected = run_libra_command_with_env(
         &["config", "--global", "--edit"],
@@ -384,10 +489,17 @@ fn test_cf_93_predicates() {
         ),
         "seed remove",
     );
+    #[cfg(not(windows))]
     let script = editor_script(
         temp.path(),
         "writeback.sh",
         "sed -i 's/old/new/' \"$1\"; printf '\\n[edit]\\n\\tadded = yes\\n\\tmulti = one\\n\\tmulti = two\\n' >> \"$1\"; sed -i '/remove/d' \"$1\"",
+    );
+    #[cfg(windows)]
+    let script = editor_script(
+        temp.path(),
+        "writeback.sh",
+        "$p=$env:LIBRA_EDIT_FILE; $nl=[string][char]10; $t=[IO.File]::ReadAllText($p).Replace('old','new'); $t=$t + $nl + '[edit]' + $nl + [string][char]9 + 'added = yes' + $nl + [string][char]9 + 'multi = one' + $nl + [string][char]9 + 'multi = two' + $nl; $lines=$t -split '\\r?\\n'; $out=[string[]]@(); foreach($line in $lines){if(-not $line.Contains('remove')){$out+=$line}}; [IO.File]::WriteAllText($p, ($out -join $nl))",
     );
     let out = run_libra_command_with_env(
         &["config", "--edit"],

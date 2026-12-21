@@ -36,7 +36,6 @@ fn isolated_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Co
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -50,6 +49,20 @@ fn isolated_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Co
         )
         .env("LANG", "C")
         .env("LC_ALL", "C");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    #[cfg(windows)]
+    {
+        for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let system_root = std::env::var_os("SYSTEMROOT")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        cmd.env("PATH", PathBuf::from(&system_root).join("System32"));
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -74,13 +87,33 @@ fn run_cli(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
 fn install_marker_hook(repo: &Path, hook_name: &str, marker_rel: &str) -> PathBuf {
     let hooks_dir = repo.join(".libra").join("hooks");
     fs::create_dir_all(&hooks_dir).expect("create hooks dir");
-    let hook_path = hooks_dir.join(hook_name);
-    let script = format!("#!/bin/sh\necho ran > {marker_rel}\nexit 0\n");
-    fs::write(&hook_path, script).expect("write custom hook");
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod +x hook");
+        let hook_path = hooks_dir.join(hook_name);
+        let script = format!("#!/bin/sh\necho ran > {marker_rel}\nexit 0\n");
+        fs::write(&hook_path, script).expect("write custom hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))
+                .expect("chmod +x hook");
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `resolve_hook_path` checks `.ps1` before `.cmd`; remove shipped
+        // no-op candidates so the custom .cmd hook wins precedence.
+        for shipped in [
+            hooks_dir.join(hook_name),
+            hooks_dir.join(format!("{hook_name}.ps1")),
+        ] {
+            if shipped.exists() {
+                fs::remove_file(&shipped).expect("remove shipped no-op hook");
+            }
+        }
+        let hook_path = hooks_dir.join(format!("{hook_name}.cmd"));
+        let script = format!("@echo off\r\necho ran > \"{marker_rel}\"\r\nexit /b 0\r\n");
+        fs::write(&hook_path, script).expect("write custom hook");
     }
     repo.join(marker_rel)
 }

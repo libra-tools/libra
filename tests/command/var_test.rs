@@ -590,7 +590,11 @@ GIT_SHELL_PATH={}\n\
 GIT_ATTR_GLOBAL={}\n\
 GIT_CONFIG_SYSTEM={}\n\
 GIT_CONFIG_GLOBAL={}\n",
-        if cfg!(unix) { "/bin/sh" } else { "sh" },
+        if cfg!(unix) {
+            "/bin/sh".to_string()
+        } else {
+            std::env::var("COMSPEC").unwrap_or_else(|_| "sh".to_string())
+        },
         home.join(".config")
             .join("git")
             .join("attributes")
