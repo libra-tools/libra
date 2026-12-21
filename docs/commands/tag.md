@@ -132,6 +132,18 @@ libra tag --json v1.0                 # Structured JSON output for agents
 - `libra tag -d v1.0`: `Deleted tag 'v1.0' (was abc1234)`
 - The default create path preserves the current human-readable output
 
+After successfully creating an **annotated** tag whose direct target is another tag, Libra writes nested-tag advice to stderr. With `advice.nestedTag` unset (the default), the advice is:
+
+```text
+hint: You have created a nested tag. The object referred to by your new tag is
+hint: already a tag. If you meant to tag the object that it points to, use:
+hint:
+hint: 	git tag -f nested annotated^{}
+hint: Disable this message with "git config set advice.nestedTag false"
+```
+
+The command line after `hint: ` contains a tab. Explicitly setting `advice.nestedTag=true`, either persistently or with `-c`, prints the same advice without the final Disable line. Set `advice.nestedTag=false` persistently with `libra config set advice.nestedTag false`, or for one command with `libra -c advice.nestedTag=false tag ...`, to suppress it; `-c` takes precedence over persistent configuration. Lightweight nested tags, non-tag targets, explicitly peeled targets such as `annotated^{}`, failed creation, `--json`, and `--quiet` do not emit this advice. The existing stdout confirmation and JSON create schema are unchanged.
+
 ## Structured Output (JSON examples)
 
 `--json` / `--machine` uses `action` to distinguish operations:

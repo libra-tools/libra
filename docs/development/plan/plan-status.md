@@ -1746,6 +1746,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | [`issues/676.md`](issues/676.md) | unborn HEAD 上等价 inherited index 的 checkout | Codex R13 PASS（2026-11-16 20:05:32 UTC） | `I676-01` AC=30/8@EX-01 VER=34/8@EX-01 |
 | [`issues/677.md`](issues/677.md) | `branch -v --list <pattern>` 精确选择器 | 草稿修订中；实施未启动（2026-11-12 前最后一次修订；仅规划、未授权执行） | I677-01（1 卡，AC=18/8@EX-01） |
 | [`issues/997.md`](issues/997.md) | `fetch`/`pull` 的 tag source（显式 destination；无 destination tag-source 解析仍待另立计划） | **Codex R6 PASS（2026-11-14，P0/P1/P2=0）**；R1–R5 FAIL 均已修订并保留；未启动且未授权；交付合同（直推 `main` 与 template v2.16 的 PR 要求）待用户裁定，见计划文件 | `I997-01` AC=7/8 VER=4/8 |
+| [`issues/1279.md`](issues/1279.md) | `tag` 成功创建 annotated nested tag 时的 `advice.nestedTag` 精确提示、配置覆盖、测试与文档 | **实施中**（登记 `2026-12-19T07:00:21.143Z`；更新 `2026-12-19T07:12:55.913Z`）；`I1279-01` 为 `in-progress`，本地源码、4 个 focused tests 和仓库内文档已写，`git diff --check` 通过；Acceptance 空，Cargo 尚未运行；仅承接 #533 `DEFER-TG-08` 的 nested-tag advice 子项 | `I1279-01` AC=6/8（均未验收）VER=4/8；主代理负责验证和交付 |
 | [`issues/1063.md`](issues/1063.md) | cloud object-index 记账诊断、缺配置错误码与重试预算 | 未启动（计划已 Codex R15 `PASS`（2026-11-12 13:40:25 UTC，0 P0/P1/P2），已随 `559d377` 推送 `main`；仅规划、未授权执行） | I1063-01..I1063-07（7 卡，均 `pending` / 验收空） |
 | [`issues/1259.md`](issues/1259.md) | `clean` 使用缺失的 skip-worktree `.gitignore` 索引 blob（仅 TC-0542；TC-0543 仍属 WC-04/WC-04b） | **实施中（2026-12-19 07:43:06 UTC）**：detached worktree `2408fe88ddaf981e21289545dc8ced0510aa872b`；TC-0542 实现、2 个回归测试与双语文档/开发/兼容文档已落盘；Git 2.52.0.windows.1 正/负隔离对照完成，stable rustfmt 检查通过；本代理禁止 Cargo/build/commit/push/release/网站写入，所有 Cargo/review/C/D/网站验收门待主 Agent/维护者 | I1259-01（implementation/S，AC=5/8，VER=3/8，`in-progress` / 验收空；independent，C/D 均未取得） |
 | [`issues/1263.md`](issues/1263.md) | `ls-remote --tags` 默认字节序与过滤后的 symref 广告 | **实施中（2026-12-19 07:31:57 UTC）**；仅本地实现，Cargo/Libra runtime/t5512/TC 未运行，Acceptance 空 | `I1263-01` `in-progress` / 验收空；implementation/M，AC=6/8、VER=5/8、2 landings/3 生产文件；不吸收共享 version comparator 或 `for-each-ref`/`branch` |
@@ -1886,6 +1887,13 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | 卡 | Lifecycle / Acceptance | 当前证据与唯一下一步 |
 |---|---|---|
 | I1269-01 | `in-progress` / 验收空（2026-12-19 06:51:21 UTC） | 三文件写集；强化测试已写但 UNRUN，生产零改动，当前失败未复现。主 Agent 在串行窗口运行 `source .env.test && cargo test --test command_test 'command::update_index_test::update_index_chmod_matrix_positional' -- --exact --nocapture`：FAIL 只触发另授权的最小修复规划；PASS 不改生产并记录当前未复现；ERROR 不作产品结论。完整门与交付仍由 `CLOSE-1269` 阻塞 |
+### issues/1279（annotated nested tag 的 `advice.nestedTag`）
+
+| 卡 | Lifecycle / Acceptance | 当前证据与下一步 |
+|----|------------------------|------------------|
+| `I1279-01` | `in-progress` / **空** | `2026-12-19T07:00:21.143Z` 登记；基线 `2408fe88ddaf981e21289545dc8ced0510aa872b`。安装版 Git 2.52.0.windows.1 已确认默认五行、显式 true 四行、false 静默及 `-c` 双向覆盖。`2026-12-19T07:12:55.913Z` 本地源码、4 个 focused tests 与仓库内文档已写，`git diff --check` 通过；Cargo/build/test 均未运行，下一步由主代理执行 V-01..V-04。 |
+
+本卡只 supersede `issues/533.md` 的 `DEFER-TG-08`（#498 `DEFER-TT-02` 的 nested-tag advice 子项）；#533 其它卡片、`DEP-TG-03`、`TT-03 → TG-14`、`TT-06 → TG-03` 和历史状态不变。精确 write set、acceptance、验证与回滚见 [issues/1279.md](issues/1279.md)。
 
 ### plan-20261001-mega-browser-noninteractive（mega2 browser 非交互操作，12 卡全串行）
 
@@ -2346,7 +2354,7 @@ DEFER-AD-01..16：Git advice、ignored 相对路径、`add -u --ignore-missing` 
 - plan-20260715：历史封存；Code 专属 `DEFER-01..08` 已由 plan-20260824 交付后拆除或由 plan-20260920 直接墓碑化，`DEFER-09/10` 已完成关闭；无现行可重启项。
 - plan-20260824：历史封存；全部 Code 专属 DEFER 已由 plan-20260920 墓碑化，无现行可重启项。
 - plan-20260825：历史封存；Code 专属 `DEFER-PS-01..04` 已墓碑化；`DEFER-PS-05` 已由 plan-20260917 关闭。仅通用测试基础设施 `DEFER-PS-06/07` 保留为另立计划候选，不得用于恢复 Code。
-- issues/498：`DEFER-TT-01..08`（tree/blob 目标、nested-tag advice、`-f` 覆盖措辞、show/log 嵌套展示、传输非 commit tag、`-n` gpgsig 标题、umask 敏感测试、`for-each-ref`/`describe` 嵌套 peel）。计划已收口；DEFER-TT-02/03/06 → `issues/477.md` 的 HW-05；DEFER-TT-04 → 478；DEFER-TT-05 → 474/480；DEFER-TT-08 待新建 issue。
+- issues/498：`DEFER-TT-01..08`（tree/blob 目标、nested-tag advice、`-f` 覆盖措辞、show/log 嵌套展示、传输非 commit tag、`-n` gpgsig 标题、umask 敏感测试、`for-each-ref`/`describe` 嵌套 peel）。计划已收口；`DEFER-TT-02` 的 nested-tag advice 子项现由 [`issues/1279.md`](issues/1279.md) 的 `I1279-01` 承接（即 #533 `DEFER-TG-08`，`in-progress`、未验收）；`DEFER-TT-03/06` 保留 `issues/477.md` HW-05 的历史归属，其在 #533 的现行映射仍分别为 `TG-14`/`TG-03`；DEFER-TT-04 → 478；DEFER-TT-05 → 474/480；DEFER-TT-08 待新建 issue。
 
 ---
 

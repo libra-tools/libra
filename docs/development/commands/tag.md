@@ -35,6 +35,14 @@
 - 测试 failpoint：同时设置 `LIBRA_TEST=1` 与 `LIBRA_TEST_TAG_FAIL_TARGET_READ=1` 时，`resolve_tag_target` 在调用 resolver 之前得到 `CommitBaseError::ReadFailure`；`tag_target_read_failpoint` 只编译进 debug 构建（release 构建为恒返回 `false` 的同名实现）。
 - 回归：`tests/command/tag_test.rs` 的 `tag_target_*`（F2 夹具：`main` / `side` 分叉、附注 `ann`、前缀同为 `5978` 的两个 blob、原始 tag 对象 `X_tree` / `X_broken`；GC-TT-02 的「tag 写入快照」= `show-ref --tags` 的 ref 名 → 对象 id 全集 + `cat-file --batch-check --batch-all-objects` 中的 tag 对象）。
 
+### 成功 nested tag 的 advice（Issue #1279 / `I1279-01`）
+
+- 状态保留：`resolve_tag_target` 仍负责直接对象类型与标签链校验。创建路径在 `target.kind == ObjectType::Tag` 时从 `create_target()` 保留用户原始 spec，并经 `run_create_tag` 传入 `TagOutput::Create` 的 `#[serde(skip_serializing)] nested_target`；该内部字段不进入 JSON schema。
+- 成功渲染门：`execute_safe` 只在创建成功后调用 `render_tag_output`，其 JSON/quiet early return 保持不变。human Create 分支只有在 `tag_type == "annotated"` 且存在 `nested_target` 时发提示，因此 lightweight nested、非 tag、`target^{}` peeled 目标和任何失败创建均静默；既有 stdout 成功确认不变。
+- 配置：`nested_tag_advice_config` 复用 `read_cascaded_config_value_strict(CurrentRepo, "advice.nestedTag")` 和 `parse_git_config_bool`。未设置时默认 enabled 且显示 Disable 行；显式 true enabled 但省略 Disable 行；false 静默；`-c` 经既有级联覆盖持久配置。成功后的配置读取/普通解析失败采用默认开启的容错路径，不把已写入的 tag 反转为失败命令。
+- 参考字节：安装版 Git 2.52.0.windows.1 的默认提示为四行说明加 Disable 行；命令行是 `hint: ` + ASCII tab + `git tag -f <name> <original-target>^{}`，Disable 行使用 `git config set advice.nestedTag false`，不含 `--global`。所有提示走 stderr。
+- 回归：`tests/command/tag_test.rs` 的 `tag_nested_advice_*` 覆盖默认精确字节、persistent/`-c` true/false、双向覆盖、非 tag/peeled/lightweight、JSON/quiet 和 duplicate 失败无成功提示；验证命令与主代理验收边界见 `docs/development/plan/issues/1279.md`。
+
 ### 列表过滤器的标签链 peel（issues/498 TT-05）
 
 - `collect_tags` 将 `--points-at` 与四个提交可达性过滤器（`--contains`/`--no-contains`/`--merged`/`--no-merged`）解耦；不带过滤器的列表（含 `-n`、pattern、`--sort`、`--column`）不做深 peel，输出与读取次数不变。
