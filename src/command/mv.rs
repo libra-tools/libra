@@ -10,18 +10,12 @@ use std::{
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
-    internal::{
-        index::{Flags, Index, IndexEntry},
-        object::blob::Blob,
-    },
+    internal::index::{Flags, Index, IndexEntry},
 };
 use serde::Serialize;
 
 use crate::{
-    command::{
-        calc_regular_file_blob_hash_from_file,
-        sparse_checkout::{materialize_entry_nofollow, worktree_entry_matches_index},
-    },
+    command::sparse_checkout::{materialize_entry_nofollow, worktree_entry_matches_index},
     internal::sparse_checkout::{
         SparseCheckoutRules, format_update_sparse_path_message, load_active_rules,
         should_emit_update_sparse_path_advice,
@@ -89,8 +83,6 @@ struct IndexMoveOp {
     dst: PathBuf,
     /// Desired `skip_worktree` flag on the destination index entry.
     dst_skip_worktree: bool,
-    /// Whether `dst` exists on disk and should be re-stat'd/re-hashed into the index.
-    rehash_from_disk: bool,
     /// Whether `dst` must be materialized onto disk from the index blob (out-of-cone -> in-cone).
     materialize_dst: bool,
 }
@@ -760,7 +752,6 @@ fn plan_sparse_only_file_move(
             src: src.to_path_buf(),
             dst: target,
             dst_skip_worktree: !dst_in_cone,
-            rehash_from_disk: false,
             materialize_dst: dst_in_cone,
         }],
         ..MovePlan::default()
@@ -842,7 +833,6 @@ fn plan_sparse_only_dir_move(
             src: entry_src_abs,
             dst: entry_dst_abs,
             dst_skip_worktree: !dst_in_cone,
-            rehash_from_disk: false,
             materialize_dst: dst_in_cone,
         });
     }
@@ -1085,7 +1075,6 @@ fn plan_directory_rename_with_sparse(
                     src: util::workdir_to_absolute(file),
                     dst: dst_abs,
                     dst_skip_worktree: false,
-                    rehash_from_disk: true,
                     materialize_dst: false,
                 });
             }
@@ -1144,7 +1133,6 @@ fn plan_directory_rename_with_sparse(
                     src: entry_src_abs,
                     dst: entry_dst_abs,
                     dst_skip_worktree: false,
-                    rehash_from_disk: true,
                     materialize_dst: false,
                 });
             } else {
@@ -1157,7 +1145,6 @@ fn plan_directory_rename_with_sparse(
                         src: entry_src_abs,
                         dst: entry_dst_abs,
                         dst_skip_worktree: true,
-                        rehash_from_disk: false,
                         materialize_dst: false,
                     });
                 } else {
@@ -1169,7 +1156,6 @@ fn plan_directory_rename_with_sparse(
                         src: entry_src_abs,
                         dst: entry_dst_abs,
                         dst_skip_worktree: false,
-                        rehash_from_disk: true,
                         materialize_dst: false,
                     });
                 }
@@ -1179,7 +1165,6 @@ fn plan_directory_rename_with_sparse(
                 src: entry_src_abs,
                 dst: entry_dst_abs,
                 dst_skip_worktree: !dst_in_cone,
-                rehash_from_disk: false,
                 materialize_dst: dst_in_cone,
             });
         }
@@ -1354,7 +1339,6 @@ fn validate_source_file(
                     src: src.to_path_buf(),
                     dst: target,
                     dst_skip_worktree: true,
-                    rehash_from_disk: false,
                     materialize_dst: false,
                 }],
                 ..MovePlan::default()
@@ -1366,7 +1350,6 @@ fn validate_source_file(
                 src: src.to_path_buf(),
                 dst: target,
                 dst_skip_worktree: false,
-                rehash_from_disk: true,
                 materialize_dst: false,
             }],
             dirty_out_of_cone: vec![dst_rel_key],
@@ -1380,7 +1363,6 @@ fn validate_source_file(
             src: src.to_path_buf(),
             dst: target,
             dst_skip_worktree: false,
-            rehash_from_disk: false,
             materialize_dst: false,
         }],
         ..MovePlan::default()
@@ -1459,7 +1441,6 @@ fn plan_case_only_directory_rename(
             src: util::workdir_to_absolute(&tracked),
             dst: util::workdir_to_absolute(PathBuf::from(&dst_key)),
             dst_skip_worktree: !dst_in_cone,
-            rehash_from_disk: !src_skip && dst_in_cone,
             materialize_dst: src_skip && dst_in_cone,
         });
     }
@@ -1986,21 +1967,6 @@ fn prune_empty_ancestors_beneath(workdir_root: &File, rel_dir: &Path) {
     }
 }
 
-fn calc_blob_hash_beneath(
-    workdir: &Path,
-    workdir_root: &File,
-    rel: &Path,
-) -> io::Result<ObjectHash> {
-    let meta = beneath::lstat_beneath(workdir_root, rel)?;
-    if meta.is_symlink {
-        let target = beneath::read_symlink_beneath(workdir_root, rel)?;
-        return Ok(Blob::from_content_bytes(target).id);
-    }
-    let mut file = beneath::open_file_beneath_blocking(workdir_root, rel)?;
-    calc_regular_file_blob_hash_from_file(&mut file, workdir, workdir_root, rel)?
-        .ok_or_else(|| io::Error::other("file size changed concurrently while hashing"))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn perform_moves(
     workdir_root: &File,
@@ -2253,39 +2219,6 @@ async fn perform_moves(
                 entry.flags.skip_worktree = false;
                 entry.flags.intent_to_add = source_entry.flags.intent_to_add;
                 index.add(entry);
-            } else if op.rehash_from_disk {
-                let pre_read = std::fs::symlink_metadata(&op.dst).ok();
-                let new_entry = calc_blob_hash_beneath(&workdir, workdir_root, &dst_workdir)
-                    .map_err(|err| {
-                        format!(
-                            "failed to calculate hash for moved file, source={}, destination={}, error={}",
-                            src_rel, dst_rel, err
-                        )
-                    })
-                    .and_then(|hash| {
-                        crate::command::verified_index_entry(
-                            &dst_workdir,
-                            hash,
-                            &workdir,
-                            pre_read.as_ref(),
-                        )
-                        .map_err(|err| {
-                            format!(
-                                "failed to build index entry for moved file, source={}, destination={}, error={}",
-                                src_rel, dst_rel, err
-                            )
-                        })
-                    });
-                match new_entry {
-                    Ok(mut entry) => {
-                        entry.flags.skip_worktree = op.dst_skip_worktree;
-                        entry.flags.intent_to_add = source_entry.flags.intent_to_add;
-                        index.add(entry);
-                    }
-                    Err(err) => {
-                        return Err(format!("fatal: {err}"));
-                    }
-                }
             } else {
                 let entry =
                     clone_entry_with_new_name(&source_entry, dst_key.clone(), op.dst_skip_worktree);

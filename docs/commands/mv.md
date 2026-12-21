@@ -14,7 +14,7 @@ libra mv [<options>] <source>... <destination>
 
 The command validates that all source paths exist, are tracked in the index, are not in a conflicted state, and reside within the repository working directory. With `-k` / `--skip-errors`, invalid source candidates are skipped and valid candidates continue. Directory moves are performed as a single filesystem rename, with individual index entries updated for each tracked file within the directory. Untracked files inside a moved directory are carried along by the filesystem rename but are not added to the index.
 
-After all filesystem moves succeed, the index is updated atomically: old entries are removed and new entries (with recalculated blob hashes) are inserted. The index is saved only after all operations complete successfully.
+After all filesystem moves succeed, the index is updated atomically. For ordinary in-cone single-file and directory moves, old entries are removed and new entries preserving the source index blob hashes are inserted. Unstaged source content remains only in the moved worktree files; it is not staged by these moves. The index is saved only after all operations complete successfully.
 
 ## Options
 
