@@ -95,11 +95,13 @@ pub const CAPTURE_QUEUE_SEGMENT_ROTATION_BYTES: u64 = 16 * 1024 * 1024;
 /// (`ADR-RB-05` #3, `RB-08b`: `min(hook_deadline, 30s)`).
 pub const DEFAULT_QUEUE_APPEND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Initial polling sleep when `append.lock` is contended (exponentially backed
-/// off up to [`APPEND_LOCK_MAX_BACKOFF`]).
+/// Initial polling sleep when `append.lock` is contended on Unix (exponentially
+/// backed off up to [`APPEND_LOCK_MAX_BACKOFF`]).
+#[cfg(any(unix, test))]
 const APPEND_LOCK_INITIAL_BACKOFF: Duration = Duration::from_micros(200);
 
-/// Upper bound on backoff sleep between non-blocking `append.lock` retries.
+/// Upper bound on backoff sleep between non-blocking Unix `append.lock` retries.
+#[cfg(any(unix, test))]
 const APPEND_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(5);
 
 /// Maximum legal byte length of a quarantine artifact identifier (`<lane>-seg<S>-off<offset>-<crc32c>`).
@@ -422,6 +424,7 @@ fn lock_deadline_for_timeout(timeout: Duration) -> Instant {
     now.checked_add(clamped).unwrap_or(now)
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug)]
 enum TryLockOutcome {
     Acquired,
@@ -431,13 +434,14 @@ enum TryLockOutcome {
     Error(io::Error),
 }
 
-/// Shared deadline-bounded non-blocking lock acquisition loop used by both Unix
-/// `flock(LOCK_EX | LOCK_NB)` and Windows `File::try_lock()` (`ADR-RB-05` #3,
-/// `RB-08b`).
+/// Shared deadline-bounded non-blocking lock acquisition loop used by Unix
+/// `flock(LOCK_EX | LOCK_NB)` and deterministic lock-clock unit tests
+/// (`ADR-RB-05` #3, `RB-08b`).
 ///
 /// Performs one immediate non-blocking attempt (so `Duration::ZERO` succeeds
 /// when uncontended), then verifies `now_fn() < deadline` strictly BEFORE every
 /// retry so a lock released after the caller's deadline can never be acquired.
+#[cfg(any(unix, test))]
 fn acquire_lock_with_deadline_loop<F, N, S>(
     deadline: Instant,
     context: &'static str,
@@ -6340,7 +6344,8 @@ mod non_unix_seg {
         };
         use windows_sys::Win32::{
             Foundation::{
-                CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+                CloseHandle, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+                HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
             },
             Security::{
                 Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
@@ -6350,11 +6355,17 @@ mod non_unix_seg {
             Storage::FileSystem::{
                 BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, DELETE,
                 FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
-                OPEN_EXISTING, SetFileInformationByHandle,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+                GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+                LockFileEx, OPEN_EXISTING, SetFileInformationByHandle, UnlockFileEx,
             },
-            System::Threading::{GetCurrentProcess, OpenProcessToken},
+            System::{
+                IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+                Threading::{
+                    CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+                },
+            },
         };
 
         use super::*;
@@ -6644,16 +6655,17 @@ mod non_unix_seg {
             Ok(guard)
         }
 
-        /// Open a Windows file handle strictly with `FILE_FLAG_OPEN_REPARSE_POINT`
-        /// so symlinks/reparse points are NEVER followed, then verify on the
-        /// opened handle via `GetFileInformationByHandle` that it is a regular
-        /// non-reparse file, returning the pinned [`File`], exact size, and
-        /// handle identity.
-        fn open_windows_file_nofollow(
+        /// Open a Windows file handle strictly with
+        /// `FILE_FLAG_OPEN_REPARSE_POINT | extra_flags` so symlinks/reparse
+        /// points are NEVER followed, then verify on the opened handle via
+        /// `GetFileInformationByHandle` that it is a regular non-reparse file,
+        /// returning the pinned [`File`], exact size, and handle identity.
+        fn open_windows_file_nofollow_with_flags(
             path: &Path,
             desired_access: u32,
             share_mode: u32,
             creation: u32,
+            extra_flags: u32,
             subject: &'static str,
             context: &'static str,
         ) -> StorageResult<(File, u64, WinFileIdentity)> {
@@ -6666,7 +6678,7 @@ mod non_unix_seg {
                     share_mode,
                     std::ptr::null(),
                     creation,
-                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    FILE_FLAG_OPEN_REPARSE_POINT | extra_flags,
                     std::ptr::null_mut(),
                 )
             };
@@ -6687,6 +6699,27 @@ mod non_unix_seg {
             let size = file_size_from_info(&info);
             let id = file_identity_from_info(&info);
             Ok((file, size, id))
+        }
+
+        /// Open a Windows file handle with the default no-follow flags and no
+        /// additional `CreateFileW` flags.
+        fn open_windows_file_nofollow(
+            path: &Path,
+            desired_access: u32,
+            share_mode: u32,
+            creation: u32,
+            subject: &'static str,
+            context: &'static str,
+        ) -> StorageResult<(File, u64, WinFileIdentity)> {
+            open_windows_file_nofollow_with_flags(
+                path,
+                desired_access,
+                share_mode,
+                creation,
+                0,
+                subject,
+                context,
+            )
         }
 
         /// Reject a reparse point or directory at `path` if `path` exists,
@@ -7099,22 +7132,146 @@ mod non_unix_seg {
             }
         }
 
+        /// Cancel a pending overlapped `LockFileEx` and wait until the kernel
+        /// stops referencing `overlapped`. If cancellation raced with a lock
+        /// grant, immediately release the granted lock before returning.
+        fn cancel_pending_overlapped_lock(handle: HANDLE, overlapped: &mut OVERLAPPED) {
+            let mut transferred = 0u32;
+            // SAFETY: `handle` is a valid `FILE_FLAG_OVERLAPPED` file handle and
+            // `overlapped` identifies the pending `LockFileEx` operation. The
+            // blocking `GetOverlappedResult` call reaps the operation before
+            // `overlapped` can be dropped.
+            unsafe {
+                let _ = CancelIoEx(handle, overlapped);
+                if GetOverlappedResult(handle, overlapped, &mut transferred, 1) != 0 {
+                    let mut unlock_ov: OVERLAPPED = std::mem::zeroed();
+                    let _ = UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut unlock_ov);
+                }
+            }
+        }
+
+        /// Acquire the exclusive `append.lock` byte range `offset = 0`,
+        /// `length = (u32::MAX, u32::MAX)` using a non-blocking fast path
+        /// followed by a kernel-queued overlapped `LockFileEx` bounded by
+        /// `deadline`. `file` must be opened with `FILE_FLAG_OVERLAPPED`.
         fn lock_file_exclusive_with_deadline(
             file: &File,
             deadline: Instant,
             context: &'static str,
         ) -> StorageResult<()> {
-            acquire_lock_with_deadline_loop(
-                deadline,
-                context,
-                || match file.try_lock() {
-                    Ok(()) => TryLockOutcome::Acquired,
-                    Err(std::fs::TryLockError::WouldBlock) => TryLockOutcome::WouldBlock,
-                    Err(std::fs::TryLockError::Error(err)) => TryLockOutcome::Error(err),
-                },
-                Instant::now,
-                std::thread::sleep,
-            )
+            let handle = file.as_raw_handle() as HANDLE;
+
+            // Step A: one immediate non-blocking attempt, which also handles
+            // `Duration::ZERO` without ever starting a blocking wait.
+            let mut immediate_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            // SAFETY: `handle` is valid and `immediate_ov` is zero-initialized.
+            let immediate = unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut immediate_ov,
+                )
+            };
+            if immediate != 0 {
+                return Ok(());
+            }
+            let immediate_err = io::Error::last_os_error();
+            if immediate_err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return Err(StorageBackendError::io(context, immediate_err));
+            }
+
+            // Step B: never start a blocking wait after the caller's deadline.
+            if Instant::now() >= deadline {
+                return Err(StorageBackendError::QueueBusy {
+                    detail: "timed out waiting for capture queue append.lock".to_string(),
+                });
+            }
+
+            // Step C: queue in the kernel via overlapped `LockFileEx`. Unlike
+            // polling with `try_lock` + sleep, queued waiters are granted the
+            // lock in FIFO order as soon as the holder releases it.
+            // SAFETY: null attributes/name create an unnamed manual-reset event.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                return Err(StorageBackendError::io(context, io::Error::last_os_error()));
+            }
+            let event_guard = RawWinHandleGuard(event);
+
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = event_guard.0;
+            // SAFETY: `handle` is valid, `ov` is zero-initialized with its
+            // manual-reset event, and `ov` outlives the pending operation on
+            // every path below.
+            let pending = unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut ov,
+                )
+            };
+            if pending != 0 {
+                return Ok(());
+            }
+            let pending_err = io::Error::last_os_error();
+            if pending_err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(StorageBackendError::io(context, pending_err));
+            }
+
+            let mut transferred = 0u32;
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // Never pass `INFINITE` (`u32::MAX`) to WaitForSingleObject, and
+                // round sub-millisecond remainders up to 1 ms to avoid spinning.
+                let wait_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: `event_guard.0` is a valid manual-reset event handle.
+                let wait_status = unsafe { WaitForSingleObject(event_guard.0, wait_ms) };
+                match wait_status {
+                    WAIT_OBJECT_0 => {
+                        // SAFETY: the event signaled completion of `ov`.
+                        let completed =
+                            unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 1) };
+                        if completed != 0 {
+                            return Ok(());
+                        }
+                        return Err(StorageBackendError::io(context, io::Error::last_os_error()));
+                    }
+                    WAIT_TIMEOUT => {
+                        if Instant::now() >= deadline {
+                            cancel_pending_overlapped_lock(handle, &mut ov);
+                            return Err(StorageBackendError::QueueBusy {
+                                detail: "timed out waiting for capture queue append.lock"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    WAIT_FAILED => {
+                        let wait_err = io::Error::last_os_error();
+                        cancel_pending_overlapped_lock(handle, &mut ov);
+                        return Err(StorageBackendError::io(context, wait_err));
+                    }
+                    unexpected => {
+                        let wait_err = io::Error::other(format!(
+                            "WaitForSingleObject returned unexpected status {unexpected}"
+                        ));
+                        cancel_pending_overlapped_lock(handle, &mut ov);
+                        return Err(StorageBackendError::io(context, wait_err));
+                    }
+                }
+            }
+
+            cancel_pending_overlapped_lock(handle, &mut ov);
+            Err(StorageBackendError::QueueBusy {
+                detail: "timed out waiting for capture queue append.lock".to_string(),
+            })
         }
 
         fn acquire_existing_lock_windows(
@@ -7122,11 +7279,12 @@ mod non_unix_seg {
             deadline: Instant,
         ) -> StorageResult<Option<File>> {
             let lock_path = queue_root.join(QUEUE_APPEND_LOCK_FILE);
-            match open_windows_file_nofollow(
+            match open_windows_file_nofollow_with_flags(
                 &lock_path,
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
                 "capture queue append.lock",
                 "open capture queue append.lock",
             ) {
@@ -7155,11 +7313,12 @@ mod non_unix_seg {
                 if let Some(file) = acquire_existing_lock_windows(queue_root, deadline)? {
                     return Ok(file);
                 }
-                match open_windows_file_nofollow(
+                match open_windows_file_nofollow_with_flags(
                     &lock_path,
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     CREATE_NEW,
+                    FILE_FLAG_OVERLAPPED,
                     "capture queue append.lock",
                     "create capture queue append.lock",
                 ) {
@@ -8219,15 +8378,25 @@ mod non_unix_seg {
             {
                 let entry = entry
                     .map_err(|e| StorageBackendError::io("read capture queue lane entry", e))?;
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    return Err(StorageBackendError::CorruptCommittedFrame {
-                        detail: "non-UTF-8 entry name in capture queue lane".to_string(),
-                    });
+                let raw_name = entry.file_name();
+                let Some(name) = raw_name.to_str() else {
+                    use std::os::windows::ffi::OsStrExt as _;
+                    let wide: Vec<u16> = raw_name.encode_wide().collect();
+                    if wide_matches_ascii_prefix_suffix(&wide, b"events-", b".log") {
+                        return Err(StorageBackendError::CorruptCommittedFrame {
+                            detail: "malformed events-*.log segment filename in capture queue lane"
+                                .to_string(),
+                        });
+                    }
+                    // Non-segment WTF-16 entries (for example an unpaired
+                    // surrogate in a sibling lane's `tail.meta*.tmp`) do not
+                    // contribute to unconsumed segment bytes.
+                    continue;
                 };
                 if !matches_segment_log_glob_bytes(name.as_bytes()) {
                     continue;
                 }
-                let entry_path = lane_dir.join(&name);
+                let entry_path = lane_dir.join(&raw_name);
                 let (_file, size, _) = open_windows_file_nofollow(
                     &entry_path,
                     0,
@@ -8683,6 +8852,303 @@ mod non_unix_seg {
                 file_removed,
             })
         }
+
+        #[cfg(test)]
+        mod windows_append_lock_tests {
+            use std::{
+                fs::OpenOptions,
+                sync::{
+                    Arc, Barrier, Mutex,
+                    atomic::{AtomicBool, AtomicUsize, Ordering},
+                    mpsc,
+                },
+                thread,
+            };
+
+            use tempfile::tempdir;
+
+            use super::*;
+
+            fn create_lock_file() -> (tempfile::TempDir, PathBuf) {
+                let dir = tempdir().expect("create append.lock test tempdir");
+                let path = dir.path().join(QUEUE_APPEND_LOCK_FILE);
+                fs::write(&path, b"").expect("create append.lock test file");
+                (dir, path)
+            }
+
+            fn open_overlapped_lock_file(path: &Path) -> File {
+                let (file, _, _) = open_windows_file_nofollow_with_flags(
+                    path,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    "capture queue append.lock",
+                    "open test capture queue append.lock",
+                )
+                .expect("open FILE_FLAG_OVERLAPPED append.lock");
+                file
+            }
+
+            fn hold_with_std_lock(path: &Path) -> File {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .expect("open append.lock holder");
+                file.lock().expect("holder File::lock() append.lock");
+                file
+            }
+
+            #[test]
+            fn zero_deadline_uncontended_succeeds_and_contended_fails_lbr_agent_049() {
+                let (_dir, lock_path) = create_lock_file();
+
+                let uncontended = open_overlapped_lock_file(&lock_path);
+                let uncontended_started = Instant::now();
+                let uncontended_deadline = lock_deadline_for_timeout(Duration::ZERO);
+                lock_file_exclusive_with_deadline(
+                    &uncontended,
+                    uncontended_deadline,
+                    "test uncontended zero-deadline append.lock",
+                )
+                .expect("uncontended Duration::ZERO lock must succeed immediately");
+                let uncontended_elapsed = uncontended_started.elapsed();
+                assert!(
+                    uncontended_elapsed < Duration::from_millis(500),
+                    "uncontended zero-deadline lock took {uncontended_elapsed:?}"
+                );
+
+                // The acquired range matches std::fs::File::lock()/unlock(), so
+                // std probes contend and std unlock releases the lock.
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .expect("open append.lock std probe");
+                assert!(matches!(
+                    probe.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                drop(probe);
+                uncontended
+                    .unlock()
+                    .expect("std File::unlock() must release overlapped append.lock");
+
+                let holder = hold_with_std_lock(&lock_path);
+                let contender = open_overlapped_lock_file(&lock_path);
+                let contended_started = Instant::now();
+                let contended_deadline = lock_deadline_for_timeout(Duration::ZERO);
+                let err = lock_file_exclusive_with_deadline(
+                    &contender,
+                    contended_deadline,
+                    "test contended zero-deadline append.lock",
+                )
+                .expect_err("contended Duration::ZERO lock must fail immediately");
+                let contended_elapsed = contended_started.elapsed();
+                assert!(matches!(err, StorageBackendError::QueueBusy { .. }));
+                assert_eq!(err.stable_code_str(), "LBR-AGENT-049");
+                assert!(
+                    contended_elapsed < Duration::from_millis(500),
+                    "contended zero-deadline lock took {contended_elapsed:?}"
+                );
+                drop(holder);
+            }
+
+            #[test]
+            fn bounded_timeout_with_std_file_lock_returns_queue_busy_without_leaking() {
+                let (_dir, lock_path) = create_lock_file();
+                let holder = hold_with_std_lock(&lock_path);
+                let contender = open_overlapped_lock_file(&lock_path);
+
+                let started = Instant::now();
+                let deadline = started + Duration::from_millis(50);
+                let err = lock_file_exclusive_with_deadline(
+                    &contender,
+                    deadline,
+                    "test bounded 50ms append.lock timeout",
+                )
+                .expect_err("contended bounded wait must return QueueBusy");
+                let elapsed = started.elapsed();
+                assert!(matches!(err, StorageBackendError::QueueBusy { .. }));
+                assert_eq!(err.stable_code_str(), "LBR-AGENT-049");
+                assert!(
+                    elapsed >= Duration::from_millis(40),
+                    "bounded wait returned before the 50ms deadline: {elapsed:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "bounded wait far exceeded its 50ms deadline: {elapsed:?}"
+                );
+
+                drop(holder);
+
+                // Keep `contender` alive so a leaked lock would still be held, then
+                // acquire from a fresh handle after the original holder drops.
+                let fresh = open_overlapped_lock_file(&lock_path);
+                let retry_started = Instant::now();
+                lock_file_exclusive_with_deadline(
+                    &fresh,
+                    retry_started + Duration::from_secs(1),
+                    "test append.lock after holder drop",
+                )
+                .expect("subsequent lock after holder drop must succeed immediately");
+                let retry_elapsed = retry_started.elapsed();
+                assert!(
+                    retry_elapsed < Duration::from_millis(500),
+                    "subsequent lock after holder drop took {retry_elapsed:?}"
+                );
+                drop(contender);
+            }
+
+            #[test]
+            fn contended_waiter_wakes_promptly_when_holder_releases_before_deadline() {
+                let (_dir, lock_path) = create_lock_file();
+                let holder = hold_with_std_lock(&lock_path);
+
+                let waiter_path = lock_path.clone();
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (start_tx, start_rx) = mpsc::channel();
+                let waiter = thread::spawn(move || {
+                    let file = open_overlapped_lock_file(&waiter_path);
+                    ready_tx.send(()).expect("signal waiter ready");
+                    start_rx.recv().expect("wait for waiter start signal");
+                    let started = Instant::now();
+                    let deadline = started + Duration::from_secs(2);
+                    let result = lock_file_exclusive_with_deadline(
+                        &file,
+                        deadline,
+                        "test prompt append.lock wakeup",
+                    );
+                    (result, started.elapsed())
+                });
+
+                ready_rx.recv().expect("waiter opened append.lock");
+                start_tx.send(()).expect("start waiter");
+                // Give the waiter time to enter the kernel LockFileEx wait queue
+                // behind the holder before releasing it.
+                thread::sleep(Duration::from_millis(100));
+                let release_started = Instant::now();
+                drop(holder);
+
+                let (result, total_wait) = waiter.join().expect("join wakeup waiter");
+                result.expect("waiter must acquire after holder releases before deadline");
+                let wake_elapsed = release_started.elapsed();
+                assert!(
+                    total_wait < Duration::from_secs(1),
+                    "waiter did not wake promptly after holder release: total wait {total_wait:?}"
+                );
+                assert!(
+                    wake_elapsed < Duration::from_millis(500),
+                    "waiter took {wake_elapsed:?} from holder release to acquire"
+                );
+            }
+
+            #[test]
+            fn multi_waiter_fairness_under_sequential_handoffs() {
+                const WAITERS: usize = 6;
+                const HOLD_PER_WAITER: Duration = Duration::from_millis(2);
+
+                let (_dir, lock_path) = create_lock_file();
+                let holder = hold_with_std_lock(&lock_path);
+
+                let start = Arc::new(Barrier::new(WAITERS + 1));
+                let completed = Arc::new(AtomicUsize::new(0));
+                let order = Arc::new(Mutex::new(Vec::with_capacity(WAITERS)));
+                let mut waiters = Vec::with_capacity(WAITERS);
+
+                for waiter_id in 0..WAITERS {
+                    let path = lock_path.clone();
+                    let start = Arc::clone(&start);
+                    let completed = Arc::clone(&completed);
+                    let order = Arc::clone(&order);
+                    waiters.push(thread::spawn(move || {
+                        let file = open_overlapped_lock_file(&path);
+                        start.wait();
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        lock_file_exclusive_with_deadline(
+                            &file,
+                            deadline,
+                            "test fairness append.lock waiter",
+                        )?;
+                        order.lock().expect("lock order mutex").push(waiter_id);
+                        thread::sleep(HOLD_PER_WAITER);
+                        completed.fetch_add(1, Ordering::AcqRel);
+                        Ok::<(), StorageBackendError>(())
+                    }));
+                }
+
+                start.wait();
+                // Let every waiter enter the kernel FIFO queue behind the holder.
+                thread::sleep(Duration::from_millis(100));
+
+                let stop_hot = Arc::new(AtomicBool::new(false));
+                let hot_path = lock_path.clone();
+                let hot_stop = Arc::clone(&stop_hot);
+                let hot_completed = Arc::clone(&completed);
+                let hot_start = Arc::new(Barrier::new(2));
+                let hot_ready = Arc::clone(&hot_start);
+                let hot = thread::spawn(move || {
+                    let file = open_overlapped_lock_file(&hot_path);
+                    hot_ready.wait();
+                    let mut acquisitions = 0usize;
+                    while !hot_stop.load(Ordering::Acquire)
+                        && hot_completed.load(Ordering::Acquire) < WAITERS
+                    {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        if lock_file_exclusive_with_deadline(
+                            &file,
+                            deadline,
+                            "test fairness hot append.lock contender",
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        acquisitions += 1;
+                        file.unlock().expect("unlock hot append.lock");
+                    }
+                    acquisitions
+                });
+
+                hot_start.wait();
+                // Ensure the hot contender also enters LockFileEx before the
+                // holder releases, so it queues behind already-waiting producers.
+                thread::sleep(Duration::from_millis(50));
+                let release_started = Instant::now();
+                drop(holder);
+
+                let mut failures = Vec::new();
+                for (waiter_id, waiter) in waiters.into_iter().enumerate() {
+                    match waiter.join().expect("join append.lock waiter") {
+                        Ok(()) => {}
+                        Err(err) => failures.push((waiter_id, err)),
+                    }
+                }
+                stop_hot.store(true, Ordering::Release);
+                let hot_acquisitions = hot.join().expect("join hot append.lock contender");
+                let handoff_elapsed = release_started.elapsed();
+
+                assert!(
+                    failures.is_empty(),
+                    "queued waiters starved or timed out: {failures:?}"
+                );
+                assert_eq!(completed.load(Ordering::Acquire), WAITERS);
+                assert_eq!(
+                    order.lock().expect("lock order mutex").len(),
+                    WAITERS,
+                    "every waiter must acquire the lock exactly once"
+                );
+                assert!(
+                    handoff_elapsed < Duration::from_secs(1),
+                    "sequential handoffs took too long: {handoff_elapsed:?}"
+                );
+                assert!(
+                    hot_acquisitions <= WAITERS + 1,
+                    "hot contender repeatedly bypassed queued waiters: {hot_acquisitions}"
+                );
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -8874,13 +9340,27 @@ mod tests {
                     out.insert(rel, SnapshotEntry::Dir { mode });
                     walk(base, &p, out);
                 } else {
-                    out.insert(
-                        rel,
-                        SnapshotEntry::File {
-                            mode,
-                            bytes: fs::read(&p).expect("read file for snapshot"),
-                        },
-                    );
+                    let bytes = match fs::read(&p) {
+                        Ok(bytes) => bytes,
+                        #[cfg(windows)]
+                        Err(err)
+                            if err.raw_os_error()
+                                == Some(
+                                    windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32,
+                                )
+                                && p.file_name().is_some_and(|name| {
+                                    name == std::ffi::OsStr::new(QUEUE_APPEND_LOCK_FILE)
+                                })
+                                && md.len() == 0 =>
+                        {
+                            // Windows byte-range locks make even an empty
+                            // `append.lock` unreadable through test snapshot
+                            // handles while the RB-08b holder is active.
+                            Vec::new()
+                        }
+                        Err(err) => panic!("read file for snapshot: {err:?}"),
+                    };
+                    out.insert(rel, SnapshotEntry::File { mode, bytes });
                 }
             }
         }
@@ -13272,12 +13752,13 @@ mod tests {
         release_tx.send(()).expect("signal holder release");
         holder.join().expect("join lock holder thread");
 
-        // Deterministic clock/lock regression test (shared by both Unix & Windows
-        // retry loops): prove contention occurred on attempt 1, then advance the
-        // virtual clock strictly past `deadline` AND make the lock available
-        // during sleep. The pre-retry deadline check MUST reject with
-        // `LBR-AGENT-049` without invoking `try_lock` a second time (removing
-        // the pre-retry check deterministically breaks this test by acquiring!).
+        // Deterministic clock/lock regression test for the shared retry loop
+        // (Unix production + cross-platform deterministic unit tests): prove
+        // contention occurred on attempt 1, then advance the virtual clock
+        // strictly past `deadline` AND make the lock available during sleep.
+        // The pre-retry deadline check MUST reject with `LBR-AGENT-049` without
+        // invoking `try_lock` a second time (removing the pre-retry check
+        // deterministically breaks this test by acquiring!).
         {
             use std::cell::Cell;
 
@@ -13351,6 +13832,22 @@ mod tests {
             )
             .expect("uncontended zero-deadline attempt must succeed");
             assert_eq!(zero_attempts.get(), 1);
+
+            // Control: an I/O error outcome propagates immediately without sleeping.
+            let error_attempts = Cell::new(0usize);
+            let loop_err = acquire_lock_with_deadline_loop(
+                t0 + Duration::from_secs(1),
+                "deterministic error propagation test",
+                || {
+                    error_attempts.set(error_attempts.get() + 1);
+                    TryLockOutcome::Error(io::Error::other("deterministic lock error"))
+                },
+                || t0,
+                |_| panic!("error outcome must return without sleeping"),
+            )
+            .expect_err("lock error outcome must propagate");
+            assert!(matches!(loop_err, StorageBackendError::Io { .. }));
+            assert_eq!(error_attempts.get(), 1);
         }
 
         let recovered_p = append_frame_with_options(
