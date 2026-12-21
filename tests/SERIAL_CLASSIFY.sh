@@ -86,7 +86,7 @@ else
     echo "SERIAL_CLASSIFY.sh: python3 or python is required" >&2
     exit 127
 fi
-exec "$PYTHON" - <<'CLASSIFY_PY'
+exec env PYTHONIOENCODING=utf-8 "$PYTHON" - <<'CLASSIFY_PY'
 import glob, os, re, sys, time
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(newline='\n')
