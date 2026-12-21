@@ -1851,6 +1851,7 @@ async fn delete_tag_safe(tag_name: &str, output: &OutputConfig) -> CliResult<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_create_tag(
     tag_name: &str,
     message: Option<String>,

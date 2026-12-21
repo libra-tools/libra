@@ -5097,9 +5097,7 @@ fn i1268_branch_path_conflicts_match_git_without_mutation() {
             "branch2",
         ),
         (
-            &[
-                "checkout", "-t", "-b", "branch2", "main", "--", "one.t",
-            ],
+            &["checkout", "-t", "-b", "branch2", "main", "--", "one.t"],
             "'--track' cannot be used with updating paths",
             "branch2",
         ),

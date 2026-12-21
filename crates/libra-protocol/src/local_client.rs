@@ -2149,12 +2149,7 @@ fn read_git_repo_refs_and_symrefs(
     // `ref: ...` directive as an object id.
     let resolved = symrefs
         .keys()
-        .map(|name| {
-            (
-                name.clone(),
-                resolve_git_ref_oid(name, &refs, &symrefs),
-            )
-        })
+        .map(|name| (name.clone(), resolve_git_ref_oid(name, &refs, &symrefs)))
         .collect::<Vec<_>>();
     for (name, oid) in resolved {
         if let Some(oid) = oid {
@@ -4463,19 +4458,14 @@ mod tests {
         );
         assert!(
             result.capabilities.iter().any(|capability| {
-                capability
-                    == "symref=refs/remotes/origin/HEAD:refs/remotes/origin/main"
+                capability == "symref=refs/remotes/origin/HEAD:refs/remotes/origin/main"
             }),
             "remote HEAD capability must retain its immediate target: {:?}",
             result.capabilities
         );
 
         let remote_head = repo.join(".git/refs/remotes/origin/HEAD");
-        std::fs::write(
-            &remote_head,
-            "ref: refs/remotes/origin/HEAD\n",
-        )
-        .unwrap();
+        std::fs::write(&remote_head, "ref: refs/remotes/origin/HEAD\n").unwrap();
         let cycled = client
             .discovery_reference(ServiceType::UploadPack)
             .await

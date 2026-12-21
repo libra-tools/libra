@@ -474,9 +474,9 @@ fn parse_range_diff_abbrev(args: &RangeDiffArgs) -> CliResult<RangeDiffAbbrev> {
             "option `abbrev' expects a numerical value",
         ));
     }
-    let parsed = raw.parse::<usize>().map_err(|_| {
-        CliError::command_usage("option `abbrev' expects a numerical value")
-    })?;
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| CliError::command_usage("option `abbrev' expects a numerical value"))?;
     if parsed == 0 {
         Ok(RangeDiffAbbrev::Full)
     } else {
@@ -2299,10 +2299,7 @@ fn compute_diff_of_diffs(left: &CollectedCommit, right: &CollectedCommit) -> Vec
 }
 
 fn compute_oid_display_len(oids: &[ObjectHash], abbrev: RangeDiffAbbrev) -> usize {
-    let full_len = oids
-        .first()
-        .map(|oid| oid.to_string().len())
-        .unwrap_or(64);
+    let full_len = oids.first().map(|oid| oid.to_string().len()).unwrap_or(64);
     match abbrev {
         RangeDiffAbbrev::Full => full_len,
         RangeDiffAbbrev::Default => compute_short_oid_len_with_min(oids, full_len, None),

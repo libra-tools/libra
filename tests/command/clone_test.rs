@@ -1832,7 +1832,10 @@ fn clone_mixed_libra_worktree_shadows_root_bare_store() {
     assert_eq!(report.error_code, "LBR-REPO-001", "{report:?}");
     assert_eq!(report.category, "repo", "{report:?}");
     assert_eq!(report.exit_code, 128, "{report:?}");
-    assert!(!invalid_dest.exists(), "invalid clone creates no destination");
+    assert!(
+        !invalid_dest.exists(),
+        "invalid clone creates no destination"
+    );
 
     // Clone/fetch are source-read-only, including the shadowed root bare store.
     let after_refs = run_libra_command(&["show-ref"], &mixed);
@@ -1844,7 +1847,10 @@ fn clone_mixed_libra_worktree_shadows_root_bare_store() {
         "mixed HEAD is unchanged"
     );
     let after_symbolic_head = run_libra_command(&["symbolic-ref", "HEAD"], &mixed);
-    assert_cli_success(&after_symbolic_head, "read mixed symbolic HEAD after clone/fetch");
+    assert_cli_success(
+        &after_symbolic_head,
+        "read mixed symbolic HEAD after clone/fetch",
+    );
     assert_eq!(
         after_symbolic_head.stdout, source_symbolic_head,
         "mixed symbolic HEAD is unchanged"
@@ -2515,10 +2521,7 @@ fn issue1264_clone_git_directory_and_gitfile_sources() {
     let snapshot = |repo: &Path| {
         (
             git_bytes(repo, &["rev-parse", "HEAD"]),
-            git_bytes(
-                repo,
-                &["for-each-ref", "--format=%(objectname) %(refname)"],
-            ),
+            git_bytes(repo, &["for-each-ref", "--format=%(objectname) %(refname)"]),
             git_bytes(repo, &["count-objects", "-v"]),
             git_bytes(repo, &["ls-files", "--stage"]),
             git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
@@ -2530,11 +2533,14 @@ fn issue1264_clone_git_directory_and_gitfile_sources() {
     let separate_gitfile_before = fs::read(separate.join(".git")).expect("read absolute gitfile");
     let relative_gitfile_before = fs::read(relative.join(".git")).expect("read relative gitfile");
     let expected_index = git_bytes(&src, &["ls-files", "--stage"]);
-    let expected_history = source_oids.iter().rev().fold(String::new(), |mut text, oid| {
-        text.push_str(oid);
-        text.push('\n');
-        text
-    });
+    let expected_history = source_oids
+        .iter()
+        .rev()
+        .fold(String::new(), |mut text, oid| {
+            text.push_str(oid);
+            text.push('\n');
+            text
+        });
     let mut expected_destination_refs = None;
 
     for (source, destination_name) in [
@@ -2556,7 +2562,11 @@ fn issue1264_clone_git_directory_and_gitfile_sources() {
         );
         let history = run_libra_command(&["rev-list", "HEAD"], &destination);
         assert_cli_success(&history, "issue1264 cloned history");
-        assert_eq!(history.stdout, expected_history.as_bytes(), "history for {source}");
+        assert_eq!(
+            history.stdout,
+            expected_history.as_bytes(),
+            "history for {source}"
+        );
         for oid in &source_oids {
             let object = run_libra_command(&["cat-file", "-t", oid], &destination);
             assert_cli_success(&object, "issue1264 cloned source object");
@@ -2583,7 +2593,13 @@ fn issue1264_clone_git_directory_and_gitfile_sources() {
     }
 
     let shallow = run_libra_command(
-        &["clone", "--no-local", "--depth=2", "src/.git", "dst-shallow"],
+        &[
+            "clone",
+            "--no-local",
+            "--depth=2",
+            "src/.git",
+            "dst-shallow",
+        ],
         root,
     );
     assert_cli_success(&shallow, "issue1264 shallow clone from direct .git");
@@ -2597,15 +2613,25 @@ fn issue1264_clone_git_directory_and_gitfile_sources() {
     let broken_pointer = fs::read(broken.join(".git")).expect("read broken gitfile");
     let failed = run_libra_command(&["clone", "broken/.git", "dst-broken"], root);
     assert!(!failed.status.success(), "broken gitfile clone must fail");
-    assert!(!root.join("dst-broken").exists(), "failed clone must remove destination");
+    assert!(
+        !root.join("dst-broken").exists(),
+        "failed clone must remove destination"
+    );
     assert_eq!(
         fs::read(broken.join(".git")).expect("reread broken gitfile"),
         broken_pointer,
         "failed clone must not rewrite its source pointer"
     );
-    assert!(!broken.join(".libra").exists(), "failed clone must not convert source");
+    assert!(
+        !broken.join(".libra").exists(),
+        "failed clone must not convert source"
+    );
 
-    assert_eq!(snapshot(&src), src_before, "Git directory/root source mutated");
+    assert_eq!(
+        snapshot(&src),
+        src_before,
+        "Git directory/root source mutated"
+    );
     assert_eq!(
         snapshot(&separate),
         separate_before,

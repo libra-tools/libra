@@ -5296,13 +5296,12 @@ async fn resolve_grep_line_number(args: &GrepArgs, context: &str) -> CliResult<b
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
     match raw {
-        Some(raw) => crate::internal::config::parse_git_config_bool(&raw)
-            .ok_or_else(|| {
-                CliError::fatal(format!(
-                    "bad boolean config value '{raw}' for 'grep.linenumber'"
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-            }),
+        Some(raw) => crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+            CliError::fatal(format!(
+                "bad boolean config value '{raw}' for 'grep.linenumber'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        }),
         None => Ok(false),
     }
 }

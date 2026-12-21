@@ -3058,15 +3058,7 @@ fn gp01_rev_linenumber_cli_precedence() {
         (
             "last negative flag wins",
             &["-c", "grep.linenumber=false"],
-            &[
-                "grep",
-                "-n",
-                "--no-line-number",
-                "-w",
-                "-e",
-                "mmap",
-                "HEAD",
-            ],
+            &["grep", "-n", "--no-line-number", "-w", "-e", "mmap", "HEAD"],
             GP01_HEAD_FILE_WORD_MMAP_LINES,
         ),
     ];
@@ -3092,15 +3084,7 @@ fn gp01_rev_linenumber_byte_offset_unchanged() {
     let configured = gp_run_with_prefix(
         &repo,
         &["-c", "grep.linenumber=true"],
-        &[
-            "grep",
-            "--no-line-number",
-            "-b",
-            "-w",
-            "-e",
-            "mmap",
-            "HEAD",
-        ],
+        &["grep", "--no-line-number", "-b", "-w", "-e", "mmap", "HEAD"],
         &[],
     );
     assert_cli_success(&configured, "gp01_rev_linenumber byte-offset override");

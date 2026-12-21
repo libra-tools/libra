@@ -4779,7 +4779,11 @@ fn issue1274_context_t4104_two_lines_rejected() {
         fs::read_to_string(p.join("file")).expect("read empty base"),
         ""
     );
-    assert_eq!(index_snapshot(p), empty_index, "empty-base check wrote index");
+    assert_eq!(
+        index_snapshot(p),
+        empty_index,
+        "empty-base check wrote index"
+    );
 
     // Advance both index and worktree through aaa to bbb, as in t4104#23.
     fs::write(p.join("file"), "aaa\n").expect("restore aaa");

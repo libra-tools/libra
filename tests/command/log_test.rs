@@ -13004,14 +13004,8 @@ fn log_pretty_wrap_matches_git_issue_1261() {
         "--format=%w(11,1,2)%s",
         b" This is\n  the sixth\n  commit.\n",
     );
-    assert_log(
-        "--format=%w(11,,)%s",
-        b"This is the\nsixth\ncommit.\n",
-    );
-    assert_log(
-        "--format=%w(0,1,2)%s",
-        b" This is the sixth commit.\n",
-    );
+    assert_log("--format=%w(11,,)%s", b"This is the\nsixth\ncommit.\n");
+    assert_log("--format=%w(0,1,2)%s", b" This is the sixth commit.\n");
     assert_log(
         "--format=%w(-1,1,2)%s",
         b"%w(-1,1,2)This is the sixth commit.\n",

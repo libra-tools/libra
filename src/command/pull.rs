@@ -296,10 +296,14 @@ pub(crate) enum PullError {
     #[error("There are no candidates for merging among the refs that you just fetched.")]
     NoMergeCandidates,
 
-    #[error("Your configuration specifies to merge with the ref '{merge_ref}'\nfrom the remote, but no such ref was fetched.")]
+    #[error(
+        "Your configuration specifies to merge with the ref '{merge_ref}'\nfrom the remote, but no such ref was fetched."
+    )]
     ConfiguredRefNotFetched { merge_ref: String },
 
-    #[error("unsupported pull refspec combination: expected at most one positive refspec and any number of negative filters")]
+    #[error(
+        "unsupported pull refspec combination: expected at most one positive refspec and any number of negative filters"
+    )]
     UnsupportedRefspecCombination,
 
     #[error("Need to specify how to reconcile divergent branches.")]
@@ -1570,7 +1574,7 @@ async fn resolve_pull_target(
     rebase: bool,
 ) -> Result<ResolvedPullTarget, PullError> {
     match (&args.repository, args.refspec.as_slice()) {
-        (Some(remote), refspecs) if !refspecs.is_empty() => {
+        (Some(remote), refspecs @ [_, ..]) => {
             let positive_count = refspecs
                 .iter()
                 .filter(|refspec| !refspec.starts_with('^'))
@@ -1579,10 +1583,7 @@ async fn resolve_pull_target(
                 return Err(PullError::UnsupportedRefspecCombination);
             }
             let (remote_config, is_anonymous) = resolve_remote_config(remote).await?;
-            let Some(refspec) = refspecs
-                .iter()
-                .find(|refspec| !refspec.starts_with('^'))
-            else {
+            let Some(refspec) = refspecs.iter().find(|refspec| !refspec.starts_with('^')) else {
                 return Ok(ResolvedPullTarget {
                     branch,
                     upstream: remote.to_string(),

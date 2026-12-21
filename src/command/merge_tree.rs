@@ -616,14 +616,8 @@ async fn execute_stdin(
     let mut record_buf = Vec::new();
 
     for (base_spec, branch1, branch2) in requests {
-        let outcome = run_single_write_tree(
-            &branch1,
-            &branch2,
-            base_spec.as_deref(),
-            !quiet,
-            ctx,
-        )
-        .await?;
+        let outcome =
+            run_single_write_tree(&branch1, &branch2, base_spec.as_deref(), !quiet, ctx).await?;
         if emit_json {
             try_push_json_batch_outcome(
                 &mut batch,
@@ -1765,8 +1759,7 @@ fn merge_snapshots(
         // Compute the result ID without persisting the ephemeral index or tree objects.
         let mut index = Index::new();
         for (path, entry) in &final_items {
-            let mut index_entry =
-                IndexEntry::new_from_blob(path_to_posix(path), entry.hash, 0);
+            let mut index_entry = IndexEntry::new_from_blob(path_to_posix(path), entry.hash, 0);
             index_entry.mode = entry_mode_bits(entry.mode);
             index.add(index_entry);
         }

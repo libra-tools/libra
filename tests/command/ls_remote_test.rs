@@ -201,12 +201,12 @@ fn ls_remote_tags_lists_local_libra_tags() {
 }
 
 fn issue1263_storage_backends() -> Vec<&'static str> {
-    #[allow(unused_mut)]
-    let mut backends = Vec::new();
-    #[cfg(feature = "storage-sqlite")]
-    backends.push("sqlite");
-    #[cfg(feature = "storage-redb")]
-    backends.push("redb");
+    let backends = vec![
+        #[cfg(feature = "storage-sqlite")]
+        "sqlite",
+        #[cfg(feature = "storage-redb")]
+        "redb",
+    ];
     assert!(!backends.is_empty(), "a storage backend must be compiled");
     backends
 }
@@ -1352,10 +1352,7 @@ fn issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0() {
     let snapshot = |repo: &Path| {
         (
             git_bytes(repo, &["rev-parse", "HEAD"]),
-            git_bytes(
-                repo,
-                &["for-each-ref", "--format=%(objectname) %(refname)"],
-            ),
+            git_bytes(repo, &["for-each-ref", "--format=%(objectname) %(refname)"]),
             git_bytes(repo, &["count-objects", "-v"]),
             git_bytes(repo, &["ls-files", "--stage"]),
             git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
@@ -1372,13 +1369,7 @@ fn issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0() {
     ] {
         let expected = Command::new("git")
             .current_dir(root)
-            .args([
-                "-c",
-                "protocol.version=0",
-                "ls-remote",
-                "--symref",
-                &source,
-            ])
+            .args(["-c", "protocol.version=0", "ls-remote", "--symref", &source])
             .output()
             .expect("run Git ls-remote oracle");
         assert!(
@@ -1399,7 +1390,10 @@ fn issue1264_ls_remote_symref_git_directory_and_gitfile_match_git_v0() {
     fs::write(broken.join(".git"), "gitdir: ../missing-gitdir\n").expect("write broken gitfile");
     let broken_before = collect_relative_files(&broken);
     let failed = run_libra_command(&["ls-remote", "./broken/.git"], root);
-    assert!(!failed.status.success(), "broken gitfile ls-remote must fail");
+    assert!(
+        !failed.status.success(),
+        "broken gitfile ls-remote must fail"
+    );
     assert_eq!(
         collect_relative_files(&broken),
         broken_before,

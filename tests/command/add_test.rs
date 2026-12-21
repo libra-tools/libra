@@ -5363,19 +5363,13 @@ fn test_t2200_n10_add_u_resolves_all_stage_combinations() {
 const I1270_UNMERGED_CASES: &[(&str, &[(u32, u8)])] = &[
     // Stage 2 wins over both a plain base and a plain theirs entry.
     ("file", &[(0o100644, 1), (0o100755, 2), (0o100644, 3)]),
-    (
-        "plain",
-        &[(0o100755, 1), (0o100644, 2), (0o100755, 3)],
-    ),
+    ("plain", &[(0o100755, 1), (0o100644, 2), (0o100755, 3)]),
     // Without stage 2, stage 1 wins over stage 3; a lone stage 3 is valid.
     ("stage1", &[(0o100755, 1), (0o100644, 3)]),
     ("stage1-only", &[(0o100755, 1)]),
     ("stage1-plain", &[(0o100644, 1), (0o100755, 3)]),
     ("stage3", &[(0o100755, 3)]),
-    (
-        "symlink",
-        &[(0o100644, 1), (0o120000, 2), (0o100644, 3)],
-    ),
+    ("symlink", &[(0o100644, 1), (0o120000, 2), (0o100644, 3)]),
     ("symlink-stage1", &[(0o120000, 1), (0o100644, 3)]),
     ("symlink-stage3", &[(0o120000, 3)]),
 ];

@@ -25,16 +25,8 @@ fn commit_file_at_date(repo: &Path, path: &str, content: &str, message: &str, da
 }
 
 const T3202_BRANCHES: [&str; 10] = [
-    "branch1",
-    "branch2",
-    "branch3",
-    "branch4",
-    "branch5",
-    "branch6",
-    "branch7",
-    "branch8",
-    "branch9",
-    "branch10",
+    "branch1", "branch2", "branch3", "branch4", "branch5", "branch6", "branch7", "branch8",
+    "branch9", "branch10",
 ];
 
 const T3202_PLAIN: &str = concat!(
@@ -103,13 +95,7 @@ const T3202_LIST: &str = concat!(
 fn setup_t3202_branches_repo() -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
-    commit_file_at_date(
-        p,
-        "initial.txt",
-        "initial\n",
-        "initial",
-        "1700000000 +0000",
-    );
+    commit_file_at_date(p, "initial.txt", "initial\n", "initial", "1700000000 +0000");
 
     for (index, branch) in T3202_BRANCHES.iter().enumerate() {
         assert_cli_success(
@@ -194,10 +180,7 @@ fn show_branch_t3202_list_layout_is_byte_exact_and_uncolored() {
     assert_eq!(color.stdout, list.stdout);
     assert!(!color.stdout.contains(&0x1b));
 
-    let current = run_libra_command(
-        &["show-branch", "--color=always", "--list", "branch10"],
-        p,
-    );
+    let current = run_libra_command(&["show-branch", "--color=always", "--list", "branch10"], p);
     assert_cli_success(&current, "show-branch single current list");
     assert_eq!(current.stderr.as_slice(), b"");
     assert_eq!(current.stdout.as_slice(), b"* [branch10] branch10\n");
@@ -207,10 +190,7 @@ fn show_branch_t3202_list_layout_is_byte_exact_and_uncolored() {
     assert_eq!(noncurrent.stderr.as_slice(), b"");
     assert_eq!(noncurrent.stdout.as_slice(), b"  [branch1] branch1\n");
 
-    let no_name = run_libra_command(
-        &["show-branch", "--list", "--no-name", "branch10"],
-        p,
-    );
+    let no_name = run_libra_command(&["show-branch", "--list", "--no-name", "branch10"], p);
     assert_cli_success(&no_name, "show-branch list --no-name");
     assert_eq!(no_name.stderr.as_slice(), b"");
     assert_eq!(no_name.stdout, current.stdout);

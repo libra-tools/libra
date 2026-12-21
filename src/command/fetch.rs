@@ -3653,9 +3653,9 @@ fn filter_negative_fetch_ref_plans(
     plans
         .into_iter()
         .filter(|plan| {
-            !negative_patterns.iter().any(|pattern| {
-                refspec_pattern_matches(pattern, plan.reference.name())
-            })
+            !negative_patterns
+                .iter()
+                .any(|pattern| refspec_pattern_matches(pattern, plan.reference.name()))
         })
         .collect()
 }
@@ -8966,9 +8966,10 @@ fn negative_prune_destination_matches(specs: &[FetchRefspec], destination: &str)
         .filter(|spec| !spec.negative)
         .filter_map(|spec| {
             let spec_destination = spec.destination.as_deref()?;
-            if let (Some((source_prefix, source_suffix)), Some((dst_prefix, dst_suffix))) =
-                (spec.source.split_once('*'), spec_destination.split_once('*'))
-            {
+            if let (Some((source_prefix, source_suffix)), Some((dst_prefix, dst_suffix))) = (
+                spec.source.split_once('*'),
+                spec_destination.split_once('*'),
+            ) {
                 let middle = destination
                     .strip_prefix(dst_prefix)
                     .and_then(|value| value.strip_suffix(dst_suffix))?;

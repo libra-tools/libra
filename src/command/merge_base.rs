@@ -197,9 +197,7 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-    } else if args.commits.len() < 2
-        && !(args.independent && args.commits.len() == 1)
-    {
+    } else if args.commits.len() < 2 && !(args.independent && args.commits.len() == 1) {
         return Err(usage(if args.octopus || args.independent {
             format!(
                 "merge-base {} requires at least two commits, got {}",

@@ -1101,18 +1101,9 @@ mod tests {
             ("%w(11,1,)%s", " This is\nthe sixth\ncommit."),
             ("%w(0,1,2)%s", " This is the sixth commit."),
             ("%w()%s", "This is the sixth commit."),
-            (
-                "%w(-1,1,2)%s",
-                "%w(-1,1,2)This is the sixth commit.",
-            ),
-            (
-                "%w(11,-1,2)%s",
-                "%w(11,-1,2)This is the sixth commit.",
-            ),
-            (
-                "%w(foo,1,2)%s",
-                "%w(foo,1,2)This is the sixth commit.",
-            ),
+            ("%w(-1,1,2)%s", "%w(-1,1,2)This is the sixth commit."),
+            ("%w(11,-1,2)%s", "%w(11,-1,2)This is the sixth commit."),
+            ("%w(foo,1,2)%s", "%w(foo,1,2)This is the sixth commit."),
             ("abc %w(5)def ghi", "abc def\nghi"),
             ("%w(5)one two%w()three four", "one\ntwothree four"),
             ("%w()one two%w(5)three four", "one twothree\nfour"),

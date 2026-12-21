@@ -4825,8 +4825,8 @@ fn apply_text_patch(
     if !base_text.is_empty()
         && patch.hunks().iter().any(|hunk| {
             hunk.old_range().start() == 0
-                && hunk.old_range().len() == 0
-                && hunk.new_range().len() > 0
+                && hunk.old_range().is_empty()
+                && !hunk.new_range().is_empty()
         })
     {
         return Err(());

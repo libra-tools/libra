@@ -167,32 +167,19 @@ fn range_diff_issue1276_stat_exact_output() {
         &left[..7],
         &right[..7]
     );
-    let expected = format!(
-        "{header}     a => b | 2 +-\n     1 file changed, 1 insertion(+), 1 deletion(-)\n"
-    );
+    let expected =
+        format!("{header}     a => b | 2 +-\n     1 file changed, 1 insertion(+), 1 deletion(-)\n");
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 
     let suppressed = run_libra_command(
-        &[
-            "range-diff",
-            "--stat",
-            "--no-patch",
-            "main..v1",
-            "main..v2",
-        ],
+        &["range-diff", "--stat", "--no-patch", "main..v1", "main..v2"],
         p,
     );
     assert_cli_success(&suppressed, "range-diff --stat --no-patch");
     assert_eq!(String::from_utf8_lossy(&suppressed.stdout), header);
 
     let restored = run_libra_command(
-        &[
-            "range-diff",
-            "--no-patch",
-            "--stat",
-            "main..v1",
-            "main..v2",
-        ],
+        &["range-diff", "--no-patch", "--stat", "main..v1", "main..v2"],
         p,
     );
     assert_cli_success(&restored, "range-diff --no-patch --stat");

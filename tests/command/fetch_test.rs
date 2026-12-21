@@ -4161,10 +4161,7 @@ fn issue1264_fetch_git_directory_and_gitfile_sources() {
     let snapshot = |repo: &Path| {
         (
             git_bytes(repo, &["rev-parse", "HEAD"]),
-            git_bytes(
-                repo,
-                &["for-each-ref", "--format=%(objectname) %(refname)"],
-            ),
+            git_bytes(repo, &["for-each-ref", "--format=%(objectname) %(refname)"]),
             git_bytes(repo, &["count-objects", "-v"]),
             git_bytes(repo, &["ls-files", "--stage"]),
             git_bytes(repo, &["status", "--porcelain=v1", "--untracked-files=all"]),
@@ -4245,7 +4242,10 @@ fn issue1264_fetch_git_directory_and_gitfile_sources() {
         &destination,
     );
     assert_cli_success(&refs_after, "issue1264 destination refs after failure");
-    assert_eq!(refs_after.stdout, refs_before.stdout, "failed fetch changed refs");
+    assert_eq!(
+        refs_after.stdout, refs_before.stdout,
+        "failed fetch changed refs"
+    );
     assert_eq!(
         fs::read(&fetch_head_path).expect("read FETCH_HEAD after failure"),
         fetch_head_before,
@@ -4255,7 +4255,10 @@ fn issue1264_fetch_git_directory_and_gitfile_sources() {
         fs::read(broken.join(".git")).expect("reread broken gitfile"),
         broken_pointer
     );
-    assert!(!broken.join(".libra").exists(), "failed fetch must not convert source");
+    assert!(
+        !broken.join(".libra").exists(),
+        "failed fetch must not convert source"
+    );
     let object = run_libra_command(&["cat-file", "-t", &source_head], &destination);
     assert_cli_success(&object, "issue1264 object survives failed fetch");
 
@@ -12603,7 +12606,10 @@ fn setup_negative_fetch_source(root: &Path) -> NegativeFetchSource {
 
     let commit = |file: &str, contents: &str, message: &str| {
         fs::write(src.join(file), contents).expect("write source file");
-        assert_cli_success(&run_libra_command(&["add", file], &src), "stage source file");
+        assert_cli_success(
+            &run_libra_command(&["add", file], &src),
+            "stage source file",
+        );
         assert_cli_success(
             &run_libra_command(&["commit", "--no-verify", "-m", message], &src),
             "commit source file",
@@ -12619,13 +12625,19 @@ fn setup_negative_fetch_source(root: &Path) -> NegativeFetchSource {
         "create alternate",
     );
     let alternate = commit("alternate.txt", "alternate\n", "alternate");
-    assert_cli_success(&run_libra_command(&["switch", "main"], &src), "return to main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src),
+        "return to main",
+    );
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "alternate-two"], &src),
         "create alternate-two",
     );
     let alternate_two = commit("alternate-two.txt", "alternate two\n", "alternate two");
-    assert_cli_success(&run_libra_command(&["switch", "main"], &src), "restore main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src),
+        "restore main",
+    );
     assert_cli_success(
         &run_libra_command(&["tag", "alternate-tag", "alternate"], &src),
         "tag excluded history",
@@ -12644,7 +12656,12 @@ fn init_negative_fetch_client(root: &Path, source: &Path, name: &str) -> PathBuf
     assert_cli_success(&run_libra_command(&["init"], &client), "init client");
     assert_cli_success(
         &run_libra_command(
-            &["remote", "add", "one", source.to_str().expect("UTF-8 source path")],
+            &[
+                "remote",
+                "add",
+                "one",
+                source.to_str().expect("UTF-8 source path"),
+            ],
             &client,
         ),
         "add client remote",
@@ -12655,11 +12672,7 @@ fn init_negative_fetch_client(root: &Path, source: &Path, name: &str) -> PathBuf
 fn negative_tracking_refs(repo: &Path) -> String {
     String::from_utf8_lossy(
         &run_libra_command(
-            &[
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/remotes/one",
-            ],
+            &["for-each-ref", "--format=%(refname)", "refs/remotes/one"],
             repo,
         )
         .stdout,
@@ -12744,8 +12757,15 @@ fn fetch_negative_refspecs_filter_refs_objects_and_prune() {
         .expect("inclusion-first FETCH_HEAD");
     let exclusion_head = fs::read_to_string(exclusion_first.join(".libra/FETCH_HEAD"))
         .expect("exclusion-first FETCH_HEAD");
-    assert_eq!(inclusion_head, exclusion_head, "argument order is irrelevant");
-    assert_eq!(inclusion_head.lines().count(), 2, "only included merge records");
+    assert_eq!(
+        inclusion_head, exclusion_head,
+        "argument order is irrelevant"
+    );
+    assert_eq!(
+        inclusion_head.lines().count(),
+        2,
+        "only included merge records"
+    );
     assert!(!inclusion_head.contains(&source.alternate));
     assert!(inclusion_head.contains(&source.main));
     assert!(inclusion_head.contains(&source.alternate_two));
@@ -12765,9 +12785,11 @@ fn fetch_negative_refspecs_filter_refs_objects_and_prune() {
         "glob exclusion",
     );
     assert_eq!(negative_tracking_refs(&glob), "refs/remotes/one/main");
-    assert!(!run_libra_command(&["cat-file", "-e", &source.alternate], &glob)
-        .status
-        .success());
+    assert!(
+        !run_libra_command(&["cat-file", "-e", &source.alternate], &glob)
+            .status
+            .success()
+    );
     assert!(
         !run_libra_command(&["cat-file", "-e", &source.alternate_two], &glob)
             .status
@@ -12895,11 +12917,7 @@ fn fetch_negative_refspecs_filter_refs_objects_and_prune() {
         ("alternate", &source.alternate),
         ("alternate-two", &source.alternate_two),
     ] {
-        assert_negative_ref_oid(
-            &prune_glob,
-            &format!("refs/remotes/one/{branch}"),
-            oid,
-        );
+        assert_negative_ref_oid(&prune_glob, &format!("refs/remotes/one/{branch}"), oid);
     }
 
     assert_cli_success(
@@ -12942,18 +12960,19 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
 
     assert_cli_success(
         &run_libra_command(
-            &["config", "--add", "remote.one.fetch", "^refs/heads/alternate"],
+            &[
+                "config",
+                "--add",
+                "remote.one.fetch",
+                "^refs/heads/alternate",
+            ],
             &configured,
         ),
         "configure remote negative refspec",
     );
     assert_cli_success(
         &run_libra_command(
-            &[
-                "config",
-                "fetch.negativeRefSpec",
-                "^refs/heads/alternate",
-            ],
+            &["config", "fetch.negativeRefSpec", "^refs/heads/alternate"],
             &global,
         ),
         "configure global negative refspec",
@@ -12981,16 +13000,15 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
     let global_implicit =
         init_negative_fetch_client(root.path(), &source.path, "global-implicit-default");
     assert_cli_success(
-        &run_libra_command(&["config", "--unset-all", "remote.one.fetch"], &global_implicit),
+        &run_libra_command(
+            &["config", "--unset-all", "remote.one.fetch"],
+            &global_implicit,
+        ),
         "remove explicit fetch mapping for global implicit-default test",
     );
     assert_cli_success(
         &run_libra_command(
-            &[
-                "config",
-                "fetch.negativeRefSpec",
-                "^refs/heads/alternate",
-            ],
+            &["config", "fetch.negativeRefSpec", "^refs/heads/alternate"],
             &global_implicit,
         ),
         "configure global negative with implicit default mapping",
@@ -13043,10 +13061,7 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         "configure remote with only a negative refspec",
     );
     assert_cli_success(
-        &run_libra_command(
-            &["fetch", "--no-tags", "one"],
-            &configured_negative_only,
-        ),
+        &run_libra_command(&["fetch", "--no-tags", "one"], &configured_negative_only),
         "configured negative-only fetch",
     );
     assert_eq!(negative_tracking_refs(&configured_negative_only), "");
@@ -13056,12 +13071,9 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         ""
     );
     assert!(
-        !run_libra_command(
-            &["cat-file", "-e", &source.main],
-            &configured_negative_only
-        )
-        .status
-        .success(),
+        !run_libra_command(&["cat-file", "-e", &source.main], &configured_negative_only)
+            .status
+            .success(),
         "configured negative-only fetch must not synthesize a positive default"
     );
 
@@ -13070,11 +13082,7 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         &run_libra_command(&["fetch", "--no-tags", "one", "alternate"], &configured),
         "explicit source overrides configured negative",
     );
-    assert_negative_ref_oid(
-        &configured,
-        "refs/remotes/one/alternate",
-        &source.alternate,
-    );
+    assert_negative_ref_oid(&configured, "refs/remotes/one/alternate", &source.alternate);
 
     let set_upstream =
         init_negative_fetch_client(root.path(), &source.path, "negative-set-upstream");
@@ -13117,8 +13125,14 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         ),
         "negative dry-run",
     );
-    assert_eq!(run_libra_command(&["show-ref"], &invalid).stdout, refs_before);
-    assert_eq!(fs::read_to_string(&sentinel).expect("sentinel"), "sentinel\n");
+    assert_eq!(
+        run_libra_command(&["show-ref"], &invalid).stdout,
+        refs_before
+    );
+    assert_eq!(
+        fs::read_to_string(&sentinel).expect("sentinel"),
+        "sentinel\n"
+    );
 
     for refspec in [
         "^",
@@ -13128,14 +13142,23 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         "^refs/heads/alternate:",
     ] {
         let out = run_libra_command(&["fetch", "one", refspec], &invalid);
-        assert!(!out.status.success(), "invalid negative {refspec} succeeded");
+        assert!(
+            !out.status.success(),
+            "invalid negative {refspec} succeeded"
+        );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("LBR-CLI-002"),
             "invalid negative {refspec}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(run_libra_command(&["show-ref"], &invalid).stdout, refs_before);
-        assert_eq!(fs::read_to_string(&sentinel).expect("sentinel"), "sentinel\n");
+        assert_eq!(
+            run_libra_command(&["show-ref"], &invalid).stdout,
+            refs_before
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).expect("sentinel"),
+            "sentinel\n"
+        );
     }
 
     assert_cli_success(
@@ -13164,11 +13187,7 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         &run_libra_command(&["remote", "prune", "one"], &configured),
         "remote prune with configured negative refspec",
     );
-    assert_negative_ref_oid(
-        &configured,
-        "refs/remotes/one/alternate",
-        &source.alternate,
-    );
+    assert_negative_ref_oid(&configured, "refs/remotes/one/alternate", &source.alternate);
     assert_negative_ref_oid(&configured, "refs/remotes/one/main", &source.main);
     assert!(
         !run_libra_command(

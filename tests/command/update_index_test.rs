@@ -1165,33 +1165,18 @@ fn update_index_chmod_matrix_positional() {
         vec!["chmod +x 'A'", "chmod -x 'B'"],
         "both positional chmod actions must be reported; stdout: {stdout}"
     );
-    assert_eq!(
-        index_mode_of(repo.path(), "A"),
-        "100755",
-        "A must be +x"
-    );
-    assert_eq!(
-        index_mode_of(repo.path(), "B"),
-        "100644",
-        "B must be -x"
-    );
+    assert_eq!(index_mode_of(repo.path(), "A"), "100755", "A must be +x");
+    assert_eq!(index_mode_of(repo.path(), "B"), "100644", "B must be -x");
 
     // The same flag persists across following paths until overridden.
-    let output = run_libra_command(
-        &["update-index", "--chmod=+x", "A", "B"],
-        repo.path(),
-    );
+    let output = run_libra_command(&["update-index", "--chmod=+x", "A", "B"], repo.path());
     assert!(
         output.status.success(),
         "chmod persistence failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(index_mode_of(repo.path(), "A"), "100755");
-    assert_eq!(
-        index_mode_of(repo.path(), "B"),
-        "100755",
-        "flag persists"
-    );
+    assert_eq!(index_mode_of(repo.path(), "B"), "100755", "flag persists");
 }
 
 /// UI-03 C3: chmod on a non-regular file fails with 128.

@@ -210,10 +210,7 @@ fn merge_tree_quiet_conflict_writes_no_objects() {
     assert_no_objects_written(p, &before_objects, "quiet conflicted merge-tree");
 
     let before_control = count_objects_snapshot(p);
-    let control = run_libra_command(
-        &["merge-tree", "--write-tree", "quiet-b1", "quiet-b2"],
-        p,
-    );
+    let control = run_libra_command(&["merge-tree", "--write-tree", "quiet-b1", "quiet-b2"], p);
     assert_eq!(control.status.code(), Some(1), "non-quiet conflict control");
     assert!(control.stderr.is_empty(), "conflict control stderr");
     let control_stdout = String::from_utf8_lossy(&control.stdout);

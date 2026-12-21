@@ -694,11 +694,7 @@ fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
         "only the file2 blob belongs in the kept pack"
     );
 
-    let first = run_libra_with_stdin(
-        &["pack-objects"],
-        repo.path(),
-        without_file2.as_bytes(),
-    );
+    let first = run_libra_with_stdin(&["pack-objects"], repo.path(), without_file2.as_bytes());
     assert_cli_success(&first, "pack all objects except file2");
     let unkept_pack = {
         let packs = pack_files(repo.path());
@@ -706,11 +702,7 @@ fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
         packs[0].clone()
     };
 
-    let second = run_libra_with_stdin(
-        &["pack-objects"],
-        repo.path(),
-        file2_only.as_bytes(),
-    );
+    let second = run_libra_with_stdin(&["pack-objects"], repo.path(), file2_only.as_bytes());
     assert_cli_success(&second, "pack only file2");
     let kept_pack = pack_files(repo.path())
         .into_iter()
@@ -718,16 +710,9 @@ fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
         .expect("second split pack was published");
     assert!(unkept_pack.with_extension("idx").exists());
     assert!(kept_pack.with_extension("idx").exists());
-    assert!(issue1266_pack_contains(
-        repo.path(),
-        &kept_pack,
-        &kept_oid
-    ));
-    fs::write(
-        kept_pack.with_extension("keep"),
-        ISSUE1266_KEEP_SENTINEL,
-    )
-    .expect("write issue1266 .keep sentinel");
+    assert!(issue1266_pack_contains(repo.path(), &kept_pack, &kept_oid));
+    fs::write(kept_pack.with_extension("keep"), ISSUE1266_KEEP_SENTINEL)
+        .expect("write issue1266 .keep sentinel");
 
     Issue1266SplitKeepRepo {
         repo,
@@ -800,10 +785,7 @@ fn issue1266_assert_split_keep_result(
         "the kept object must not occur in any other pack (t7700-repack.sh#1)"
     );
 
-    let readable = run_libra_command(
-        &["cat-file", "-p", &fixture.kept_oid],
-        fixture.repo.path(),
-    );
+    let readable = run_libra_command(&["cat-file", "-p", &fixture.kept_oid], fixture.repo.path());
     assert_cli_success(&readable, "kept object remains readable");
     assert_eq!(readable.stdout, b"two\n");
     assert_cli_success(
@@ -896,7 +878,11 @@ fn issue1266_repack_all_delete_packed_alternate_is_read_only() {
     let repo = create_committed_repo_via_cli();
     assert_cli_success(
         &run_libra_command(
-            &["alternates", "add", alt.path().to_str().expect("UTF-8 alt path")],
+            &[
+                "alternates",
+                "add",
+                alt.path().to_str().expect("UTF-8 alt path"),
+            ],
             repo.path(),
         ),
         "register packed alternate",

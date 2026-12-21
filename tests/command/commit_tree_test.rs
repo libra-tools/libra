@@ -247,12 +247,7 @@ fn commit_tree_whitespace_messages_preserve_exact_raw_bodies() {
         "   \n",
         b"   \n",
     );
-    assert_route(
-        "-m newline",
-        &["commit-tree", &tree, "-m", "\n"],
-        "",
-        b"\n",
-    );
+    assert_route("-m newline", &["commit-tree", &tree, "-m", "\n"], "", b"\n");
     assert_route(
         "-F newline regular file",
         &["commit-tree", &tree, "-F", newline_file],

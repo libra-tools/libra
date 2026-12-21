@@ -808,15 +808,11 @@ fn update_add_entry_preserving_unmerged_mode(
     symlinks_enabled: bool,
 ) {
     let key = crate::utils::index_path::normalize(&entry.name);
-    let conflict_mode = [2, 1, 3].into_iter().find_map(|stage| {
-        index
-            .get(key.as_ref(), stage)
-            .map(|existing| existing.mode)
-    });
+    let conflict_mode = [2, 1, 3]
+        .into_iter()
+        .find_map(|stage| index.get(key.as_ref(), stage).map(|existing| existing.mode));
     let Some(conflict_mode) = conflict_mode else {
-        crate::utils::index_ext::update_preserving_file_mode_except_intent(
-            index, entry, file_mode,
-        );
+        crate::utils::index_ext::update_preserving_file_mode_except_intent(index, entry, file_mode);
         return;
     };
 
@@ -1031,12 +1027,7 @@ fn stage_resolved_path(
                         path: rel.to_path_buf(),
                         source,
                     })?;
-            update_add_entry_preserving_unmerged_mode(
-                index,
-                entry,
-                file_mode,
-                symlinks_enabled,
-            );
+            update_add_entry_preserving_unmerged_mode(index, entry, file_mode, symlinks_enabled);
             for stage in 1..=3 {
                 index.remove(index_key.as_ref(), stage);
             }
@@ -4748,12 +4739,7 @@ async fn stage_a_file_with_context(
                         path: file.to_path_buf(),
                         source,
                     })?;
-            update_add_entry_preserving_unmerged_mode(
-                index,
-                entry,
-                file_mode,
-                symlinks_enabled,
-            );
+            update_add_entry_preserving_unmerged_mode(index, entry, file_mode, symlinks_enabled);
             if let Some((stage1, stage2, stage3)) = clear_conflict_stages(index, file_str)
                 && let Some(stage0) = index.get(file_str, 0)
             {

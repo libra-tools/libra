@@ -149,7 +149,6 @@ pub mod update_index;
 pub mod update_ref;
 pub mod upload_pack;
 pub mod var;
-pub mod version;
 pub mod verify_commit;
 pub mod verify_pack;
 mod verify_pack_decode;
@@ -159,6 +158,7 @@ mod verify_pack_index_v2;
 mod verify_pack_render;
 mod verify_pack_support;
 mod verify_pack_types;
+pub mod version;
 #[cfg(all(unix, feature = "worktree-fuse"))]
 #[path = "worktree-fuse.rs"]
 pub mod worktree;

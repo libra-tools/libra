@@ -376,9 +376,7 @@ mod tests {
         let body = response(&[
             &format!("{head} HEAD symref-target:refs/heads/main"),
             &format!("{main} refs/heads/main"),
-            &format!(
-                "{main} refs/remotes/origin/HEAD symref-target:refs/remotes/origin/main"
-            ),
+            &format!("{main} refs/remotes/origin/HEAD symref-target:refs/remotes/origin/main"),
             &format!("{main} refs/remotes/origin/main"),
         ]);
 
@@ -386,10 +384,7 @@ mod tests {
         assert_eq!(
             result.symrefs,
             vec![
-                (
-                    "HEAD".to_string(),
-                    "refs/heads/main".to_string()
-                ),
+                ("HEAD".to_string(), "refs/heads/main".to_string()),
                 (
                     "refs/remotes/origin/HEAD".to_string(),
                     "refs/remotes/origin/main".to_string()
