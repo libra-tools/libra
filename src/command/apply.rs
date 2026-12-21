@@ -4822,6 +4822,15 @@ fn apply_text_patch(
     context: Option<usize>,
     fix_blank_at_eof: bool,
 ) -> Result<String, ()> {
+    if !base_text.is_empty()
+        && patch.hunks().iter().any(|hunk| {
+            hunk.old_range().start() == 0
+                && hunk.old_range().len() == 0
+                && hunk.new_range().len() > 0
+        })
+    {
+        return Err(());
+    }
     if context.is_none() && !fix_blank_at_eof {
         return diffy::apply(base_text, patch).map_err(|_| ());
     }
@@ -5812,6 +5821,18 @@ fn parse_section_headers_inner(
     }
     if headers.copy_from.is_some() != headers.copy_to.is_some() {
         return Err("copy patch is missing one of its 'copy from'/'copy to' lines".into());
+    }
+    if headers.new_file_mode.is_some() {
+        let target = if headers.rename_from.is_some() {
+            headers.rename_to.as_deref()
+        } else if headers.copy_from.is_some() {
+            headers.copy_to.as_deref()
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            return Err(format!("new file {target} depends on old contents"));
+        }
     }
     Ok(headers)
 }

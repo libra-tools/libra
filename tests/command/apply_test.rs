@@ -18,6 +18,12 @@ fn init_repo() -> TempDir {
     repo
 }
 
+fn index_snapshot(root: &std::path::Path) -> Vec<u8> {
+    let out = run_libra_command(&["ls-files", "-s"], root);
+    assert_cli_success(&out, "ls-files -s");
+    out.stdout
+}
+
 /// A clean single-file modification: change line 2 of `f.txt`.
 const MODIFY_PATCH: &str = "\
 --- a/f.txt
@@ -4637,4 +4643,216 @@ fn gaw08_c_style_quoted_paths_apply_and_rejections() {
     );
     assert!(!p.parent().expect("parent").join("pwn-octal").exists());
     assert!(!p.join(".libra/pwn-octal").exists());
+}
+
+fn assert_issue1274_create_pair_rejected(patch_name: &str, patch: &str) {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("1"), "source\n").expect("write source");
+    assert_cli_success(&run_libra_command(&["add", "1"], p), "add source");
+    fs::write(p.join(patch_name), patch).expect("write malformed patch");
+
+    for args in [
+        vec!["apply", "--check", patch_name],
+        vec!["apply", patch_name],
+    ] {
+        let index_before = index_snapshot(p);
+        let out = run_libra_command(&args, p);
+        let mode = args[1];
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{mode} must reject {patch_name}; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == "error: new file 2 depends on old contents"),
+            "{mode} must use the Issue diagnostic for {patch_name}; stderr={stderr}"
+        );
+        assert_eq!(
+            fs::read(p.join("1")).expect("read source"),
+            b"source\n",
+            "{mode} must not modify the source"
+        );
+        assert!(!p.join("2").exists(), "{mode} must not create target");
+        assert_eq!(
+            fs::read_to_string(p.join(patch_name)).expect("read patch"),
+            patch,
+            "{mode} must not modify the input patch"
+        );
+        assert_eq!(index_snapshot(p), index_before, "{mode} changed index");
+    }
+}
+
+/// I1274-01 / TC-3094 / t4136#5: creation cannot be combined with a copy pair.
+#[test]
+fn issue1274_headers_create_copy_rejected() {
+    assert_issue1274_create_pair_rejected(
+        "create-copy.patch",
+        "diff --git a/1 b/2\nnew file mode 100644\ncopy from 1\ncopy to 2\n",
+    );
+}
+
+/// I1274-01 / TC-3095 / t4136#6: creation cannot be combined with a rename pair.
+#[test]
+fn issue1274_headers_create_rename_rejected() {
+    assert_issue1274_create_pair_rejected(
+        "create-rename.patch",
+        "diff --git a/1 b/2\nnew file mode 100644\nrename from 1\nrename to 2\n",
+    );
+}
+
+/// I1274-01: valid creation, copy, and rename checks remain non-writing.
+#[test]
+fn issue1274_headers_valid_controls() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("1"), "source\n").expect("write source");
+    assert_cli_success(&run_libra_command(&["add", "1"], p), "add source");
+
+    for (patch_name, target, patch) in [
+        (
+            "new-file.patch",
+            "new.txt",
+            "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n",
+        ),
+        (
+            "copy.patch",
+            "copy.txt",
+            "diff --git a/1 b/copy.txt\nsimilarity index 100%\ncopy from 1\ncopy to copy.txt\n",
+        ),
+        (
+            "rename.patch",
+            "rename.txt",
+            "diff --git a/1 b/rename.txt\nsimilarity index 100%\nrename from 1\nrename to rename.txt\n",
+        ),
+    ] {
+        fs::write(p.join(patch_name), patch).expect("write valid patch");
+        let index_before = index_snapshot(p);
+        let out = run_libra_command(&["apply", "--check", patch_name], p);
+        assert_cli_success(&out, patch_name);
+        assert_eq!(
+            fs::read_to_string(p.join("1")).expect("read source"),
+            "source\n",
+            "{patch_name} changed source"
+        );
+        assert!(
+            !p.join(target).exists(),
+            "{patch_name} --check created {target}"
+        );
+        assert_eq!(
+            index_snapshot(p),
+            index_before,
+            "{patch_name} changed index"
+        );
+    }
+}
+
+/// I1274-02 / TC-3084 / t4104#23: an insertion generated from an empty file
+/// must not apply after that file has advanced to different nonempty content.
+#[test]
+fn issue1274_context_t4104_two_lines_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("file"), "").expect("write empty file");
+    assert_cli_success(&run_libra_command(&["add", "file"], p), "add empty file");
+    fs::write(p.join("file"), "aaa\n").expect("write aaa");
+
+    let diff = run_libra_command(&["diff"], p);
+    assert_cli_success(&diff, "generate t4104 two-lines patch");
+    let patch_text = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        patch_text.contains("@@ -0,0 +1 @@\n+aaa\n"),
+        "unexpected t4104 fixture:\n{patch_text}"
+    );
+    fs::write(p.join("t4104.patch"), &diff.stdout).expect("write t4104 patch");
+
+    // The same insertion remains valid for the empty base it was generated from.
+    fs::write(p.join("file"), "").expect("restore empty file");
+    let empty_index = index_snapshot(p);
+    let empty_base = run_libra_command(&["apply", "--check", "t4104.patch"], p);
+    assert_cli_success(&empty_base, "empty-base insertion check");
+    assert_eq!(
+        fs::read_to_string(p.join("file")).expect("read empty base"),
+        ""
+    );
+    assert_eq!(index_snapshot(p), empty_index, "empty-base check wrote index");
+
+    // Advance both index and worktree through aaa to bbb, as in t4104#23.
+    fs::write(p.join("file"), "aaa\n").expect("restore aaa");
+    assert_cli_success(&run_libra_command(&["add", "file"], p), "add aaa");
+    fs::write(p.join("file"), "bbb\n").expect("write bbb");
+    assert_cli_success(&run_libra_command(&["add", "file"], p), "add bbb");
+
+    for (mode, args) in [
+        ("check", vec!["apply", "--check", "t4104.patch"]),
+        ("apply", vec!["apply", "t4104.patch"]),
+    ] {
+        let index_before = index_snapshot(p);
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stale t4104 patch must make {mode} exit 1; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("file: patch does not apply"),
+            "{mode} must report the stale file; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("file")).expect("read bbb"),
+            "bbb\n",
+            "{mode} modified the stale worktree file"
+        );
+        assert_eq!(index_snapshot(p), index_before, "{mode} changed index");
+    }
+
+    // A normal insertion at a nonzero old position is outside the narrow guard.
+    fs::write(
+        p.join("ordinary-insert.patch"),
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,0 +2 @@\n+middle\n",
+    )
+    .expect("write ordinary insertion");
+    let index_before = index_snapshot(p);
+    let ordinary = run_libra_command(&["apply", "--check", "ordinary-insert.patch"], p);
+    assert_cli_success(&ordinary, "ordinary nonzero-position insertion");
+    assert_eq!(
+        fs::read_to_string(p.join("file")).expect("read file after insertion check"),
+        "bbb\n"
+    );
+    assert_eq!(
+        index_snapshot(p),
+        index_before,
+        "ordinary insertion check wrote index"
+    );
+}
+
+/// I1274-02 / DFP-22: an ordinary no-index cross-path check remains successful
+/// and non-writing when the destination is absent.
+#[test]
+fn issue1274_context_no_index_check_control() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("pre"), "before\n").expect("write pre");
+    assert_cli_success(&run_libra_command(&["add", "pre"], p), "add pre");
+    fs::write(
+        p.join("cross-path.patch"),
+        "diff --git a/pre b/post\n--- a/pre\n+++ b/post\n@@ -1 +1 @@\n-before\n+after\n",
+    )
+    .expect("write cross-path patch");
+
+    let index_before = index_snapshot(p);
+    let out = run_libra_command(&["apply", "--check", "cross-path.patch"], p);
+    assert_cli_success(&out, "no-index cross-path check");
+    assert_eq!(
+        fs::read_to_string(p.join("pre")).expect("read pre"),
+        "before\n"
+    );
+    assert!(!p.join("post").exists(), "check created post");
+    assert_eq!(index_snapshot(p), index_before, "check changed index");
 }
