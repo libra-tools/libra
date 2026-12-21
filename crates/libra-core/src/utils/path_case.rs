@@ -228,7 +228,48 @@ fn core_ignorecase_value_sync(dir: &Path) -> Result<Option<String>> {
                     }
                     crate::storage::StorageBackendKind::Sqlite => {
                         let db_path = storage.join(util::DATABASE);
-                        read_core_ignorecase_from_sqlite_path(&db_path).await
+                        if !db_path.try_exists().map_err(|error| {
+                            anyhow!(
+                                "failed to inspect repository database {}: {error}",
+                                db_path.display()
+                            )
+                        })? {
+                            return Ok(None);
+                        }
+                        let metadata = std::fs::metadata(&db_path).map_err(|error| {
+                            anyhow!(
+                                "failed to inspect repository database {}: {error}",
+                                db_path.display()
+                            )
+                        })?;
+                        if metadata.len() == 0 {
+                            return Ok(None);
+                        }
+
+                        let db = crate::internal::db::schema::open_readonly_connection_for_role(
+                            &db_path,
+                            std::time::Duration::from_secs(30),
+                            crate::internal::db::schema::DatabaseRole::Repository,
+                        )
+                        .await
+                        .map_err(|error| {
+                            anyhow!(
+                                "failed to open repository database {}: {error}",
+                                db_path.display()
+                            )
+                        })?;
+                        let value = read_core_ignorecase_from_readonly_connection(&db).await;
+                        let close_result = db.close().await.map_err(|error| {
+                            anyhow!(
+                                "failed to close repository database {}: {error}",
+                                db_path.display()
+                            )
+                        });
+                        match (value, close_result) {
+                            (Err(error), _) => Err(error),
+                            (Ok(_), Err(error)) => Err(error),
+                            (Ok(value), Ok(())) => Ok(value),
+                        }
                     }
                 }
             })
@@ -238,51 +279,6 @@ fn core_ignorecase_value_sync(dir: &Path) -> Result<Option<String>> {
     rx.recv()
         .map_err(|_| anyhow!("core.ignorecase sync worker exited unexpectedly"))?
         .map_err(|error| anyhow!("failed to read core.ignorecase: {error}"))
-}
-
-async fn read_core_ignorecase_from_sqlite_path(db_path: &Path) -> Result<Option<String>> {
-    if !db_path.try_exists().map_err(|error| {
-        anyhow!(
-            "failed to inspect repository database {}: {error}",
-            db_path.display()
-        )
-    })? {
-        return Ok(None);
-    }
-    let metadata = std::fs::metadata(db_path).map_err(|error| {
-        anyhow!(
-            "failed to inspect repository database {}: {error}",
-            db_path.display()
-        )
-    })?;
-    if metadata.len() == 0 {
-        return Ok(None);
-    }
-
-    let db = crate::internal::db::schema::open_readonly_connection_for_role(
-        db_path,
-        std::time::Duration::from_secs(30),
-        crate::internal::db::schema::DatabaseRole::Repository,
-    )
-    .await
-    .map_err(|error| {
-        anyhow!(
-            "failed to open repository database {}: {error}",
-            db_path.display()
-        )
-    })?;
-    let value = read_core_ignorecase_from_readonly_connection(&db).await;
-    let close_result = db.close().await.map_err(|error| {
-        anyhow!(
-            "failed to close repository database {}: {error}",
-            db_path.display()
-        )
-    });
-    match (value, close_result) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
-    }
 }
 
 async fn read_core_ignorecase_from_readonly_connection(
