@@ -5185,7 +5185,7 @@ mod tests {
             for line in acl.lines() {
                 let Some((_, principal)) = line.split_once(name.as_str()) else {
                     let entry = line.trim();
-                    if entry.is_empty() || entry.starts_with("successfully") {
+                    if !entry.contains(":(") {
                         continue;
                     }
                     assert!(
