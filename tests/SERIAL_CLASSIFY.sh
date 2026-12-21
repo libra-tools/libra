@@ -78,10 +78,24 @@ ROOT="${SERIAL_CLASSIFY_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$ROOT" || { echo "FAIL: cannot reach the repository root" >&2; exit 2; }
 [ -f COMPATIBILITY.md ] && { [ -d .libra ] || [ -e .git ]; } || { echo "FAIL: not at the repository root" >&2; exit 2; }
 
-python3 - <<'CLASSIFY_PY'
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+elif command -v python >/dev/null 2>&1; then
+    PYTHON=python
+else
+    echo "SERIAL_CLASSIFY.sh: python3 or python is required" >&2
+    exit 127
+fi
+exec "$PYTHON" - <<'CLASSIFY_PY'
 import glob, os, re, sys, time
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(newline='\n')
 _T0 = time.time()
 _TM = {}
+
+
+def _norm_posix(path):
+    return os.path.normpath(path).replace('\\', '/')
 
 # plan-20260917 ADR-SH-03: optional src/ face. Default remains tests/ so
 # existing guards and NEXTEST_GROUPS stay byte-stable.
@@ -91,7 +105,7 @@ if TREE not in ('tests', 'src'):
           file=sys.stderr)
     sys.exit(2)
 SOURCE_ROOTS = (
-    ['src'] + sorted(p for p in glob.glob('crates/*/src') if os.path.isdir(p))
+    ['src'] + sorted(_norm_posix(p) for p in glob.glob('crates/*/src') if os.path.isdir(p))
     if TREE == 'src'
     else [TREE]
 )
@@ -603,9 +617,9 @@ for src_root in SOURCE_ROOTS:
     for name in sorted(files):
         if not name.endswith('.rs'):
             continue
-        path = os.path.join(root, name)
+        path = _norm_posix(os.path.join(root, name))
         if TREE == 'src' and path not in ('src/utils/test.rs', 'crates/libra-core/src/utils/test.rs') and not path.startswith(
-                'src/utils/test' + os.sep) and not path.startswith('crates/libra-core/src/utils/test' + os.sep):
+                'src/utils/test/') and not path.startswith('crates/libra-core/src/utils/test/'):
             probe = open(path, encoding='utf-8', errors='replace').read()
             if '#[serial' not in probe and 'serial_test::serial' not in probe:
                 continue
@@ -620,7 +634,7 @@ for src_root in SOURCE_ROOTS:
         # disabled (consumed below).
         merged_raw, merged_blanked = [], []
         pending = [(path, lines, blanked)]
-        seen_inc = {os.path.normpath(path)}
+        seen_inc = {_norm_posix(path)}
         while pending:
             ipath, ilines, iblanked = pending.pop(0)
             merged_raw.extend(ilines)
@@ -630,10 +644,10 @@ for src_root in SOURCE_ROOTS:
                     tgt = arg_literal(ilines, iln, im.end())
                     cand = None
                     if tgt and not os.path.isabs(tgt):
-                        cand = os.path.normpath(
+                        cand = _norm_posix(
                             os.path.join(os.path.dirname(ipath), tgt))
                     if not (cand and cand.endswith('.rs')
-                            and any(cand.startswith(r + os.sep) for r in SOURCE_ROOTS)
+                            and any(cand.startswith(r + '/') for r in SOURCE_ROOTS)
                             and os.path.isfile(cand)):
                         UNRESOLVED_INCLUDES.add(path)
                         continue
@@ -1175,9 +1189,9 @@ def resolve_mod_file(file_path, m):
     explicit = mod_path_index.get(file_path, {}).get(m)
     cands = []
     if explicit:
-        cands.append(os.path.normpath(os.path.join(base, explicit)))
-    cands.extend((os.path.join(base, m + '.rs'),
-                  os.path.join(base, m, 'mod.rs')))
+        cands.append(_norm_posix(os.path.join(base, explicit)))
+    cands.extend((_norm_posix(os.path.join(base, m + '.rs')),
+                  _norm_posix(os.path.join(base, m, 'mod.rs'))))
     for cand in cands:
         if cand in fn_index:
             return cand
@@ -3807,7 +3821,7 @@ rows.sort()
 for fn, v in rows:
     print('%s\t%s' % (fn, v))
 if _sites_out:
-    with open(_sites_out, 'w', encoding='utf-8') as _sf:
+    with open(_sites_out, 'w', encoding='utf-8', newline='\n') as _sf:
         for _k, _p, _sl, _sc, _el, _ec in sorted(_sites_rows):
             _sf.write('%s\t%s\t%d\t%d\t%d\t%d\n'
                       % (_k, _p, _sl, _sc, _el, _ec))
