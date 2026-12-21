@@ -5084,7 +5084,7 @@ mod tests {
         eprintln!("icacls {shown} after making it private:\n{}", icacls(&[]));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_refuses_an_inherited_acl_root_on_windows() {
@@ -5113,7 +5113,7 @@ mod tests {
         assert!(!remote_table_present(&mock, "object_index").await);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_is_owner_only_on_windows() {
@@ -5203,7 +5203,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_refuses_an_inherited_acl_parent_on_windows() {
