@@ -1356,6 +1356,89 @@ fn update_ref_stdin_z_empty_oldvalue_field() {
     assert!(ref_exists(&repo, "refs/heads/e2"), "e2 must be created");
 }
 
+#[test]
+fn update_ref_stdin_delete_rejects_explicit_zero_old() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-zero-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin zero-delete fixture",
+    );
+
+    let cases = vec![
+        (
+            vec![],
+            format!("delete refs/heads/stdin-zero-existing {ZERO_SHA1}\n"),
+            "refs/heads/stdin-zero-existing",
+            true,
+        ),
+        (
+            vec!["-z"],
+            format!("delete refs/heads/stdin-zero-existing\0{ZERO_SHA1}\0"),
+            "refs/heads/stdin-zero-existing",
+            true,
+        ),
+        (
+            vec![],
+            format!("delete refs/heads/stdin-zero-missing {ZERO_SHA1}\n"),
+            "refs/heads/stdin-zero-missing",
+            false,
+        ),
+        (
+            vec!["-z"],
+            format!("delete refs/heads/stdin-zero-missing\0{ZERO_SHA1}\0"),
+            "refs/heads/stdin-zero-missing",
+            false,
+        ),
+    ];
+
+    for (args, body, ref_name, originally_present) in cases {
+        let output = stdin_batch(&repo, &args, &body);
+        assert_eq!(output.status.code(), Some(128), "stdin: {body:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("delete {ref_name}: zero <old-oid>")),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(ref_exists(&repo, ref_name), originally_present);
+    }
+
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-empty-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin empty-old fixture",
+    );
+    for ref_name in [
+        "refs/heads/stdin-empty-existing",
+        "refs/heads/stdin-empty-missing",
+    ] {
+        let output = stdin_batch(&repo, &["-z"], &format!("delete {ref_name}\0\0"));
+        assert_cli_success(&output, "stdin -z delete with empty old");
+        assert!(!ref_exists(&repo, ref_name));
+    }
+
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/stdin-quoted-empty-existing", &c1],
+            repo.path(),
+        ),
+        "create stdin quoted-empty-old fixture",
+    );
+    for ref_name in [
+        "refs/heads/stdin-quoted-empty-existing",
+        "refs/heads/stdin-quoted-empty-missing",
+    ] {
+        let output = stdin_batch(&repo, &[], &format!("delete {ref_name} \"\"\n"));
+        assert_cli_success(&output, "stdin LF delete with quoted empty old");
+        assert!(!ref_exists(&repo, ref_name));
+    }
+}
+
 /// An ABSENT field is end-of-input, which Git treats as fatal.
 #[test]
 fn update_ref_stdin_z_missing_field_is_fatal() {

@@ -3944,6 +3944,13 @@ async fn resolve_stdin_batch(
                 let target = parse_update_ref_target(ref_name, false)
                     .map_err(|msg| stdin_fatal(msg, 129))?;
                 let old = match old_value {
+                    Some(value) if value == zero => {
+                        return Err(stdin_fatal(
+                            format!("delete {ref_name}: zero <old-oid>"),
+                            128,
+                        ));
+                    }
+                    Some(value) if value.is_empty() => None,
                     Some(value) => Some(resolve_old_value(value, zero, ref_name).await?),
                     None => None,
                 };
