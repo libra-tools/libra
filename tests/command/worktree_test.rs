@@ -2037,6 +2037,41 @@ async fn test_worktree_prune_removes_missing_non_main_worktrees() {
 
 #[tokio::test]
 #[serial(cwd)]
+/// `worktree prune` removes a worktree whose directory outlives its metadata.
+async fn test_worktree_prune_removes_worktree_with_missing_metadata() {
+    let repo_dir = tempdir().unwrap();
+    test::setup_with_new_libra_in(repo_dir.path()).await;
+    let _guard = test::ChangeDirGuard::new(repo_dir.path());
+
+    exec_worktree(&["add", "wt_prune_metadata", "--path", "wt_prune_metadata"])
+        .await
+        .expect("worktree add should succeed");
+
+    let wt_path = repo_dir.path().join("wt_prune_metadata");
+    let canonical = canon(&wt_path).to_string_lossy().to_string();
+    let metadata_path = wt_path.join(".libra");
+    assert!(metadata_path.is_dir());
+    fs::remove_dir_all(&metadata_path).expect("failed to remove worktree metadata");
+    assert!(wt_path.is_dir());
+    assert!(!metadata_path.exists());
+
+    exec_worktree(&["prune"])
+        .await
+        .expect("worktree prune should succeed");
+
+    let state = read_worktree_state();
+    assert!(
+        !state.entries.iter().any(|entry| entry.path == canonical),
+        "worktree with missing .libra metadata should be removed from the registry"
+    );
+    assert!(
+        wt_path.is_dir(),
+        "prune should leave the remaining worktree directory in place"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 /// `worktree prune` keeps locked worktrees even when their directories are missing.
 async fn test_worktree_prune_keeps_locked_worktrees() {
     let repo_dir = tempdir().unwrap();

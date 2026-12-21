@@ -195,17 +195,28 @@ impl NetworkProxy for AllowlistProxy {
 }
 
 /// `true` when `host` is the literal string `"localhost"` (case-
-/// insensitive) or parses as a loopback `IpAddr`.
+/// insensitive, with an optional trailing dot) or parses as a loopback
+/// `IpAddr`. Bracketed IP literals are accepted only for IPv6.
 ///
 /// Kept as a free function so the same predicate can be reused by the
 /// Phase 7.4 full proxy's allowlist-fallback path.
 pub fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+    if host
+        .strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case("localhost")
+    {
         return true;
     }
-    host.parse::<IpAddr>()
-        .map(|addr| addr.is_loopback())
-        .unwrap_or(false)
+    let parsed = if let Some(bracketed) = host.strip_prefix('[') {
+        let Some(ipv6) = bracketed.strip_suffix(']') else {
+            return false;
+        };
+        ipv6.parse::<std::net::Ipv6Addr>().map(IpAddr::V6)
+    } else {
+        host.parse::<IpAddr>()
+    };
+    parsed.map(|addr| addr.is_loopback()).unwrap_or(false)
 }
 
 fn host_matches_service(request_host: &str, configured_host: &str) -> bool {
@@ -421,6 +432,31 @@ mod tests {
             "::2",
             "localhost.evil.com",
             "",
+        ] {
+            assert!(
+                !is_loopback_host(rejected),
+                "expected '{rejected}' to NOT be loopback",
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_accepts_bracketed_ipv6_and_trailing_dot_localhost() {
+        for accepted in ["[::1]", "localhost.", "LOCALHOST."] {
+            assert!(
+                is_loopback_host(accepted),
+                "expected '{accepted}' to be loopback",
+            );
+        }
+        for rejected in [
+            "[::2]",
+            "[2001:db8::1]",
+            "[127.0.0.1]",
+            "[::1]:8080",
+            "[::1",
+            "localhost..",
+            "localhost.evil.com.",
+            "evil.localhost.",
         ] {
             assert!(
                 !is_loopback_host(rejected),

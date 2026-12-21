@@ -2227,14 +2227,25 @@ pub(crate) async fn prune_worktrees_locked() -> WorktreeResult<WorktreePruneOutp
     let _repository_ref_lease = acquire_worktree_ref_lease().await?;
     let mut state = load_state()?;
 
-    // §C.7: prune only handles entries whose path is PROVEN missing
-    // (NotFound). Any other stat error — permissions, an unmounted volume —
-    // must NOT classify the worktree as missing; those entries are kept.
+    // §C.7: prune only handles entries whose path or .libra metadata is
+    // PROVEN missing (NotFound). Any other stat error — permissions, an
+    // unmounted volume — must NOT classify the worktree as missing; those
+    // entries are kept.
     fn path_proven_missing(path: &Path) -> bool {
         matches!(
             fs::symlink_metadata(path),
             Err(ref error) if error.kind() == io::ErrorKind::NotFound
         )
+    }
+
+    fn worktree_proven_prunable(path: &Path) -> bool {
+        if path_proven_missing(path) {
+            return true;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => path_proven_missing(&path.join(util::ROOT_DIR)),
+            _ => false,
+        }
     }
 
     let mut to_prune: Vec<(String, Option<String>)> = Vec::new();
@@ -2244,7 +2255,7 @@ pub(crate) async fn prune_worktrees_locked() -> WorktreeResult<WorktreePruneOutp
             // definition; only the scoped cleanup is pending).
             continue;
         }
-        if !path_proven_missing(Path::new(&entry.path)) {
+        if !worktree_proven_prunable(Path::new(&entry.path)) {
             continue;
         }
         let id = entry
@@ -2306,7 +2317,7 @@ pub(crate) async fn prune_worktrees_locked() -> WorktreeResult<WorktreePruneOutp
             let mut mirror_failed = false;
             for (path, id) in &eligible {
                 // STRICT per-entry cleanup: a GC failure keeps the entry as
-                // a TOMBSTONE (the directory is proven missing) so the rows
+                // a TOMBSTONE (the worktree is proven prunable) so the rows
                 // stay visible to repair and the down-migration guard —
                 // never silently orphaned.
                 let cleaned = if let Some(id_str) = id.as_deref() {
