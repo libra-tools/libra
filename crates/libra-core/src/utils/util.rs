@@ -16,7 +16,7 @@ use git_internal::{
     hash::ObjectHash,
     internal::{
         index::Index,
-        object::{commit::Commit, tag::Tag as GitTag, tree::Tree, types::ObjectType},
+        object::{blob::Blob, commit::Commit, tag::Tag as GitTag, tree::Tree, types::ObjectType},
     },
 };
 use ignore::{
@@ -7208,7 +7208,7 @@ pub fn directory_ignore_context_bounded(
         crate::internal::config::with_cli_config_override_lease_sync(override_lease, || {
             let run = || {
                 let _guard = IgnoreOpEpochGuard(IGNORE_OP_EPOCH.with(|cell| cell.replace(epoch)));
-                let matchers = ignore_sources_for_target(&workdir, &target)
+                let matchers = ignore_sources_for_target(&workdir, &target, None)
                     .into_iter()
                     .map(|source| {
                         source
@@ -7293,6 +7293,39 @@ pub fn check_gitignore_with_layers_as_dir(
     layers: &crate::internal::layer::ExclusionSnapshot,
     is_dir: bool,
 ) -> bool {
+    check_gitignore_with_optional_index_and_layers_as_dir(
+        work_dir,
+        target_file,
+        None,
+        layers,
+        is_dir,
+    )
+}
+
+/// Use an absent skip-worktree `.gitignore`'s index blob at the same precedence.
+pub fn check_gitignore_with_index_and_layers_as_dir(
+    work_dir: &Path,
+    target_file: &Path,
+    index: &Index,
+    layers: &crate::internal::layer::ExclusionSnapshot,
+    is_dir: bool,
+) -> bool {
+    check_gitignore_with_optional_index_and_layers_as_dir(
+        work_dir,
+        target_file,
+        Some(index),
+        layers,
+        is_dir,
+    )
+}
+
+fn check_gitignore_with_optional_index_and_layers_as_dir(
+    work_dir: &Path,
+    target_file: &Path,
+    index: Option<&Index>,
+    layers: &crate::internal::layer::ExclusionSnapshot,
+    is_dir: bool,
+) -> bool {
     let Some((workdir_cmp, target_cmp, ancestors)) = normalized_ignore_paths(work_dir, target_file)
     else {
         return false;
@@ -7326,7 +7359,7 @@ pub fn check_gitignore_with_layers_as_dir(
 
     // Resolve sources lazily in precedence order so a high-precedence match
     // never opens lower-precedence ignore files (which may block or fail).
-    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    let mut sources = ignore_sources_for_target(work_dir, target_file, index);
     // Git cannot re-include a path beneath an excluded parent directory, so
     // strict ancestors are judged top-down before the leaf. A source rooted at
     // or below an ancestor cannot decide that ancestor or any parent of it.
@@ -7391,7 +7424,7 @@ pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<Igno
         });
     }
 
-    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    let mut sources = ignore_sources_for_target(work_dir, target_file, None);
     for ancestor in &ancestors {
         for source in &mut sources {
             if !source.base_is_strict_ancestor_of(ancestor) {
@@ -7454,7 +7487,11 @@ impl IgnoreSource {
     }
 }
 
-fn ignore_sources_for_target(work_dir: &Path, target_file: &Path) -> Vec<IgnoreSource> {
+fn ignore_sources_for_target(
+    work_dir: &Path,
+    target_file: &Path,
+    index: Option<&Index>,
+) -> Vec<IgnoreSource> {
     let mut sources = Vec::new();
     let work_dir_cmp = normalize_path_for_comparison(work_dir);
     let target_cmp = normalize_path_for_comparison(target_file);
@@ -7472,8 +7509,16 @@ fn ignore_sources_for_target(work_dir: &Path, target_file: &Path) -> Vec<IgnoreS
                 &dir_rel,
                 &dir_abs,
                 LIBRAIGNORE_FILE,
+                None,
             );
-            push_ignore_source_beneath(&mut sources, work_dir, &dir_rel, &dir_abs, GITIGNORE_FILE);
+            push_ignore_source_beneath(
+                &mut sources,
+                work_dir,
+                &dir_rel,
+                &dir_abs,
+                GITIGNORE_FILE,
+                index,
+            );
             if dir_rel.as_os_str().is_empty() || !dir_rel.pop() {
                 break;
             }
@@ -7611,11 +7656,21 @@ fn push_ignore_source_beneath(
     dir_rel: &Path,
     dir_abs: &Path,
     file_name: &str,
+    index: Option<&Index>,
 ) {
     let path = dir_abs.join(file_name);
     let epoch = ignore_walk_op_epoch();
     if let Some(cached) = lookup_walk_ignore_matcher(epoch, &path) {
         if let Some(matcher) = cached {
+            sources.push(IgnoreSource::new(
+                path,
+                dir_abs.to_path_buf(),
+                Some(matcher),
+            ));
+        } else if let Some(matcher) =
+            skip_worktree_gitignore_matcher(dir_rel, &path, dir_abs, index)
+        {
+            // Keep index-backed matchers out of the shared disk-cache entry.
             sources.push(IgnoreSource::new(
                 path,
                 dir_abs.to_path_buf(),
@@ -7639,12 +7694,36 @@ fn push_ignore_source_beneath(
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            store_walk_ignore_matcher(epoch, path, None);
+            store_walk_ignore_matcher(epoch, path.clone(), None);
+            if let Some(matcher) = skip_worktree_gitignore_matcher(dir_rel, &path, dir_abs, index) {
+                sources.push(IgnoreSource::new(
+                    path,
+                    dir_abs.to_path_buf(),
+                    Some(matcher),
+                ));
+            }
         }
         Err(_) => {
             latch_ignore_read_failed();
         }
     }
+}
+
+fn skip_worktree_gitignore_matcher(
+    dir_rel: &Path,
+    ignore_path: &Path,
+    base: &Path,
+    index: Option<&Index>,
+) -> Option<Arc<Gitignore>> {
+    let index = index?;
+    let relative = dir_rel.join(GITIGNORE_FILE);
+    let key = crate::utils::index_path::key_from_path(&relative)?;
+    let entry = index.get(&key, 0)?;
+    if !entry.flags.skip_worktree {
+        return None;
+    }
+    let blob: Blob = load_object(&entry.hash).ok()?;
+    Some(cached_ignore_file_from_bytes(ignore_path, base, &blob.data))
 }
 
 fn push_ignore_source(sources: &mut Vec<IgnoreSource>, path: PathBuf, base: PathBuf) {
