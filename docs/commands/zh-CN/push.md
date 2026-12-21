@@ -52,7 +52,7 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 | 标志 / 参数 | 说明 | 示例 |
 |-------------|------|------|
 | `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `--all`/`--branches` 时可省略（回落到 `branch.<当前分支>.remote`）；使用 `<refspec>`、`--tags` 或 `--mirror` 时省略仓库会报 `repository is required when specifying refspecs, --tags, or --mirror`（`LBR-CLI-002`）。 | `libra push origin main` |
-| `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
+| `<refspec>...` | 本地 ref、`<src>:<dst>` 映射、`:`/`+:` 同名分支匹配，或 `:<dst>` 删除；`^<pattern>` 排除匹配的正向 refspec 选中的 ref，与参数顺序无关。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | 推送成功后设置上游跟踪分支。与 `--all`/`--branches` 同用时为每个分支设置上游（含已最新分支）且可省略 `<repository>`；目标须为已配置远端；全部上游在一个事务内写入，失败则全部不写（Git 逐个写入、失败继续）。全部已最新时在 `Everything up-to-date` 之后仍逐行报告上游，`-q` 时不报告。 | `libra push -u --all` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
 | `-d`, `--delete` | 删除命名的远程 ref（每个 `<refspec>` 改写为 `:<ref>` 删除）。至少需要一个 ref；与 `--set-upstream`/`--tags`/`--mirror` 互斥。 | `libra push -d origin feature-x` |
@@ -329,6 +329,9 @@ Dry-run：
 | `libra push origin main` | 将本地 `refs/heads/main` 推送到远程 `refs/heads/main` |
 | `libra push origin local:release` | 将本地 `refs/heads/local` 推送到远程 `refs/heads/release` |
 | `libra push origin main feature:release` | 一起校验并发送多个 ref 更新 |
+| `libra push origin :` | 推送本地和远端都存在的同名分支，不创建仅本地存在的分支 |
+| `libra push origin +:` | 同名分支匹配，并允许非快进更新 |
+| `libra push origin : ^refs/heads/main` | 在规划同名分支更新前排除 `main`；若没有剩余 ref，按 Git 的无候选语义失败 |
 | `libra push origin :feature` | 删除远程 `refs/heads/feature` |
 | `libra push -d origin feature` | 删除远程 `refs/heads/feature`（短形式） |
 | `libra push origin refs/tags/v1.0:refs/tags/v1.0` | 推送标签 ref |

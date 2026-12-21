@@ -287,6 +287,8 @@ pub enum PushError {
 
     NoRemoteConfigured,
 
+    NoRefsInCommon,
+
     RemoteNotFound {
         name: String,
         suggestion: Option<String>,
@@ -411,6 +413,9 @@ impl std::fmt::Display for PushError {
         match self {
             Self::DetachedHead => f.write_str("HEAD is detached; cannot determine what to push"),
             Self::NoRemoteConfigured => f.write_str("no configured push destination"),
+            Self::NoRefsInCommon => f.write_str(
+                "No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.",
+            ),
             Self::RemoteNotFound { name, .. } => {
                 write!(f, "remote '{}' not found", redact_url_credentials(name))
             }
@@ -656,6 +661,9 @@ impl From<PushError> for CliError {
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("use 'libra remote add <name> <url>' to configure a remote")
                 .with_hint("or specify the remote explicitly: 'libra push <remote> <branch>'"),
+            PushError::NoRefsInCommon => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(1),
             PushError::RemoteNotFound { suggestion, .. } => {
                 let mut err = CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -1140,6 +1148,8 @@ enum ParsedRefspec {
         dst: String,
         force: bool,
     },
+    /// Push same-named branches that exist on both sides (`:` or `+:`).
+    Match { force: bool },
     /// A negative refspec (`^<pattern>`) scoping the other refspecs.
     Exclude { pattern: String },
 }
@@ -1231,6 +1241,9 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
     };
     if body.is_empty() || body.starts_with('^') {
         return Err(PushError::InvalidRefspec(refspec.to_string()));
+    }
+    if body == ":" {
+        return Ok(ParsedRefspec::Match { force });
     }
 
     // Only 0 or 1 colon is valid; reject multi-colon forms like "a:b:c"
@@ -1423,6 +1436,7 @@ fn validate_refspec_syntax(refspecs: &[String]) -> Result<(), PushError> {
                     validate_destination_ref_name(&pattern, refspec)?;
                 }
             }
+            ParsedRefspec::Match { .. } => {}
         }
     }
     Ok(())
@@ -2517,33 +2531,17 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                     )?;
                 }
                 DefaultPushResolution::Matching => {
-                    let mut branches = Branch::list_branches_result(None)
-                        .await
-                        .map_err(|error| PushError::RepoState(error.to_string()))?;
-                    branches.sort_by(|a, b| a.name.cmp(&b.name));
-                    for branch in branches {
-                        if branch.name.starts_with("refs/") {
-                            continue;
-                        }
-                        let full_ref = normalize_branch_ref(&branch.name)?;
-                        if remote_refs.contains_key(&full_ref) {
-                            add_update_ref_plan(
-                                ResolvedLocalRef {
-                                    full_ref: full_ref.clone(),
-                                    oid: branch.commit,
-                                    kind: LocalRefKind::Branch,
-                                },
-                                full_ref,
-                                &remote_refs,
-                                effective_force,
-                                allow_partial,
-                                &mut warnings,
-                                &mut seen_remote_refs,
-                                &mut plans,
-                                &mut rejected,
-                            )?;
-                        }
-                    }
+                    add_matching_branch_update_plans(
+                        &remote_refs,
+                        effective_force,
+                        allow_partial,
+                        &[],
+                        &mut warnings,
+                        &mut seen_remote_refs,
+                        &mut plans,
+                        &mut rejected,
+                    )
+                    .await?;
                 }
             }
         }
@@ -2556,13 +2554,26 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 ParsedRefspec::Exclude { pattern } => excludes.push(pattern),
                 ParsedRefspec::Update { dst, .. } => destination_patterns.push(dst),
                 ParsedRefspec::Wildcard { dst, .. } => destination_patterns.push(dst),
-                ParsedRefspec::Delete { .. } => {}
+                ParsedRefspec::Delete { .. } | ParsedRefspec::Match { .. } => {}
             }
         }
 
         for refspec in &args.refspecs {
             match parse_refspec(refspec)? {
                 ParsedRefspec::Exclude { .. } => {}
+                ParsedRefspec::Match { force } => {
+                    add_matching_branch_update_plans(
+                        &remote_refs,
+                        effective_force || force,
+                        allow_partial,
+                        &excludes,
+                        &mut warnings,
+                        &mut seen_remote_refs,
+                        &mut plans,
+                        &mut rejected,
+                    )
+                    .await?;
+                }
                 ParsedRefspec::Wildcard { src, dst, force } => {
                     let plan_force = effective_force || force;
                     let local_refs = expand_wildcard_local_refs(&src).await?;
@@ -2724,6 +2735,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     } else {
         Vec::new()
     };
+    let no_refs_selected = plans.is_empty() && !args.refspecs.is_empty();
     plans.retain(|plan| plan.update.old_oid.as_deref() != Some(&plan.update.new_oid));
 
     if plans.is_empty() {
@@ -2753,6 +2765,9 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 upstreams_set: Vec::new(),
                 warnings,
             });
+        }
+        if no_refs_selected {
+            return Err(PushError::NoRefsInCommon);
         }
         let (upstream_set, upstreams_set) = set_upstreams_from_push_plans(
             &repository,
@@ -3720,7 +3735,7 @@ async fn resolve_branch_ref(
         .map_err(|error| PushError::RepoState(error.to_string()))?
         .ok_or_else(|| PushError::SourceRefNotFound(original.to_string()))?;
     Ok(ResolvedLocalRef {
-        full_ref: normalize_branch_ref(short_name)?,
+        full_ref: ensure_valid_ref(format!("refs/heads/{short_name}"), original)?,
         oid: branch.commit,
         kind: LocalRefKind::Branch,
     })
@@ -4038,6 +4053,48 @@ async fn collect_lease_tracking_oids(
         map.insert(plan.update.remote_ref.clone(), tracking_oid);
     }
     map
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add_matching_branch_update_plans(
+    remote_refs: &HashMap<String, String>,
+    force: bool,
+    allow_partial: bool,
+    excludes: &[String],
+    warnings: &mut Vec<String>,
+    seen_remote_refs: &mut HashSet<String>,
+    plans: &mut Vec<RefUpdatePlan>,
+    rejected: &mut Vec<PushRefRejection>,
+) -> Result<(), PushError> {
+    let mut branches = Branch::list_branches_result(None)
+        .await
+        .map_err(|error| PushError::RepoState(error.to_string()))?;
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
+    for branch in branches {
+        let full_ref = format!("refs/heads/{}", branch.name);
+        if remote_refs.contains_key(&full_ref)
+            && !excludes
+                .iter()
+                .any(|pattern| negative_refspec_matches(pattern, &full_ref))
+        {
+            add_update_ref_plan(
+                ResolvedLocalRef {
+                    full_ref: full_ref.clone(),
+                    oid: branch.commit,
+                    kind: LocalRefKind::Branch,
+                },
+                full_ref,
+                remote_refs,
+                force,
+                allow_partial,
+                warnings,
+                seen_remote_refs,
+                plans,
+                rejected,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7812,6 +7869,23 @@ old1 new1 refs/heads/main\n"
         );
         assert!(parse_refspec("+").is_err());
         assert!(parse_refspec("+^main").is_err());
+    }
+
+    #[test]
+    fn test_parse_refspec_matching() {
+        assert_eq!(
+            parse_refspec(":").unwrap(),
+            ParsedRefspec::Match { force: false }
+        );
+        assert_eq!(
+            parse_refspec("+:").unwrap(),
+            ParsedRefspec::Match { force: true }
+        );
+        assert!(parse_refspec("src:").is_err());
+        assert!(matches!(
+            parse_refspec(":dst"),
+            Ok(ParsedRefspec::Delete { dst }) if dst == "dst"
+        ));
     }
 
     #[test]

@@ -1472,13 +1472,10 @@ fn generate_upload_pack_content_inner(
 
 impl From<Branch> for DiscoveredReference {
     fn from(branch: Branch) -> Self {
-        let _ref = if branch.name.starts_with("refs/") {
-            branch.name.clone()
-        } else {
-            match branch.remote {
-                Some(remote) => format!("refs/remotes/{}/{}", remote, branch.name),
-                None => format!("refs/heads/{}", branch.name),
-            }
+        let _ref = match branch.remote {
+            Some(_) if branch.name.starts_with("refs/") => branch.name.clone(),
+            Some(remote) => format!("refs/remotes/{}/{}", remote, branch.name),
+            None => format!("refs/heads/{}", branch.name),
         };
         DiscoveredReference {
             _hash: branch.commit.to_string(),

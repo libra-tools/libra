@@ -135,7 +135,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
 | `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). May be omitted with `--all`/`--branches` (falls back to `branch.<current>.remote`); omitting it with `<refspec>`, `--tags`, or `--mirror` fails with `repository is required when specifying refspecs, --tags, or --mirror` (`LBR-CLI-002`). | `libra push origin main` |
-| `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
+| `<refspec>...` | Local ref, `<src>:<dst>` mapping, `:`/`+:` same-named branch matching, or `:<dst>` deletion; `^<pattern>` excludes refs selected by matching positive refspecs, regardless of argument order. Multiple values are sent as one update set. | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
@@ -456,6 +456,9 @@ The following forms are supported:
 | `libra push origin main` | Push local `refs/heads/main` to remote `refs/heads/main` |
 | `libra push origin local:release` | Push local `refs/heads/local` to remote `refs/heads/release` |
 | `libra push origin main feature:release` | Validate and send multiple ref updates together |
+| `libra push origin :` | Push same-named branches that exist both locally and remotely; do not create local-only branches |
+| `libra push origin +:` | Same-named branch matching, allowing non-fast-forward updates |
+| `libra push origin : ^refs/heads/main` | Exclude `main` before planning matching-branch updates; if no refs remain, fail with Git's no-candidates error |
 | `libra push origin :feature` | Delete remote `refs/heads/feature` |
 | `libra push -d origin feature` | Delete remote `refs/heads/feature` (short form) |
 | `libra push -d origin v1.0` | Delete remote `refs/tags/v1.0` if no branch named `v1.0` is advertised (short-name deletion tries `refs/heads/<name>` then `refs/tags/<name>`) |

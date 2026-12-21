@@ -46,6 +46,8 @@ flowchart TD
 - 2026-05-29 `3a4990e8`（`fix(push): set upstream for up-to-date refspec`）：实现修正：set upstream for up-to-date refspec；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
 
+- 2026-12-22（`I1265-02` / `#1265`）：`:`/`+:` matching refspec 只选择本地与远端共同存在的同名 branch，negative refspec 在 non-fast-forward 校验前过滤且与参数顺序无关；显式 refspec 无候选时返回 exit 1，普通 up-to-date push 仍成功。本地 discovery 保留字面值 branch 的完整 `refs/heads/` canonical 名称。
+
 ## 当前状态
 
 - 公开状态：已公开；模块状态：已导出。

@@ -79,6 +79,14 @@ writes empty `FETCH_HEAD` and fails with Git's no-candidates error without
 integrating stale state; exclusion of the configured merge ref instead reports
 that no such ref was fetched.
 
+Push accepts the matching refspecs `:` and `+:` in configured and command-line
+refspecs. They select only same-named branches present on both sides, never
+create a local-only branch, and apply negative refspecs before non-fast-forward
+validation; `+:` permits forced updates. If explicit refspecs select no refs,
+including when negatives exclude every selected branch, push fails with Git's
+no-candidates error. This matching-colon slice does not implement `push -v`,
+`fetch --prefetch`, or all of upstream Git `t5582`.
+
 `remote update` uses non-empty `remotes.default` when invoked without names,
 then falls back to all remotes. `remote rename` transactionally migrates remote
 config (including refspec destinations), branch upstream values, SSH keys,
