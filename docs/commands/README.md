@@ -197,6 +197,7 @@ Every Libra command accepts the following global flags:
 | `libra verify-commit` | | Check the OpenPGP (GPG / repository vault) or SSH signature of commits | [verify-commit.md](verify-commit.md) |
 | `libra verify-pack` | | Validate pack index files against their pack archives | [verify-pack.md](verify-pack.md) |
 | `libra count-objects` | | Count unpacked objects and their disk consumption (`-v`, `-H`) | [count-objects.md](count-objects.md) |
+| `libra prune` | | Remove unreachable loose objects, with dry-run and expiry controls | [prune.md](prune.md) |
 | `libra show-ref` | | List local refs (branches, tags, HEAD) and their object IDs | [show-ref.md](show-ref.md) |
 | `libra symbolic-ref` | | Read or update the symbolic HEAD ref | [symbolic-ref.md](symbolic-ref.md) |
 | `libra index-pack` | | Build a `.idx` pack index file for an existing `.pack` archive (hidden) | [index-pack.md](index-pack.md) |
@@ -208,7 +209,6 @@ Every Libra command accepts the following global flags:
 |-------------|--------------|---------------|-----|
 | `git send-email` | No `libra send-email`; Libra performs no SMTP delivery | Generate with `libra format-patch`, then validate/send with stock Git or another mailer | [send-email.md](send-email.md) |
 | `git fetch-pack` | Confirmed intentionally unsupported (`LBR-CLI-001`, exit 129); wire negotiation is embedded | Use [`libra fetch`](fetch.md) or [`libra clone`](clone.md) directly | [fetch.md](fetch.md) |
-| `git prune` | Confirmed intentionally unsupported top-level command (`LBR-CLI-001`, exit 129) | Use [`libra gc`](gc.md) / [`libra repack`](repack.md) / [`libra maintenance`](maintenance.md) (`run --task gc`), or `libra remote prune` / `worktree prune` / `notes prune` | [prune.md](prune.md) |
 
 ### Additional registered commands
 

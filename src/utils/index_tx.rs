@@ -399,6 +399,79 @@ pub fn load_valid_journal(index_path: &Path) -> io::Result<Option<ResolveUndoJou
     Ok(load_valid_journal_locked(&lock, index_path))
 }
 
+/// Read an active resolve-undo journal without creating or modifying any file.
+/// Malformed metadata is an error so destructive maintenance cannot treat it as
+/// an empty root set. Stale epochs remain invalid, as they are for unresolve.
+pub fn load_valid_journal_for_gc(index_path: &Path) -> io::Result<Option<ResolveUndoJournal>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path(index_path))?;
+    file.lock()?;
+    let _lock = IndexTxLock { file };
+
+    let ep = epoch_path(index_path);
+    let state = match read_bounded_beneath(&ep, MAX_EPOCH_BYTES) {
+        Ok(bytes) => serde_json::from_slice::<EpochState>(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt index-tx epoch '{}': {error}", ep.display()),
+            )
+        })?,
+        Err(BoundedReadError::NotFound) => return Ok(None),
+        Err(BoundedReadError::TooLarge(bytes)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index-tx epoch '{}' exceeds {MAX_EPOCH_BYTES} bytes ({bytes})",
+                    ep.display()
+                ),
+            ));
+        }
+        Err(BoundedReadError::Io(error)) => return Err(error),
+    };
+    if state.epoch == 0 {
+        return Ok(None);
+    }
+    let (len, secs, nanos) = match index_stat_signature(index_path) {
+        Ok(signature) => signature,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if len != state.index_len || secs != state.index_mtime_secs || nanos != state.index_mtime_nanos
+    {
+        return Ok(None);
+    }
+
+    let jp = journal_path(index_path);
+    let mut journal = match read_bounded_beneath(&jp, MAX_JOURNAL_BYTES) {
+        Ok(bytes) => serde_json::from_slice::<ResolveUndoJournal>(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt resolve-undo journal '{}': {error}", jp.display()),
+            )
+        })?,
+        Err(BoundedReadError::NotFound) => return Ok(None),
+        Err(BoundedReadError::TooLarge(bytes)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "resolve-undo journal '{}' exceeds {MAX_JOURNAL_BYTES} bytes ({bytes})",
+                    jp.display()
+                ),
+            ));
+        }
+        Err(BoundedReadError::Io(error)) => return Err(error),
+    };
+    if journal.epoch != state.epoch {
+        return Ok(None);
+    }
+    journal
+        .records
+        .retain(|_, record| record.epoch == state.epoch);
+    Ok(Some(journal))
+}
+
 fn ensure_matching_git_lock(git_lock: &GitIndexLockGuard, index_path: &Path) -> io::Result<()> {
     let expected_lock = git_lock_path(index_path);
     if git_lock.path() != expected_lock {

@@ -4282,7 +4282,7 @@ fn resolve_and_validate_index_file(raw: &str, cwd: &Path) -> CliResult<PathBuf> 
 /// [`ReadOnlyRemoteObjectStore`], which reads existing local objects without
 /// creating directories and caches any remote fetches strictly in a private
 /// ephemeral `TempDir` outside `.libra/` that is dropped when the command ends.
-enum ReadTreeObjectStore {
+pub(crate) enum ReadTreeObjectStore {
     Client(ClientStorage),
     ReadOnlyRemote(ReadOnlyRemoteObjectStore),
 }
@@ -4394,7 +4394,7 @@ fn create_ephemeral_cache_outside_storage(storage: &Path) -> io::Result<tempfile
 /// fetched from the remote durable tier is verified and cached exclusively in
 /// `_ephemeral_cache_dir`, which is guaranteed to live outside `.libra/` and is
 /// deleted on drop.
-struct ReadOnlyRemoteObjectStore {
+pub(crate) struct ReadOnlyRemoteObjectStore {
     // Field drop order matters: drop `tiered_ephemeral` and `local_readonly`,
     // shut down `runtime` without blocking (safe inside async `execute_safe`),
     // and let `_ephemeral_cache_dir` remove its temp dir last.
@@ -4651,6 +4651,24 @@ impl ReadOnlyRemoteObjectStore {
 impl TreeObjectReader for ReadTreeObjectStore {
     fn get_tree_object(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError> {
         self.get_typed(object_id)
+    }
+}
+
+impl crate::command::maintenance::ReachabilityObjectReader for ReadTreeObjectStore {
+    fn get(&self, object_id: &ObjectHash) -> Result<Vec<u8>, GitError> {
+        ReadTreeObjectStore::get_typed(self, object_id).map(|(data, _)| data)
+    }
+
+    fn get_typed(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError> {
+        ReadTreeObjectStore::get_typed(self, object_id)
+    }
+
+    fn get_object_type(&self, object_id: &ObjectHash) -> Result<ObjectType, GitError> {
+        ReadTreeObjectStore::get_object_type(self, object_id)
+    }
+
+    fn exist_checked(&self, object_id: &ObjectHash) -> Result<bool, GitError> {
+        ReadTreeObjectStore::exist_checked(self, object_id)
     }
 }
 
@@ -5003,7 +5021,7 @@ impl ReadOnlyStorageConfigResolver {
 /// remote (`s3`/`r2`) storage is configured, routes remote fetches through a
 /// [`ReadOnlyRemoteObjectStore`] whose cache lives in an ephemeral `TempDir`
 /// outside `.libra/`.
-async fn open_readonly_object_storage(
+pub(crate) async fn open_readonly_object_storage(
     scope: &PinnedRequestScope,
 ) -> CliResult<ReadTreeObjectStore> {
     let config_err = |var: &'static str| {
@@ -5563,6 +5581,20 @@ async fn resolve_rev_expr_readonly(
     }
 
     Ok(current)
+}
+
+pub(crate) async fn resolve_object_spec_readonly(
+    scope: &PinnedRequestScope,
+    spec: &str,
+    storage: &ReadTreeObjectStore,
+) -> CliResult<ObjectHash> {
+    if spec.contains("@{") || spec.starts_with(":/") || spec.starts_with(':') {
+        return Err(CliError::fatal(format!(
+            "revision syntax '{spec}' is not supported in read-only dry-run mode"
+        ))
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+    resolve_rev_expr_readonly(scope, spec, storage, spec).await
 }
 
 async fn resolve_tree_ish_readonly(

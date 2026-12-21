@@ -1,10 +1,8 @@
 # `libra prune`
 
-Historical design for pruning unreachable objects from the repository.
+Prune unreachable loose objects from the repository.
 
-> Status: unpublished (confirmed intentionally unsupported as of 2026-12-09). `libra prune` is not registered in the public CLI and will not be added as a top-level command (`docs/development/gap/grit-gap.md`, `issues/481.md` `DEFER-04`, `issues/1052.md`). Running it returns the standard unknown-command error (`LBR-CLI-001`, exit `129`). The interface below describes preserved historical design material, not a user-visible command contract.
->
-> **Supported alternatives:** Use [`libra gc`](gc.md), [`libra repack`](repack.md), or [`libra maintenance`](maintenance.md) (`run --task gc`) to clean unreachable objects; for specialized subcommand pruning, use [`libra remote`](remote.md) (`prune`), [`libra worktree`](worktree.md) (`prune`), or [`libra notes`](notes.md) (`prune`).
+`libra prune` preserves objects reachable from refs, reflogs, every worktree index, in-progress operation state, and valid resolve-undo records. Additional heads supplied on the command line add their complete object closures to the preserved set. Packed objects are not removed.
 
 ## Synopsis
 
@@ -14,9 +12,7 @@ libra prune [OPTIONS] [HEAD]...
 
 ## Description
 
-The unpublished design effectively runs `libra fsck --unreachable` using all the refs available in `refs/`, optionally with an additional set of heads specified on the command line, and prunes all unpacked objects unreachable from any of these head objects from the repository. In addition, it prunes the unpacked objects that are also found in packs.
-
-Specifically, unreachable objects found in pack will be kept. For more details about unreachable objects, refer to the `libra fsck --unreachable` documentation.
+`libra prune` removes unreachable loose objects. Without `--expire`, every unreachable loose object is eligible; `--expire` restricts deletion by object modification time. A dry run reports the selected objects without changing repository storage. Real deletion rechecks reachability and expiry under the exclusive maintenance lock before unlinking each object.
 
 ## Options
 
@@ -40,12 +36,16 @@ d670460b4b4aece5915caf5c68d12f560a9fe3e4 blob
 
 ### `--expire <TIME>`
 
-Only expire loose objects older than `<TIME>`.
+Only expire loose objects whose modification time is at or before `<TIME>`. Supported forms include `now`, `never`, a bare number of days, dotted relative values such as `2.weeks.ago`, and absolute dates accepted by Libra's date parser. If omitted, the default is `all`, so every unreachable loose object is eligible.
 
 ```bash
-$ libra prune --expire "2 weeks ago"
+$ libra prune --expire "2.weeks.ago"
 $ libra prune --expire 2024-01-01
 ```
+
+### `--progress` / `--no-progress`
+
+Enable or suppress the progress meter. The last flag wins; explicit global progress modes remain available.
 
 ### `[HEAD]...`
 
@@ -67,7 +67,7 @@ libra prune
 libra prune -n
 
 # Only prune expired unreachable objects, with verbose output
-libra prune -v --expire "2 weeks ago"
+libra prune -v --expire "2.weeks.ago"
 
 # Only prune expired unreachable objects
 libra prune --expire 2024-01-01
@@ -101,7 +101,7 @@ warnings and errors on stderr.
 
 ## Structured Output
 
-If this command is published in a future release, `libra prune` should support the global `--json` and `--machine` flags on successful prunes.
+`libra prune` supports the global `--json` and `--machine` flags on successful prunes.
 
 - `--json` writes one success envelope to `stdout`
 - `--machine` writes the same schema as compact single-line JSON
@@ -139,9 +139,9 @@ Example:
 
 In most cases, users will not need to call `libra prune` directly, but should instead call `libra gc`, which handles pruning along with many other housekeeping tasks.
 
- When `libra prune` runs concurrently with another process, There is a risk of it deleting an object that the other process is using but hasn’t created a reference to. This may just cause the other process to fail or may corrupt the repository if the other process later adds a reference to the deleted object. 
- 
- Typically, an explicit `--expire` value significantly mitigates this problem. When users really need to directly run this command, it is recommended to attach an expiration value like `--expire 2.weeks.ago`, and run in dry-run mode first to preview objects that will be pruned.
+When `libra prune` runs concurrently with another process, there is a risk of deleting an object that the other process is using but has not referenced yet. This may cause the other process to fail or may corrupt the repository if it later adds a reference to the deleted object.
+
+Typically, an explicit `--expire` value significantly mitigates this problem. When you really need to run this command directly, use an expiration value such as `--expire=2.weeks.ago` and run in dry-run mode first to preview the objects.
 
 ## Error Handling
 
@@ -150,7 +150,7 @@ In most cases, users will not need to call `libra prune` directly, but should in
 | Not inside a Libra repository | `LBR-REPO-001` | 128 |
 | Invalid or missing `--expire` value | `LBR-CLI-002` | 129 |
 | Ambiguous object name (matches multiple objects) | `LBR-CLI-002` | 129 |
-| Invalid `HEAD` argument or object name | `LBR-CLI-003` | 129 |
+| Invalid `HEAD` argument or object name | `LBR-CLI-002` | 129 |
 | Refs/reflogs/HEAD metadata invalid, missing, or points to missing objects | `LBR-REPO-002` | 128 |
 | Failed to load commit/tree/tag data or resolve object type | `LBR-REPO-002` | 128 |
 | Failed to read objects directory, entries, metadata, or pack indexes | `LBR-IO-001` | 128 |

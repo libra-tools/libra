@@ -62,7 +62,7 @@ Command Groups:
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, prune, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -1517,6 +1517,11 @@ enum Commands {
     )]
     Gc(command::gc::GcArgs),
     #[command(
+        about = "Prune unreachable loose objects",
+        after_help = command::prune::PRUNE_EXAMPLES
+    )]
+    Prune(command::prune::PruneArgs),
+    #[command(
         about = "Run tasks to optimize Git repository data",
         after_help = command::maintenance::MAINTENANCE_EXAMPLES
     )]
@@ -2387,26 +2392,29 @@ fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::f
     out
 }
 
-/// Rewrite Git-style boolean `fsck --progress` / `--no-progress` flags into
-/// global `--progress=<MODE>` (ADR-I1046-01 / I1046-01).
+/// Rewrite Git-style boolean `fsck`/`prune --progress` and `--no-progress`
+/// flags into global `--progress=<MODE>`.
 ///
-/// Only acts when the subcommand is `fsck`. Multiple boolean flags after `fsck`
-/// (before `--`) resolve last-one-wins and override any root-level `--progress`.
-/// Separated values such as `fsck --progress=text` are rejected with exit 129
-/// (`LBR-CLI-002`). Tokens after `--` are left untouched.
-fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<std::ffi::OsString>> {
-    let Some((fsck_index, from_double_dash)) = find_subcommand_index(&args) else {
+/// Multiple boolean flags after the subcommand (before `--`) resolve
+/// last-one-wins and override any root-level `--progress`. Tokens after `--`
+/// are left untouched.
+fn rewrite_boolean_progress_args(
+    args: Vec<std::ffi::OsString>,
+) -> CliResult<Vec<std::ffi::OsString>> {
+    let Some((command_index, from_double_dash)) = find_subcommand_index(&args) else {
         return Ok(args);
     };
-    if !matches!(args.get(fsck_index), Some(name) if name == "fsck") {
+    let Some(command_name @ ("fsck" | "prune")) =
+        args.get(command_index).and_then(|name| name.to_str())
+    else {
         return Ok(args);
-    }
+    };
 
     let mut last_bool_mode: Option<&'static str> = None;
     let mut after_double_dash = false;
     let mut tail: Vec<std::ffi::OsString> =
-        Vec::with_capacity(args.len().saturating_sub(fsck_index));
-    for arg in args.iter().skip(fsck_index + 1) {
+        Vec::with_capacity(args.len().saturating_sub(command_index));
+    for arg in args.iter().skip(command_index + 1) {
         if after_double_dash {
             tail.push(arg.clone());
             continue;
@@ -2424,9 +2432,9 @@ fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<st
                 last_bool_mode = Some("none");
             }
             Some(s) if s.starts_with("--progress=") || s.starts_with("--no-progress=") => {
-                return Err(CliError::command_usage(
-                    "option '--progress' for 'fsck' is a boolean flag and does not take a value; use '--progress' or '--no-progress' (or pass global '--progress=<MODE>' before 'fsck')",
-                )
+                return Err(CliError::command_usage(format!(
+                    "option '--progress' for '{command_name}' is a boolean flag and does not take a value; use '--progress' or '--no-progress' (or pass global '--progress=<MODE>' before '{command_name}')",
+                ))
                 .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
             }
             _ => tail.push(arg.clone()),
@@ -2437,11 +2445,11 @@ fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<st
     let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 1);
     let mut skip_next_root_progress_value = false;
     let mut preserve_next_root_option_value = false;
-    for (idx, arg) in args.iter().enumerate().take(fsck_index + 1) {
-        if from_double_dash && idx + 1 == fsck_index && arg == "--" {
+    for (idx, arg) in args.iter().enumerate().take(command_index + 1) {
+        if from_double_dash && idx + 1 == command_index && arg == "--" {
             continue;
         }
-        if idx > 0 && idx < fsck_index {
+        if idx > 0 && idx < command_index {
             if preserve_next_root_option_value {
                 preserve_next_root_option_value = false;
                 out.push(arg.clone());
@@ -4010,6 +4018,13 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
                 storage,
             ))
         }
+        Commands::Prune(args) if args.dry_run => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         // `grep --no-index` searches the filesystem directly and works outside a
         // repository, so it needs no storage/hash-kind preflight.
         Commands::Grep(args) if args.no_index => Ok(CommandPreflight::none()),
@@ -4402,6 +4417,8 @@ fn command_scope(command: &Commands) -> CommandScope {
             _ => Composite,
         },
 
+        Commands::Prune(args) if args.dry_run => ReadOnly,
+
         // ── Repository: refs, config, object store, registries ────────────
         Commands::Init(_)
         | Commands::Clone(_)
@@ -4418,6 +4435,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::Gc(_)
+        | Commands::Prune(_)
         | Commands::Fsck(_)
         | Commands::Cache(_)
         | Commands::File(_)
@@ -4584,6 +4602,7 @@ async fn operation_class_for_command(
             | Commands::Clean(command::clean::CleanArgs { dry_run: true, .. })
             | Commands::Mv(command::mv::MvArgs { dry_run: true, .. })
             | Commands::ReadTree(command::read_tree::ReadTreeArgs { dry_run: true, .. })
+            | Commands::Prune(command::prune::PruneArgs { dry_run: true, .. })
     ) {
         return MutationClass::ReadOnly;
     }
@@ -4707,6 +4726,7 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
             | Commands::CommitGraph(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
+            | Commands::Prune(_)
             | Commands::File(_)
             | Commands::HashObject(_)
             | Commands::IndexPack(_)
@@ -4893,6 +4913,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         ),
         Commands::Config(args) => !config_command_is_read_only(args),
         Commands::HashObject(args) => args.write,
+        Commands::Prune(args) => !args.dry_run,
         Commands::IndexPack(_)
         | Commands::Gc(_)
         | Commands::Repack(_)
@@ -5223,6 +5244,7 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
             | Commands::PackRefs(_)
             | Commands::CommitGraph(_)
             | Commands::Gc(_)
+            | Commands::Prune(_)
             | Commands::Cache(_)
             | Commands::File(_)
     ) {
@@ -5930,6 +5952,7 @@ fn command_requires_work_tree(
         | Commands::Fetch(_)
         | Commands::Fsck(_)
         | Commands::Gc(_)
+        | Commands::Prune(_)
         | Commands::Maintenance(_)
         | Commands::Repack(_)
         | Commands::PackRefs(_)
@@ -7480,7 +7503,7 @@ async fn parse_async_scoped_inner(
     let argv = command::commit::rewrite_commit_gpg_sign_args(argv);
     let argv = command::tag::rewrite_tag_n_lines_args(argv);
     let argv = rewrite_index_pack_progress_args(argv);
-    let argv = rewrite_fsck_progress_args(argv)?;
+    let argv = rewrite_boolean_progress_args(argv)?;
     let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
     let argv = rewrite_pull_args(argv);
@@ -7989,7 +8012,7 @@ async fn parse_async_scoped_inner(
         };
         let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let no_replace_objects = args.no_replace_objects;
-        let no_lazy_fetch = args.no_lazy_fetch;
+        let no_lazy_fetch = args.no_lazy_fetch || matches!(&args.command, Commands::Prune(_));
         let eol_config = if command_uses_worktree_eol_config(&args.command) {
             Some(command::conversion_eol_config().await?)
         } else {
@@ -8315,6 +8338,9 @@ async fn parse_async_scoped_inner(
                 }
                 Commands::Fsck(cmd_args) => command::fsck::execute_safe(cmd_args, &output).await?,
                 Commands::Gc(cmd_args) => command::gc::execute_safe(cmd_args, &output).await?,
+                Commands::Prune(cmd_args) => {
+                    command::prune::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Maintenance(cmd_args) => {
                     command::maintenance::execute_safe(cmd_args, &output).await?
                 }

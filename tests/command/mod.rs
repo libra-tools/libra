@@ -1206,6 +1206,7 @@ mod open_test;
 mod output_flags_test;
 mod pack_refs_test;
 mod plumbing_exit_contract_test;
+mod prune_test;
 mod pull_json_test;
 mod pull_test;
 mod push_error_test;

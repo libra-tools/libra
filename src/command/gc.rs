@@ -17,18 +17,20 @@
 //! threshold the command exits 0 without writing anything.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 use clap::Parser;
+use git_internal::hash::ObjectHash;
 use serde::Serialize;
 
 use crate::{
     command::{
         maintenance::{
-            cleanup_empty_dirs, collect_reachable_objects, list_loose_objects, parse_object_hash,
-            run_pack_refs,
+            ReachabilityObjectReader, collect_reachable_objects,
+            collect_reachable_objects_readonly, extend_reachable_from_roots, list_loose_objects,
+            parse_object_hash, run_pack_refs, traces_inflight_prune_deferral,
         },
         reflog::expire_all_reflogs,
         repack::{self, RepackArgs},
@@ -125,10 +127,17 @@ struct GcOutput {
     steps: Vec<GcStep>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PruneCandidate {
+    pub(crate) oid: String,
+    pub(crate) path: PathBuf,
+}
+
 /// Result of the unreachable-loose-object prune step.
-struct PruneOutcome {
-    removed: usize,
-    message: String,
+pub(crate) struct PruneOutcome {
+    pub(crate) removed: usize,
+    pub(crate) removed_oids: Vec<String>,
+    pub(crate) message: String,
 }
 
 pub async fn execute(args: GcArgs) {
@@ -282,7 +291,7 @@ pub async fn execute_safe(args: GcArgs, output: &OutputConfig) -> CliResult<()> 
     // 4. Unreachable loose-object pruning (reuses the maintenance reachability
     //    inventory + alternates borrow protection; no new traversal).
     match prune_cutoff {
-        Some(cutoff) => match prune_unreachable_loose(&repo_path, cutoff).await {
+        Some(cutoff) => match prune_unreachable_loose(&repo_path, cutoff, &[]).await {
             Ok(outcome) => steps.push(GcStep {
                 task: "prune".to_string(),
                 success: true,
@@ -497,90 +506,142 @@ async fn prune_label(args: &GcArgs) -> String {
 async fn prune_unreachable_loose(
     repo_path: &Path,
     cutoff: ExpireCutoff,
+    additional_roots: &[ObjectHash],
 ) -> CliResult<PruneOutcome> {
-    if matches!(cutoff, ExpireCutoff::Never) {
-        return Ok(PruneOutcome {
-            removed: 0,
-            message: "prune disabled (expiry is 'never')".to_string(),
-        });
-    }
+    let candidates = plan_unreachable_loose(repo_path, cutoff, additional_roots).await?;
+    apply_prune_plan(repo_path, cutoff, candidates, additional_roots).await
+}
 
-    // lore.md 2.3 deletion safety: refuse while another repository borrows
-    // from this object store (this store's reachability does not include the
-    // borrower's refs).
+pub(crate) async fn plan_unreachable_loose(
+    repo_path: &Path,
+    cutoff: ExpireCutoff,
+    additional_roots: &[ObjectHash],
+) -> CliResult<Vec<PruneCandidate>> {
+    if matches!(cutoff, ExpireCutoff::Never) {
+        return Ok(Vec::new());
+    }
+    let storage = ClientStorage::try_init(path::objects())?;
+    plan_unreachable_loose_with_storage(repo_path, cutoff, additional_roots, &storage, false).await
+}
+
+pub(crate) async fn plan_unreachable_loose_readonly(
+    repo_path: &Path,
+    cutoff: ExpireCutoff,
+    additional_roots: &[ObjectHash],
+    storage: &dyn ReachabilityObjectReader,
+) -> CliResult<Vec<PruneCandidate>> {
+    if matches!(cutoff, ExpireCutoff::Never) {
+        return Ok(Vec::new());
+    }
+    plan_unreachable_loose_with_storage(repo_path, cutoff, additional_roots, storage, true).await
+}
+
+async fn plan_unreachable_loose_with_storage(
+    repo_path: &Path,
+    cutoff: ExpireCutoff,
+    additional_roots: &[ObjectHash],
+    storage: &dyn ReachabilityObjectReader,
+    read_only_roots: bool,
+) -> CliResult<Vec<PruneCandidate>> {
     crate::internal::alternates::ensure_no_live_borrowers(
         "prune loose objects",
         StableErrorCode::ConflictOperationBlocked,
     )?;
 
-    let storage = ClientStorage::try_init(path::objects())?;
-    let all_loose = list_loose_objects(repo_path)
+    let objects_root =
+        crate::utils::beneath::open_root(&repo_path.join("objects")).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to pin the loose objects directory: {error}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let mut candidates = list_prune_loose_objects(&objects_root)
         .map_err(|e| CliError::fatal(format!("failed to list loose objects: {e}")))?;
-    let reachable = collect_reachable_objects(&storage).await?;
+    let mut reachable = if read_only_roots {
+        collect_reachable_objects_readonly(storage).await?
+    } else {
+        collect_reachable_objects(storage).await?
+    };
+    extend_reachable_from_roots(additional_roots, storage, &mut reachable)?;
+    candidates.retain(|candidate| {
+        parse_object_hash(&candidate.oid).is_some_and(|hash| !reachable.contains(&hash))
+            && prune_candidate_expired(&objects_root, candidate, cutoff)
+    });
+    candidates.sort_by(|a, b| a.oid.cmp(&b.oid));
+    Ok(candidates)
+}
 
-    let mut candidate_oids: Vec<String> = Vec::new();
-    let mut candidate_paths: Vec<PathBuf> = Vec::new();
-    for (hash_str, obj_path) in &all_loose {
-        let Some(hash) = parse_object_hash(hash_str) else {
-            continue;
-        };
-        if reachable.contains(&hash) {
-            continue;
-        }
-        if loose_expired(obj_path, cutoff) {
-            candidate_oids.push(hash_str.clone());
-            candidate_paths.push(obj_path.clone());
-        }
-    }
-
-    if candidate_oids.is_empty() {
+pub(crate) async fn apply_prune_plan(
+    repo_path: &Path,
+    cutoff: ExpireCutoff,
+    candidates: Vec<PruneCandidate>,
+    additional_roots: &[ObjectHash],
+) -> CliResult<PruneOutcome> {
+    if candidates.is_empty() {
         return Ok(PruneOutcome {
             removed: 0,
+            removed_oids: Vec::new(),
             message: "no unreachable loose objects past the prune expiry".to_string(),
         });
     }
 
-    // Deletion phase: exclusive maintenance hold so no publisher can be
-    // running while payloads are unlinked.
     let Some(_deletion_lock) = MaintenanceLock::try_exclusive(repo_path, DELETION_LOCK_WAIT)?
     else {
         return Ok(PruneOutcome {
             removed: 0,
+            removed_oids: Vec::new(),
             message: format!(
                 "deferred the deletion of {} unreachable loose object(s): another command is \
                  still publishing objects in this repository",
-                candidate_oids.len()
+                candidates.len()
             ),
         });
     };
 
-    // Re-checked under the exclusive hold: borrower registration is itself a
-    // publication, so one that appeared after the first gate is caught here.
+    if let Some(message) = traces_inflight_prune_deferral().await? {
+        return Ok(PruneOutcome {
+            removed: 0,
+            removed_oids: Vec::new(),
+            message,
+        });
+    }
+
     crate::internal::alternates::ensure_no_live_borrowers(
         "prune loose objects",
         StableErrorCode::ConflictOperationBlocked,
     )?;
 
-    // Final reachability re-scan under the exclusive hold: no publisher can be
-    // running, so a candidate still unreachable here is safe to delete.
-    let still_reachable = collect_reachable_objects(&storage).await?;
-    let mut final_oids: Vec<String> = Vec::new();
-    let mut final_paths: Vec<PathBuf> = Vec::new();
-    for (oid, path) in candidate_oids.iter().zip(candidate_paths.iter()) {
-        if let Some(hash) = parse_object_hash(oid)
-            && !still_reachable.contains(&hash)
-        {
-            final_oids.push(oid.clone());
-            final_paths.push(path.clone());
-        }
-    }
+    let objects_root =
+        crate::utils::beneath::open_root(&repo_path.join("objects")).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to pin the loose objects directory: {error}"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    let storage = ClientStorage::try_init(path::objects())?;
+    let mut still_reachable = collect_reachable_objects(&storage).await?;
+    extend_reachable_from_roots(additional_roots, &storage, &mut still_reachable)?;
+    let final_candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            parse_object_hash(&candidate.oid).is_some_and(|hash| !still_reachable.contains(&hash))
+                && prune_candidate_expired(&objects_root, candidate, cutoff)
+        })
+        .collect();
 
-    if final_oids.is_empty() {
+    if final_candidates.is_empty() {
         return Ok(PruneOutcome {
             removed: 0,
-            message: "all prune candidates became reachable; nothing deleted".to_string(),
+            removed_oids: Vec::new(),
+            message: "all prune candidates became reachable or unexpired; nothing deleted"
+                .to_string(),
         });
     }
+
+    let final_oids: Vec<String> = final_candidates
+        .iter()
+        .map(|candidate| candidate.oid.clone())
+        .collect();
 
     // Catalogue first, committed before the first unlink: dropping rows can
     // only under-advertise; unlinking first could leave rows advertising
@@ -605,7 +666,7 @@ async fn prune_unreachable_loose(
                         "failed to open config store for pruned object_index rows: {e}"
                     ))
                 })?;
-            if let Some(repo_id) =
+            let repo_id =
                 crate::internal::config::ConfigKv::get_with_store(&*cfg_store, "libra.repoid")
                     .await
                     .map_err(|e| {
@@ -613,16 +674,17 @@ async fn prune_unreachable_loose(
                             "failed to read repo_id for pruned object_index rows: {e}"
                         ))
                     })?
-            {
-                let _ = git_store
-                    .delete_object_index_rows(&repo_id.value, &final_oids)
-                    .await
-                    .map_err(|e| {
-                        CliError::fatal(format!(
-                            "failed to remove object_index rows for pruned objects: {e}"
-                        ))
-                    })?;
-            }
+                    .filter(|entry| !entry.value.trim().is_empty())
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "unknown-repo".to_string());
+            let _ = git_store
+                .delete_object_index_rows(&repo_id, &final_oids)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to remove object_index rows for pruned objects: {e}"
+                    ))
+                })?;
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db_conn = db::get_db_conn_instance().await;
@@ -636,42 +698,114 @@ async fn prune_unreachable_loose(
         }
     }
 
-    let mut removed = 0usize;
-    for obj_path in &final_paths {
-        match crate::utils::atomic_write::remove_file_allow_readonly(obj_path) {
-            Ok(()) => removed += 1,
+    let mut removed_oids = Vec::new();
+    for candidate in &final_candidates {
+        match crate::utils::beneath::remove_regular_file_beneath(&objects_root, &candidate.path) {
+            Ok(()) => {
+                removed_oids.push(candidate.oid.clone());
+                if let Some(parent) = candidate.path.parent() {
+                    let _ = crate::utils::beneath::remove_empty_dir_beneath(&objects_root, parent);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(CliError::fatal(format!(
                     "failed to remove unreachable object {}: {e}",
-                    obj_path.display()
+                    candidate.path.display()
                 )));
             }
         }
     }
-    cleanup_empty_dirs(&path::objects())
-        .map_err(|e| CliError::fatal(format!("failed to clean empty object directories: {e}")))?;
 
+    let removed = removed_oids.len();
     Ok(PruneOutcome {
         removed,
+        removed_oids,
         message: format!("removed {removed} unreachable loose objects"),
     })
 }
 
-/// Whether a loose object's mtime places it past `cutoff`.
-fn loose_expired(path: &Path, cutoff: ExpireCutoff) -> bool {
+fn list_prune_loose_objects(objects_root: &fs::File) -> std::io::Result<Vec<PruneCandidate>> {
+    let mut candidates = Vec::new();
+    let root = crate::utils::beneath::open_beneath(objects_root, Path::new("."))?;
+    for directory in crate::utils::beneath::read_dir_fd(root)? {
+        let directory = directory?;
+        let Ok(prefix) = directory.name.into_string() else {
+            continue;
+        };
+        if prefix.len() != 2 || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let stat = match crate::utils::beneath::lstat_beneath(objects_root, Path::new(&prefix)) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if stat.is_symlink || !stat.is_dir {
+            continue;
+        }
+        let directory_fd =
+            match crate::utils::beneath::open_beneath(objects_root, Path::new(&prefix)) {
+                Ok(fd) => fd,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        for entry in crate::utils::beneath::read_dir_fd(directory_fd)? {
+            let entry = entry?;
+            let Ok(suffix) = entry.name.into_string() else {
+                continue;
+            };
+            let oid = format!("{prefix}{suffix}");
+            if !suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || parse_object_hash(&oid).is_none_or(|hash| hash.to_string() != oid)
+            {
+                continue;
+            }
+            let relative = Path::new(&prefix).join(&suffix);
+            let stat = match crate::utils::beneath::lstat_beneath(objects_root, &relative) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if stat.is_file && !stat.is_symlink {
+                candidates.push(PruneCandidate {
+                    oid,
+                    path: relative,
+                });
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn prune_candidate_expired(
+    objects_root: &fs::File,
+    candidate: &PruneCandidate,
+    cutoff: ExpireCutoff,
+) -> bool {
+    let expected_relative = Path::new(&candidate.oid[..2]).join(&candidate.oid[2..]);
+    if candidate.path != expected_relative
+        || parse_object_hash(&candidate.oid).is_none_or(|hash| hash.to_string() != candidate.oid)
+    {
+        return false;
+    }
+    let Ok(stat) = crate::utils::beneath::lstat_beneath(objects_root, &candidate.path) else {
+        return false;
+    };
+    if stat.is_symlink || !stat.is_file {
+        return false;
+    }
     match cutoff {
         ExpireCutoff::Never => false,
         ExpireCutoff::All => true,
-        // Git's prune keeps an object only while `st_mtime > expire` (prune.c),
-        // i.e. deletes at `mtime <= expire` — inclusive, so `--prune=now` also
-        // removes objects written within the current second (no same-second
-        // race). Second-granularity mtimes are compared accordingly.
-        ExpireCutoff::Before(cutoff_secs) => std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-            .is_some_and(|age| (age.as_secs() as i64) <= cutoff_secs),
+        ExpireCutoff::Before(cutoff_secs) => stat.mtime_sec <= cutoff_secs,
     }
 }
 
@@ -687,31 +821,45 @@ mod tests {
     #[test]
     fn loose_expired_matches_git_prune_inclusive_cutoff() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("obj");
-        std::fs::write(&path, b"payload").expect("write object");
+        let oid = "a".repeat(40);
+        let relative = Path::new(&oid[..2]).join(&oid[2..]);
+        std::fs::create_dir(dir.path().join(&oid[..2])).expect("create fanout");
+        std::fs::write(dir.path().join(&relative), b"payload").expect("write object");
+        let root = crate::utils::beneath::open_root(dir.path()).expect("pin objects");
+        let candidate = PruneCandidate {
+            oid: oid.clone(),
+            path: relative.clone(),
+        };
         let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .expect("after epoch")
             .as_secs() as i64;
 
-        // Git deletes at `mtime <= expire`: a same-second object is past a
-        // `now` cutoff, so `--prune=now` removes freshly written objects.
-        assert!(loose_expired(&path, ExpireCutoff::Before(now)));
-        // A cutoff in the past keeps a freshly written object (its age is
-        // smaller than the cutoff).
-        assert!(!loose_expired(&path, ExpireCutoff::Before(now - 3_600)));
-        assert!(!loose_expired(&path, ExpireCutoff::Never));
-        assert!(loose_expired(&path, ExpireCutoff::All));
-        // `All` expires regardless of the path (the unlink tolerates
-        // NotFound), while a time-based cutoff on a missing file never
-        // produces a deletion candidate.
-        assert!(loose_expired(
-            &dir.path().join("missing"),
+        assert!(prune_candidate_expired(
+            &root,
+            &candidate,
+            ExpireCutoff::Before(now)
+        ));
+        assert!(!prune_candidate_expired(
+            &root,
+            &candidate,
+            ExpireCutoff::Before(now - 3_600)
+        ));
+        assert!(!prune_candidate_expired(
+            &root,
+            &candidate,
+            ExpireCutoff::Never
+        ));
+        assert!(prune_candidate_expired(
+            &root,
+            &candidate,
             ExpireCutoff::All
         ));
-        assert!(!loose_expired(
-            &dir.path().join("missing"),
-            ExpireCutoff::Before(now)
+        std::fs::remove_file(dir.path().join(relative)).expect("remove object");
+        assert!(!prune_candidate_expired(
+            &root,
+            &candidate,
+            ExpireCutoff::All
         ));
     }
 

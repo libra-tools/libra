@@ -30,8 +30,9 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use git_internal::{
+    errors::GitError,
     hash::{HashKind, ObjectHash},
-    internal::object::commit::Commit,
+    internal::object::{commit::Commit, types::ObjectType},
 };
 use sea_orm::EntityTrait;
 use serde::Serialize;
@@ -1140,6 +1141,78 @@ pub(crate) use libra_core::internal::worktree_registry::{
     repository_had_linked_worktrees, repository_has_linked_worktrees,
 };
 
+pub(crate) async fn traces_inflight_prune_deferral() -> CliResult<Option<String>> {
+    let live_ordinary = match crate::storage::runtime::detect_current_repo_backend().map_err(
+        |e| {
+            CliError::fatal(format!("failed to detect repository backend: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        },
+    )? {
+        crate::storage::StorageBackendKind::Redb => {
+            let meta_store = crate::storage::runtime::open_current_repo_metadata_store_read_only()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to open metadata store for traces-inflight check: {e}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            let entries = meta_store
+                .list_metadata_scope(
+                    crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str(),
+                )
+                .await
+                .map_err(|_| {
+                    CliError::fatal(
+                        "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                            .to_string(),
+                    )
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut live_ordinary = 0usize;
+            for row in entries {
+                let marker: crate::internal::ai::history::TracesInflightMarker =
+                    serde_json::from_str(&row.value).map_err(|_| {
+                        CliError::fatal(
+                            "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                                .to_string(),
+                        )
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                if marker.is_live(now_ms) && !marker.cleanup_pending {
+                    live_ordinary += 1;
+                }
+            }
+            live_ordinary
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_conn = db::get_db_conn_instance().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let live = crate::internal::ai::history::list_live_traces_inflight_markers(
+                &db_conn, now_ms,
+            )
+            .await
+            .map_err(|_| {
+                CliError::fatal(
+                    "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                        .to_string(),
+                )
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            live.iter().filter(|m| !m.cleanup_pending).count()
+        }
+    };
+    if live_ordinary == 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "deferred loose-object prune: {live_ordinary} live traces-inflight marker(s) — an agent \
+         write is in flight and may hold uncataloged objects; the marker TTL bounds this, re-run \
+         after it completes or expires"
+    )))
+}
+
 async fn run_gc(
     repo_path: &Path,
     dry_run: bool,
@@ -1194,102 +1267,17 @@ async fn run_gc(
     // DEFERRED until the marker completes or its (clamped) TTL expires. A
     // `cleanup_pending` marker does NOT defer: it fully lists its owned
     // OIDs, which the roots walk keeps alive; doctor retires the row.
-    if !dry_run {
-        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
-            CliError::fatal(format!("failed to detect repository backend: {e}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })? {
-            crate::storage::StorageBackendKind::Redb => {
-                // Under Redb, check traces-inflight markers via MetadataStore
-                // without opening `libra.db`.
-                let meta_store =
-                    crate::storage::runtime::open_current_repo_metadata_store_read_only()
-                        .await
-                        .map_err(|e| {
-                            CliError::fatal(format!(
-                                "failed to open metadata store for traces-inflight check: {e}"
-                            ))
-                            .with_stable_code(StableErrorCode::IoReadFailed)
-                        })?;
-                let entries = meta_store
-                    .list_metadata_scope(
-                        crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        CliError::fatal(
-                            "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
-                                .to_string(),
-                        )
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                    })?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let mut live_ordinary = 0usize;
-                for row in entries {
-                    let marker: crate::internal::ai::history::TracesInflightMarker =
-                        serde_json::from_str(&row.value).map_err(|_| {
-                            CliError::fatal(
-                                "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
-                                    .to_string(),
-                            )
-                            .with_stable_code(StableErrorCode::RepoCorrupt)
-                        })?;
-                    if marker.is_live(now_ms) && !marker.cleanup_pending {
-                        live_ordinary += 1;
-                    }
-                }
-                if live_ordinary > 0 {
-                    return Ok(TaskResult {
-                        task: "gc".to_string(),
-                        success: true,
-                        objects_removed: 0,
-                        objects_packed: 0,
-                        refs_packed: 0,
-                        packs_repacked: 0,
-                        object_index_rows_removed: 0,
-                        message: format!(
-                            "deferred loose-object prune: {live_ordinary} live traces-inflight \
-                              marker(s) — an agent write is in flight and may hold uncataloged \
-                              objects; the marker TTL bounds this, re-run after it completes or \
-                              expires"
-                        ),
-                    });
-                }
-            }
-            crate::storage::StorageBackendKind::Sqlite => {
-                let db_conn = db::get_db_conn_instance().await;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let live = crate::internal::ai::history::list_live_traces_inflight_markers(
-                    &db_conn, now_ms,
-                )
-                .await
-                .map_err(|_| {
-                    CliError::fatal(
-                        "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
-                            .to_string(),
-                    )
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-                let live_ordinary = live.iter().filter(|m| !m.cleanup_pending).count();
-                if live_ordinary > 0 {
-                    return Ok(TaskResult {
-                        task: "gc".to_string(),
-                        success: true,
-                        objects_removed: 0,
-                        objects_packed: 0,
-                        refs_packed: 0,
-                        packs_repacked: 0,
-                        object_index_rows_removed: 0,
-                        message: format!(
-                            "deferred loose-object prune: {live_ordinary} live traces-inflight \
-                              marker(s) — an agent write is in flight and may hold uncataloged \
-                              objects; the marker TTL bounds this, re-run after it completes or \
-                              expires"
-                        ),
-                    });
-                }
-            }
-        }
+    if !dry_run && let Some(message) = traces_inflight_prune_deferral().await? {
+        return Ok(TaskResult {
+            task: "gc".to_string(),
+            success: true,
+            objects_removed: 0,
+            objects_packed: 0,
+            refs_packed: 0,
+            packs_repacked: 0,
+            object_index_rows_removed: 0,
+            message,
+        });
     }
 
     // Race hardening (W2 §C.4.3): capture the LOOSE CANDIDATE LIST BEFORE
@@ -3843,23 +3831,84 @@ async fn stop(output: &OutputConfig) -> CliResult<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Collect all reachable objects from refs, index, and reflogs.
-pub(crate) async fn collect_reachable_objects(
-    storage: &ClientStorage,
-) -> CliResult<HashSet<ObjectHash>> {
-    match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
-        CliError::fatal(format!("failed to detect repository backend: {e}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })? {
-        crate::storage::StorageBackendKind::Redb => collect_reachable_objects_redb(storage).await,
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db_conn = db::get_db_conn_instance().await;
-            collect_reachable_objects_with_conn(storage, &db_conn).await
-        }
+pub(crate) trait ReachabilityObjectReader: Send + Sync {
+    fn get(&self, object_id: &ObjectHash) -> Result<Vec<u8>, GitError>;
+    fn get_typed(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError>;
+    fn get_object_type(&self, object_id: &ObjectHash) -> Result<ObjectType, GitError>;
+    fn exist_checked(&self, object_id: &ObjectHash) -> Result<bool, GitError>;
+}
+
+impl ReachabilityObjectReader for ClientStorage {
+    fn get(&self, object_id: &ObjectHash) -> Result<Vec<u8>, GitError> {
+        ClientStorage::get(self, object_id)
+    }
+
+    fn get_typed(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError> {
+        ClientStorage::get_typed(self, object_id)
+    }
+
+    fn get_object_type(&self, object_id: &ObjectHash) -> Result<ObjectType, GitError> {
+        ClientStorage::get_object_type(self, object_id)
+    }
+
+    fn exist_checked(&self, object_id: &ObjectHash) -> Result<bool, GitError> {
+        ClientStorage::exist_checked(self, object_id)
     }
 }
 
-async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<HashSet<ObjectHash>> {
+/// Collect all reachable objects from refs, index, and reflogs.
+pub(crate) async fn collect_reachable_objects(
+    storage: &dyn ReachabilityObjectReader,
+) -> CliResult<HashSet<ObjectHash>> {
+    let mut reachable =
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            CliError::fatal(format!("failed to detect repository backend: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                collect_reachable_objects_redb(storage).await?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = db::get_db_conn_instance().await;
+                collect_reachable_objects_with_conn(storage, &db_conn).await?
+            }
+        };
+    extend_resolve_undo_roots(storage, &mut reachable)?;
+    Ok(reachable)
+}
+
+pub(crate) async fn collect_reachable_objects_readonly(
+    storage: &dyn ReachabilityObjectReader,
+) -> CliResult<HashSet<ObjectHash>> {
+    let mut reachable =
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            CliError::fatal(format!("failed to detect repository backend: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                collect_reachable_objects_redb(storage).await?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path =
+                    crate::utils::util::request_storage_path().join(crate::utils::util::DATABASE);
+                let db_conn = db::open_database_readonly_without_migrations(&db_path)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to open SQLite database read-only for GC roots: {e}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                collect_reachable_objects_with_conn(storage, &db_conn).await?
+            }
+        };
+    extend_resolve_undo_roots(storage, &mut reachable)?;
+    Ok(reachable)
+}
+
+async fn collect_reachable_objects_redb(
+    storage: &dyn ReachabilityObjectReader,
+) -> CliResult<HashSet<ObjectHash>> {
     let mut reachable: HashSet<ObjectHash> = HashSet::new();
     let storage_root = crate::utils::util::request_storage_path();
     let storage_root = storage_root.as_path();
@@ -4438,7 +4487,7 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
 /// appear between this revalidation and the unlink that follows it. Two
 /// historical scans narrow the window; only this closes it.
 pub(crate) async fn collect_reachable_objects_with_conn<C>(
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     db_conn: &C,
 ) -> CliResult<HashSet<ObjectHash>>
 where
@@ -5524,7 +5573,7 @@ pub const GC_OBJECT_SOURCE_INVENTORY: &[GcObjectSource] = &[
 /// never prune against a partial root set).
 async fn collect_registered_store_roots<C: sea_orm::ConnectionTrait>(
     db: &C,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -5827,7 +5876,7 @@ async fn collect_registered_store_roots<C: sea_orm::ConnectionTrait>(
 /// fail CLOSED.
 fn collect_worktree_sidecar_roots(
     storage_root: &std::path::Path,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -5988,7 +6037,7 @@ fn collect_worktree_sidecar_roots(
 /// deadline.
 fn collect_agent_run_manifest_roots(
     storage_root: &std::path::Path,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -6230,7 +6279,7 @@ fn collect_agent_run_manifest_roots(
 
 async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
     db: &C,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -6245,7 +6294,7 @@ async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
         table: &str,
         column: &str,
         raw: &str,
-        storage: &ClientStorage,
+        storage: &dyn ReachabilityObjectReader,
         boundaries: &HashSet<ObjectHash>,
         reachable: &mut HashSet<ObjectHash>,
     ) -> CliResult<()> {
@@ -6437,7 +6486,7 @@ fn state_row_error(err: sea_orm::DbErr) -> CliError {
 /// non-OID-looking string is simply skipped rather than failing the run.
 fn walk_payload_oids(
     payload: &str,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -6455,7 +6504,7 @@ fn walk_payload_oids(
 
 fn walk_json_value_oids(
     value: serde_json::Value,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -6515,14 +6564,77 @@ fn shallow_boundaries(storage_root: &Path) -> CliResult<HashSet<ObjectHash>> {
         .collect()
 }
 
+fn extend_resolve_undo_roots(
+    storage: &dyn ReachabilityObjectReader,
+    reachable: &mut HashSet<ObjectHash>,
+) -> CliResult<()> {
+    let storage_root = crate::utils::util::request_storage_path();
+    let boundaries = shallow_boundaries(&storage_root)?;
+    for index_path in worktree_index_roots(&storage_root)? {
+        let journal_path = crate::utils::index_tx::journal_path(&index_path);
+        if !journal_path.try_exists().map_err(|error| {
+            CliError::fatal(format!(
+                "cannot inspect resolve-undo journal '{}': {error}",
+                journal_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            continue;
+        }
+        let Some(journal) = crate::utils::index_tx::load_valid_journal_for_gc(&index_path)
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "resolve-undo journal for '{}' cannot be trusted before pruning: {error}",
+                    index_path.display()
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?
+        else {
+            continue;
+        };
+        for record in journal.records.values() {
+            let mut roots = vec![record.head.as_str(), record.stage0_hash.as_str()];
+            roots.extend(
+                [&record.stage1, &record.stage2, &record.stage3]
+                    .into_iter()
+                    .flatten()
+                    .map(|stage| stage.hash.as_str()),
+            );
+            for raw in roots {
+                let hash = parse_object_hash(raw).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "resolve-undo journal for '{}' contains invalid object id '{raw}'",
+                        index_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                walk_reachable(&hash, storage, &boundaries, reachable)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Walk raw object references, adding all transitive dependencies.
 ///
 /// `boundaries` is the shallow stop-list (see [`shallow_boundaries`]): a
 /// commit listed there is itself preserved, but the walk does not descend
 /// into its parents, which this clone does not have.
+pub(crate) fn extend_reachable_from_roots(
+    roots: &[ObjectHash],
+    storage: &dyn ReachabilityObjectReader,
+    reachable: &mut HashSet<ObjectHash>,
+) -> CliResult<()> {
+    let boundaries = shallow_boundaries(&crate::utils::util::request_storage_path())?;
+    for root in roots {
+        walk_reachable(root, storage, &boundaries, reachable)?;
+    }
+    Ok(())
+}
+
 fn walk_reachable(
     hash: &ObjectHash,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
@@ -6554,7 +6666,7 @@ pub(crate) use libra_core::utils::object_ext::extend_object_references;
 /// any prune can act on a partial graph.
 fn walk_v2_operation_view(
     hash: &ObjectHash,
-    storage: &ClientStorage,
+    storage: &dyn ReachabilityObjectReader,
     boundaries: &HashSet<ObjectHash>,
     reachable: &mut HashSet<ObjectHash>,
 ) -> CliResult<()> {
