@@ -24,11 +24,9 @@
 use std::{collections::HashMap, path::Path};
 
 use anyhow::{Result, anyhow};
+use sea_orm::{EntityTrait, QueryOrder};
 
-use crate::{
-    internal::{config::ConfigKv, db::establish_connection},
-    utils::util,
-};
+use crate::{internal::config::ConfigKv, utils::util};
 
 /// The case-handling policy (lore.md 1.14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,7 +202,9 @@ fn core_ignorecase_value_sync(dir: &Path) -> Result<Option<String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| -> Result<Option<String>> {
-            let runtime = tokio::runtime::Runtime::new()
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .map_err(|err| anyhow!("failed to create tokio runtime: {err}"))?;
             runtime.block_on(async {
                 match backend {
@@ -228,32 +228,48 @@ fn core_ignorecase_value_sync(dir: &Path) -> Result<Option<String>> {
                     }
                     crate::storage::StorageBackendKind::Sqlite => {
                         let db_path = storage.join(util::DATABASE);
-                        let db_path_text = db_path.to_str().ok_or_else(|| {
+                        if !db_path.try_exists().map_err(|error| {
                             anyhow!(
-                                "repository database path is not valid UTF-8: {}",
+                                "failed to inspect repository database {}: {error}",
+                                db_path.display()
+                            )
+                        })? {
+                            return Ok(None);
+                        }
+                        let metadata = std::fs::metadata(&db_path).map_err(|error| {
+                            anyhow!(
+                                "failed to inspect repository database {}: {error}",
                                 db_path.display()
                             )
                         })?;
-                        let db = establish_connection(db_path_text).await.map_err(|error| {
+                        if metadata.len() == 0 {
+                            return Ok(None);
+                        }
+
+                        let db = crate::internal::db::schema::open_readonly_connection_for_role(
+                            &db_path,
+                            std::time::Duration::from_secs(30),
+                            crate::internal::db::schema::DatabaseRole::Repository,
+                        )
+                        .await
+                        .map_err(|error| {
                             anyhow!(
                                 "failed to open repository database {}: {error}",
                                 db_path.display()
                             )
                         })?;
-                        let value = ConfigKv::get_var_case_insensitive_with_conn(
-                            &db,
-                            "core.",
-                            "ignorecase",
-                        )
-                        .await
-                        .map(|entry| entry.map(|entry| entry.value));
-                        db.close().await.map_err(|error| {
+                        let value = read_core_ignorecase_from_readonly_connection(&db).await;
+                        let close_result = db.close().await.map_err(|error| {
                             anyhow!(
                                 "failed to close repository database {}: {error}",
                                 db_path.display()
                             )
-                        })?;
-                        value
+                        });
+                        match (value, close_result) {
+                            (Err(error), _) => Err(error),
+                            (Ok(_), Err(error)) => Err(error),
+                            (Ok(value), Ok(())) => Ok(value),
+                        }
                     }
                 }
             })
@@ -263,6 +279,40 @@ fn core_ignorecase_value_sync(dir: &Path) -> Result<Option<String>> {
     rx.recv()
         .map_err(|_| anyhow!("core.ignorecase sync worker exited unexpectedly"))?
         .map_err(|error| anyhow!("failed to read core.ignorecase: {error}"))
+}
+
+async fn read_core_ignorecase_from_readonly_connection(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<Option<String>> {
+    let mut value = None;
+    if crate::internal::db::sqlite_schema_contains(db, "table", "config_kv")
+        .await
+        .map_err(|error| anyhow!("failed to inspect repository config_kv table: {error}"))?
+    {
+        value = ConfigKv::get_var_case_insensitive_with_conn(db, "core.", "ignorecase")
+            .await
+            .map(|entry| entry.map(|entry| entry.value))?;
+    }
+
+    if value.is_none()
+        && crate::internal::db::sqlite_schema_contains(db, "table", "config")
+            .await
+            .map_err(|error| anyhow!("failed to inspect legacy repository config table: {error}"))?
+    {
+        let rows = crate::internal::model::config::Entity::find()
+            .order_by_desc(crate::internal::model::config::Column::Id)
+            .all(db)
+            .await
+            .map_err(|error| anyhow!("failed to query legacy repository config table: {error}"))?;
+        value = rows.into_iter().find_map(|row| {
+            (row.name.is_none()
+                && row.configuration.eq_ignore_ascii_case("core")
+                && row.key.eq_ignore_ascii_case("ignorecase"))
+            .then_some(row.value)
+        });
+    }
+
+    Ok(value)
 }
 
 /// Runtime probe (UNCACHED, W0 §C.4.1.1 process-cache rules): does this
@@ -502,25 +552,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zero_byte_sqlite_stub_is_not_mutated_and_falls_back_to_probe() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".libra")).unwrap();
+        let db_path = repo.path().join(".libra").join("libra.db");
+        std::fs::write(&db_path, b"").unwrap();
+
+        let started = std::time::Instant::now();
+        let effective = effective_ignore_case_for_dir_sync(repo.path()).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(effective, probe_dir_ignore_case(repo.path()));
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().len(),
+            0,
+            "zero-byte SQLite stub must not be initialized or migrated"
+        );
+        assert!(
+            !repo.path().join(".libra").join("libra.db-wal").exists(),
+            "read-only lookup must not create a WAL sidecar"
+        );
+        assert!(
+            !repo.path().join(".libra").join("libra.db-shm").exists(),
+            "read-only lookup must not create an SHM sidecar"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "zero-byte SQLite stub lookup took {elapsed:?}; it must skip SQLite open/migrations"
+        );
+    }
+
     #[tokio::test]
     #[serial(cwd, env)]
     async fn sync_ignore_case_uses_supplied_repo_dir_not_process_cwd() {
         let repo = tempfile::tempdir().unwrap();
         crate::utils::test::setup_with_new_libra_in(repo.path()).await;
 
-        {
-            let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
-            ConfigKv::set("core.ignorecase", "true", false)
-                .await
-                .unwrap();
-        }
-
         let outside = tempfile::tempdir().unwrap();
         let _outside_guard = crate::utils::test::ChangeDirGuard::new(outside.path());
 
-        assert!(
-            effective_ignore_case_for_dir_sync(repo.path()).unwrap(),
-            "sync lookup must use the explicit repo dir, not the process cwd"
-        );
+        for (raw, expected) in [("false", false), ("true", true)] {
+            {
+                let _repo_guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+                ConfigKv::set("core.ignorecase", raw, false).await.unwrap();
+            }
+            assert_eq!(
+                effective_ignore_case_for_dir_sync(repo.path()).unwrap(),
+                expected,
+                "sync lookup must use the explicit repo dir and honor core.ignorecase={raw}"
+            );
+        }
     }
 }

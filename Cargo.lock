@@ -6747,6 +6747,7 @@ dependencies = [
  "http",
  "ignore",
  "indicatif",
+ "jiff",
  "keyring",
  "lazy_static",
  "libc",
