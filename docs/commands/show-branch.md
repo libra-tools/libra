@@ -17,6 +17,8 @@ libra show-branch [OPTIONS] [REV]...
 - With `--merge-base`, prints common merge-base commit ID(s) across the given revisions and exits `0` when found or `1` when none exist; `--independent` prints tips not reachable from any other specified revision.
 - With `-g`/`--reflog [<N[,BASE]>]`, displays recent reflog entries for a single ref across both SQLite and Redb reflog stores (mutually exclusive with `-a`/`-r`/`--merge-base`/`--independent`/`--topics`).
 - Honors `.libra/shallow` / `ShallowSet` and `color.showbranch` / `color.ui`.
+- Human `--list` output uses `* [branch] subject` for the current branch and two leading spaces for every other branch. It never uses matrix indentation or ANSI color, even with `--color=always`, and `--no-name` does not remove branch names from list headers.
+- If the selected human-output revision set is empty (for example, `--remotes` with no remote-tracking branches), the command exits `0`, writes nothing to stdout, and writes `No revs to be shown.` followed by one newline to stderr unless quiet mode is active. Empty JSON output retains the structured envelope without this human diagnostic.
 
 Related commands: [`libra branch`](branch.md), [`libra log`](log.md), [`libra merge-base`](merge-base.md), and [`libra rev-list`](rev-list.md).
 
@@ -121,6 +123,7 @@ With `--json` or `--machine`:
 | Scenario | StableErrorCode | Exit |
 |----------|-----------------|------|
 | Matrix/tips printed cleanly or `--merge-base` found common ancestor(s) | — | `0` |
+| Empty human revision selection, including empty `--remotes` | — | `0` (empty stdout; non-quiet mode writes `No revs to be shown.` to stderr) |
 | `--merge-base` found no common ancestor | — | `1` |
 | Not inside a Libra repository | `LBR-REPO-001` | `128` |
 | Invalid/missing revision, >29 revisions, >50,000 explored commits, or corrupt object | `LBR-CLI-003` / `LBR-CLI-002` / `LBR-REPO-002` | `128` |

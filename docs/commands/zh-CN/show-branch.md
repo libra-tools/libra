@@ -17,6 +17,8 @@ libra show-branch [OPTIONS] [REV]...
 - `--merge-base` 输出给定修订的共同 merge-base 提交 ID（找到退出 `0`，无共同祖先退出 `1`）；`--independent` 输出不被其它给定修订可达的独立分支 tip。
 - `-g`/`--reflog [<N[,BASE]>]` 从 SQLite 或 Redb reflog 中展示单个引用的最近 reflog 记录（与 `-a`/`-r`/`--merge-base`/`--independent`/`--topics` 互斥）。
 - 遵循 `.libra/shallow` 浅边界及 `color.showbranch` / `color.ui` 配置。
+- 人读 `--list` 输出对当前分支使用 `* [branch] subject`，其它分支使用两个前导空格；即使指定 `--color=always` 也不使用矩阵缩进或 ANSI 颜色。`--no-name` 不会删除 list 头中的分支名。
+- 若人读输出选中的修订集合为空（例如没有远端跟踪分支时使用 `--remotes`），命令退出 `0`，stdout 为空；非 quiet 模式下 stderr 输出 `No revs to be shown.` 及一个换行。空 JSON 结果仍使用结构化信封，不混入该人读诊断。
 
 相关命令：[`libra branch`](branch.md)、[`libra log`](log.md)、[`libra merge-base`](merge-base.md) 与 [`libra rev-list`](rev-list.md)。
 
@@ -121,6 +123,7 @@ libra --json show-branch main topic
 | 场景 | StableErrorCode | 退出码 |
 |------|-----------------|--------|
 | 矩阵/独立 tip 输出成功，或 `--merge-base` 找到共同祖先 | — | `0` |
+| 人读修订集合为空（包括空 `--remotes`） | — | `0`（stdout 为空；非 quiet 模式的 stderr 输出 `No revs to be shown.`） |
 | `--merge-base` 未找到共同祖先 | — | `1` |
 | 不在 Libra 仓库中 | `LBR-REPO-001` | `128` |
 | 无效/缺失修订、超过 29 个修订、遍历超过 50,000 提交或对象损坏 | `LBR-CLI-003` / `LBR-CLI-002` / `LBR-REPO-002` | `128` |

@@ -253,6 +253,9 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
             };
             return emit_json_data("show-branch", &empty, output);
         }
+        if !output.quiet {
+            eprintln!("No revs to be shown.");
+        }
         return Ok(());
     }
 
@@ -300,21 +303,24 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
 
     let mut pager = Pager::with_config(output)?;
 
+    if is_list {
+        for tip in &tips {
+            let prefix = if tip.is_current { "* " } else { "  " };
+            pager.write_line(&format!(
+                "{prefix}[{}] {}",
+                tip.display_name, tip.legend_text
+            ))?;
+        }
+        pager.finish()?;
+        return Ok(());
+    }
+
     if tips.len() == 1 {
-        if is_list {
-            let t = &tips[0];
-            if show_names {
-                pager.write_line(&format!("  [{}] {}", t.display_name, t.legend_text))?;
+        for row in &rows {
+            if let Some(label) = &row.name_label {
+                pager.write_line(&format!("[{label}] {}", row.subject))?;
             } else {
-                pager.write_line(&format!("  {}", t.legend_text))?;
-            }
-        } else {
-            for row in &rows {
-                if let Some(label) = &row.name_label {
-                    pager.write_line(&format!("[{label}] {}", row.subject))?;
-                } else {
-                    pager.write_line(&row.subject)?;
-                }
+                pager.write_line(&row.subject)?;
             }
         }
         pager.finish()?;
@@ -331,15 +337,13 @@ pub async fn execute_safe(args: ShowBranchArgs, output: &OutputConfig) -> CliRes
         ))?;
     }
 
-    if !is_list {
-        pager.write_line(&"-".repeat(tips.len()))?;
-        for row in &rows {
-            let cols = format_columns(row, &tips, use_color);
-            if let Some(label) = &row.name_label {
-                pager.write_line(&format!("{cols} [{label}] {}", row.subject))?;
-            } else {
-                pager.write_line(&format!("{cols} {}", row.subject))?;
-            }
+    pager.write_line(&"-".repeat(tips.len()))?;
+    for row in &rows {
+        let cols = format_columns(row, &tips, use_color);
+        if let Some(label) = &row.name_label {
+            pager.write_line(&format!("{cols} [{label}] {}", row.subject))?;
+        } else {
+            pager.write_line(&format!("{cols} {}", row.subject))?;
         }
     }
 
