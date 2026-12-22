@@ -3106,168 +3106,169 @@ async fn create_branch_impl(
             }
         }
     } else {
-        let redb = matches!(
-            crate::storage::runtime::detect_current_repo_backend()
-                .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?,
-            crate::storage::StorageBackendKind::Redb
-        );
-        let _attach_lock = if redb {
-            Some(
-                crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
-                    BranchError::RefUpdateFailed {
-                        branch: new_branch.clone(),
-                        detail: format!("cannot acquire the branch-attach lock: {error}"),
-                    }
-                })?,
-            )
-        } else {
-            None
-        };
-        if redb {
-            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Redb => {
+                use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
 
-            let git_store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|error| BranchError::RefUpdateFailed {
-                    branch: new_branch.clone(),
-                    detail: error.to_string(),
-                })?;
-            let key = RefKey::LocalBranch {
-                name: new_branch.clone(),
-            };
-            let expected_target = if force {
-                git_store
-                    .get_ref(&key)
-                    .await
-                    .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
-            } else {
-                None
-            };
-            if let Some(other) =
-                Head::branch_checked_out_elsewhere_result_with_store(&*git_store, &new_branch)
-                    .await
-                    .map_err(map_branch_store_error)?
-            {
-                return Err(BranchError::CheckedOutElsewhere(
-                    if force { "reset" } else { "create" },
-                    new_branch.clone(),
-                    other,
-                ));
-            }
-            if let Some(competing_oid) = branch_create_race_competing_oid() {
-                let race_target = RefTarget::Direct(competing_oid);
-                let _ = git_store
-                    .update_ref_cas(&key, expected_target.as_ref(), Some(&race_target), &[])
-                    .await;
-            }
-            let new_target = RefTarget::Direct(commit_id_display.clone());
-            match git_store
-                .update_ref_cas(&key, expected_target.as_ref(), Some(&new_target), &[])
-                .await
-                .map_err(|error| match error {
-                    crate::storage::error::StorageBackendError::RefNamespaceConflict {
-                        target,
-                        conflicting,
-                    } => BranchError::RefNamespaceConflict {
-                        target,
-                        conflicting,
-                    },
-                    other => BranchError::RefUpdateFailed {
-                        branch: new_branch.clone(),
-                        detail: other.to_string(),
-                    },
-                })? {
-                RefCasOutcome::Applied { .. } => {}
-                RefCasOutcome::CasConflict { .. } => {
-                    if !force {
-                        return Err(BranchError::AlreadyExists(new_branch.clone()));
-                    }
-                    return Err(BranchError::RefUpdateFailed {
-                        branch: new_branch.clone(),
-                        detail: "concurrent modification detected while updating branch"
-                            .to_string(),
-                    });
-                }
-            }
-        } else if force {
-            let database = crate::internal::db::get_db_conn_instance().await;
-            let transaction = crate::internal::db::begin_write_transaction(&database)
-                .await
-                .map_err(|error| BranchError::RefUpdateFailed {
-                    branch: new_branch.clone(),
-                    detail: error.to_string(),
-                })?;
-            let result = async {
-                let existing =
-                    Branch::find_branch_result_with_conn(&transaction, &new_branch, None)
-                        .await
-                        .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?;
-                let expected_commit = existing.as_ref().map(|branch| branch.commit.to_string());
-                if let Some(competing_oid) = branch_create_race_competing_oid() {
-                    Branch::update_branch_with_conn(
-                        &transaction,
-                        &new_branch,
-                        &competing_oid,
-                        None,
-                    )
+                let _attach_lock =
+                    crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
+                        BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: format!("cannot acquire the branch-attach lock: {error}"),
+                        }
+                    })?;
+
+                let git_store = crate::storage::runtime::open_current_git_store_read_write()
                     .await
                     .map_err(|error| BranchError::RefUpdateFailed {
                         branch: new_branch.clone(),
                         detail: error.to_string(),
                     })?;
-                }
-                Branch::update_branch_if_current_with_conn(
-                    &transaction,
-                    &new_branch,
-                    &commit_id_display,
-                    None,
-                    expected_commit.as_deref(),
-                )
-                .await
-                .map_err(|error| BranchError::RefUpdateFailed {
-                    branch: new_branch.clone(),
-                    detail: error.to_string(),
-                })
-            }
-            .await;
-            match result {
-                Ok(true) => {
-                    transaction
-                        .commit()
+                let key = RefKey::LocalBranch {
+                    name: new_branch.clone(),
+                };
+                let expected_target = if force {
+                    git_store
+                        .get_ref(&key)
                         .await
-                        .map_err(|error| BranchError::RefUpdateFailed {
-                            branch: new_branch.clone(),
-                            detail: error.to_string(),
-                        })?;
-                }
-                Ok(false) => {
-                    transaction
-                        .commit()
+                        .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
+                } else {
+                    None
+                };
+                if let Some(other) =
+                    Head::branch_checked_out_elsewhere_result_with_store(&*git_store, &new_branch)
                         .await
-                        .map_err(|error| BranchError::RefUpdateFailed {
-                            branch: new_branch.clone(),
-                            detail: error.to_string(),
-                        })?;
-                    return Err(BranchError::RefUpdateFailed {
-                        branch: new_branch.clone(),
-                        detail: "concurrent modification detected while updating branch"
-                            .to_string(),
-                    });
+                        .map_err(map_branch_store_error)?
+                {
+                    return Err(BranchError::CheckedOutElsewhere(
+                        if force { "reset" } else { "create" },
+                        new_branch.clone(),
+                        other,
+                    ));
                 }
-                Err(error) => {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
+                if let Some(competing_oid) = branch_create_race_competing_oid() {
+                    let race_target = RefTarget::Direct(competing_oid);
+                    let _ = git_store
+                        .update_ref_cas(&key, expected_target.as_ref(), Some(&race_target), &[])
+                        .await;
                 }
-            }
-        } else {
-            if let Some(competing_oid) = branch_create_race_competing_oid() {
-                Branch::create_branch_exclusive(&new_branch, &competing_oid, None, None)
+                let new_target = RefTarget::Direct(commit_id_display.clone());
+                match git_store
+                    .update_ref_cas(&key, expected_target.as_ref(), Some(&new_target), &[])
                     .await
-                    .map_err(map_branch_store_error)?;
+                    .map_err(|error| match error {
+                        crate::storage::error::StorageBackendError::RefNamespaceConflict {
+                            target,
+                            conflicting,
+                        } => BranchError::RefNamespaceConflict {
+                            target,
+                            conflicting,
+                        },
+                        other => BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: other.to_string(),
+                        },
+                    })? {
+                    RefCasOutcome::Applied { .. } => {}
+                    RefCasOutcome::CasConflict { .. } => {
+                        if !force {
+                            return Err(BranchError::AlreadyExists(new_branch.clone()));
+                        }
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: "concurrent modification detected while updating branch"
+                                .to_string(),
+                        });
+                    }
+                }
             }
-            Branch::create_branch_exclusive(&new_branch, &commit_id_display, None, None)
-                .await
-                .map_err(map_branch_store_error)?;
+            crate::storage::StorageBackendKind::Sqlite => {
+                if force {
+                    let database = crate::internal::db::get_db_conn_instance().await;
+                    let transaction = crate::internal::db::begin_write_transaction(&database)
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: error.to_string(),
+                        })?;
+                    let result = async {
+                        let existing =
+                            Branch::find_branch_result_with_conn(&transaction, &new_branch, None)
+                                .await
+                                .map_err(|error| {
+                                    BranchError::StorageQueryFailed(error.to_string())
+                                })?;
+                        let expected_commit =
+                            existing.as_ref().map(|branch| branch.commit.to_string());
+                        if let Some(competing_oid) = branch_create_race_competing_oid() {
+                            Branch::update_branch_with_conn(
+                                &transaction,
+                                &new_branch,
+                                &competing_oid,
+                                None,
+                            )
+                            .await
+                            .map_err(|error| {
+                                BranchError::RefUpdateFailed {
+                                    branch: new_branch.clone(),
+                                    detail: error.to_string(),
+                                }
+                            })?;
+                        }
+                        Branch::update_branch_if_current_with_conn(
+                            &transaction,
+                            &new_branch,
+                            &commit_id_display,
+                            None,
+                            expected_commit.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: error.to_string(),
+                        })
+                    }
+                    .await;
+                    match result {
+                        Ok(true) => {
+                            transaction.commit().await.map_err(|error| {
+                                BranchError::RefUpdateFailed {
+                                    branch: new_branch.clone(),
+                                    detail: error.to_string(),
+                                }
+                            })?;
+                        }
+                        Ok(false) => {
+                            transaction.commit().await.map_err(|error| {
+                                BranchError::RefUpdateFailed {
+                                    branch: new_branch.clone(),
+                                    detail: error.to_string(),
+                                }
+                            })?;
+                            return Err(BranchError::RefUpdateFailed {
+                                branch: new_branch.clone(),
+                                detail: "concurrent modification detected while updating branch"
+                                    .to_string(),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    if let Some(competing_oid) = branch_create_race_competing_oid() {
+                        Branch::create_branch_exclusive(&new_branch, &competing_oid, None, None)
+                            .await
+                            .map_err(map_branch_store_error)?;
+                    }
+                    Branch::create_branch_exclusive(&new_branch, &commit_id_display, None, None)
+                        .await
+                        .map_err(map_branch_store_error)?;
+                }
+            }
         }
     }
 
