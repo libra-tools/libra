@@ -35,7 +35,7 @@ use crate::{
     },
     storage::config_store::{
         ConfigScopeAuthority, LIBRA_CONFIG_SYSTEM_DB_ENV, config_scope_dir_from_db_path,
-        inspect_config_scope_authority,
+        default_system_config_db_path, inspect_config_scope_authority,
     },
 };
 
@@ -536,7 +536,7 @@ async fn load_configured_remotes_and_groups(
         let system_path = std::env::var_os(LIBRA_CONFIG_SYSTEM_DB_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/etc/libra/config.db"));
+            .unwrap_or_else(default_system_config_db_path);
         collect_config_path_remotes_readonly(
             ctx,
             &system_path,

@@ -20,7 +20,7 @@ use libra::{
         backend::{REDB_RUNTIME_UNLOCKED, StorageBackendKind},
         config_store::{
             LIBRA_CONFIG_GLOBAL_DB_ENV, LIBRA_CONFIG_SYSTEM_DB_ENV, config_scope_dir_from_db_path,
-            read_config_format_manifest,
+            default_system_config_db_path, read_config_format_manifest,
         },
         error::{StorageBackendError, StorageResult},
         manifest::{
@@ -71,7 +71,9 @@ struct MigrateCliArgs {
     #[arg(long = "global", conflicts_with_all = ["system", "repo"])]
     global: bool,
 
-    /// Migrate the SystemConfig scope (`LIBRA_CONFIG_SYSTEM_DB` or `/etc/libra/config.db`).
+    /// Migrate the SystemConfig scope (`LIBRA_CONFIG_SYSTEM_DB`, otherwise the
+    /// platform default: `%ProgramData%\libra\config.db` on Windows or
+    /// `/etc/libra/config.db` elsewhere).
     #[arg(long = "system", conflicts_with_all = ["global", "repo"])]
     system: bool,
 
@@ -150,7 +152,7 @@ fn resolve_system_config_scope_dir() -> StorageResult<PathBuf> {
     {
         return config_scope_dir_from_db_path(&PathBuf::from(raw));
     }
-    config_scope_dir_from_db_path(Path::new("/etc/libra/config.db"))
+    config_scope_dir_from_db_path(&default_system_config_db_path())
 }
 
 fn resolve_migration_scope(args: &MigrateCliArgs) -> StorageResult<MigrationScope> {

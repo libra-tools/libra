@@ -2434,7 +2434,7 @@ fn system_config_path() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
         return Some(std::path::PathBuf::from(path));
     }
-    Some(std::path::PathBuf::from("/etc/libra/config.db"))
+    Some(crate::storage::config_store::default_system_config_db_path())
 }
 
 /// Identity sources resolved for commands that need name/email defaults.

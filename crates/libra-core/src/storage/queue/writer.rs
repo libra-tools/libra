@@ -1343,6 +1343,9 @@ async fn step_lane_once(
         // subsequently rotated -> authenticate `LTM2.sealed[S]` (done above)
         // and execute atomic zero-frame advance to `(S + 1, 0)`.
         if hw.byte_offset == sealed_len {
+            // Close the verified sealed segment before any commit/reclaim step
+            // so Windows can unlink it without leaving it delete-pending.
+            drop(seg_file);
             if lane == CaptureQueueLane::Normal {
                 observer.notify_sealed_pre_commit(hw.segment_id);
                 if lane_has_pending_work(
@@ -1397,6 +1400,9 @@ async fn step_lane_once(
                     .to_string(),
             });
         }
+        // All frames are decoded; close the segment handle before committing or
+        // reclaiming so Windows can unlink it without a sharing violation.
+        drop(seg_file);
         // Strict AC1 preemption guard before committing a sealed `normal/`
         // batch: if `priority/` received work while authenticating or decoding
         // this rotated segment, yield so the outer loop commits `priority/` FIRST.
@@ -4380,6 +4386,51 @@ mod tests {
         );
     }
 
+    fn snapshot_windows_lock_violation(err: &io::Error) -> bool {
+        #[cfg(windows)]
+        {
+            err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = err;
+            false
+        }
+    }
+
+    fn snapshot_lock_fingerprint(meta: &fs::Metadata) -> Vec<u8> {
+        let mut marker = b"WINDOWS_LOCK_VIOLATION_V1".to_vec();
+        marker.extend_from_slice(&meta.len().to_le_bytes());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            marker.extend_from_slice(&meta.last_write_time().to_le_bytes());
+            marker.extend_from_slice(&meta.file_attributes().to_le_bytes());
+        }
+        marker
+    }
+
+    fn snapshot_file_bytes(path: &Path, meta: &fs::Metadata) -> Vec<u8> {
+        // Windows LockFileEx byte-range locks make concurrent ReadFile fail
+        // with ERROR_LOCK_VIOLATION (33). Lock files transition between held
+        // and free states during contention tests, so compare a deterministic
+        // metadata fingerprint for `*.lock` entries on Windows rather than
+        // mixing raw bytes with a locked-file marker.
+        #[cfg(windows)]
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            return snapshot_lock_fingerprint(meta);
+        }
+        match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if snapshot_windows_lock_violation(&err) => snapshot_lock_fingerprint(meta),
+            Err(err) => panic!("read snapshot file {}: {err}", path.display()),
+        }
+    }
+
     /// Recursively snapshot EVERY regular file (relative path -> raw bytes)
     /// under `queue_root`, including `writer.lock`, `highwater`, `priority/`,
     /// `normal/`, and `quarantine/`, with zero exclusions (`RB-09b`).
@@ -4399,7 +4450,7 @@ mod tests {
                 if meta.is_dir() {
                     walk(base, &path, out);
                 } else if meta.is_file() {
-                    out.insert(rel, fs::read(&path).expect("read snapshot file"));
+                    out.insert(rel, snapshot_file_bytes(&path, &meta));
                 }
             }
         }

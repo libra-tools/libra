@@ -2486,29 +2486,99 @@ use unix_impl::{
 // ============================================================================
 
 #[cfg(not(unix))]
-fn ensure_non_unix_dir(path: &Path, subject: &'static str) -> StorageResult<()> {
+fn validate_non_unix_dir_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    subject: &'static str,
+) -> StorageResult<()> {
+    let _ = path;
+    if meta.file_type().is_symlink() {
+        return Err(map_queue_symlink_err(subject));
+    }
+    if !meta.is_dir() {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!("{subject} is not a directory"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_non_unix_dir_with_private(
+    path: &Path,
+    subject: &'static str,
+    private: bool,
+) -> StorageResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(map_queue_symlink_err(subject));
-            }
-            if !meta.is_dir() {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: format!("{subject} is not a directory"),
+            validate_non_unix_dir_metadata(path, &meta, subject)?;
+            #[cfg(windows)]
+            if private {
+                return crate::storage::ensure_private_directory_windows(path).map_err(|err| {
+                    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        map_queue_symlink_err(subject)
+                    } else {
+                        StorageBackendError::io("secure capture queue private directory", err)
+                    }
                 });
             }
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path)
-                .map_err(|e| StorageBackendError::io("create capture queue directory", e))?;
-            Ok(())
+            #[cfg(windows)]
+            if private {
+                // `ensure_private_directory_windows` handles both creation and
+                // a concurrent initializer winning the create race, including
+                // repairing an inherited current-user DACL.
+                return crate::storage::ensure_private_directory_windows(path).map_err(|err| {
+                    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        map_queue_symlink_err(subject)
+                    } else {
+                        StorageBackendError::io("create capture queue directory", err)
+                    }
+                });
+            }
+            #[cfg(windows)]
+            let created = fs::create_dir(path);
+            #[cfg(all(not(unix), not(windows)))]
+            let created = {
+                let _ = private;
+                fs::create_dir(path)
+            };
+            match created {
+                Ok(()) => Ok(()),
+                // Another initializer won the create race; re-validate the
+                // entry instead of surfacing a spurious `AlreadyExists`.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(path).map_err(|inspect_err| {
+                        StorageBackendError::io(
+                            "inspect capture queue directory after create race",
+                            inspect_err,
+                        )
+                    })?;
+                    validate_non_unix_dir_metadata(path, &meta, subject)
+                }
+                Err(err) => Err(StorageBackendError::io(
+                    "create capture queue directory",
+                    err,
+                )),
+            }
         }
         Err(err) => Err(StorageBackendError::io(
             "inspect capture queue directory",
             err,
         )),
     }
+}
+
+#[cfg(not(unix))]
+fn ensure_non_unix_dir(path: &Path, subject: &'static str) -> StorageResult<()> {
+    ensure_non_unix_dir_with_private(path, subject, false)
+}
+
+#[cfg(not(unix))]
+fn ensure_non_unix_private_dir(path: &Path, subject: &'static str) -> StorageResult<()> {
+    ensure_non_unix_dir_with_private(path, subject, true)
 }
 
 /// Flush a Windows directory handle durably via `CreateFileW`
@@ -2675,53 +2745,12 @@ pub(super) fn durable_replace_publish_windows(
     tmp_path: &Path,
     target_path: &Path,
 ) -> StorageResult<()> {
-    use std::{
-        os::windows::ffi::OsStrExt as _,
-        time::{Duration, Instant},
-    };
-
-    use windows_sys::Win32::{
-        Foundation::ERROR_ACCESS_DENIED,
-        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
-    };
-
-    let source: Vec<u16> = tmp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination: Vec<u16> = target_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        // SAFETY: Both `source` and `destination` are valid NUL-terminated UTF-16
-        // buffers alive for each synchronous `MoveFileExW` call.
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved != 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        // MoveFileExW can report ERROR_ACCESS_DENIED for a transient open target
-        // handle, even when that handle specifies FILE_SHARE_DELETE.
-        let retryable_access_denied = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-            && fs::metadata(target_path).is_ok_and(|metadata| !metadata.permissions().readonly());
-        if !retryable_access_denied || Instant::now() >= deadline {
-            return Err(StorageBackendError::io(
-                "durably replace capture queue metadata with write-through rename",
-                error,
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::storage::durable_replace_file_windows(tmp_path, target_path).map_err(|error| {
+        StorageBackendError::io(
+            "durably replace capture queue metadata with write-through rename",
+            error,
+        )
+    })
 }
 
 #[cfg(not(unix))]
@@ -2828,7 +2857,7 @@ fn init_capture_queue_non_unix(
     observer: &mut QueueInitObserver,
 ) -> StorageResult<CaptureQueueInitReport> {
     let private_dir = storage_dir.join(PRIVATE_SUBDIR);
-    ensure_non_unix_dir(&private_dir, "capture private directory")?;
+    ensure_non_unix_private_dir(&private_dir, "capture private directory")?;
     init_capture_queue_at_root_non_unix(&private_dir.join(CAPTURE_QUEUE_SUBDIR), observer)
 }
 
@@ -2896,7 +2925,7 @@ fn try_stage_fresh_spool_dir_windows(
     observer: &mut QueueInitObserver,
 ) -> StorageResult<bool> {
     let staging_dir = private_dir.join(next_meta_temp_name(".capture-spool"));
-    fs::create_dir(&staging_dir)
+    crate::utils::windows_fs::create_private_directory(&staging_dir)
         .map_err(|e| StorageBackendError::io("create capture spool staging directory", e))?;
 
     let populate_res: StorageResult<()> = (|| {
@@ -2973,7 +3002,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
     {
         let paths = CaptureSpoolTombstonePaths::from_storage_dir(storage_dir);
         let private_dir = storage_dir.join(PRIVATE_SUBDIR);
-        ensure_non_unix_dir(&private_dir, "capture private directory")?;
+        ensure_non_unix_private_dir(&private_dir, "capture private directory")?;
 
         // Fast-path fresh Redb repository on Windows: atomically stage the
         // entire populated `capture-spool/` directory and publish with
@@ -3000,7 +3029,7 @@ fn init_redb_capture_spool_tombstones_non_unix(
             }
         }
 
-        ensure_non_unix_dir(&paths.root, "capture spool directory")?;
+        ensure_non_unix_private_dir(&paths.root, "capture spool directory")?;
 
         if let Ok(meta) = fs::symlink_metadata(&paths.capacity_lock) {
             if meta.file_type().is_symlink() {

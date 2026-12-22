@@ -660,8 +660,7 @@ mod non_unix_hw {
                 BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
                 FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                FlushFileBuffers, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-                MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+                FlushFileBuffers, GetFileInformationByHandle, OPEN_EXISTING,
             },
         };
 
@@ -811,23 +810,9 @@ mod non_unix_hw {
         }
 
         pub(super) fn atomic_replace(src: &Path, dst: &Path) -> StorageResult<()> {
-            let src_w = to_wide_nul(src);
-            let dst_w = to_wide_nul(dst);
-            // SAFETY: both slices are NUL-terminated.
-            let rc = unsafe {
-                MoveFileExW(
-                    src_w.as_ptr(),
-                    dst_w.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            if rc == 0 {
-                return Err(StorageBackendError::io(
-                    "atomically publish capture queue highwater mirror",
-                    io::Error::last_os_error(),
-                ));
-            }
-            Ok(())
+            crate::storage::durable_replace_file_windows(src, dst).map_err(|error| {
+                StorageBackendError::io("atomically publish capture queue highwater mirror", error)
+            })
         }
 
         pub(super) fn flush_dir(dir: &Path) -> StorageResult<()> {

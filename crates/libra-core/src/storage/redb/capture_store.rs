@@ -42,17 +42,18 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(unix))]
+use crate::storage::manifest::fsync_dir;
+#[cfg(all(not(unix), not(windows)))]
+use crate::storage::opener::{create_redb_writable, open_redb_read_only, open_redb_writable};
 #[cfg(unix)]
 use crate::storage::{
     capture_store::{CAPTURE_DB_FILE_MODE, CAPTURE_PRIVATE_DIR_MODE},
     opener::CACHE_SIZE_READ_ONLY,
     redb::{map_capture_owner_mismatch_err, map_capture_symlink_err, map_redb_database_err},
 };
-#[cfg(not(unix))]
-use crate::storage::{
-    manifest::fsync_dir,
-    opener::{create_redb_writable, open_redb_read_only, open_redb_writable},
-};
+#[cfg(windows)]
+use crate::storage::{opener::CACHE_SIZE_READ_ONLY, redb::map_redb_database_err};
 use crate::{
     internal::db::schema::{CAPTURE_SCHEMA_NAME, CAPTURE_SCHEMA_VERSION, DatabaseRole},
     storage::{
@@ -2789,7 +2790,376 @@ fn create_redb_capture_blocking(
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn ntstatus_to_io_error_windows(status: i32) -> io::Error {
+    // SAFETY: `RtlNtStatusToDosError` converts any NTSTATUS code into a Win32
+    // error code without dereferencing caller memory.
+    let win32 = unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(status) };
+    io::Error::from_raw_os_error(win32 as i32)
+}
+
+#[cfg(windows)]
+fn is_redb_capture_private_parent(parent: &Path) -> bool {
+    parent.file_name().and_then(|name| name.to_str()) == Some(crate::storage::PRIVATE_SUBDIR)
+}
+
+#[cfg(windows)]
+fn ensure_redb_capture_parent_dir_windows(parent: &Path) -> StorageResult<()> {
+    if !is_redb_capture_private_parent(parent) {
+        return fs::create_dir_all(parent)
+            .map_err(|err| StorageBackendError::io("create capture redb parent dir", err));
+    }
+
+    crate::storage::ensure_private_directory_windows(parent)
+        .map_err(|err| StorageBackendError::io("secure capture redb private directory", err))
+}
+
+#[cfg(windows)]
+fn open_redb_capture_file_relative_windows(
+    parent: &fs::File,
+    file_name: &std::ffi::OsStr,
+    writable: bool,
+) -> StorageResult<(fs::File, u64)> {
+    use std::{
+        mem::size_of,
+        os::windows::{
+            ffi::OsStrExt as _,
+            io::{AsRawHandle as _, FromRawHandle as _},
+        },
+        ptr,
+    };
+
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+                UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    let name: Vec<u16> = file_name.encode_wide().collect();
+    let byte_len = name
+        .len()
+        .checked_mul(2)
+        .and_then(|len| u16::try_from(len).ok())
+        .ok_or_else(|| StorageBackendError::BackendInternal {
+            detail: "capture redb filename exceeds Windows UNICODE_STRING limit".to_string(),
+        })?;
+    let unicode = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle() as HANDLE,
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut raw_handle: HANDLE = ptr::null_mut();
+    let desired_access = if writable {
+        GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+    } else {
+        GENERIC_READ | SYNCHRONIZE
+    };
+    // SAFETY: `parent` is a valid pinned directory handle and all descriptors
+    // and output storage remain live for the synchronous `NtCreateFile` call.
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw_handle,
+            desired_access,
+            &attrs,
+            &mut iosb,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(StorageBackendError::io(
+            if writable {
+                "open capture redb writable"
+            } else {
+                "open capture redb read-only"
+            },
+            ntstatus_to_io_error_windows(status),
+        ));
+    }
+    if raw_handle.is_null() {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "open capture redb returned a null Windows handle".to_string(),
+        });
+    }
+    // SAFETY: `NtCreateFile` succeeded and transferred one owned handle.
+    let file = unsafe { fs::File::from_raw_handle(raw_handle as _) };
+    let info = crate::utils::windows_fs::information(&file)
+        .map_err(|err| StorageBackendError::io("stat capture redb database file", err))?;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "capture database path must be a single-link non-reparse regular file"
+                .to_string(),
+        });
+    }
+    crate::utils::windows_fs::validate_private(&file).map_err(|err| {
+        StorageBackendError::io("verify private Windows ACL on capture redb database", err)
+    })?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((file, size))
+}
+
+#[cfg(windows)]
+fn open_validated_redb_capture_file_windows(
+    target: &Path,
+    writable: bool,
+) -> StorageResult<(fs::File, u64)> {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| StorageBackendError::BackendInternal {
+            detail: "capture redb path has no final file name".to_string(),
+        })?;
+    let parent_handle = crate::utils::windows_fs::open_tree(parent).map_err(|err| {
+        StorageBackendError::io(
+            "open capture redb parent directory without reparse points",
+            err,
+        )
+    })?;
+    if is_redb_capture_private_parent(parent) {
+        crate::utils::windows_fs::validate_private(&parent_handle).map_err(|err| {
+            StorageBackendError::io(
+                "verify private Windows ACL on capture redb parent directory",
+                err,
+            )
+        })?;
+    }
+    open_redb_capture_file_relative_windows(&parent_handle, file_name, writable)
+}
+
+#[cfg(windows)]
+fn create_private_redb_capture_file_windows(
+    parent: &Path,
+    tmp_path: &Path,
+) -> StorageResult<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let parent_handle = crate::utils::windows_fs::open_tree(parent)
+        .map_err(|err| StorageBackendError::io("open capture private directory", err))?;
+    let file_name = tmp_path
+        .file_name()
+        .ok_or_else(|| StorageBackendError::BackendInternal {
+            detail: "capture redb temporary path has no final file name".to_string(),
+        })?;
+    let created = crate::utils::windows_fs::create_private_file_at(&parent_handle, file_name)
+        .map_err(|err| StorageBackendError::io("create capture redb temp file", err))?;
+    let created_identity = crate::utils::windows_fs::identity(&created)
+        .map_err(|err| StorageBackendError::io("identify capture redb temp file", err))?;
+    drop(created);
+
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(tmp_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageBackendError::io(
+                "reopen capture redb temp file with shared access",
+                err,
+            ));
+        }
+    };
+    let info = match crate::utils::windows_fs::information(&file) {
+        Ok(info) => info,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageBackendError::io("stat capture redb temp file", err));
+        }
+    };
+    let reopened_identity = match crate::utils::windows_fs::identity(&file) {
+        Ok(identity) => identity,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(tmp_path);
+            return Err(StorageBackendError::io(
+                "identify reopened capture redb temp file",
+                err,
+            ));
+        }
+    };
+    if (info.dwFileAttributes
+        & (windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            | windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY))
+        != 0
+        || info.nNumberOfLinks != 1
+        || reopened_identity != created_identity
+    {
+        drop(file);
+        let _ = fs::remove_file(tmp_path);
+        return Err(StorageBackendError::BackendInternal {
+            detail: "capture redb temporary file failed non-reparse identity verification"
+                .to_string(),
+        });
+    }
+    if let Err(err) = crate::utils::windows_fs::validate_private(&file) {
+        drop(file);
+        let _ = fs::remove_file(tmp_path);
+        return Err(StorageBackendError::io(
+            "verify private Windows ACL on capture redb temp file",
+            err,
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_capture_redb_read_only_from_file_windows(
+    file: fs::File,
+) -> StorageResult<ReadOnlyDatabase> {
+    let mut builder = redb::Builder::new();
+    builder
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter)
+        .set_cache_size(CACHE_SIZE_READ_ONLY);
+    builder
+        .open_read_only_with_backend(redb::backends::FileBackend::new(file))
+        .map_err(|err| {
+            map_redb_database_err(err, DatabaseRole::Capture, "open capture redb read-only")
+        })
+}
+
+#[cfg(windows)]
+fn open_capture_redb_writable_from_file_windows(
+    file: fs::File,
+    context: RedbRepairContext,
+    allow_empty_create: bool,
+) -> StorageResult<Database> {
+    if !allow_empty_create {
+        let len = file
+            .metadata()
+            .map_err(|err| StorageBackendError::io("stat capture redb database file", err))?
+            .len();
+        if len == 0 {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "open capture redb writable: database file is empty".to_string(),
+            });
+        }
+    }
+    let mut builder = redb::Builder::new();
+    builder
+        .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter)
+        .set_cache_size(context.write_profile().cache_size_bytes());
+    builder
+        .create_with_backend(redb::backends::FileBackend::new(file))
+        .map_err(|err| {
+            map_redb_database_err(err, DatabaseRole::Capture, "open capture redb writable")
+        })
+}
+
+#[cfg(windows)]
+fn create_redb_capture_blocking(
+    target: PathBuf,
+    cancel_worker: Arc<AtomicBool>,
+) -> StorageResult<(Database, RedbCreatePublishGuard)> {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    ensure_redb_capture_parent_dir_windows(&parent)?;
+
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(StorageBackendError::Io {
+            context: "create capture redb database",
+            kind: io::ErrorKind::AlreadyExists,
+            raw_os_error: None,
+        });
+    }
+
+    let seq = CAPTURE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".capture.init.{}.{seq}.tmp", std::process::id()));
+    let tmp_file = create_private_redb_capture_file_windows(&parent, &tmp_path)?;
+
+    let mut guard = RedbCreatePublishGuard {
+        tmp_path: tmp_path.clone(),
+        dest_path: target.clone(),
+        parent: parent.clone(),
+        published: false,
+        committed: false,
+    };
+
+    let tmp_db = open_capture_redb_writable_from_file_windows(
+        tmp_file,
+        RedbRepairContext::WriteCommand,
+        true,
+    )?;
+    let wtx = begin_write_bounded_blocking(
+        &tmp_db,
+        DatabaseRole::Capture,
+        DEFAULT_CAPTURE_WRITE_TIMEOUT,
+    )?;
+    init_meta_schema(&wtx, DatabaseRole::Capture)?;
+    open_all_capture_tables_for_init(&wtx)?;
+    wtx.commit()
+        .map_err(|err| map_redb_commit_err(err, "commit initial capture redb"))?;
+    drop(tmp_db);
+
+    if cancel_worker.load(Ordering::Acquire) {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "capture redb create cancelled before publish".to_string(),
+        });
+    }
+
+    fs::hard_link(&tmp_path, &target)
+        .map_err(|err| StorageBackendError::io("publish initial capture redb database", err))?;
+    guard.published = true;
+    let _ = fs::remove_file(&tmp_path);
+    fsync_dir(&parent)?;
+
+    let (file, _size) = open_validated_redb_capture_file_windows(&target, true)?;
+    let db =
+        open_capture_redb_writable_from_file_windows(file, RedbRepairContext::WriteCommand, false)?;
+    if cancel_worker.load(Ordering::Acquire) {
+        drop(db);
+        return Err(StorageBackendError::BackendInternal {
+            detail: "capture redb create cancelled before return".to_string(),
+        });
+    }
+    Ok((db, guard))
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn create_redb_capture_blocking(
     target: PathBuf,
     cancel_worker: Arc<AtomicBool>,
@@ -3009,6 +3379,12 @@ impl RedbCaptureStore {
             let path = path.as_ref().to_path_buf();
             let target = path.clone();
             let db = tokio::task::spawn_blocking(move || -> StorageResult<Database> {
+                #[cfg(windows)]
+                let db = {
+                    let (file, _size) = open_validated_redb_capture_file_windows(&target, true)?;
+                    open_capture_redb_writable_from_file_windows(file, context, false)?
+                };
+                #[cfg(all(not(unix), not(windows)))]
                 let db = open_redb_writable(&target, DatabaseRole::Capture, context)?;
                 let rtx = begin_checked_read(&db, DatabaseRole::Capture)?;
                 verify_required_capture_tables(&rtx)?;
@@ -3130,6 +3506,12 @@ impl RedbCaptureStore {
             let path = path.as_ref().to_path_buf();
             let target = path.clone();
             let db = tokio::task::spawn_blocking(move || -> StorageResult<ReadOnlyDatabase> {
+                #[cfg(windows)]
+                let db = {
+                    let (file, _size) = open_validated_redb_capture_file_windows(&target, false)?;
+                    open_capture_redb_read_only_from_file_windows(file)?
+                };
+                #[cfg(all(not(unix), not(windows)))]
                 let db = open_redb_read_only(&target, DatabaseRole::Capture)?;
                 let rtx = begin_checked_read(&db, DatabaseRole::Capture)?;
                 verify_required_capture_tables(&rtx)?;
