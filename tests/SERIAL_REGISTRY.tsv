@@ -1244,6 +1244,7 @@ test_worktree_mutations_still_record_operations	lane:cwd	retains the classifier-
 test_worktree_prune_keeps_locked_worktrees	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_prune_machine_reports_pruned_paths	lane:cwd	changes or depends on the process working directory (ChangeDirGuard/set_current_dir, or cwd-resolved APIs like ConfigKv/Head::current_commit, directly or via an expanded helper)
 test_worktree_prune_removes_missing_non_main_worktrees	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
+test_worktree_prune_removes_worktree_with_missing_metadata	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_remove_default_keeps_disk_directory	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_remove_json_rejects_locked_with_stable_error	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
 test_worktree_remove_json_reports_kept_directory	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)
