@@ -5286,8 +5286,8 @@ fn assert_force_create_competing_creator_race(
 
     let remote_before = read_config("branch.raced.remote");
     let keep_before = read_config("branch.raced.keep");
-    let reflog_before = preexisting_target.then(|| read_reflog());
-    let metadata_before = preexisting_target.then(|| read_metadata());
+    let reflog_before = preexisting_target.then(&read_reflog);
+    let metadata_before = preexisting_target.then(&read_metadata);
 
     let output = run_libra_command_with_env(
         args,
