@@ -2419,3 +2419,17 @@ excluding `refs/heads/dups/a` from `refs/heads/dups/*:refs/dups/*` allows
 `refs/heads/other/a:refs/dups/a` to supply that destination while `dups/b` and
 `dups/c` retain their wildcard destinations. This records the focused residual
 contract, not completion of the full upstream t5582 script or Issue #1265.
+
+### Repack kept-provider residual (#1266)
+
+For `repack -a -d` and `-A -d`, objects in selected local `.keep` packs are
+excluded from replacement input and retained kept packs also provide old-pack
+coverage. Under the exclusive deletion lock and before loose-object or old-pack
+deletion, every selected kept `.pack`/`.idx` pair is revalidated for readability,
+index hash kind and structure, complete pack decoding and pack/index agreement.
+The revalidated index must retain that provider's complete selected object set;
+a valid replacement pair missing any selected object fails closed. Synchronous
+validation restores the captured repository hash kind after async suspension.
+Missing, unreadable, corrupt or mismatched providers fail closed. This focused
+contract does not establish the historical writer `ENOENT` root cause or claim
+that complete t7700 or TC-3560 acceptance has run.

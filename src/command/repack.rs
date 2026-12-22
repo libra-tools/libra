@@ -11,8 +11,8 @@
 //!   packs (the same exclusion applies to `-A`).
 //! - `-d` / `--delete`: after packing, remove the loose objects that now live in
 //!   the new pack; combined with `-a` it also deletes old packs whose objects
-//!   are all covered by the new pack (ADR-MX-08), never before the new pack and
-//!   index are durable.
+//!   are all covered by the new pack or retained kept packs (ADR-MX-08), never
+//!   before any required new pack and index are durable.
 //! - `-l` / `--local`: skip objects that live only in an alternate object store
 //!   (`pack-objects --local` semantics).
 //! - `--window` / `--depth`: delta-compression tuning (ADR-MX-09). `--window` is
@@ -196,12 +196,13 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
 
     let pack_dir = path::objects().join("pack");
     let pack_all = args.all || args.all_unreachable || args.cruft;
+    let (kept_pack_objects, kept_pack_providers) = if args.all || args.all_unreachable {
+        collect_kept_pack_objects(&pack_dir, hash_kind)?
+    } else {
+        (HashSet::new(), HashMap::new())
+    };
+    let kept_pack_paths: HashSet<PathBuf> = kept_pack_providers.keys().cloned().collect();
     let to_pack: Vec<ObjectHash> = if pack_all {
-        let kept_pack_objects = if args.all || args.all_unreachable {
-            collect_kept_pack_objects(&pack_dir, hash_kind)?
-        } else {
-            HashSet::new()
-        };
         let mut hashes: Vec<ObjectHash> = reachable
             .iter()
             .filter(|hash| !kept_pack_objects.contains(*hash))
@@ -247,9 +248,13 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
         }
     }
 
+    // With `-A -d`, old packs can still contain unreachable objects that must
+    // be loosened even when every reachable object is already in a kept pack.
     if to_pack.is_empty()
         && cruft_to_pack.is_empty()
         && !(args.delete && !expired_unreachable.is_empty())
+        && !(args.all_unreachable && args.delete)
+        && !(args.all && args.delete && !kept_pack_objects.is_empty())
     {
         if !quiet && !output.is_json() {
             println!("Nothing new to pack.");
@@ -399,6 +404,8 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
         .map_err(|error| {
             error.with_hint("or re-run 'libra repack' without -d to keep the loose objects")
         })?;
+        inject_kept_pack_provider_damage_for_test(&kept_pack_paths)?;
+        validate_kept_pack_providers(&kept_pack_providers, hash_kind)?;
         let mut removable_loose: HashSet<ObjectHash> = to_pack.iter().copied().collect();
         removable_loose.extend(cruft_to_pack.iter().copied());
         removable_loose.extend(expired_unreachable.iter().copied());
@@ -439,21 +446,43 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
         if let Some(p) = cruft_publication.as_ref() {
             protected_packs.insert(p.path.clone());
         }
-        if args.all_unreachable {
-            if let Some(p) = primary_publication.as_ref() {
-                packs_removed =
-                    delete_packs_loosening_unreachable(&storage, &p.path, &to_pack, hash_kind)
-                        .await?;
+        // A fetch may release its sentinel after selection. Keep the provider
+        // itself out of this deletion pass while its snapshot supplies coverage.
+        protected_packs.extend(kept_pack_paths.iter().cloned());
+        if test_failpoint_enabled("LIBRA_TEST_REPACK_UNPIN_KEPT_PROVIDERS") {
+            for pack_path in &kept_pack_paths {
+                std::fs::remove_file(pack_path.with_extension("keep")).map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to inject kept-provider unpin for '{}': {error}",
+                        pack_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
             }
+        }
+        // Kept objects are not writer input, but their retained packs still
+        // provide safe deletion coverage for objects duplicated in old packs.
+        let mut covered_by_retained_packs = to_pack.clone();
+        covered_by_retained_packs.extend(kept_pack_objects.iter().copied());
+        if args.all_unreachable {
+            packs_removed = delete_packs_loosening_unreachable(
+                &storage,
+                &protected_packs,
+                &covered_by_retained_packs,
+                hash_kind,
+            )
+            .await?;
         } else if args.cruft {
             let mut covered_all: Vec<ObjectHash> = to_pack.clone();
             covered_all.extend(cruft_to_pack.iter().copied());
             covered_all.extend(expired_unreachable.iter().copied());
             packs_removed = delete_covered_packs_multi(&protected_packs, &covered_all, hash_kind)?;
-        } else if args.all
-            && let Some(p) = primary_publication.as_ref()
-        {
-            packs_removed = delete_covered_packs(&p.path, &to_pack, hash_kind)?;
+        } else if args.all {
+            packs_removed = delete_covered_packs_multi(
+                &protected_packs,
+                &covered_by_retained_packs,
+                hash_kind,
+            )?;
         }
     }
 
@@ -590,8 +619,8 @@ async fn retain_local_objects(hashes: &[ObjectHash]) -> CliResult<Vec<ObjectHash
     Ok(out)
 }
 
-/// Collect the object ids stored in local packs pinned by a `.keep` sentinel.
-/// `-a` / `-A` exclude this set so their replacement pack does not duplicate
+/// Collect object ids and provider paths for local packs pinned by `.keep`.
+/// `-a` / `-A` exclude these objects so their replacement pack does not duplicate
 /// objects that Git requires the kept packs to retain. Only local `pack_dir`
 /// entries are inspected; alternates are never scanned or modified.
 ///
@@ -600,11 +629,11 @@ async fn retain_local_objects(hashes: &[ObjectHash]) -> CliResult<Vec<ObjectHash
 fn collect_kept_pack_objects(
     pack_dir: &Path,
     hash_kind: git_internal::hash::HashKind,
-) -> CliResult<HashSet<ObjectHash>> {
+) -> CliResult<(HashSet<ObjectHash>, HashMap<PathBuf, HashSet<ObjectHash>>)> {
     let entries = match std::fs::read_dir(pack_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HashSet::new());
+            return Ok((HashSet::new(), HashMap::new()));
         }
         Err(error) => {
             return Err(CliError::fatal(format!(
@@ -616,6 +645,7 @@ fn collect_kept_pack_objects(
     };
 
     let mut kept_objects = HashSet::new();
+    let mut kept_packs = HashMap::new();
     for entry in entries {
         let entry = entry.map_err(|error| {
             CliError::fatal(format!(
@@ -657,28 +687,188 @@ fn collect_kept_pack_objects(
             ))
             .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
-        kept_objects.extend(hashes);
+        let selected_objects: HashSet<ObjectHash> = hashes.into_iter().collect();
+        kept_objects.extend(selected_objects.iter().copied());
+        kept_packs.insert(pack_path, selected_objects);
     }
-    Ok(kept_objects)
+    Ok((kept_objects, kept_packs))
 }
 
-/// Delete old packs whose every object is covered by the new pack.
+fn inject_kept_pack_provider_damage_for_test(kept_packs: &HashSet<PathBuf>) -> CliResult<()> {
+    if test_failpoint_enabled("LIBRA_TEST_REPACK_FORCE_SHA1_FOR_KEPT_VALIDATION") {
+        git_internal::hash::set_hash_kind(git_internal::hash::HashKind::Sha1);
+    }
+    const FAILPOINT: &str = "LIBRA_TEST_REPACK_DAMAGE_KEPT_PROVIDER";
+    if !test_failpoint_enabled(FAILPOINT) {
+        return Ok(());
+    }
+    let mode = std::env::var(FAILPOINT).map_err(|error| {
+        CliError::fatal(format!("failed to read {FAILPOINT}: {error}"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    if mode == "swap-provider-pairs" {
+        let mut providers: Vec<_> = kept_packs.iter().collect();
+        providers.sort();
+        if providers.len() != 2 {
+            return Err(CliError::fatal(format!(
+                "{FAILPOINT} swap-provider-pairs requires exactly two selected kept packs"
+            ))
+            .with_stable_code(StableErrorCode::InternalInvariant));
+        }
+        let first = providers[0];
+        let second = providers[1];
+        let result = (|| -> std::io::Result<()> {
+            let first_pack = std::fs::read(first)?;
+            let first_idx = std::fs::read(first.with_extension("idx"))?;
+            let second_pack = std::fs::read(second)?;
+            let second_idx = std::fs::read(second.with_extension("idx"))?;
+            for (target, pack, idx) in [
+                (first, second_pack, second_idx),
+                (second, first_pack, first_idx),
+            ] {
+                crate::utils::atomic_write::remove_file_allow_readonly(target)?;
+                std::fs::write(target, pack)?;
+                let idx_path = target.with_extension("idx");
+                crate::utils::atomic_write::remove_file_allow_readonly(&idx_path)?;
+                std::fs::write(idx_path, idx)?;
+            }
+            Ok(())
+        })();
+        return result.map_err(|error| {
+            CliError::fatal(format!(
+                "failed to swap kept-provider pairs '{first}' and '{second}': {error}",
+                first = first.display(),
+                second = second.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        });
+    }
+    let Some(pack_path) = kept_packs.iter().next() else {
+        return Err(
+            CliError::fatal(format!("{FAILPOINT} requires a selected kept pack"))
+                .with_stable_code(StableErrorCode::InternalInvariant),
+        );
+    };
+    if mode == "substitute-valid-pair" || mode == "mismatched-index" {
+        const DONOR: &str = "LIBRA_TEST_REPACK_KEPT_PROVIDER_DONOR";
+        let donor = std::env::var(DONOR).map_err(|error| {
+            CliError::fatal(format!("failed to read {DONOR}: {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        let donor_pack = PathBuf::from(donor);
+        let result = (|| -> std::io::Result<()> {
+            if mode == "substitute-valid-pair" {
+                crate::utils::atomic_write::remove_file_allow_readonly(pack_path)?;
+                std::fs::copy(&donor_pack, pack_path)?;
+            }
+            let idx_path = pack_path.with_extension("idx");
+            crate::utils::atomic_write::remove_file_allow_readonly(&idx_path)?;
+            std::fs::copy(donor_pack.with_extension("idx"), &idx_path)?;
+            Ok(())
+        })();
+        return result.map_err(|error| {
+            CliError::fatal(format!(
+                "failed to inject kept-provider replacement '{mode}' at '{}': {error}",
+                pack_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        });
+    }
+    let (target, corrupt) = match mode.as_str() {
+        "missing-pack" => (pack_path.clone(), false),
+        "missing-index" => (pack_path.with_extension("idx"), false),
+        "corrupt-pack" => (pack_path.clone(), true),
+        "corrupt-index" => (pack_path.with_extension("idx"), true),
+        _ => {
+            return Err(
+                CliError::fatal(format!("unsupported {FAILPOINT} mode '{mode}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+    };
+    let result = if corrupt {
+        crate::utils::atomic_write::remove_file_allow_readonly(&target)
+            .and_then(|()| std::fs::write(&target, b"test-injected kept-provider corruption\n"))
+    } else {
+        crate::utils::atomic_write::remove_file_allow_readonly(&target)
+    };
+    result.map_err(|error| {
+        CliError::fatal(format!(
+            "failed to inject kept-provider damage '{mode}' at '{}': {error}",
+            target.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })
+}
+
+fn validate_kept_pack_providers(
+    kept_packs: &HashMap<PathBuf, HashSet<ObjectHash>>,
+    hash_kind: git_internal::hash::HashKind,
+) -> CliResult<()> {
+    git_internal::hash::set_hash_kind(hash_kind);
+    for (pack_path, selected_objects) in kept_packs {
+        let idx_path = pack_path.with_extension("idx");
+        let idx_bytes = std::fs::read(&idx_path).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to revalidate kept pack index '{}': {error}",
+                idx_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        crate::command::verify_pack_index::idx_v2_matches_hash_kind(&idx_bytes, hash_kind)
+            .map_err(|detail| {
+                CliError::fatal(format!(
+                    "failed to revalidate kept pack index '{}': {detail}",
+                    idx_path.display()
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        let index =
+            crate::command::verify_pack_index::parse_index(&idx_bytes).map_err(|detail| {
+                CliError::fatal(format!(
+                    "failed to revalidate kept pack index '{}': {detail}",
+                    idx_path.display()
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        let current_objects: HashSet<ObjectHash> =
+            index.entries.iter().map(|entry| entry.hash).collect();
+        let missing_objects = selected_objects.difference(&current_objects).count();
+        if missing_objects != 0 {
+            return Err(CliError::fatal(format!(
+                "failed to revalidate kept pack index '{}': {missing_objects} selected object(s) are no longer present",
+                idx_path.display()
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        let pack = crate::command::verify_pack_decode::decode_pack(pack_path).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to revalidate kept pack provider '{}': {error}",
+                pack_path.display()
+            ))
+            .with_stable_code(error.stable_code())
+        })?;
+        crate::command::verify_pack_decode::validate_index_against_pack(&index, &pack).map_err(
+            |detail| {
+                CliError::fatal(format!(
+                    "failed to revalidate kept pack provider '{}' against index '{}': {detail}",
+                    pack_path.display(),
+                    idx_path.display()
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Delete old packs whose every object is covered by a new or retained kept pack.
 ///
 /// Runs only after the new pack and its index are durable and under the
 /// exclusive maintenance hold. Each old pack's `.idx` is parsed to enumerate
-/// its objects; if any object is missing from `new_pack_hashes`, or the pack is
+/// its objects; if any object is missing from `covered_hashes`, or the pack is
 /// pinned by a `.keep` sentinel, it is retained. The new pack itself is never a
 /// candidate. Deletion removes the `.pack` and its `.idx` together.
-fn delete_covered_packs(
-    new_pack_path: &std::path::Path,
-    new_pack_hashes: &[ObjectHash],
-    hash_kind: git_internal::hash::HashKind,
-) -> CliResult<usize> {
-    let mut protected = HashSet::new();
-    protected.insert(new_pack_path.to_path_buf());
-    delete_covered_packs_multi(&protected, new_pack_hashes, hash_kind)
-}
-
 fn delete_covered_packs_multi(
     protected_packs: &HashSet<PathBuf>,
     covered_hashes: &[ObjectHash],
@@ -959,32 +1149,35 @@ async fn collect_bitmap_ref_tips() -> CliResult<Vec<ObjectHash>> {
 }
 
 /// Delete candidate old packs under `-A -d` after durably materializing every
-/// unreachable object from each old pack as a loose object (ADR-674-02).
+/// object not covered by replacement or retained kept packs (ADR-674-02).
 ///
-/// Runs only after the new pack and its index are durable and under the
-/// exclusive maintenance hold (with live borrowers already refused). Each
-/// candidate old pack is checked for a `.keep` sentinel first; any unreachable
-/// object in the pack is decoded one at a time (O(single object) memory),
-/// verified against its expected OID, and written via durable atomic loose
-/// persistence (`fsync = true`). Any failure aborts immediately and leaves the
-/// old `.pack` and `.idx` untouched.
+/// Runs after any required new pack and its index are durable and under the
+/// exclusive maintenance hold (with live borrowers already refused). No new
+/// pack is required when kept packs already retain every reachable object.
+/// Each candidate old pack is checked for a `.keep` sentinel first; objects in
+/// retained kept packs count as covered, while any other unreachable object is
+/// decoded one at a time (O(single object) memory), verified against its
+/// expected OID, and written via durable atomic loose persistence
+/// (`fsync = true`). Any failure aborts immediately and leaves the old `.pack`
+/// and `.idx` untouched.
 async fn delete_packs_loosening_unreachable(
     storage: &ClientStorage,
-    new_pack_path: &std::path::Path,
-    new_pack_hashes: &[ObjectHash],
+    protected_packs: &HashSet<PathBuf>,
+    covered_hashes: &[ObjectHash],
     hash_kind: git_internal::hash::HashKind,
 ) -> CliResult<usize> {
     let objects_dir = path::objects();
     let pack_dir = objects_dir.join("pack");
-    let covered: HashSet<ObjectHash> = new_pack_hashes.iter().copied().collect();
+    let covered: HashSet<ObjectHash> = covered_hashes.iter().copied().collect();
 
     let mut old_packs: Vec<std::path::PathBuf> = match std::fs::read_dir(&pack_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "pack"))
-            .filter(|p| p != new_pack_path)
+            .filter(|p| !protected_packs.contains(p))
             .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => {
             return Err(CliError::fatal(format!(
                 "failed to read pack directory: {e}"
