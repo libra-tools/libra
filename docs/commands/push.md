@@ -113,6 +113,14 @@ nor `remote.<name>.push` is configured, Libra falls back to `push.default`
 (`simple` by default, supporting `nothing`, `current`, `upstream`/`tracking`,
 `simple`, and `matching`) and honors `push.autoSetupRemote=true` (`CFP-03`).
 
+For this configured path only, when `:` or `+:` matching refspecs and negative
+refspecs select no updates because every common-branch candidate was excluded,
+the push succeeds as an up-to-date no-op and writes no refs. At least one common
+branch must have existed before negative filtering; an initially empty matching
+set still fails. Explicit command-line refspecs with no candidates, including a
+matching set emptied by negative refspecs, retain Git's `No refs in common`
+error and exit status 1.
+
 ### `--prune` / wildcard / negative refspecs
 
 A refspec may contain a single `*` wildcard: `refs/heads/feature/*` pushes every
@@ -143,6 +151,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |
+| `-v`, `--verbose` | Accepted for Git compatibility; currently a **no-op** that emits no additional output. General Git verbose-output parity is not implemented. | `libra push -v origin main` |
 | `--progress` | Force Git-style progress reporting on stderr (`Writing objects: 100% (<n>/<n>), done.` when objects are encoded), even when stderr is not a terminal or `-q` is set. Repeatable and paired with `--no-progress` (last wins). Suppressed in `--json`/`--machine` and `--progress=json` modes. When immediately followed by a global mode word (`json`/`text`/`none`/`auto`), it keeps the global `--progress <MODE>` meaning; to force progress for a remote named one of those words, pass `libra push --progress -- text main` (`--progress=<MODE>` selects the global mode only and does not force the text progress line). | `libra push --progress origin main` |
 | `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) and forced progress line on stderr, matching `git push --no-progress`. Repeatable and paired with `--progress` (last wins). | `libra push --no-progress origin main` |
 | `--porcelain` | Machine-readable output: a `To <url>` header then `<flag>\t<from>:<to>\t<summary>` per ref. Conflicts with `--json`/`--machine`. | `libra push --porcelain origin main` |

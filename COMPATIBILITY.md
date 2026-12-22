@@ -2433,3 +2433,16 @@ validation restores the captured repository hash kind after async suspension.
 Missing, unreadable, corrupt or mismatched providers fail closed. This focused
 contract does not establish the historical writer `ENOENT` root cause or claim
 that complete t7700 or TC-3560 acceptance has run.
+
+### Push configured matching empty selection and verbose flag (#1265)
+
+For a repository-only push using `remote.<name>.push`, configured `:` or `+:`
+matching refspecs combined with negative refspecs succeed as an up-to-date no-op
+when at least one same-named branch existed on both sides before filtering and
+the negatives excluded every candidate. No local or remote refs are written.
+An initially empty common-branch set, a configured selection containing other
+positive refspec types, and every explicit command-line empty selection retain
+the existing `No refs in common` error with exit status 1. `push -v` and
+`push --verbose` are accepted as compatibility no-ops; this does not claim
+Git's general verbose output. This bounded slice uses `Refs #1265` and does not
+change fetch, pull, prefetch, or earlier Issue #1265 evidence.
