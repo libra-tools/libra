@@ -619,6 +619,8 @@ async fn retain_local_objects(hashes: &[ObjectHash]) -> CliResult<Vec<ObjectHash
     Ok(out)
 }
 
+type KeptObjects = (HashSet<ObjectHash>, HashMap<PathBuf, HashSet<ObjectHash>>);
+
 /// Collect object ids and provider paths for local packs pinned by `.keep`.
 /// `-a` / `-A` exclude these objects so their replacement pack does not duplicate
 /// objects that Git requires the kept packs to retain. Only local `pack_dir`
@@ -629,7 +631,7 @@ async fn retain_local_objects(hashes: &[ObjectHash]) -> CliResult<Vec<ObjectHash
 fn collect_kept_pack_objects(
     pack_dir: &Path,
     hash_kind: git_internal::hash::HashKind,
-) -> CliResult<(HashSet<ObjectHash>, HashMap<PathBuf, HashSet<ObjectHash>>)> {
+) -> CliResult<KeptObjects> {
     let entries = match std::fs::read_dir(pack_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
