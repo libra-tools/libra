@@ -9218,6 +9218,7 @@ mod tests {
                 &["libra", "read-tree", "-n", "HEAD"],
                 CommandScope::ReadOnly,
             ),
+            (&["libra", "prune", "--dry-run"], CommandScope::ReadOnly),
             (
                 &["libra", "reflog", "expire", "--dry-run", "--all"],
                 CommandScope::Repository,
@@ -9272,6 +9273,7 @@ mod tests {
             &["libra", "reflog", "expire", "--all"],
             &["libra", "alternates", "prune"],
             &["libra", "cache", "evict"],
+            &["libra", "prune"],
             &["libra", "commit", "-m", "msg"],
             &["libra", "merge", "main"],
             &["libra", "notes", "prune"],
@@ -11730,6 +11732,8 @@ mod tests {
             ),
             ("index-pack", vec!["libra", "index-pack", "a.pack"], true),
             ("gc", vec!["libra", "gc"], true),
+            ("prune", vec!["libra", "prune"], true),
+            ("prune", vec!["libra", "prune", "--dry-run"], false),
             ("repack", vec!["libra", "repack"], true),
             ("pack-refs", vec!["libra", "pack-refs"], true),
             (

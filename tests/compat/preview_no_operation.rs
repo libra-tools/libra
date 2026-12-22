@@ -48,6 +48,11 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
         "\"read-tree\", \"-n\"",
     ),
     (
+        "prune.rs::PruneArgs",
+        "command::prune::PruneArgs { dry_run: true",
+        "\"prune\", \"--dry-run\"",
+    ),
+    (
         "reflog.rs::Subcommands::Expire",
         "command::reflog::reflog_is_read_only_query",
         "\"reflog\", \"expire\", \"--dry-run\"",
