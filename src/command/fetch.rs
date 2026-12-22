@@ -3231,6 +3231,7 @@ fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchEr
             || pattern.starts_with('^')
             || pattern.starts_with('+')
             || pattern.contains(':')
+            || (pattern.len() == 40 && pattern.bytes().all(|byte| byte.is_ascii_hexdigit()))
             || !(refspec_ref_is_valid(pattern) || short_pattern_ok)
         {
             return Err(FetchError::InvalidRefspec {

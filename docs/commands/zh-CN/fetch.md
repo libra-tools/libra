@@ -61,7 +61,10 @@ libra fetch origin \
 负向项没有 destination，也不能用 `+` 强制。它匹配通告的 source 全名而不是本地
 destination；短负向名称不会经过 DWIM 展开：`^alternate` 虽被接受，但不匹配
 `refs/heads/alternate`（Git 2.52.0 行为相同）。排除分支时应使用
-`^refs/heads/alternate` 或完整的单 `*` source 模式。
+`^refs/heads/alternate` 或完整的单 `*` source 模式。完整 40 位十六进制 SHA-1
+对象 ID 可作为正向 source，但加 `^` 后会按 invalid refspec 在 discovery 和任何对象／ref
+写入之前拒绝。负向过滤先于 duplicate-destination 校验，因此被排除的通配 source 不会
+再与另一正向 source 争用同一 destination。
 
 `remote.<name>.fetch` 可同时包含正向与负向值。可重复的
 `fetch.negativeRefSpec=^<pattern>` 会为配置／默认 fetch 追加负向项，且其值本身必须

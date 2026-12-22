@@ -42,20 +42,23 @@ flowchart TD
 
 - `FetchRefspec` 把 `^` 前缀保存在独立的 `negative` 状态；精确模式和单个 `*`
   仍由 refspec 解析与校验负责，短名称保持字面匹配，不隐式补成 `refs/heads/*`。
+  完整 40 位十六进制 SHA-1 negative 走既有 invalid-refspec usage 错误；正向 OID 不变。
 - 配置式 fetch 先展开所有正向 `remote.<name>.fetch`，再应用配置负向项与
   Issue 专用的 `fetch.negativeRefSpec`。缺少 `remote.<name>.fetch` 时保留调用方既有
   默认选择（CLI 的 HEAD-only 或 pull/prune 的 heads/MR）再过滤；显式配置为负向-only
   则没有正向包含，保持空选择。显式 CLI source 不继承配置负向项；显式多 refspec
   先按命令行顺序展开正向项，再由全部负向项过滤组合结果，负向项的参数位置不影响结果。
-- 过滤发生在 object want、tracking 更新和 `FETCH_HEAD` 构造之前。默认 tag 模式下，
-  空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags 选择不被此次改动扩大。
-  负向-only `--set-upstream` 只发出 Git 兼容警告。
+- 过滤发生在 object want、tracking 更新、`FETCH_HEAD` 构造和 duplicate-destination
+  校验之前。默认 tag 模式下，空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags
+  选择不被此次改动扩大。负向-only `--set-upstream` 只发出 Git 兼容警告。
 - prune 使用正向映射产生候选，再通过反向 source-shaped 映射保护负向排除的
   destination，包括 source 已消失的 stale ref；负向-only 配置不会因此清空 tracking
   namespace。
 - 聚焦回归位于 `tests/command/fetch_test.rs` 的
-  `fetch_negative_refspecs_filter_refs_objects_and_prune` 与
-  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`。当前文档只记录
+  `fetch_negative_refspecs_filter_refs_objects_and_prune`、
+  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`、
+  `fetch_negative_refspec_rejects_full_sha1_1265` 与
+  `fetch_negative_refspec_filters_before_duplicate_destination_1265`。当前文档只记录
   实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
 
 ## 实现历史

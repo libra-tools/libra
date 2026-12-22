@@ -2408,3 +2408,14 @@ validation; `+:` permits forced updates. If explicit refspecs select no refs,
 including when negatives exclude every selected branch, push fails with Git's
 no-candidates error. This matching-colon slice does not implement `push -v`,
 `fetch --prefetch`, or all of upstream Git `t5582`.
+
+### Fetch negative refspec residual (#1265)
+
+A full 40-hex SHA-1 object ID is invalid after the source-side negative prefix
+`^` and is rejected before discovery or object, ref and `FETCH_HEAD` writes; the
+same object ID remains valid as a positive source. Negative source filtering
+precedes duplicate-destination validation. In the t5582 duplicate scenario,
+excluding `refs/heads/dups/a` from `refs/heads/dups/*:refs/dups/*` allows
+`refs/heads/other/a:refs/dups/a` to supply that destination while `dups/b` and
+`dups/c` retain their wildcard destinations. This records the focused residual
+contract, not completion of the full upstream t5582 script or Issue #1265.

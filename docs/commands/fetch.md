@@ -191,6 +191,10 @@ advertised source names rather than local destinations, and short negatives are
 not DWIM-expanded: `^alternate` is accepted but does not match
 `refs/heads/alternate` (Git 2.52.0 behaves the same). Use
 `^refs/heads/alternate` or a full single-`*` source pattern to exclude a branch.
+A full 40-hex SHA-1 object ID is valid as a positive source but is rejected as an
+invalid negative refspec before discovery or any object/ref write. Negative
+filtering precedes duplicate-destination validation, so an excluded wildcard
+source cannot conflict with another positive source for the same destination.
 
 `remote.<name>.fetch` may contain positive and negative values. Repeatable
 `fetch.negativeRefSpec=^<pattern>` values add negatives to configured/default

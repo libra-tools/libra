@@ -13199,3 +13199,128 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         "remote prune must delete an unexcluded stale ref"
     );
 }
+
+#[test]
+fn fetch_negative_refspec_rejects_full_sha1_1265() {
+    let root = tempdir().expect("full-OID negative fetch root");
+    let source = setup_negative_fetch_source(root.path());
+    assert_eq!(source.main.len(), 40, "fixture must use SHA-1");
+    let client = init_negative_fetch_client(root.path(), &source.path, "full-sha1-negative");
+    let fetch_head = client.join(".libra/FETCH_HEAD");
+    fs::write(&fetch_head, "sentinel\n").expect("seed FETCH_HEAD sentinel");
+    let refs_before = run_libra_command(&["show-ref"], &client).stdout;
+    let negative_oid = format!("^{}", source.main);
+
+    let output = run_libra_command(
+        &[
+            "fetch",
+            "--no-tags",
+            "one",
+            "refs/heads/*:refs/remotes/one/*",
+            &negative_oid,
+        ],
+        &client,
+    );
+    assert_eq!(output.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid fetch refspec") && stderr.contains("LBR-CLI-002"),
+        "full SHA-1 negative must be an invalid refspec: {stderr}"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &client).stdout,
+        refs_before,
+        "invalid full SHA-1 negative must not write refs"
+    );
+    assert_eq!(
+        fs::read_to_string(&fetch_head).expect("read FETCH_HEAD sentinel"),
+        "sentinel\n",
+        "invalid full SHA-1 negative must not rewrite FETCH_HEAD"
+    );
+    assert!(
+        !run_libra_command(&["cat-file", "-e", &source.main], &client)
+            .status
+            .success(),
+        "invalid full SHA-1 negative must not fetch objects"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--no-tags", "one", &source.main], &client),
+        "the same full OID remains valid as a positive source",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &source.main], &client),
+        "positive full OID fetched its object",
+    );
+    assert!(
+        fs::read_to_string(&fetch_head)
+            .expect("read positive-OID FETCH_HEAD")
+            .contains(&source.main),
+        "positive full OID must be recorded in FETCH_HEAD"
+    );
+}
+
+#[test]
+fn fetch_negative_refspec_filters_before_duplicate_destination_1265() {
+    let root = tempdir().expect("duplicate-destination negative fetch root");
+    let source = setup_negative_fetch_source(root.path());
+    for branch in ["dups/a", "dups/b", "dups/c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, "main"], &source.path),
+            "create exact t5582 dups source",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["branch", "other/a", "alternate"], &source.path),
+        "create distinct other/a source",
+    );
+    let client = init_negative_fetch_client(root.path(), &source.path, "duplicate-filtered");
+    let positive = [
+        "refs/heads/dups/*:refs/dups/*",
+        "refs/heads/other/a:refs/dups/a",
+    ];
+    let refs_before = run_libra_command(&["show-ref"], &client).stdout;
+    let conflict = run_libra_command(
+        &["fetch", "--no-tags", "one", positive[0], positive[1]],
+        &client,
+    );
+    assert!(
+        !conflict.status.success(),
+        "control without the negative must retain the duplicate conflict"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &client).stdout,
+        refs_before,
+        "duplicate conflict must not write refs"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--no-tags",
+                "one",
+                "^refs/heads/dups/a",
+                positive[0],
+                positive[1],
+            ],
+            &client,
+        ),
+        "negative source is filtered before duplicate-destination validation",
+    );
+    assert_negative_ref_oid(&client, "refs/dups/a", &source.alternate);
+    assert_negative_ref_oid(&client, "refs/dups/b", &source.main);
+    assert_negative_ref_oid(&client, "refs/dups/c", &source.main);
+    let fetch_head =
+        fs::read_to_string(client.join(".libra/FETCH_HEAD")).expect("read filtered FETCH_HEAD");
+    assert!(
+        !fetch_head.contains("branch 'dups/a'"),
+        "excluded dups/a must not reach FETCH_HEAD:\n{fetch_head}"
+    );
+    for source_name in ["dups/b", "dups/c", "other/a"] {
+        assert!(
+            fetch_head.contains(&format!("branch '{source_name}'")),
+            "included {source_name} missing from FETCH_HEAD:\n{fetch_head}"
+        );
+    }
+}
