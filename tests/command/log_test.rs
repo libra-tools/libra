@@ -15762,11 +15762,9 @@ fn log_walk_reflogs_rebase_messages_and_git_reflog_action_tc2368_tc2409() {
     );
 }
 
-/// LSD-27 AC3 (`I1040-08` / TC-3456): starting on default `main`, Option B
-/// (`ADR-I1040-03`) keeps unflagged `branch -m main A` locked while
-/// `branch --git-compat -m main A` renames `main` to `A` and the full `t6016`
-/// history renders `log --graph --format=%s --all` line-for-line equal to
-/// `t6016:53-72`.
+/// LSD-27 AC3 (`I1040-08` / TC-3456): ordinary `branch -m main A`
+/// renames `main` to `A` and the full `t6016` history renders
+/// `log --graph --format=%s --all` line-for-line equal to `t6016:53-72`.
 #[test]
 fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
     let repo = i1040_init_repo_with_branch("main");
@@ -15774,16 +15772,9 @@ fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
     let base: u64 = 1_700_000_000;
 
     i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
-    // Unflagged `branch -m main A` remains locked per ADR-I1040-03 Option B.
-    let denied = run_libra_command(&["branch", "-m", "main", "A"], p);
-    assert!(
-        !denied.status.success(),
-        "default branch -m main A stays locked"
-    );
-    // Explicit `--git-compat` renames `main` -> `A`.
     assert_cli_success(
-        &run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], p),
-        "branch --git-compat -m main A",
+        &run_libra_command(&["branch", "-m", "main", "A"], p),
+        "branch -m main A",
     );
 
     i1040_commit_at(p, "foo.txt", "A2\n", "A2", base + 120, Some("A2"));

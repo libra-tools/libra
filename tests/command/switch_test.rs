@@ -118,6 +118,13 @@ fn test_switch_force_create_resets_existing_branch() {
 
     let output = run_libra_command(&["switch", "main"], repo.path());
     assert_cli_success(&output, "switch back to main should succeed");
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "branch.feature.custom", "keep"],
+            repo.path(),
+        ),
+        "set feature config",
+    );
 
     std::fs::write(repo.path().join("second.txt"), "second\n").unwrap();
     let output = run_libra_command(&["add", "second.txt"], repo.path());
@@ -138,6 +145,9 @@ fn test_switch_force_create_resets_existing_branch() {
         feature_hash, head_hash,
         "feature should point to current HEAD"
     );
+    let config = run_libra_command(&["config", "get", "branch.feature.custom"], repo.path());
+    assert_cli_success(&config, "feature config survives reset");
+    assert_eq!(String::from_utf8_lossy(&config.stdout).trim(), "keep");
 }
 
 #[test]
@@ -154,6 +164,287 @@ fn test_switch_force_create_refuses_current_branch() {
         stderr.contains("cannot force-create the currently checked-out branch"),
         "got: {stderr}"
     );
+}
+
+#[cfg(debug_assertions)]
+fn make_competing_creator_tip(root: &std::path::Path) -> String {
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "competitor"], root),
+        "create competitor",
+    );
+    std::fs::write(root.join("tracked.txt"), "competitor\n").expect("write competitor commit");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "stage competitor",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "competitor", "--no-verify"], root),
+        "commit competitor",
+    );
+    let competing = run_libra_command(&["rev-parse", "HEAD"], root);
+    assert_cli_success(&competing, "read competing tip");
+    let competing_oid = String::from_utf8_lossy(&competing.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], root),
+        "return to main",
+    );
+    competing_oid
+}
+
+#[cfg(debug_assertions)]
+fn assert_switch_create_preserves_competing_creator_tip(repo: tempfile::TempDir) {
+    let root = repo.path();
+    let competing_oid = make_competing_creator_tip(root);
+
+    let output = run_libra_command_with_env(
+        &["switch", "-c", "raced", "main"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_CREATE_RACE_OID", competing_oid.as_str()),
+        ],
+    );
+    assert!(!output.status.success(), "second creator must lose");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+
+    let raced = run_libra_command(&["rev-parse", "raced"], root);
+    assert_cli_success(&raced, "read competing creator tip");
+    assert_eq!(String::from_utf8_lossy(&raced.stdout).trim(), competing_oid);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "main"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn switch_create_preserves_competing_creator_tip_1257() {
+    assert_switch_create_preserves_competing_creator_tip(create_committed_repo_via_cli());
+}
+
+#[cfg(all(debug_assertions, feature = "storage-sqlite"))]
+#[test]
+fn switch_create_preserves_competing_creator_tip_sqlite_1257() {
+    assert_switch_create_preserves_competing_creator_tip(create_committed_sqlite_repo_via_cli());
+}
+
+#[cfg(debug_assertions)]
+fn assert_switch_tracked_create_preserves_competing_creator_tip(
+    repo: tempfile::TempDir,
+    dwim: bool,
+) {
+    let root = repo.path();
+    let main = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&main, "read original main");
+    let main_oid = String::from_utf8_lossy(&main.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", "https://example.com/repo.git"],
+            root,
+        ),
+        "add origin remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/raced", &main_oid],
+            root,
+        ),
+        "seed remote-tracking branch",
+    );
+    let competing_oid = make_competing_creator_tip(root);
+    assert_ne!(competing_oid, main_oid);
+
+    let args = if dwim {
+        vec!["switch", "raced"]
+    } else {
+        vec!["switch", "--track", "origin/raced"]
+    };
+    let output = run_libra_command_with_env(
+        &args,
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_CREATE_RACE_OID", competing_oid.as_str()),
+        ],
+    );
+    assert!(!output.status.success(), "second creator must lose");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already exists"), "{args:?}: {stderr}");
+    assert!(stderr.contains("LBR-CONFLICT-002"), "{args:?}: {stderr}");
+
+    let raced = run_libra_command(&["rev-parse", "raced"], root);
+    assert_cli_success(&raced, "read competing creator tip");
+    assert_eq!(String::from_utf8_lossy(&raced.stdout).trim(), competing_oid);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "main"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn switch_track_preserves_competing_creator_tip_1257() {
+    assert_switch_tracked_create_preserves_competing_creator_tip(
+        create_committed_repo_via_cli(),
+        false,
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn switch_dwim_preserves_competing_creator_tip_1257() {
+    assert_switch_tracked_create_preserves_competing_creator_tip(
+        create_committed_repo_via_cli(),
+        true,
+    );
+}
+
+#[cfg(all(debug_assertions, feature = "storage-sqlite"))]
+#[test]
+fn switch_track_preserves_competing_creator_tip_sqlite_1257() {
+    assert_switch_tracked_create_preserves_competing_creator_tip(
+        create_committed_sqlite_repo_via_cli(),
+        false,
+    );
+}
+
+#[cfg(all(debug_assertions, feature = "storage-sqlite"))]
+#[test]
+fn switch_dwim_preserves_competing_creator_tip_sqlite_1257() {
+    assert_switch_tracked_create_preserves_competing_creator_tip(
+        create_committed_sqlite_repo_via_cli(),
+        true,
+    );
+}
+
+fn assert_switch_force_create_refuses_main_in_other_worktree(repo: tempfile::TempDir) {
+    let root = repo.path();
+    let main = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&main, "read original main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], root),
+        "create src",
+    );
+    std::fs::write(root.join("tracked.txt"), "src\n").expect("write src commit");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "stage src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "src", "--no-verify"], root),
+        "commit src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-main", "main"], root),
+        "attach main in a linked worktree",
+    );
+
+    let output = run_libra_command(&["switch", "-C", "main", "src"], root);
+    assert!(
+        !output.status.success(),
+        "switch -C must refuse occupied main"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("checked out"), "{stderr}");
+    assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+    let after = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&after, "read main after refusal");
+    assert_eq!(main.stdout, after.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "src"
+    );
+}
+
+#[test]
+fn switch_force_create_refuses_main_in_other_worktree_1257() {
+    assert_switch_force_create_refuses_main_in_other_worktree(create_committed_repo_via_cli());
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn switch_force_create_refuses_main_in_other_worktree_sqlite_1257() {
+    assert_switch_force_create_refuses_main_in_other_worktree(
+        create_committed_sqlite_repo_via_cli(),
+    );
+}
+
+fn assert_create_refuses_unborn_branch_in_other_worktree(repo: tempfile::TempDir) {
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], root),
+        "create source branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-unborn", "main"], root),
+        "attach main in a linked worktree",
+    );
+    let linked = root.join(".libra/worktree/linked/wt-unborn");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "topic"], &linked),
+        "make linked HEAD unborn on topic",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "src",
+        "linked orphan setup must not move the main worktree HEAD"
+    );
+    let linked_head = run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], &linked);
+    assert_cli_success(&linked_head, "read linked unborn HEAD before operations");
+    assert_eq!(
+        String::from_utf8_lossy(&linked_head.stdout).trim(),
+        "refs/heads/topic"
+    );
+
+    for args in [
+        vec!["branch", "topic", "src"],
+        vec!["switch", "-c", "topic", "src"],
+    ] {
+        let output = run_libra_command(&args, root);
+        assert!(
+            !output.status.success(),
+            "{args:?} must refuse occupied topic"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("checked out"), "{args:?}: {stderr}");
+        assert!(stderr.contains("LBR-CONFLICT-002"), "{args:?}: {stderr}");
+        let topic = run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root);
+        assert!(
+            !topic.status.success(),
+            "{args:?} must not materialize the unborn topic ref"
+        );
+    }
+
+    let linked_head = run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], &linked);
+    assert_cli_success(&linked_head, "read linked unborn HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&linked_head.stdout).trim(),
+        "refs/heads/topic"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "src"
+    );
+}
+
+#[test]
+fn create_refuses_unborn_branch_in_other_worktree_1257() {
+    assert_create_refuses_unborn_branch_in_other_worktree(create_committed_repo_via_cli());
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn create_refuses_unborn_branch_in_other_worktree_sqlite_1257() {
+    assert_create_refuses_unborn_branch_in_other_worktree(create_committed_sqlite_repo_via_cli());
 }
 
 #[test]
@@ -189,6 +480,73 @@ fn test_switch_orphan_keeps_head_unborn_until_first_commit() {
         String::from_utf8_lossy(&output.stdout).trim().is_empty(),
         "first orphan commit should have no parents"
     );
+}
+
+#[test]
+fn switch_and_checkout_orphan_main_are_allowed_1257() {
+    for command in ["switch", "checkout"] {
+        let repo = create_committed_repo_via_cli();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-m", "main", "master"], root),
+            "free the main name",
+        );
+        let output = run_libra_command(&[command, "--orphan", "main"], root);
+        assert_cli_success(&output, "{command} --orphan main");
+        let output = run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], root);
+        assert_cli_success(&output, "read orphan HEAD");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "refs/heads/main"
+        );
+        let output = run_libra_command(&["rev-parse", "HEAD"], root);
+        assert!(!output.status.success(), "orphan main must remain unborn");
+    }
+}
+
+#[test]
+fn orphan_ai_managed_names_remain_blocked_1257() {
+    for (command, name) in [("switch", "intent"), ("checkout", "traces")] {
+        let repo = create_committed_repo_via_cli();
+        let output = run_libra_command(&[command, "--orphan", name], repo.path());
+        assert!(!output.status.success(), "{command} --orphan {name}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(name));
+    }
+}
+
+#[test]
+fn orphan_main_allows_unborn_df_name_1257() {
+    for command in ["switch", "checkout"] {
+        let repo = create_committed_repo_via_cli();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-m", "main", "master"], root),
+            "free the main name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["branch", "main/topic"], root),
+            "create conflicting descendant branch",
+        );
+        let descendant = run_libra_command(&["rev-parse", "main/topic"], root);
+        assert_cli_success(&descendant, "read descendant branch");
+
+        let output = run_libra_command(&[command, "--orphan", "main"], root);
+        assert_cli_success(&output, "{command} --orphan main");
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], root).stdout
+            )
+            .trim(),
+            "refs/heads/main"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "HEAD"], root)
+                .status
+                .success()
+        );
+        let after = run_libra_command(&["rev-parse", "main/topic"], root);
+        assert_eq!(descendant.stdout, after.stdout);
+    }
 }
 
 #[tokio::test]

@@ -5080,19 +5080,578 @@ fn branch_force_rename_creates_missing_main_675() {
 }
 
 #[test]
-fn branch_force_rename_refuses_existing_main_675() {
-    let (repo, c1, _) = i675_committed_repo("main");
+fn branch_rename_existing_main_requires_force_1257() {
+    let (repo, c1, c2) = i675_committed_repo("main");
     let root = repo.path();
-    let out = run_libra_command(&["branch", "-M", "src", "main"], root);
+    let out = run_libra_command(&["branch", "-m", "src", "main"], root);
     assert!(
         !out.status.success(),
-        "must refuse overwriting existing main"
+        "plain -m must refuse an existing main"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+    assert!(
+        !stderr.contains("the 'main' branch is locked"),
+        "stderr={stderr}"
+    );
     assert_eq!(
         String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
         c1
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "src", "main"], root),
+        "branch -M src main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
+        c2
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/src"], root)
+            .status
+            .success()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "main"
+    );
+}
+
+#[cfg(debug_assertions)]
+fn competing_creator_tip(
+    root: &std::path::Path,
+    backend: &str,
+    preexisting_target: bool,
+    name: &str,
+) -> String {
+    let output = run_libra_command_with_env(
+        &["rev-parse", name],
+        root,
+        &[("LIBRA_STORAGE_BACKEND", backend)],
+    );
+    assert_cli_success(
+        &output,
+        &format!("resolve {name} tip: backend={backend} preexisting_target={preexisting_target}"),
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[cfg(debug_assertions)]
+fn setup_competing_creator(
+    root: &std::path::Path,
+    backend: &str,
+    preexisting_target: bool,
+) -> (String, String) {
+    let case = format!("backend={backend} preexisting_target={preexisting_target}");
+    let backend_env = [("LIBRA_STORAGE_BACKEND", backend)];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &backend_env),
+        &format!("init competing-creator repo: {case}"),
+    );
+    for (key, value) in [
+        ("user.name", "Test User"),
+        ("user.email", "test@example.com"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", key, value], root, &backend_env),
+            &format!("configure {key}: {case}"),
+        );
+    }
+    fs::write(root.join("tracked.txt"), "base\n")
+        .unwrap_or_else(|error| panic!("write base: {case}: {error}"));
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "tracked.txt"], root, &backend_env),
+        &format!("add base: {case}"),
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "base", "--no-verify"], root, &backend_env),
+        &format!("commit base: {case}"),
+    );
+    let main_before = competing_creator_tip(root, backend, preexisting_target, "main");
+    if preexisting_target {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["branch", "--create-reflog", "raced", "main"],
+                root,
+                &backend_env,
+            ),
+            &format!("create preexisting race target: {case}"),
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "competitor"], root, &backend_env),
+        &format!("create competitor: {case}"),
+    );
+    fs::write(root.join("tracked.txt"), "competitor\n")
+        .unwrap_or_else(|error| panic!("write competitor: {case}: {error}"));
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "tracked.txt"], root, &backend_env),
+        &format!("add competitor: {case}"),
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "competitor", "--no-verify"],
+            root,
+            &backend_env,
+        ),
+        &format!("commit competitor: {case}"),
+    );
+    let competing_oid = competing_creator_tip(root, backend, preexisting_target, "competitor");
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &backend_env),
+        &format!("return to main: {case}"),
+    );
+    (main_before, competing_oid)
+}
+
+#[cfg(debug_assertions)]
+fn assert_force_create_competing_creator_race(
+    backend: &str,
+    preexisting_target: bool,
+    operation: &str,
+    args: &[&str],
+) {
+    let case = format!("backend={backend} preexisting_target={preexisting_target}");
+    let repo = tempdir().unwrap_or_else(|error| {
+        panic!("create {operation} competing-creator repo: {case}: {error}")
+    });
+    let root = repo.path();
+    let (main_before, competing_oid) = setup_competing_creator(root, backend, preexisting_target);
+    let backend_env = [("LIBRA_STORAGE_BACKEND", backend)];
+
+    for (key, value) in [
+        ("branch.raced.remote", "upstream"),
+        ("branch.raced.keep", "dst-only"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", key, value], root, &backend_env),
+            &format!("configure {key} before {operation}: {case}"),
+        );
+    }
+    if preexisting_target {
+        for (key, value) in [("owner", "bob"), ("tier", "prod")] {
+            assert_cli_success(
+                &run_libra_command_with_env(
+                    &["metadata", "set", "--branch", "raced", key, value],
+                    root,
+                    &backend_env,
+                ),
+                &format!("set raced metadata {key} before {operation}: {case}"),
+            );
+        }
+    }
+
+    let read_config = |key: &str| -> String {
+        let output = run_libra_command_with_env(&["config", "get", key], root, &backend_env);
+        assert_cli_success(
+            &output,
+            &format!("config get {key} for {operation}: {case}"),
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let read_reflog = || -> Vec<serde_json::Value> {
+        let output = run_libra_command_with_env(
+            &["--json", "reflog", "show", "refs/heads/raced"],
+            root,
+            &backend_env,
+        );
+        assert_cli_success(
+            &output,
+            &format!("reflog show raced for {operation}: {case}"),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("parse raced reflog json: {case}: {error}"));
+        parsed["data"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("raced reflog entries must be an array: {case}"))
+            .clone()
+    };
+    let read_metadata = || -> serde_json::Value {
+        let output = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", "raced"],
+            root,
+            &backend_env,
+        );
+        assert_cli_success(
+            &output,
+            &format!("metadata list raced for {operation}: {case}"),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("parse raced metadata json: {case}: {error}"));
+        parsed["data"].clone()
+    };
+
+    let remote_before = read_config("branch.raced.remote");
+    let keep_before = read_config("branch.raced.keep");
+    let reflog_before = preexisting_target.then(|| read_reflog());
+    let metadata_before = preexisting_target.then(|| read_metadata());
+
+    let output = run_libra_command_with_env(
+        args,
+        root,
+        &[
+            ("LIBRA_STORAGE_BACKEND", backend),
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_CREATE_RACE_OID", competing_oid.as_str()),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "{operation} must lose the race: {case}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("concurrent modification"),
+        "{operation}: {case} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-IO-002"),
+        "{operation}: {case} stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("already exists"),
+        "{operation}: {case} stderr={stderr}"
+    );
+
+    assert_eq!(
+        competing_creator_tip(root, backend, preexisting_target, "raced"),
+        competing_oid,
+        "{operation} must preserve the competing tip: {case}"
+    );
+    assert_eq!(
+        competing_creator_tip(root, backend, preexisting_target, "main"),
+        main_before,
+        "{operation} must preserve the main tip: {case}"
+    );
+    let current = run_libra_command_with_env(&["branch", "--show-current"], root, &backend_env);
+    assert_cli_success(
+        &current,
+        &format!("show current HEAD after {operation}: {case}"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&current.stdout).trim(),
+        "main",
+        "{operation} must preserve HEAD: {case}"
+    );
+
+    assert_eq!(
+        read_config("branch.raced.remote"),
+        remote_before,
+        "{operation} must preserve branch.raced.remote: {case}"
+    );
+    assert_eq!(
+        read_config("branch.raced.keep"),
+        keep_before,
+        "{operation} must preserve branch.raced.keep: {case}"
+    );
+    if let Some(before) = reflog_before {
+        assert_eq!(
+            read_reflog(),
+            before,
+            "{operation} must preserve the raced reflog: {case}"
+        );
+    } else {
+        assert!(
+            read_reflog().is_empty(),
+            "{operation} must not commit a reflog for a missing raced target: {case}"
+        );
+    }
+    if let Some(before) = metadata_before {
+        assert_eq!(
+            read_metadata(),
+            before,
+            "{operation} must preserve raced metadata: {case}"
+        );
+    } else {
+        assert_eq!(
+            read_metadata()["entries"].as_array().map(Vec::len),
+            Some(0),
+            "{operation} must not commit metadata for a missing raced target: {case}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn branch_create_preserves_competing_creator_tip_1257() {
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    let backends = ["sqlite", "redb"];
+    #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-redb"))]
+    let backends = ["redb"];
+    #[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
+    let backends = ["sqlite"];
+
+    for backend in backends {
+        let preexisting_target = false;
+        let case = format!("backend={backend} preexisting_target={preexisting_target}");
+        let repo = tempdir()
+            .unwrap_or_else(|error| panic!("create competing-creator repo: {case}: {error}"));
+        let root = repo.path();
+        let (main_before, competing_oid) =
+            setup_competing_creator(root, backend, preexisting_target);
+
+        let output = run_libra_command_with_env(
+            &["branch", "raced", "main"],
+            root,
+            &[
+                ("LIBRA_STORAGE_BACKEND", backend),
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_BRANCH_CREATE_RACE_OID", competing_oid.as_str()),
+            ],
+        );
+        assert!(!output.status.success(), "second creator must lose: {case}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("already exists"), "{case} stderr={stderr}");
+        assert!(
+            stderr.contains("LBR-CONFLICT-002"),
+            "{case} stderr={stderr}"
+        );
+        assert!(!stderr.contains("LBR-IO-002"), "{case} stderr={stderr}");
+        assert_eq!(
+            competing_creator_tip(root, backend, preexisting_target, "raced"),
+            competing_oid,
+            "competing tip must be preserved: {case}"
+        );
+        assert_eq!(
+            competing_creator_tip(root, backend, preexisting_target, "main"),
+            main_before,
+            "main tip must be preserved: {case}"
+        );
+        let current = run_libra_command_with_env(
+            &["branch", "--show-current"],
+            root,
+            &[("LIBRA_STORAGE_BACKEND", backend)],
+        );
+        assert_cli_success(&current, &format!("show current HEAD: {case}"));
+        assert_eq!(
+            String::from_utf8_lossy(&current.stdout).trim(),
+            "main",
+            "HEAD must remain main: {case}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn branch_force_create_preserves_competing_creator_tip_1257() {
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    let backends = ["sqlite", "redb"];
+    #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-redb"))]
+    let backends = ["redb"];
+    #[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
+    let backends = ["sqlite"];
+
+    for backend in backends {
+        for preexisting_target in [false, true] {
+            assert_force_create_competing_creator_race(
+                backend,
+                preexisting_target,
+                "branch -f",
+                &["branch", "-f", "raced", "main"],
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn switch_force_create_preserves_competing_creator_tip_1257() {
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    let backends = ["sqlite", "redb"];
+    #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-redb"))]
+    let backends = ["redb"];
+    #[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
+    let backends = ["sqlite"];
+
+    for backend in backends {
+        for preexisting_target in [false, true] {
+            assert_force_create_competing_creator_race(
+                backend,
+                preexisting_target,
+                "switch -C",
+                &["switch", "-C", "raced", "main"],
+            );
+        }
+    }
+}
+
+#[test]
+fn branch_create_and_copy_main_like_an_ordinary_branch_1257() {
+    let (repo, c1, c2) = i675_committed_repo("master");
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "main", &c1], root),
+        "create missing main",
+    );
+    let duplicate = run_libra_command(&["branch", "main", &c2], root);
+    assert!(
+        !duplicate.status.success(),
+        "existing main must require force"
+    );
+    assert!(
+        !String::from_utf8_lossy(&duplicate.stderr).contains("the 'main' branch is locked"),
+        "stderr={}",
+        String::from_utf8_lossy(&duplicate.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "main", &c2], root),
+        "force reset non-current main",
+    );
+    assert_eq!(branch_tip(root, "main"), c2);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "main", &c1], root),
+        "restore main to a distinct copy destination",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "main", "copied-main"], root),
+        "copy from main",
+    );
+    assert_eq!(branch_tip(root, "copied-main"), c1);
+    assert!(
+        !run_libra_command(&["branch", "-c", "src", "main"], root)
+            .status
+            .success()
+    );
+    assert_eq!(branch_tip(root, "main"), c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-C", "src", "main"], root),
+        "force copy onto non-current main",
+    );
+    assert_eq!(branch_tip(root, "main"), c2);
+    assert_eq!(branch_tip(root, "src"), c2);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "main", "copied-again"], root),
+        "copy overwritten main",
+    );
+    assert_eq!(branch_tip(root, "copied-again"), c2);
+}
+
+#[test]
+fn branch_force_update_refuses_main_in_other_worktree_1257() {
+    let (repo, c1, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-main", "main"], root),
+        "attach main in a linked worktree",
+    );
+
+    for args in [
+        vec!["branch", "-f", "main", &c2],
+        vec!["branch", "-C", "src", "main"],
+    ] {
+        let output = run_libra_command(&args, root);
+        assert!(!output.status.success(), "{} must fail", args.join(" "));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("checked out at worktree"), "{stderr}");
+        assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+        assert_eq!(branch_tip(root, "main"), c1);
+        assert_eq!(branch_tip(root, "src"), c2);
+    }
+}
+
+fn assert_branch_operation_refuses_unborn_destination_in_other_worktree(
+    repo: tempfile::TempDir,
+    args: &[&str],
+) {
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], root),
+        "create source branch",
+    );
+    let source_before = branch_tip(root, "src");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-unborn", "main"], root),
+        "attach main in a linked worktree",
+    );
+    let linked = root.join(".libra/worktree/linked/wt-unborn");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "topic"], &linked),
+        "make linked HEAD unborn on topic",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "src",
+        "linked orphan setup must not move the main worktree HEAD"
+    );
+    let linked_head = run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], &linked);
+    assert_cli_success(&linked_head, "read linked unborn HEAD before operation");
+    assert_eq!(
+        String::from_utf8_lossy(&linked_head.stdout).trim(),
+        "refs/heads/topic"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root)
+            .status
+            .success(),
+        "precondition: destination ref is absent"
+    );
+
+    let output = run_libra_command(args, root);
+    assert!(
+        !output.status.success(),
+        "{} must refuse occupied unborn topic",
+        args.join(" ")
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("checked out at worktree"), "{stderr}");
+    assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+    assert_eq!(branch_tip(root, "src"), source_before);
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root)
+            .status
+            .success(),
+        "refusal must not materialize the unborn destination"
+    );
+    let linked_head = run_libra_command(&["rev-parse", "--symbolic-full-name", "HEAD"], &linked);
+    assert_cli_success(&linked_head, "read linked unborn HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&linked_head.stdout).trim(),
+        "refs/heads/topic"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "src"
+    );
+}
+
+#[test]
+fn branch_rename_refuses_unborn_destination_in_other_worktree_1257() {
+    assert_branch_operation_refuses_unborn_destination_in_other_worktree(
+        create_committed_repo_via_cli(),
+        &["branch", "-m", "src", "topic"],
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn branch_rename_refuses_unborn_destination_in_other_worktree_sqlite_1257() {
+    assert_branch_operation_refuses_unborn_destination_in_other_worktree(
+        create_committed_sqlite_repo_via_cli(),
+        &["branch", "-m", "src", "topic"],
+    );
+}
+
+#[test]
+fn branch_copy_refuses_unborn_destination_in_other_worktree_1257() {
+    assert_branch_operation_refuses_unborn_destination_in_other_worktree(
+        create_committed_repo_via_cli(),
+        &["branch", "-c", "src", "topic"],
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn branch_copy_refuses_unborn_destination_in_other_worktree_sqlite_1257() {
+    assert_branch_operation_refuses_unborn_destination_in_other_worktree(
+        create_committed_sqlite_repo_via_cli(),
+        &["branch", "-c", "src", "topic"],
     );
 }
 
@@ -5366,7 +5925,7 @@ fn test_branch_force_rename_matrix_675() {
     branch_uppercase_move_renames_named_675();
     branch_move_force_renames_named_675();
     branch_force_rename_creates_missing_main_675();
-    branch_force_rename_refuses_existing_main_675();
+    branch_rename_existing_main_requires_force_1257();
     branch_force_rename_refuses_ai_source_675();
     branch_force_rename_refuses_ai_destination_675();
     branch_plain_move_still_refuses_existing_destination_675();
@@ -6816,18 +7375,25 @@ fn issue1040_canonical_snapshot_sha256(root: &Path) -> String {
 fn branch_issue1040_main_default_exit() {
     let repo = setup_issue1040_main_repo();
     let out = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
-    assert!(
-        !out.status.success(),
-        "default `branch -m main A` must exit non-zero"
-    );
+    assert_cli_success(&out, "ordinary rename from main");
 }
 
 #[test]
 fn branch_issue1040_main_default_refs() {
     let repo = setup_issue1040_main_repo();
-    let _ = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "main", "A"], repo.path()),
+        "rename main to A",
+    );
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_cli_success(&cur, "branch --show-current after refused rename");
+    assert_cli_success(&cur, "branch --show-current after rename from main");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "A\n");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "A", "main"], repo.path()),
+        "rename A back to main",
+    );
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_cli_success(&cur, "branch --show-current after rename to main");
     assert_eq!(String::from_utf8_lossy(&cur.stdout), "main\n");
 }
 
@@ -8225,6 +8791,17 @@ fn redb_copy_rollback_preserves_destination_reflog_config_and_metadata() {
     let out_c =
         run_libra_command_with_env(&["branch", "-c", "topic", "raced-dst"], root, &race_c_env);
     assert!(!out_c.status.success(), "Redb -c must fail on CAS conflict");
+    let stderr_c = String::from_utf8_lossy(&out_c.stderr);
+    assert!(stderr_c.contains("already exists"), "{stderr_c}");
+    assert!(stderr_c.contains("LBR-CONFLICT-002"), "{stderr_c}");
+    assert!(!stderr_c.contains("LBR-IO-002"), "{stderr_c}");
+    let raced_tip = run_libra_command_with_env(&["rev-parse", "raced-dst"], root, &redb_env);
+    assert_cli_success(&raced_tip, "rev-parse raced-dst after CAS conflict");
+    assert_eq!(
+        String::from_utf8_lossy(&raced_tip.stdout).trim(),
+        c1,
+        "Redb -c must preserve the competing destination tip"
+    );
     assert!(
         !run_libra_command_with_env(
             &["config", "get", "branch.raced-dst.remote"],
@@ -8274,6 +8851,10 @@ fn redb_copy_rollback_preserves_destination_reflog_config_and_metadata() {
         !out_cf.status.success(),
         "Redb -C must fail on CAS conflict"
     );
+    let stderr_cf = String::from_utf8_lossy(&out_cf.stderr);
+    assert!(stderr_cf.contains("concurrent modification"), "{stderr_cf}");
+    assert!(stderr_cf.contains("LBR-IO-002"), "{stderr_cf}");
+    assert!(!stderr_cf.contains("already exists"), "{stderr_cf}");
     assert_eq!(
         read_reflog("dst"),
         dst_reflog_before,

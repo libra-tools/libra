@@ -68,7 +68,7 @@ libra switch -c fix-123 abc1234        # 从特定提交创建新分支
 libra switch -c release-2.0 main       # 从另一个分支创建新分支
 ```
 
-**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会从 `<start-point>`（省略时为 HEAD）删除并重建该分支。当前分支不能被删除重建。在尚无提交的 unborn `HEAD` 仓库中不带 `<start-point>` 执行 `libra switch -C <name>` 时，会将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树，随后的首次提交落在 `<name>` 上。
+**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会将其 ref 原地重置到 `<start-point>`（省略时为 HEAD），保留分支配置而不是删除并重建。当前分支或已在其他 worktree 检出的分支不能被重置。在尚无提交的 unborn `HEAD` 仓库中不带 `<start-point>` 执行 `libra switch -C <name>` 时，会将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树，随后的首次提交落在 `<name>` 上。
 
 ```bash
 libra switch -C feature-x              # 将 feature-x 重置到 HEAD 并切换（或在 unborn HEAD 上切换分支名）

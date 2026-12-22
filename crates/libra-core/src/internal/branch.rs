@@ -49,14 +49,13 @@ pub const TRACES_BRANCH: &str = "traces";
 /// protection.
 pub const LEGACY_TRACES_BRANCH: &str = "agent-traces";
 
-/// Return `true` for branches that the CLI refuses to delete, rename, or
-/// otherwise route user-facing destructive ops at.
+/// Return `true` for branches that the CLI protects from selected destructive
+/// operations.
 ///
 /// Functional scope: covers [`DEFAULT_BRANCH`], [`INTENT_BRANCH`],
 /// [`TRACES_BRANCH`], and its legacy alias [`LEGACY_TRACES_BRANCH`]. The check
-/// is purely syntactic — it does not consult the storage layer. Callers that
-/// need a richer policy (e.g. branch protection rules) must layer additional
-/// checks on top.
+/// is purely syntactic — it does not consult the storage layer. Branch creation,
+/// copy, and rename use the narrower [`is_ai_managed_branch`] policy instead.
 pub fn is_locked_branch(name: &str) -> bool {
     name == DEFAULT_BRANCH
         || name == INTENT_BRANCH
@@ -67,9 +66,9 @@ pub fn is_locked_branch(name: &str) -> bool {
 /// Return `true` for Libra-owned AI branches whose checked-out worktree must
 /// not be used for ordinary user edits.
 ///
-/// This deliberately excludes [`DEFAULT_BRANCH`]. `main` is locked for
-/// branch-management operations such as delete/rename, but it remains the
-/// normal user worktree branch.
+/// This deliberately excludes [`DEFAULT_BRANCH`]. `main` retains selected
+/// destructive-operation protection, but it remains the normal user worktree
+/// branch and can be created, copied, or renamed like other ordinary branches.
 pub fn is_ai_managed_branch(name: &str) -> bool {
     name == INTENT_BRANCH || name == TRACES_BRANCH || name == LEGACY_TRACES_BRANCH
 }
@@ -1145,6 +1144,22 @@ impl Branch {
         if existing.is_some() {
             return Err(BranchStoreError::AlreadyExists(branch_name.to_string()));
         }
+        if remote.is_none() {
+            let scope = crate::internal::worktree_scope::WorktreeScope::current();
+            if let Some(other) =
+                crate::internal::head::Head::branch_checked_out_elsewhere_for_scope_result_with_store(
+                    store,
+                    branch_name,
+                    &scope,
+                )
+                .await?
+            {
+                return Err(BranchStoreError::CheckedOutElsewhere {
+                    name: branch_name.to_string(),
+                    worktree: other,
+                });
+            }
+        }
         let target = crate::storage::RefTarget::Direct(commit_hash.to_string());
         match store
             .update_ref_cas(&key, None, Some(&target), &[])
@@ -1698,6 +1713,42 @@ impl Branch {
     where
         C: ConnectionTrait,
     {
+        Self::update_branch_with_conn_impl(db, branch_name, commit_hash, remote, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Update only when the branch still has the caller's expected tip.
+    pub async fn update_branch_if_current_with_conn<C>(
+        db: &C,
+        branch_name: &str,
+        commit_hash: &str,
+        remote: Option<&str>,
+        expected_commit: Option<&str>,
+    ) -> Result<bool, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        Self::update_branch_with_conn_impl(
+            db,
+            branch_name,
+            commit_hash,
+            remote,
+            Some(expected_commit),
+        )
+        .await
+    }
+
+    async fn update_branch_with_conn_impl<C>(
+        db: &C,
+        branch_name: &str,
+        commit_hash: &str,
+        remote: Option<&str>,
+        expected_commit: Option<Option<&str>>,
+    ) -> Result<bool, DbErr>
+    where
+        C: ConnectionTrait,
+    {
         // plan-20260714 §C.4.4: THE cross-worktree guard, on the writer's own
         // connection, immediately before the write.
         //
@@ -1738,6 +1789,12 @@ impl Branch {
                 Err(err) => return Err(err),
             };
 
+            if let Some(expected) = expected_commit
+                && branch.as_ref().and_then(|row| row.commit.as_deref()) != expected
+            {
+                return Ok(false);
+            }
+
             let write_result = match branch {
                 Some(branch) => {
                     let mut branch: reference::ActiveModel = branch.into();
@@ -1767,7 +1824,7 @@ impl Branch {
             };
 
             match write_result {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(err) if is_sqlite_busy(&err) && attempt < SQLITE_BUSY_MAX_RETRIES => {
                     sleep(Duration::from_millis(
                         SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
@@ -1886,6 +1943,27 @@ impl Branch {
                 if existing.is_some() {
                     let _ = txn.rollback().await;
                     return Err(BranchStoreError::AlreadyExists(branch_name.to_string()));
+                }
+                if remote.is_none() {
+                    match crate::internal::head::Head::branch_checked_out_elsewhere_result_with_conn(
+                        &txn,
+                        branch_name,
+                    )
+                    .await
+                    {
+                        Ok(Some(other)) => {
+                            let _ = txn.rollback().await;
+                            return Err(BranchStoreError::CheckedOutElsewhere {
+                                name: branch_name.to_string(),
+                                worktree: other,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = txn.rollback().await;
+                            return Err(BranchStoreError::Query(error.to_string()));
+                        }
+                    }
                 }
                 let insert_name = match remote {
                     Some(r) => match remote_branch_name_variants(branch_name, r) {

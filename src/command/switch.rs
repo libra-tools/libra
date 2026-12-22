@@ -296,9 +296,7 @@ impl From<SwitchError> for CliError {
                     "use 'libra switch {}' if you meant the existing local branch, or 'libra switch -C {0}' to reset it.",
                     name
                 )),
-            // §C.13: `switch -C` deletes and recreates, so a branch another
-            // worktree holds surfaces HERE. It is a conflict, not an I/O
-            // fault — the delete did not fail, it was refused.
+            // A branch another worktree holds is a conflict, not an I/O fault.
             SwitchError::BranchDelete { ref branch, ref detail } => {
                 crate::internal::branch::checked_out_elsewhere_cli_error(&error).unwrap_or_else(|| {
                     CliError::fatal(error.to_string())
@@ -326,7 +324,12 @@ impl From<SwitchError> for CliError {
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_hint("check the revision name and try again."),
             SwitchError::BranchCreate { .. } => {
-                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+                crate::internal::branch::checked_out_elsewhere_cli_error(&error).unwrap_or_else(
+                    || {
+                        CliError::fatal(error.to_string())
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    },
+                )
             }
             // §C.13: a HEAD/branch write refused because another worktree
             // has the branch checked out is a CONFLICT, not a write fault —
@@ -403,7 +406,7 @@ async fn validate_new_branch_request(
             new_branch_name,
         )));
     }
-    if repo_branch::is_locked_branch(new_branch_name) {
+    if repo_branch::is_ai_managed_branch(new_branch_name) {
         return Err(SwitchError::InternalBranchBlocked(
             new_branch_name.to_string(),
         ));
@@ -1844,15 +1847,7 @@ async fn run_switch_with_track_options(
             });
         };
         let plan = ensure_switch_clean_or_force_with_plan(force, target_commit, output).await?;
-        if existing.is_some() {
-            Branch::delete_branch_result(&new_branch_name, None)
-                .await
-                .map_err(|e| SwitchError::BranchDelete {
-                    branch: new_branch_name.clone(),
-                    detail: e.to_string(),
-                })?;
-        }
-        branch::create_branch_safe(new_branch_name.clone(), branch).await?;
+        branch::reset_branch_safe(new_branch_name.clone(), branch).await?;
         let created_branch = resolve_created_branch(&new_branch_name).await?;
         // A freshly (re)created branch cannot be checked out in another worktree.
         let commit = move_to_resolved_branch_with_options(
@@ -2178,11 +2173,29 @@ async fn switch_to_tracked_remote_branch(
     .await
     .map_err(SwitchError::DelegatedCli)?;
 
-    Branch::update_branch(&local_branch, &target.commit.to_string(), None)
+    if let Some(competing_oid) = branch::branch_create_race_competing_oid() {
+        Branch::create_branch_exclusive(&local_branch, &competing_oid, None, None)
+            .await
+            .map_err(|error| match error {
+                repo_branch::BranchStoreError::AlreadyExists(name) => {
+                    SwitchError::BranchAlreadyExists(name)
+                }
+                error => SwitchError::BranchCreate {
+                    branch: local_branch.clone(),
+                    detail: error.to_string(),
+                },
+            })?;
+    }
+    Branch::create_branch_exclusive(&local_branch, &target.commit.to_string(), None, None)
         .await
-        .map_err(|e| SwitchError::BranchCreate {
-            branch: local_branch.clone(),
-            detail: e.to_string(),
+        .map_err(|error| match error {
+            repo_branch::BranchStoreError::AlreadyExists(name) => {
+                SwitchError::BranchAlreadyExists(name)
+            }
+            error => SwitchError::BranchCreate {
+                branch: local_branch.clone(),
+                detail: error.to_string(),
+            },
         })?;
     let commit = move_to_resolved_branch_with_options(
         ResolvedSwitchBranch {
@@ -6309,6 +6322,36 @@ pub(crate) async fn switch_head_to_unborn_branch(
     branch_name: &str,
     navigation_command: NavigationCommand,
 ) -> Result<(), SwitchError> {
+    let attach_lock = crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
+        SwitchError::HeadUpdate(format!("cannot acquire the branch-attach lock: {error}"))
+    })?;
+    switch_head_to_unborn_branch_under_attach_lock(branch_name, navigation_command, &attach_lock)
+        .await
+}
+
+pub(crate) async fn switch_head_to_unborn_branch_under_attach_lock(
+    branch_name: &str,
+    navigation_command: NavigationCommand,
+    _attach_lock: &crate::utils::util::BranchAttachLockGuard,
+) -> Result<(), SwitchError> {
+    if let Some(other) = Head::branch_checked_out_elsewhere_result(branch_name)
+        .await
+        .map_err(|error| {
+            SwitchError::WorktreeConflict(
+                CliError::fatal(format!(
+                    "cannot determine whether branch '{branch_name}' is checked out in another worktree: {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt),
+            )
+        })?
+    {
+        return Err(SwitchError::WorktreeConflict(
+            CliError::fatal(format!(
+                "branch '{branch_name}' is already checked out at worktree '{other}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    }
     let (old_oid, from_ref_name) = current_navigation_state_auto().await?;
 
     let action =
@@ -6945,6 +6988,29 @@ mod tests {
             SwitchError::UntrackedOverwrite("scratch.txt".to_string()).to_string(),
             "untracked working tree file would be overwritten by switch: scratch.txt",
         );
+    }
+
+    #[test]
+    fn branch_create_maps_checked_out_elsewhere_before_io_fallback() {
+        let checked_out = CliError::from(SwitchError::BranchCreate {
+            branch: "topic".to_string(),
+            detail: repo_branch::BranchStoreError::CheckedOutElsewhere {
+                name: "topic".to_string(),
+                worktree: "wt1".to_string(),
+            }
+            .to_string(),
+        });
+        assert_eq!(
+            checked_out.stable_code(),
+            StableErrorCode::ConflictOperationBlocked
+        );
+        assert!(checked_out.message().contains("checked out at worktree"));
+
+        let io = CliError::from(SwitchError::BranchCreate {
+            branch: "topic".to_string(),
+            detail: "database is locked".to_string(),
+        });
+        assert_eq!(io.stable_code(), StableErrorCode::IoWriteFailed);
     }
 
     #[test]
