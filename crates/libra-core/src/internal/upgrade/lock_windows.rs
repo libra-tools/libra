@@ -19,6 +19,7 @@ fn io_error(name: &str, error: io::Error) -> InstallDirError {
     InstallDirError::Io {
         name: name.to_string(),
         detail: error.to_string(),
+        raw_os_error: error.raw_os_error(),
     }
 }
 
@@ -274,5 +275,25 @@ mod tests {
         assert!(second.try_lock().expect("second try").is_none());
         drop(held);
         assert!(second.try_lock().expect("after drop").is_some());
+    }
+
+    #[test]
+    fn sharing_violation_accepts_running_image_access_denied_and_sharing_codes() {
+        for code in [5, 32] {
+            let error = InstallDirError::Io {
+                name: "libra.exe".into(),
+                detail: format!("synthetic os error {code}"),
+                raw_os_error: Some(code),
+            };
+            assert!(error.is_sharing_violation(), "os error {code}");
+        }
+        assert!(
+            !InstallDirError::Io {
+                name: "libra.exe".into(),
+                detail: "synthetic os error 2".into(),
+                raw_os_error: Some(2),
+            }
+            .is_sharing_violation()
+        );
     }
 }

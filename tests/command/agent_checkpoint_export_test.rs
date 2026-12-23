@@ -1169,10 +1169,9 @@ async fn default_reasoning_reads_do_not_touch_artifact_body() {
     assert!(artifact_audit_details(repo.path()).await.is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn authorized_reasoning_export_is_byte_exact_private_and_audited() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = tempfile::tempdir().unwrap();
     init_repo_via_cli(repo.path());
     let (id, sha, _) = seed_reasoning_artifact(repo.path()).await;
@@ -1201,10 +1200,31 @@ async fn authorized_reasoning_export_is_byte_exact_private_and_audited() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(std::fs::read(&destination).unwrap(), ARTIFACT_CANARY);
-    assert_eq!(
-        std::fs::metadata(destination).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[cfg(windows)]
+    {
+        let file = std::fs::File::open(&destination).unwrap();
+        libra_core::utils::windows_fs::validate_private(&file)
+            .expect("reasoning export must have a protected owner-only ACL");
+        let info = libra_core::utils::windows_fs::information(&file).unwrap();
+        assert_eq!(info.nNumberOfLinks, 1, "export must be a single-link file");
+        assert_eq!(
+            info.dwFileAttributes & 0x0400,
+            0,
+            "export must not be a reparse point"
+        );
+    }
     assert_no_artifact_canary(&output);
     assert_eq!(
         artifact_audit_details(repo.path()).await,
@@ -1215,6 +1235,40 @@ async fn authorized_reasoning_export_is_byte_exact_private_and_audited() {
             Some("operator-approved recovery".to_owned())
         )]
     );
+
+    #[cfg(windows)]
+    {
+        let second = run_libra_command(
+            &[
+                "agent",
+                "checkpoint",
+                "export",
+                &id,
+                "--reasoning-artifact",
+                &sha,
+                "--allow-raw",
+                "--justification",
+                "operator-approved recovery",
+                "-o",
+                path,
+            ],
+            repo.path(),
+        );
+        assert!(
+            !second.status.success(),
+            "existing export must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            ARTIFACT_CANARY,
+            "failed no-clobber retry must preserve the first export"
+        );
+        assert_eq!(
+            artifact_audit_details(repo.path()).await.len(),
+            2,
+            "the refused attempt must also be audited"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1499,7 +1553,7 @@ async fn reasoning_export_integrity_failure_never_publishes_a_file() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[tokio::test]
 async fn reasoning_export_without_private_permission_primitive_fails_closed() {
     let repo = tempfile::tempdir().unwrap();

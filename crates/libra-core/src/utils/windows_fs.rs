@@ -45,7 +45,7 @@ use windows_sys::{
             TOKEN_USER, TokenUser, WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
+            BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
             FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
@@ -1341,6 +1341,55 @@ pub fn create_private_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_file_at_with_access(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE)
 }
 
+/// Create a new owner-only protected-ACL file at `path`.
+///
+/// Uses `CREATE_NEW` so an existing file (including a symlink or junction) is
+/// never overwritten, opens the created entry without following reparse
+/// points, and verifies its final handle is a single-link regular disk file
+/// with an owner-only protected DACL before returning it.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    let descriptor = private_descriptor()?;
+    let attrs = security_attributes(&descriptor);
+    let wide_path = wide(path.as_os_str())?;
+    // SAFETY: `wide_path` and `descriptor` remain live throughout CreateFileW.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            &attrs,
+            CREATE_NEW,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned one newly owned valid handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let validated = information(&file).and_then(|info| {
+        // SAFETY: GetFileType only inspects the live handle.
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            || info.nNumberOfLinks != 1
+            || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private output must be a single-link regular disk file without reparse points",
+            ));
+        }
+        validate_private(&file)
+    });
+    if let Err(error) = validated {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
 pub fn open_private_lock_at(parent: &File, name: &OsStr) -> io::Result<File> {
     match create_private_file_at_with_access(parent, name, GENERIC_READ) {
         Ok(file) => Ok(file),
@@ -1857,6 +1906,26 @@ mod tests {
         assert!(!try_lock(&second).unwrap());
         drop(first);
         assert!(try_lock(&second).unwrap());
+    }
+
+    #[test]
+    fn create_private_file_is_exclusive_single_link_and_owner_only() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("reasoning-export.bin");
+        let mut file = create_private_file(&path).expect("create private output");
+        validate_private(&file).expect("new file has protected owner-only ACL");
+        let info = information(&file).expect("inspect private output");
+        assert_eq!(info.nNumberOfLinks, 1);
+        assert_eq!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        file.write_all(b"first").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let error = create_private_file(&path).expect_err("existing path must not be overwritten");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
     }
 
     #[test]

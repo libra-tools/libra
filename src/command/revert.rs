@@ -2285,9 +2285,10 @@ fn reset_workdir_safely_with_conflicts(
         if !new_tracked_paths.contains(&path_buf) {
             let full_path = workdir.join(&path_buf);
             if let Ok(meta) = fs::symlink_metadata(&full_path)
-                && !meta.file_type().is_dir()
+                && (!meta.is_dir()
+                    || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta))
             {
-                fs::remove_file(&full_path).map_err(|e| {
+                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|e| {
                     RevertError::WriteWorktree(format!(
                         "failed to remove '{}': {e}",
                         full_path.display()

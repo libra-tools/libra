@@ -3072,7 +3072,13 @@ async fn test_for_each_ref_worktreepath_atom() {
     // The checked-out branch reports the (canonicalized, absolute) current
     // worktree path; every other ref is empty — matching git for a
     // single-worktree repo.
-    let want = p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let want = libra::utils::util::normalize_canonical_path(p.canonicalize().unwrap())
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !s.contains(r"\\?\"),
+        "worktree path must not leak a Windows verbatim prefix: {s:?}"
+    );
     assert!(
         s.lines().any(|l| l == format!("refs/heads/main|{want}")),
         "current branch reports the worktree path: {s:?}"
@@ -3117,8 +3123,16 @@ async fn test_for_each_ref_worktreepath_across_worktrees() {
     let out = run_libra_command(&["for-each-ref", "--format=%(refname)|%(worktreepath)"], p);
     assert_cli_success(&out, "for-each-ref across worktrees");
     let s = String::from_utf8_lossy(&out.stdout);
-    let wt_path = wt.canonicalize().unwrap().to_string_lossy().into_owned();
-    let main_path = p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let wt_path = libra::utils::util::normalize_canonical_path(wt.canonicalize().unwrap())
+        .to_string_lossy()
+        .into_owned();
+    let main_path = libra::utils::util::normalize_canonical_path(p.canonicalize().unwrap())
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !s.contains(r"\\?\"),
+        "worktree paths must not leak Windows verbatim prefixes: {s:?}"
+    );
     assert!(
         s.lines()
             .any(|l| l == format!("refs/heads/feature|{wt_path}")),

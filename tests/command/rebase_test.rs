@@ -7939,7 +7939,7 @@ fn eol_consumer_rebase_accepts_clean_representation_and_preserves_real_edits(aut
 }
 
 fn rebase_signing_env(home: &std::path::Path) -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("HOME".to_string(), home.display().to_string()),
         (
             "LIBRA_CONFIG_GLOBAL_DB".to_string(),
@@ -7953,7 +7953,28 @@ fn rebase_signing_env(home: &std::path::Path) -> Vec<(String, String)> {
         ("GIT_AUTHOR_EMAIL".to_string(), "t@t".to_string()),
         ("GIT_COMMITTER_NAME".to_string(), "t".to_string()),
         ("GIT_COMMITTER_EMAIL".to_string(), "t@t".to_string()),
-    ]
+    ];
+    #[cfg(windows)]
+    {
+        // The common CLI harness isolates PATH to Unix test directories;
+        // retain that isolation while adding Windows' standard OpenSSH client
+        // so SSH commit signing can execute `ssh-keygen` here and in CI.
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let openssh = system_root.join("System32").join("OpenSSH");
+        env.push((
+            "PATH".to_string(),
+            format!("/usr/bin:/bin:/usr/sbin:/sbin;{}", openssh.display()),
+        ));
+        if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+            env.push((
+                "PROGRAMDATA".to_string(),
+                program_data.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    env
 }
 
 fn run_with_env(repo: &std::path::Path, args: &[&str], env: &[(String, String)]) -> Output {

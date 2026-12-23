@@ -1488,7 +1488,13 @@ fn owned_install_dir_fixture() -> (tempfile::TempDir, InstallDir) {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use std::{fs::File, os::windows::io::FromRawHandle, ptr::null_mut};
+    use std::{
+        fs::File,
+        os::windows::io::FromRawHandle,
+        process::{Command, Stdio},
+        ptr::null_mut,
+        time::Duration,
+    };
 
     use sha2::Sha256;
     use windows_sys::Win32::{
@@ -1568,6 +1574,95 @@ mod windows_tests {
             TxnOutcome::Installed
         );
         assert!(dir.stat_entry(BACKUP_NAME).expect("stat backup").is_none());
+    }
+
+    #[test]
+    fn running_executable_backup_removal_and_retry_succeed_cleanly() {
+        let (_temp, dir) = install_dir();
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let ping_source = system_root.join("System32").join("ping.exe");
+        let running_bytes =
+            std::fs::read(&ping_source).expect("read ping.exe for running-image fixture");
+        let target_path = dir.path().join(TARGET_BINARY_NAME);
+        std::fs::write(&target_path, &running_bytes).expect("write executable copy");
+
+        let mut child = Command::new(&target_path)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("launch copied executable");
+        // CreateProcess has mapped the image before returning; give the loader
+        // a moment to settle so the rename exercises the live-image path.
+        std::thread::sleep(Duration::from_millis(100));
+        dir.rename_entry(TARGET_BINARY_NAME, BACKUP_NAME)
+            .expect("rename running executable to backup");
+
+        let new = b"NEW-TARGET";
+        dir.write_file_atomic(TARGET_BINARY_NAME, new, 0o755)
+            .expect("write replacement executable");
+        let txn = Txn {
+            schema_version: 1,
+            state: TxnState::PostProbePassed,
+            old_target: OldTarget::Present {
+                hash: hash(&running_bytes),
+                marker_snapshot: None,
+            },
+            new_version: "2.0.0".into(),
+            new_hash: hash(new),
+            marker: InstallMarker {
+                schema_version: 1,
+                installed_at: "2026-12-22T00:00:00Z".into(),
+                install_source: crate::internal::upgrade::marker::OFFICIAL_INSTALL_SOURCE.into(),
+                platform: "windows-amd64".into(),
+                version: "2.0.0".into(),
+                sha256: hash(new),
+                size: new.len() as u64,
+                manifest_key_id: "test-key-1".into(),
+                channel: Some(UpgradeChannel::Stable),
+            },
+            new_state: UpgradeState::default(),
+        };
+        store_txn(&dir, &txn).expect("persist running-image transaction");
+
+        assert_eq!(
+            finish_commit(&dir, &txn).expect("running-image backup deletion must defer, not fail"),
+            TxnOutcome::Installed
+        );
+        assert!(
+            dir.stat_entry(BACKUP_NAME)
+                .expect("stat running backup")
+                .is_some(),
+            "running executable backup should remain for next-process cleanup"
+        );
+        assert!(
+            dir.stat_entry(TXN_FILE_NAME)
+                .expect("stat retained transaction")
+                .is_some(),
+            "deferring backup cleanup must retain the transaction journal"
+        );
+
+        child.kill().expect("stop running executable fixture");
+        child.wait().expect("reap running executable fixture");
+        assert_eq!(
+            finish_commit(&dir, &txn).expect("next process removes stopped executable backup"),
+            TxnOutcome::Installed
+        );
+        assert!(
+            dir.stat_entry(BACKUP_NAME)
+                .expect("stat cleaned backup")
+                .is_none(),
+            "backup must be removed once the executable is no longer running"
+        );
+        assert!(
+            dir.stat_entry(TXN_FILE_NAME)
+                .expect("stat cleaned transaction")
+                .is_none(),
+            "successful cleanup must remove the transaction journal"
+        );
     }
 }
 

@@ -314,7 +314,7 @@ fn resolve_windows_interpreter(name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn find_windows_program_on_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_windows_program_on_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let path_ext = std::env::var_os("PATHEXT")
         .map(|value| value.to_string_lossy().into_owned())
@@ -343,7 +343,7 @@ fn find_windows_program_on_path(program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn find_git_for_windows_script_host(executable_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_git_for_windows_script_host(executable_name: &str) -> Option<PathBuf> {
     let mut roots = Vec::new();
     for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
         if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {

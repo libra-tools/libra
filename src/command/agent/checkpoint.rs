@@ -3,7 +3,7 @@
 //! rewinding is intentionally disabled until it has an atomic,
 //! identity-checked replacement primitive.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use git_internal::internal::object::tree::TreeItem;
@@ -1485,10 +1485,8 @@ async fn export_redb(
     };
 
     if let Some(digest) = args.reasoning_artifact.as_deref() {
-        use std::io::Write;
-
         let destination = args.output_path.as_deref().filter(|path| !path.is_empty());
-        let private_output_supported = cfg!(unix);
+        let private_output_supported = cfg!(any(unix, windows));
         let authorized = private_output_supported
             && args.allow_raw
             && !args.raw
@@ -1512,7 +1510,7 @@ async fn export_redb(
             .map_err(|e| CliError::fatal(format!("append audit record: {e:#}")))?;
         if !private_output_supported {
             return Err(CliError::fatal(
-                "private opaque reasoning export is unavailable on this platform; use a supported macOS or Unix installation with owner-only file permissions",
+                "private opaque reasoning export is unavailable on this platform; use a supported Unix or Windows installation with owner-only file permissions or ACL",
             )
             .with_stable_code(StableErrorCode::AgentRawAccessDenied));
         }
@@ -1525,40 +1523,7 @@ async fn export_redb(
         }
         let dest_str = destination.ok_or_else(checkpoint_show_store_inconsistent)?;
         let path = Path::new(dest_str);
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                return Err(CliError::fatal(
-                    "reasoning export destination already exists; choose a new path (no file is overwritten)",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(CliError::fatal(
-                    "cannot inspect reasoning export destination; check directory permissions and choose a new path",
-                ));
-            }
-        }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| {
-            CliError::fatal(
-                "cannot create private reasoning export file; check that the output directory exists and is writable",
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staged
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| {
-                    CliError::fatal(
-                        "cannot make reasoning export private; check output directory permissions",
-                    )
-                })?;
-        }
+        let private_output = PrivateReasoningOutput::prepare(path)?;
         let rec = capture
             .get_checkpoint(&args.checkpoint_id)
             .await
@@ -1569,20 +1534,7 @@ async fn export_redb(
             })?;
         let bytes =
             load_reasoning_artifact_bytes(storage, &rec.tree_oid, &rec.checkpoint_id, digest)?;
-        staged
-            .write_all(&bytes)
-            .and_then(|()| staged.flush())
-            .and_then(|()| staged.as_file().sync_all())
-            .map_err(|_| {
-                CliError::fatal(
-                    "cannot finish private reasoning export; check free space and directory permissions (no output was published)",
-                )
-            })?;
-        staged.persist_noclobber(path).map_err(|_| {
-            CliError::fatal(
-                "cannot publish reasoning export without replacing a destination; choose a new writable path (existing files are preserved)",
-            )
-        })?;
+        private_output.commit(&bytes)?;
         if output.is_json() {
             emit_json_data(
                 "agent_reasoning_artifact_export",
@@ -1949,8 +1901,6 @@ async fn export_reasoning_artifact(
     args: &super::CheckpointExportArgs,
     output: &OutputConfig,
 ) -> CliResult<()> {
-    use std::io::Write;
-
     use crate::internal::ai::observed_agents::compliance::REASONING_ARTIFACT_EXPORT_ACTION;
 
     let digest = args
@@ -1958,9 +1908,10 @@ async fn export_reasoning_artifact(
         .as_deref()
         .ok_or_else(checkpoint_show_store_inconsistent)?;
     let destination = args.output_path.as_deref().filter(|path| !path.is_empty());
-    // This card delivers the POSIX 0600 contract. Platforms without that
-    // owner-only permission primitive refuse, rather than inherit a broad ACL.
-    let private_output_supported = cfg!(unix);
+    // Unix uses 0600; Windows creates a protected owner-only ACL file. Other
+    // platforms without an owner-only primitive refuse rather than inherit a
+    // broad ACL.
+    let private_output_supported = cfg!(any(unix, windows));
     let authorized = private_output_supported
         && args.allow_raw
         && !args.raw
@@ -1983,7 +1934,7 @@ async fn export_reasoning_artifact(
     )
     .await?;
     if !private_output_supported {
-        return Err(CliError::fatal("private opaque reasoning export is unavailable on this platform; use a supported macOS or Unix installation with owner-only file permissions")
+        return Err(CliError::fatal("private opaque reasoning export is unavailable on this platform; use a supported Unix or Windows installation with owner-only file permissions or ACL")
             .with_stable_code(StableErrorCode::AgentRawAccessDenied));
     }
     if !authorized {
@@ -1992,47 +1943,12 @@ async fn export_reasoning_artifact(
             .with_hint("choose a new private output path; artifact bytes are never sent to stdout"));
     }
     let path = Path::new(destination.ok_or_else(checkpoint_show_store_inconsistent)?);
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {
-            return Err(CliError::fatal(
-                "reasoning export destination already exists; choose a new path (no file is overwritten)",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            return Err(CliError::fatal(
-                "cannot inspect reasoning export destination; check directory permissions and choose a new path",
-            ));
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|_| CliError::fatal("cannot create private reasoning export file; check that the output directory exists and is writable"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        staged
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| {
-                CliError::fatal(
-                    "cannot make reasoning export private; check output directory permissions",
-                )
-            })?;
-    }
+    let private_output = PrivateReasoningOutput::prepare(path)?;
     let row = load_checkpoint_row(conn, &args.checkpoint_id).await?;
     let storage = util::try_get_storage_path(None)
         .map_err(|_| CliError::fatal("reasoning export requires a Libra repository"))?;
     let bytes = load_reasoning_artifact_bytes(&storage, &row.tree_oid, &row.checkpoint_id, digest)?;
-    staged.write_all(&bytes)
-        .and_then(|()| staged.flush())
-        .and_then(|()| staged.as_file().sync_all())
-        .map_err(|_| CliError::fatal("cannot finish private reasoning export; check free space and directory permissions (no output was published)"))?;
-    staged.persist_noclobber(path)
-        .map_err(|_| CliError::fatal("cannot publish reasoning export without replacing a destination; choose a new writable path (existing files are preserved)"))?;
+    private_output.commit(&bytes)?;
     if output.is_json() {
         emit_json_data(
             "agent_reasoning_artifact_export",
@@ -2131,6 +2047,148 @@ fn export_effective_mode(wants_raw: bool, redacted_at_capture: bool) -> &'static
         "redacted_only"
     } else {
         "raw"
+    }
+}
+
+/// A prepared private reasoning-export destination.
+///
+/// Unix stages a 0600 temporary file beside the destination and publishes it
+/// no-clobber. Windows creates the final path with `CREATE_NEW` and a protected
+/// owner-only DACL, writes and flushes it, and removes a partial file on any
+/// write or validation failure.
+struct PrivateReasoningOutput {
+    path: PathBuf,
+    #[cfg(unix)]
+    staged: tempfile::NamedTempFile,
+}
+
+impl PrivateReasoningOutput {
+    fn prepare(path: &Path) -> CliResult<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(CliError::fatal(
+                    "reasoning export destination already exists; choose a new path (no file is overwritten)",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(CliError::fatal(
+                    "cannot inspect reasoning export destination; check directory permissions and choose a new path",
+                ));
+            }
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| {
+                CliError::fatal(
+                    "cannot create private reasoning export file; check that the output directory exists and is writable",
+                )
+            })?;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| {
+                    CliError::fatal(
+                        "cannot make reasoning export private; check output directory permissions",
+                    )
+                })?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                staged,
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            if !parent.is_dir() {
+                return Err(CliError::fatal(
+                    "cannot create private reasoning export file; check that the output directory exists and is writable",
+                ));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = parent;
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    fn commit(self, bytes: &[u8]) -> CliResult<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+
+            let mut this = self;
+            this.staged
+                .write_all(bytes)
+                .and_then(|()| this.staged.flush())
+                .and_then(|()| this.staged.as_file().sync_all())
+                .map_err(|_| {
+                    CliError::fatal(
+                        "cannot finish private reasoning export; check free space and directory permissions (no output was published)",
+                    )
+                })?;
+            this.staged.persist_noclobber(&this.path).map_err(|_| {
+                CliError::fatal(
+                    "cannot publish reasoning export without replacing a destination; choose a new writable path (existing files are preserved)",
+                )
+            })?;
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+
+            let mut file = match crate::utils::windows_fs::create_private_file(&self.path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(CliError::fatal(
+                        "cannot publish reasoning export without replacing a destination; choose a new writable path (existing files are preserved)",
+                    ));
+                }
+                Err(_) => {
+                    return Err(CliError::fatal(
+                        "cannot create private reasoning export file; check that the output directory exists and is writable",
+                    ));
+                }
+            };
+            let finished = file
+                .write_all(bytes)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_all())
+                .and_then(|()| crate::utils::windows_fs::validate_private(&file));
+            if finished.is_err() {
+                drop(file);
+                let _ = crate::utils::worktree_blob::remove_worktree_entry(&self.path);
+                return Err(CliError::fatal(
+                    "cannot finish private reasoning export; check free space and directory permissions (no output was published)",
+                ));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self, bytes);
+            Err(CliError::fatal(
+                "private opaque reasoning export is unavailable on this platform; use a supported Unix or Windows installation with owner-only file permissions or ACL",
+            )
+            .with_stable_code(StableErrorCode::AgentRawAccessDenied))
+        }
     }
 }
 

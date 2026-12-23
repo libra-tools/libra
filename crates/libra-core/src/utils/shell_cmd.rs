@@ -457,6 +457,202 @@ pub fn build_shell_script(script: &OsStr) -> io::Result<Command> {
     }
 }
 
+/// Build a shell command for Git-compatible foreign commands such as
+/// `mergetool.<tool>.cmd`, `submodule foreach`, and `rebase --exec`.
+///
+/// These commands are POSIX shell snippets by Git contract. On Windows this
+/// prefers Git for Windows' `sh.exe` so `$VAR` expansion and POSIX utilities
+/// work; only when no `sh.exe` can be found does it fall back to cmd.exe.
+pub fn build_git_posix_shell_script(script: &OsStr) -> io::Result<Command> {
+    #[cfg(unix)]
+    {
+        build_shell_script(script)
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(text) = script.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows shell script is not valid UTF-8",
+            ));
+        };
+        let normalized = normalize_git_posix_shell_script(text)?;
+        if let Some(shell) = find_windows_git_posix_shell() {
+            let mut process = Command::new(shell);
+            process.arg("-c").arg(&normalized);
+            Ok(process)
+        } else {
+            Ok(windows_cmd_for_full_line(&windows_git_posix_cmd_payload(
+                &normalized,
+            )))
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = script;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shell command execution is unsupported on this platform",
+        ))
+    }
+}
+
+/// Return `(program, args)` for executing a Git-compatible POSIX shell snippet.
+///
+/// `libra-ai::sandbox::CommandSpec` requires owned strings, so `rebase --exec`
+/// uses this pair to replace the default cmd.exe shell command while retaining
+/// the sandbox's environment and timeout construction.
+pub fn git_posix_shell_invocation(script: &str) -> io::Result<(String, Vec<String>)> {
+    if script.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell script contains an interior NUL byte",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        Ok(("sh".to_string(), vec!["-c".to_string(), script.to_string()]))
+    }
+
+    #[cfg(windows)]
+    {
+        let normalized = normalize_windows_command_text(script);
+        Ok(windows_git_posix_invocation(&normalized))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = script;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shell command execution is unsupported on this platform",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn normalize_git_posix_shell_script(script: &str) -> io::Result<String> {
+    if script.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shell script contains an interior NUL byte",
+        ));
+    }
+    Ok(normalize_windows_command_text(script))
+}
+
+#[cfg(windows)]
+fn find_windows_git_posix_shell() -> Option<std::path::PathBuf> {
+    crate::utils::windows_hooks::find_git_for_windows_script_host("sh.exe")
+        .or_else(|| crate::utils::windows_hooks::find_windows_program_on_path("sh.exe"))
+}
+
+#[cfg(windows)]
+fn windows_git_posix_cmd_payload(script: &str) -> String {
+    let script = match script.trim() {
+        ":" | "true" | "true.exe" => "exit /B 0",
+        "false" | "false.exe" => "exit /B 1",
+        _ => script,
+    };
+    // A redirected cmd.exe would otherwise write legacy OEM/ACP bytes. Switch
+    // its output code page so callers decoding captured output as UTF-8 do not
+    // turn localized diagnostics into replacement-character mojibake.
+    format!("chcp 65001>NUL & {script}")
+}
+
+#[cfg(windows)]
+fn windows_git_posix_invocation(script: &str) -> (String, Vec<String>) {
+    if let Some(shell) = find_windows_git_posix_shell() {
+        return (
+            shell.to_string_lossy().into_owned(),
+            vec!["-c".to_string(), script.to_string()],
+        );
+    }
+    (
+        "cmd.exe".to_string(),
+        vec![
+            "/V:OFF".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            windows_git_posix_cmd_payload(script),
+        ],
+    )
+}
+
+/// Decode captured Windows shell output as UTF-8 first, then by the active
+/// console/OEM/ACP code page. This prevents localized cmd.exe diagnostics from
+/// becoming U+FFFD replacement characters when `from_utf8` fails.
+pub fn decode_windows_command_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Globalization::{CP_UTF8, GetACP, GetOEMCP},
+            System::Console::GetConsoleOutputCP,
+        };
+
+        // SAFETY: all three functions take no pointers and return the active
+        // code-page identifiers.
+        let candidates = unsafe { [GetConsoleOutputCP(), GetOEMCP(), GetACP()] };
+        for code_page in candidates {
+            if code_page != 0
+                && code_page != CP_UTF8
+                && let Some(text) = decode_windows_code_page(bytes, code_page)
+            {
+                return text;
+            }
+        }
+        let (text, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+        text.into_owned()
+    }
+
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+#[cfg(windows)]
+fn decode_windows_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let length = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is live for both calls; the first call only measures the
+    // required UTF-16 count for the requested code page.
+    let required =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), length, null_mut(), 0) };
+    if required <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; required as usize];
+    // SAFETY: `wide` has capacity `required` and `bytes` remains live.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            required,
+        )
+    };
+    if written != required {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide))
+}
+
 /// Quote one argument for interpolation into a platform shell script. Unix
 /// preserves arbitrary non-UTF-8 path bytes inside single quotes; Windows uses
 /// `cmd.exe` double-quote escaping and removes any `\\?\` prefix first.
@@ -637,5 +833,60 @@ mod tests {
         assert!(build_shell_command("echo\0bad", &[]).is_err());
         assert!(build_shell_command("echo", &[OsString::from("bad\0arg")]).is_err());
         assert!(format_windows_shell_command("echo", &[OsString::from("bad\0arg")]).is_err());
+    }
+
+    #[test]
+    fn git_posix_shell_invocation_rejects_nul_and_selects_shell() {
+        assert!(git_posix_shell_invocation("printf ok\0").is_err());
+        let (program, args) =
+            git_posix_shell_invocation("printf '%s' \"$name\" > out").expect("build invocation");
+        #[cfg(unix)]
+        {
+            assert_eq!(program, "sh");
+            assert_eq!(args.first().map(String::as_str), Some("-c"));
+            assert!(args.last().is_some_and(|script| script.contains("$name")));
+        }
+        #[cfg(windows)]
+        {
+            if std::path::Path::new(&program)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("sh.exe"))
+            {
+                assert_eq!(args.first().map(String::as_str), Some("-c"));
+                assert!(args.last().is_some_and(|script| script.contains("$name")));
+            } else {
+                assert_eq!(program, "cmd.exe");
+                assert_eq!(
+                    args.get(..3),
+                    Some(&["/V:OFF".to_string(), "/S".to_string(), "/C".to_string()][..])
+                );
+                assert!(
+                    args.last()
+                        .is_some_and(|script| script.contains("chcp 65001>NUL &"))
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_command_output_decoder_handles_oem_and_acp_bytes() {
+        // GBK bytes for "中文" (CP936, invalid UTF-8) and the Windows-1252
+        // byte for "é" (also invalid UTF-8). Both must decode without the
+        // U+FFFD replacement characters produced by from_utf8_lossy.
+        assert_eq!(
+            decode_windows_code_page(&[0xD6, 0xD0, 0xCE, 0xC4], 936).as_deref(),
+            Some("中文")
+        );
+        assert_eq!(
+            decode_windows_code_page(&[0xE9], 1252).as_deref(),
+            Some("é")
+        );
+        assert_eq!(
+            decode_windows_command_output("valid utf8 中文".as_bytes()),
+            "valid utf8 中文"
+        );
+        let decoded_oem = decode_windows_command_output(&[0xE9]);
+        assert!(!decoded_oem.contains('\u{FFFD}'));
     }
 }

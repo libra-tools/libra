@@ -289,7 +289,13 @@ async fn gaw04_lib_submodule_foreach_sync_set_url_branch_summary_deinit_absorb()
         .await
         .expect("submodule foreach");
     let recorded = fs::read_to_string(&marker).expect("read foreach output");
-    let canonical_super = fs::canonicalize(&super_dir).expect("canonical super");
+    let canonical_super = libra::utils::util::normalize_canonical_path(
+        fs::canonicalize(&super_dir).expect("canonical super"),
+    );
+    assert!(
+        !recorded.contains(r"\\?\"),
+        "foreach toplevel must not leak a Windows verbatim prefix: {recorded:?}"
+    );
     assert_eq!(
         recorded,
         format!("sub|sub|sub|{c2}|{}", canonical_super.display())

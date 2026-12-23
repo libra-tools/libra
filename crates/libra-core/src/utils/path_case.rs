@@ -123,8 +123,12 @@ where
         .collect()
 }
 
-/// Whether two existing paths are the SAME filesystem entry (device+inode on
-/// Unix; best-effort canonicalize equality elsewhere — documented weaker).
+/// Whether two existing paths are the SAME filesystem entry.
+///
+/// Unix compares `(st_dev, st_ino)` and Windows compares the volume serial and
+/// file index of no-follow metadata handles, so distinct symlinks to the same
+/// target remain distinct. Other platforms use best-effort canonicalize
+/// equality.
 pub fn same_file_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -134,13 +138,56 @@ pub fn same_file_entry(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        matches!(
+            (windows_entry_identity(a), windows_entry_identity(b)),
+            (Ok(left), Ok(right)) if left == right
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(ca), Ok(cb)) => ca == cb,
             _ => false,
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_entry_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::{fs::File, os::windows::io::FromRawHandle, ptr};
+
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+    };
+
+    let wide = crate::utils::windows_fs::wide(path.as_os_str())?;
+    // Access mask 0 requests metadata only: this must succeed for dangling
+    // links and does not require read permission on the link target. Opening
+    // with FILE_FLAG_OPEN_REPARSE_POINT matches Unix symlink_metadata
+    // (dev, ino) semantics and never follows a junction or symlink.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned one newly owned valid handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    crate::utils::windows_fs::identity(&file)
 }
 
 /// Whether `candidate` and `tracked` differ only by case and resolve to the
@@ -603,5 +650,102 @@ mod tests {
                 "sync lookup must use the explicit repo dir and honor core.ignorecase={raw}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_file_entry_matches_hard_links_and_case_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Data.txt");
+        let hard_link = dir.path().join("hard.txt");
+        let case_alias = dir.path().join("data.txt");
+        std::fs::write(&original, b"content").unwrap();
+        std::fs::hard_link(&original, &hard_link).unwrap();
+
+        assert!(same_file_entry(&original, &original));
+        assert!(same_file_entry(&original, &hard_link));
+        assert!(
+            std::fs::symlink_metadata(&case_alias).is_ok(),
+            "test temp directory must be case-insensitive on Windows"
+        );
+        assert!(same_file_entry(&original, &case_alias));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_file_entry_keeps_distinct_symlinks_distinct_without_following() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let dangling_target = dir.path().join("missing-target.txt");
+        let first = dir.path().join("first-link");
+        let second = dir.path().join("second-link");
+        let dangling_first = dir.path().join("dangling-first");
+        let dangling_second = dir.path().join("dangling-second");
+        std::fs::write(&target, b"content").unwrap();
+        if let Err(error) = symlink_file(&target, &first) {
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314)
+            {
+                eprintln!("skipping Windows symlink identity test: {error}");
+                return;
+            }
+            panic!("create first symlink: {error}");
+        }
+        symlink_file(&target, &second).expect("create second symlink");
+        symlink_file(&dangling_target, &dangling_first).expect("create first dangling symlink");
+        symlink_file(&dangling_target, &dangling_second).expect("create second dangling symlink");
+
+        assert!(same_file_entry(&first, &first));
+        assert!(
+            !same_file_entry(&first, &second),
+            "two directory entries pointing at the same target are not one entry"
+        );
+        assert!(
+            !same_file_entry(&first, &target),
+            "a symlink and its target have different file identities"
+        );
+        assert!(same_file_entry(&dangling_first, &dangling_first));
+        assert!(
+            !same_file_entry(&dangling_first, &dangling_second),
+            "distinct dangling symlinks must remain distinct without canonicalize"
+        );
+        assert!(
+            std::fs::canonicalize(&dangling_first).is_err(),
+            "fixture must remain dangling"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_file_entry_keeps_distinct_junctions_distinct_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target-dir");
+        std::fs::create_dir(&target).unwrap();
+        let first = dir.path().join("first-junction");
+        let second = dir.path().join("second-junction");
+        for link in [&first, &second] {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(&target)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "create junction {}", link.display());
+        }
+
+        assert!(same_file_entry(&first, &first));
+        assert!(
+            !same_file_entry(&first, &second),
+            "two junctions pointing at one directory are distinct reparse entries"
+        );
+        assert!(
+            !same_file_entry(&first, &target),
+            "a junction and its target have different file identities"
+        );
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
+        std::fs::remove_dir(&target).unwrap();
     }
 }

@@ -4706,6 +4706,16 @@ async fn run_sandboxed_rebase_exec(
         SandboxPermissions::UseDefault,
         None,
     );
+    #[cfg(windows)]
+    {
+        // Git's --exec syntax is POSIX shell, not cmd.exe. Replace only the
+        // program/argv chosen by CommandSpec::shell so the existing task
+        // environment, timeout, and restricted-token sandbox are preserved.
+        let (program, args) = libra_core::utils::shell_cmd::git_posix_shell_invocation(command)
+            .map_err(|error| format!("invalid rebase --exec shell command: {error}"))?;
+        spec.program = program;
+        spec.args = args;
+    }
     spec.env.insert(
         crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV.to_string(),
         "1".to_string(),

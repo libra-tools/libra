@@ -309,6 +309,27 @@ fn assert_clean_status(repo: &Path, context: &str) {
     assert!(text.is_empty(), "{context} left status output: {text:?}");
 }
 
+#[cfg(windows)]
+fn create_dangling_junction(link: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create junction target");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .expect("run mklink /J");
+    assert!(status.success(), "mklink /J failed: {status}");
+    fs::remove_dir(target).expect("remove junction target to make it dangling");
+    assert!(
+        fs::symlink_metadata(link).is_ok(),
+        "dangling junction entry must still exist"
+    );
+    assert!(
+        !link.exists(),
+        "fixture junction must not resolve to an existing target"
+    );
+}
+
 #[test]
 fn core_symlinks_false_materializes_links_as_regular_files_for_checkout_restore_and_reset() {
     let temp = tempdir().expect("tempdir");
@@ -403,6 +424,96 @@ fn untracked_ntfs_junction_is_not_reported_as_modified_tracked_file() {
     );
 
     fs::remove_dir(&junction).expect("remove junction fixture");
+}
+
+#[cfg(windows)]
+#[test]
+fn revert_removes_dangling_directory_junction() {
+    let temp = tempdir().expect("tempdir");
+    let repo = temp.path().join("revert junction repo");
+    init_repo(&repo);
+    commit_file(&repo, "keep.txt", b"base\n", "base commit");
+    commit_file(&repo, "junction", b"tracked file\n", "add junction path");
+
+    let junction = repo.join("junction");
+    fs::remove_file(&junction).expect("replace tracked file with junction");
+    create_dangling_junction(&junction, &temp.path().join("revert-missing-target"));
+
+    let reverted = run_libra(&["revert", "--no-edit", "HEAD"], &repo, &[]);
+    assert_success(&reverted, "revert over dangling junction");
+    assert!(
+        fs::symlink_metadata(&junction).is_err(),
+        "revert must remove the dangling junction entry"
+    );
+    assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "base\n");
+    assert_clean_status(&repo, "revert over dangling junction");
+}
+
+#[cfg(windows)]
+#[test]
+fn stash_apply_removes_dangling_directory_junction() {
+    let temp = tempdir().expect("tempdir");
+    let repo = temp.path().join("stash junction repo");
+    init_repo(&repo);
+    commit_file(&repo, "keep.txt", b"base\n", "base commit");
+
+    let junction = repo.join("junction");
+    let target = temp.path().join("stash-missing-target");
+    create_dangling_junction(&junction, &target);
+    let link_target = fs::read_link(&junction).expect("read junction target");
+    let link_target_bytes = link_target.to_string_lossy();
+    let link_oid = assert_success(
+        &run_libra_with_stdin(
+            &["hash-object", "-w", "--stdin"],
+            &repo,
+            link_target_bytes.as_bytes(),
+        ),
+        "hash junction target bytes",
+    );
+    let cacheinfo = format!("120000,{link_oid},junction");
+    assert_success(
+        &run_libra(
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+            &repo,
+            &[],
+        ),
+        "stage tracked junction path",
+    );
+    assert_success(
+        &run_libra(
+            &["commit", "-s", "--no-gpg-sign", "-m", "add junction path"],
+            &repo,
+            &[],
+        ),
+        "commit tracked junction path",
+    );
+    assert_success(
+        &run_libra(&["update-index", "--force-remove", "junction"], &repo, &[]),
+        "stage junction-path deletion",
+    );
+    assert_success(&run_libra(&["stash", "push"], &repo, &[]), "stash deletion");
+
+    // Stash push restores HEAD as a regular file for core.symlinks=false.
+    // Replace it with the dangling reparse entry so Path::exists() is false.
+    if fs::symlink_metadata(&junction).is_ok() {
+        fs::remove_file(&junction).expect("remove restored link representation");
+    }
+    create_dangling_junction(&junction, &target);
+
+    let applied = run_libra(&["stash", "apply", "--index"], &repo, &[]);
+    assert_success(&applied, "apply stash deletion over dangling junction");
+    assert!(
+        fs::symlink_metadata(&junction).is_err(),
+        "stash apply must remove the dangling junction entry"
+    );
+    let status = assert_success(
+        &run_libra(&["status", "--short"], &repo, &[]),
+        "stash apply over dangling junction status",
+    );
+    assert_eq!(
+        status, "D  junction",
+        "the stashed junction deletion must be restored in the index"
+    );
 }
 
 #[test]

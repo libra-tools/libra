@@ -317,9 +317,12 @@ async fn worktree_paths_by_ref() -> HashMap<String, String> {
             } else {
                 format!("refs/heads/{name}")
             };
-            let path = std::fs::canonicalize(&w.path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(w.path);
+            let path = match std::fs::canonicalize(&w.path) {
+                Ok(canonical) => util::normalize_canonical_path(canonical),
+                Err(_) => util::normalize_canonical_path(std::path::PathBuf::from(w.path)),
+            }
+            .to_string_lossy()
+            .into_owned();
             map.entry(refname).or_insert(path);
         }
     }

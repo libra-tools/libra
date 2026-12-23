@@ -5334,7 +5334,9 @@ impl CleanOrphanRollbackStaging {
                 // Cross-device fallback (e.g. separate `.libra` mount): inspect
                 // without following symlinks and preserve link target / mtime.
                 let meta = fs::symlink_metadata(abs)?;
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink()
+                    || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                {
                     let target = fs::read_link(abs)?;
                     #[cfg(windows)]
                     let is_dir = {
@@ -5342,7 +5344,14 @@ impl CleanOrphanRollbackStaging {
                         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
                         (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
                     };
-                    fs::remove_file(abs)?;
+                    #[cfg(windows)]
+                    if is_dir {
+                        fs::remove_dir(abs)?;
+                    } else {
+                        crate::utils::atomic_write::remove_file_allow_readonly(abs)?;
+                    }
+                    #[cfg(not(windows))]
+                    crate::utils::atomic_write::remove_file_allow_readonly(abs)?;
                     self.moved.push((
                         rel_path.to_string(),
                         CleanStagedKind::Symlink {
@@ -5354,7 +5363,7 @@ impl CleanOrphanRollbackStaging {
                 } else {
                     let modified = meta.modified().ok();
                     fs::copy(abs, &staged)?;
-                    fs::remove_file(abs)?;
+                    crate::utils::atomic_write::remove_file_allow_readonly(abs)?;
                     self.moved.push((
                         rel_path.to_string(),
                         CleanStagedKind::CopiedFile {
@@ -5780,7 +5789,7 @@ where
                     {
                         staging.stage_remove(idx, rel_path, &abs)
                     } else {
-                        match crate::utils::atomic_write::remove_file_allow_readonly(&abs) {
+                        match crate::utils::worktree_blob::remove_worktree_entry(&abs) {
                             Ok(()) => Ok(true),
                             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
                             Err(err) => Err(err),

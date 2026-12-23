@@ -824,9 +824,14 @@ fn upload_pack_advertises_no_filter() -> bool {
 ///
 /// Only these blobs are read, so a `--sparse --filter=blob:none` clone keeps
 /// everything below the root missing until a merge or read asks for it.
-fn materialize_cone_entries() -> Result<(), CloneError> {
+async fn materialize_cone_entries() -> Result<(), CloneError> {
     use git_internal::internal::{index::Index, object::blob::Blob};
 
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|source| CloneError::SetupFailed {
+            message: format!("failed to resolve core.symlinks: {source}"),
+        })?;
     let index =
         Index::load(crate::utils::path::index()).map_err(|source| CloneError::SetupFailed {
             message: format!("failed to read the sparse index: {source}"),
@@ -850,16 +855,17 @@ fn materialize_cone_entries() -> Result<(), CloneError> {
         })?;
         // 0o120000 is a symlink, 0o100755 the executable bit.
         if entry.mode == 0o120000 {
-            #[cfg(unix)]
-            {
-                let target = String::from_utf8_lossy(&blob.data).to_string();
-                let _ = std::fs::remove_file(path);
-                std::os::unix::fs::symlink(&target, path).map_err(|source| {
-                    CloneError::SetupFailed {
-                        message: format!("failed to create the symlink '{}': {source}", entry.name),
-                    }
-                })?;
-            }
+            crate::utils::worktree_blob::materialize_worktree_link(
+                path,
+                &blob.data,
+                symlinks_enabled,
+            )
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!(
+                    "failed to materialize link entry '{}': {source}",
+                    entry.name
+                ),
+            })?;
         } else {
             crate::utils::worktree_blob::write_worktree_blob(
                 path,
@@ -4129,7 +4135,7 @@ async fn clone_into_destination(
 
     if args.sparse && !args.bare && !args.no_checkout {
         apply_sparse_cone_clone().await?;
-        materialize_cone_entries()?;
+        materialize_cone_entries().await?;
         ConfigKv::set("core.sparseCheckout", "true", false)
             .await
             .map_err(|source| CloneError::SetupFailed {
