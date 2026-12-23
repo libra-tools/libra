@@ -1598,7 +1598,10 @@ async fn deinit_clear_submodule_dir(
                 .with_stable_code(StableErrorCode::IoReadFailed));
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink()
+            || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+            || !meta.is_dir()
+        {
             return Err(CliError::fatal(format!(
                 "refusing to clear '{rel_path}': path is not a regular directory"
             ))
@@ -1968,7 +1971,10 @@ fn clear_directory_contents_nofollow_fallback(
 #[cfg(not(unix))]
 fn clear_dir_nofollow_recursive_fallback(dir: &Path) -> std::io::Result<()> {
     let dir_meta = fs::symlink_metadata(dir)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if dir_meta.file_type().is_symlink()
+        || crate::utils::worktree_blob::metadata_is_directory_reparse(&dir_meta)
+        || !dir_meta.is_dir()
+    {
         return Err(std::io::Error::other(format!(
             "refusing to traverse non-directory or symlink '{}'",
             dir.display()
@@ -1978,11 +1984,13 @@ fn clear_dir_nofollow_recursive_fallback(dir: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::other(format!(
-                "refusing to remove symlink '{}' during submodule cleanup",
-                path.display()
-            )));
+        if meta.file_type().is_symlink()
+            || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+        {
+            crate::utils::worktree_blob::remove_worktree_entry(&path).map_err(|err| {
+                std::io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
+            })?;
+            continue;
         }
         if meta.is_dir() {
             clear_dir_nofollow_recursive_fallback(&path)?;
@@ -1990,7 +1998,7 @@ fn clear_dir_nofollow_recursive_fallback(dir: &Path) -> std::io::Result<()> {
                 std::io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
             })?;
         } else {
-            fs::remove_file(&path).map_err(|err| {
+            crate::utils::worktree_blob::remove_worktree_entry(&path).map_err(|err| {
                 std::io::Error::new(err.kind(), format!("'{}': {err}", path.display()))
             })?;
         }
@@ -2010,9 +2018,11 @@ async fn run_foreach(
     let gitlinks = collect_index_gitlinks(&index);
     let ordered = collect_ordered_submodule_paths(&gitmodules, &gitlinks);
     let shell_cmd = args.command.join(" ");
-    let canonical_toplevel = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
+    let canonical_toplevel = util::normalize_canonical_path(
+        workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf()),
+    );
     let toplevel_str = canonical_toplevel.to_string_lossy().into_owned();
 
     for rel_path in ordered {
@@ -2051,15 +2061,16 @@ async fn run_foreach(
         }
 
         #[cfg(windows)]
-        let mut cmd =
-            libra_core::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(&shell_cmd))
-                .map_err(|error| {
-                    CliError::fatal(format!(
-                        "invalid foreach shell command in '{}': {error}",
-                        display_path
-                    ))
-                    .with_stable_code(StableErrorCode::CliInvalidArguments)
-                })?;
+        let mut cmd = libra_core::utils::shell_cmd::build_git_posix_shell_script(
+            std::ffi::OsStr::new(&shell_cmd),
+        )
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "invalid foreach shell command in '{}': {error}",
+                display_path
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
         #[cfg(not(windows))]
         let mut cmd = {
             let mut command = std::process::Command::new("/bin/sh");

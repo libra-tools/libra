@@ -49,16 +49,29 @@ pub enum InstallDirError {
     #[error("entry '{name}' in the install directory is not a regular file")]
     NotRegular { name: String },
     #[error("I/O on '{name}' inside the install directory failed: {detail}")]
-    Io { name: String, detail: String },
+    Io {
+        name: String,
+        detail: String,
+        raw_os_error: Option<i32>,
+    },
 }
 
 impl InstallDirError {
-    /// On Windows the running image can be renamed but not deleted. A sharing
-    /// violation for the backup therefore means cleanup must be deferred to
-    /// the next process, not that the install failed.
+    /// On Windows the running image can be renamed but not deleted. NTFS may
+    /// report `STATUS_CANNOT_DELETE` as either `ERROR_SHARING_VIOLATION` (32)
+    /// or `ERROR_ACCESS_DENIED` (5). Read-only files are already handled by
+    /// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, so both statuses identify a
+    /// running-image backup whose cleanup must be deferred to the next
+    /// process rather than a failed install.
     #[cfg(windows)]
     pub(crate) fn is_sharing_violation(&self) -> bool {
-        matches!(self, Self::Io { detail, .. } if detail.contains("(os error 32)"))
+        matches!(
+            self,
+            Self::Io {
+                raw_os_error: Some(code),
+                ..
+            } if *code == 32 || *code == 5
+        )
     }
 }
 
@@ -117,9 +130,11 @@ mod unix_impl {
     }
 
     fn io_err(name: &str) -> InstallDirError {
+        let error = std::io::Error::last_os_error();
         InstallDirError::Io {
             name: name.to_string(),
-            detail: std::io::Error::last_os_error().to_string(),
+            detail: error.to_string(),
+            raw_os_error: error.raw_os_error(),
         }
     }
 
@@ -256,6 +271,7 @@ mod unix_impl {
                 return Err(InstallDirError::Io {
                     name: name.to_string(),
                     detail: err.to_string(),
+                    raw_os_error: err.raw_os_error(),
                 });
             }
             // SAFETY: fstatat succeeded.
@@ -288,6 +304,7 @@ mod unix_impl {
             let meta = file.metadata().map_err(|e| InstallDirError::Io {
                 name: name.to_string(),
                 detail: e.to_string(),
+                raw_os_error: e.raw_os_error(),
             })?;
             if !meta.is_file() {
                 return Err(InstallDirError::NotRegular {
@@ -299,6 +316,7 @@ mod unix_impl {
                 .map_err(|e| InstallDirError::Io {
                     name: name.to_string(),
                     detail: e.to_string(),
+                    raw_os_error: e.raw_os_error(),
                 })?;
             Ok(Some(bytes))
         }
@@ -327,6 +345,7 @@ mod unix_impl {
                 return Err(InstallDirError::Io {
                     name: name.to_string(),
                     detail: e.to_string(),
+                    raw_os_error: e.raw_os_error(),
                 });
             }
             drop(tmp);
@@ -389,6 +408,7 @@ mod unix_impl {
                 return Err(InstallDirError::Io {
                     name: name.to_string(),
                     detail: err.to_string(),
+                    raw_os_error: err.raw_os_error(),
                 });
             }
             Ok(true)
@@ -399,9 +419,11 @@ mod unix_impl {
             // SAFETY: fsync on the held directory fd.
             let rc = unsafe { libc::fsync(self.dir.as_raw_fd()) };
             if rc != 0 {
+                let error = std::io::Error::last_os_error();
                 return Err(InstallDirError::Io {
                     name: ".".into(),
-                    detail: std::io::Error::last_os_error().to_string(),
+                    detail: error.to_string(),
+                    raw_os_error: error.raw_os_error(),
                 });
             }
             Ok(())
@@ -441,6 +463,7 @@ mod unix_impl {
             Err(InstallDirError::Io {
                 name: FLOORS_LOCK_FILE_NAME.to_string(),
                 detail: "floors lock creation retry loop ended unexpectedly".into(),
+                raw_os_error: None,
             })
         }
 
@@ -453,9 +476,11 @@ mod unix_impl {
             // SAFETY: flock on an owned fd.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
+                let error = std::io::Error::last_os_error();
                 return Err(InstallDirError::Io {
                     name: FLOORS_LOCK_FILE_NAME.to_string(),
-                    detail: std::io::Error::last_os_error().to_string(),
+                    detail: error.to_string(),
+                    raw_os_error: error.raw_os_error(),
                 });
             }
             Ok(UpgradeLock { _file: file })
@@ -476,6 +501,7 @@ mod unix_impl {
                     _ => Err(InstallDirError::Io {
                         name: FLOORS_LOCK_FILE_NAME.to_string(),
                         detail: err.to_string(),
+                        raw_os_error: err.raw_os_error(),
                     }),
                 };
             }
@@ -495,6 +521,7 @@ mod unix_impl {
                     _ => Err(InstallDirError::Io {
                         name: LOCK_FILE_NAME.to_string(),
                         detail: err.to_string(),
+                        raw_os_error: err.raw_os_error(),
                     }),
                 };
             }
@@ -507,9 +534,11 @@ mod unix_impl {
             // SAFETY: flock on an owned fd.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
+                let error = std::io::Error::last_os_error();
                 return Err(InstallDirError::Io {
                     name: LOCK_FILE_NAME.to_string(),
-                    detail: std::io::Error::last_os_error().to_string(),
+                    detail: error.to_string(),
+                    raw_os_error: error.raw_os_error(),
                 });
             }
             Ok(UpgradeLock { _file: file })

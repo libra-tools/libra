@@ -1044,11 +1044,12 @@ fn reset_pathspec_to_head(
                 };
                 crate::utils::index_ext::update_preserving_flags(&mut index, new_entry);
             }
-            None => {
-                if full.exists() {
-                    fs::remove_file(&full).map_err(|e| StashError::WriteObject(e.to_string()))?;
-                }
-            }
+            None => match fs::symlink_metadata(&full) {
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full)
+                    .map_err(|e| StashError::WriteObject(e.to_string()))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StashError::WriteObject(error.to_string())),
+            },
         }
     }
     crate::utils::index_tx::publish(&index, index_path)
@@ -1917,7 +1918,7 @@ async fn apply_stash_commit_inner(
             continue;
         }
         let full_path = workdir.join(path);
-        if full_path.exists() {
+        if fs::symlink_metadata(&full_path).is_ok() {
             let existing = crate::command::calc_file_blob_hash(&full_path)
                 .map_err(|e| StashError::ReadObject(e.to_string()))?;
             if existing != merged_item.id {
@@ -1933,8 +1934,11 @@ async fn apply_stash_commit_inner(
     for path in worktree_files.keys() {
         if !merged_files.contains_key(path) {
             let full_path = workdir.join(path);
-            if full_path.exists() {
-                fs::remove_file(full_path).map_err(|e| StashError::WriteObject(e.to_string()))?;
+            match fs::symlink_metadata(&full_path) {
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path)
+                    .map_err(|e| StashError::WriteObject(e.to_string()))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StashError::WriteObject(error.to_string())),
             }
         }
     }
@@ -2034,7 +2038,7 @@ fn ensure_untracked_restore_paths_clear(
         .map_err(StashError::ReadObject)?;
     let mut conflicts: Vec<String> = files
         .keys()
-        .filter(|path| workdir.join(Path::new(path)).exists())
+        .filter(|path| fs::symlink_metadata(workdir.join(Path::new(path))).is_ok())
         .cloned()
         .collect();
     conflicts.sort();
@@ -2809,8 +2813,11 @@ async fn perform_hard_reset(target_commit_id: &ObjectHash) -> Result<(), String>
     for path in &all_tracked_paths {
         if !files_in_target_tree.contains(path) {
             let full_path = workdir.join(path);
-            if full_path.exists() {
-                fs::remove_file(full_path).map_err(|e| format!("failed to remove file: {e}"))?;
+            match fs::symlink_metadata(&full_path) {
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path)
+                    .map_err(|e| format!("failed to remove file: {e}"))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("failed to inspect file: {error}")),
             }
         }
     }
@@ -2849,7 +2856,10 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                 continue;
             }
 
-            if path.is_dir() {
+            let link_meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let is_link = link_meta.file_type().is_symlink()
+                || crate::utils::worktree_blob::metadata_is_directory_reparse(&link_meta);
+            if link_meta.is_dir() && !is_link {
                 let subtree = build_tree_recursive(&path, git_dir, index, workdir)?;
                 // Skip empty subtrees to avoid Tree serialisation errors
                 if subtree.tree_items.is_empty() {
@@ -2859,8 +2869,7 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                 let subtree_hash = object::write_git_object(git_dir, "tree", &subtree_data)
                     .map_err(|e| e.to_string())?;
                 items.push(TreeItem::new(TreeItemMode::Tree, subtree_hash, file_name));
-            } else if path.is_file() {
-                let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
+            } else if link_meta.file_type().is_file() || is_link {
                 let relative_path = path.strip_prefix(workdir).map_err(|e| {
                     format!(
                         "failed to strip workdir prefix from {}: {e}",
@@ -2878,20 +2887,24 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                 };
 
                 let mtime = Time::from_system_time(
-                    metadata.modified().unwrap_or(std::time::SystemTime::now()),
+                    link_meta.modified().unwrap_or(std::time::SystemTime::now()),
                 );
-                let size = metadata.len() as u32;
+                let size = link_meta.len() as u32;
 
-                if entry.mtime == mtime && entry.size == size {
-                    let mode = tree_item_mode_for_entry(&metadata, Some(entry.mode));
+                if !is_link && entry.mtime == mtime && entry.size == size {
+                    let mode = tree_item_mode_for_entry(&link_meta, Some(entry.mode));
                     items.push(TreeItem::new(mode, entry.hash, file_name));
                     continue;
                 }
 
-                let content = fs::read(&path).map_err(|e| e.to_string())?;
+                let content = if is_link {
+                    crate::command::read_symlink_blob_bytes(&path).map_err(|e| e.to_string())?
+                } else {
+                    fs::read(&path).map_err(|e| e.to_string())?
+                };
                 let blob_hash = object::write_git_object(git_dir, "blob", &content)
                     .map_err(|e| e.to_string())?;
-                let mode = tree_item_mode_for_entry(&metadata, Some(entry.mode));
+                let mode = tree_item_mode_for_entry(&link_meta, Some(entry.mode));
                 items.push(TreeItem::new(mode, blob_hash, file_name));
             }
         }
@@ -3256,10 +3269,17 @@ async fn restore_worktree_to_index(
         let index_key = crate::utils::index_path::normalize(path);
         if index.get(index_key.as_ref(), 0).is_none() {
             let full_path = workdir.join(path);
-            if full_path.exists() {
-                fs::remove_file(&full_path).map_err(|error| {
-                    format!("failed to remove file {}: {error}", full_path.display())
-                })?;
+            match fs::symlink_metadata(&full_path) {
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                    |error| format!("failed to remove file {}: {error}", full_path.display()),
+                )?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "failed to inspect file {}: {error}",
+                        full_path.display()
+                    ));
+                }
             }
         }
     }
@@ -3278,17 +3298,31 @@ fn remove_included_untracked_paths(workdir: &Path, paths: &[PathBuf]) -> Result<
 
     for relative_path in &sorted_paths {
         let full_path = workdir.join(relative_path);
-        if full_path.is_dir() {
-            fs::remove_dir_all(&full_path).map_err(|error| {
-                format!(
-                    "failed to remove directory {}: {error}",
+        match fs::symlink_metadata(&full_path) {
+            Ok(meta)
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) =>
+            {
+                fs::remove_dir_all(&full_path).map_err(|error| {
+                    format!(
+                        "failed to remove directory {}: {error}",
+                        full_path.display()
+                    )
+                })?;
+            }
+            Ok(_) => {
+                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
+                    format!("failed to remove file {}: {error}", full_path.display())
+                })?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect file {}: {error}",
                     full_path.display()
-                )
-            })?;
-        } else if full_path.exists() {
-            fs::remove_file(&full_path).map_err(|error| {
-                format!("failed to remove file {}: {error}", full_path.display())
-            })?;
+                ));
+            }
         }
         remove_empty_parent_dirs(workdir, relative_path)?;
     }

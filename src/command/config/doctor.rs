@@ -19,6 +19,7 @@ use crate::{
     utils::{
         error::{CliError, CliResult},
         output::{OutputConfig, emit_json_data},
+        util,
     },
 };
 
@@ -340,6 +341,7 @@ async fn inspect_redb_scope(scope_dir: &Path, report: &mut Report) -> io::Result
         {
             report.exists = Some(true);
             if let Ok(canonical) = db_path.canonicalize() {
+                let canonical = util::normalize_canonical_path(canonical);
                 report.canonical_path = Some(canonical.to_string_lossy().into_owned());
                 if let Ok(Some(stamp)) = regular_file_stamp(&canonical) {
                     report.size_bytes = Some(stamp.len);
@@ -402,7 +404,7 @@ async fn inspect(path: &Path, report: &mut Report) -> io::Result<()> {
         Err(error) => return Err(error),
         Ok(_) => report.exists = Some(true),
     }
-    let canonical = path.canonicalize()?;
+    let canonical = util::normalize_canonical_path(path.canonicalize()?);
     report.canonical_path = Some(canonical.to_string_lossy().into_owned());
     let before =
         regular_file_stamp(&canonical)?.ok_or_else(|| io::Error::other("target disappeared"))?;
@@ -428,7 +430,11 @@ fn target_unchanged(
     before: &FileStamp,
     before_wal: &Option<FileStamp>,
 ) -> bool {
-    path.canonicalize().ok().as_deref() == Some(canonical)
+    path.canonicalize()
+        .ok()
+        .map(util::normalize_canonical_path)
+        .as_deref()
+        == Some(canonical)
         && regular_file_stamp(canonical).ok().flatten().as_ref() == Some(before)
         && regular_file_stamp(&sidecar(canonical, "-wal")).is_ok_and(|after| &after == before_wal)
 }

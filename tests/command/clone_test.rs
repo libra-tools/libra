@@ -5832,7 +5832,7 @@ fn test_sparse_preflight_merge_pull_rebase_cherry_pick_stash() {
 
 #[test]
 fn test_clone_sparse_cone_materializes_top_level() {
-    use crate::command::{assert_cli_success, run_libra_command};
+    use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_stdin};
 
     let source = tempdir().expect("source");
     let sp = source.path();
@@ -5843,6 +5843,14 @@ fn test_clone_sparse_cone_materializes_top_level() {
     std::fs::create_dir_all(sp.join("sub")).expect("mkdir sub");
     std::fs::write(sp.join("sub/b.txt"), "bee\n").expect("write b");
     assert_cli_success(&run_libra_command(&["add", "-A"], sp), "stage s1");
+    let link_oid = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], sp, "a.txt");
+    assert_cli_success(&link_oid, "hash top-level symlink target");
+    let link_oid = String::from_utf8_lossy(&link_oid.stdout).trim().to_string();
+    let cacheinfo = format!("120000,{link_oid},link.txt");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--add", "--cacheinfo", &cacheinfo], sp),
+        "stage top-level symlink entry",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "s1", "--no-verify"], sp),
         "commit s1",
@@ -5882,6 +5890,26 @@ fn test_clone_sparse_cone_materializes_top_level() {
         s2_a,
         "AC3: the top-level file matches HEAD"
     );
+    let link = d.join("link.txt");
+    let link_meta =
+        fs::symlink_metadata(&link).expect("top-level symlink entry must be materialized");
+    #[cfg(windows)]
+    {
+        assert!(
+            link_meta.is_file(),
+            "core.symlinks=false writes a regular file"
+        );
+        assert!(!link_meta.file_type().is_symlink());
+        assert_eq!(fs::read(&link).expect("read materialized link"), b"a.txt");
+    }
+    #[cfg(unix)]
+    {
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&link).expect("read link target"),
+            Path::new("a.txt")
+        );
+    }
     assert!(
         !d.join("sub").exists(),
         "AC4: the nested directory stays out"
@@ -5891,12 +5919,17 @@ fn test_clone_sparse_cone_materializes_top_level() {
     assert_cli_success(&listed, "AC5: ls-files");
     assert_eq!(
         String::from_utf8_lossy(&listed.stdout),
-        "H a.txt\nS sub/b.txt\n",
+        "H a.txt\nH link.txt\nS sub/b.txt\n",
         "AC5"
     );
 
-    let status = run_libra_command(&["status"], &d);
-    assert_cli_success(&status, "AC6: status");
+    let status = run_libra_command(&["status", "--porcelain"], &d);
+    assert_cli_success(&status, "AC6: status --porcelain");
+    assert!(
+        status.stdout.is_empty(),
+        "AC6: sparse clone with top-level link entry must have clean status: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
     assert!(
         !String::from_utf8_lossy(&status.stderr)
             .contains("core.sparseCheckout=true is not supported"),

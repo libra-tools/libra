@@ -898,14 +898,21 @@ async fn resolve_rev_parse(
 
     if args.show_prefix {
         let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
-        let cwd = util::cur_dir();
+        let (cwd, worktree_root) = normalized_worktree_paths(&storage);
         let prefix = cwd
-            .strip_prefix(storage.parent().unwrap_or(&storage))
-            .unwrap_or(&cwd);
-        let value = if prefix.as_os_str().is_empty() {
+            .strip_prefix(&worktree_root)
+            .map(|prefix| {
+                prefix
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        let value = if prefix.is_empty() {
             String::new()
         } else {
-            format!("{}/", prefix.display())
+            format!("{prefix}/")
         };
         return Ok(RevParseOutput {
             mode: "show_prefix",
@@ -916,15 +923,12 @@ async fn resolve_rev_parse(
 
     if args.show_cdup {
         let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
-        let worktree_root = storage.parent().unwrap_or(&storage);
-        let cwd = util::cur_dir();
-        let value = if cwd == *worktree_root {
-            String::new()
-        } else {
-            let rel = cwd.strip_prefix(worktree_root).unwrap_or(&cwd);
-            let depth = rel.components().count();
-            "../".repeat(depth)
-        };
+        let (cwd, worktree_root) = normalized_worktree_paths(&storage);
+        let depth = cwd
+            .strip_prefix(&worktree_root)
+            .map(|relative| relative.components().count())
+            .unwrap_or(0);
+        let value = "../".repeat(depth);
         return Ok(RevParseOutput {
             mode: "show_cdup",
             input: None,
@@ -1341,6 +1345,23 @@ fn is_shallow_repository() -> CliResult<bool> {
     }
 }
 
+/// Return canonicalized, comparison-normalized `(cwd, worktree_root)` paths.
+///
+/// Windows `canonicalize` emits `\\?\` prefixes and drive letters may differ
+/// in case, so strip and normalize both sides before prefix/component
+/// arithmetic. The normalized values are never used for filesystem access.
+fn normalized_worktree_paths(storage: &Path) -> (PathBuf, PathBuf) {
+    let worktree_root = storage.parent().unwrap_or(storage);
+    let cwd = util::cur_dir();
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let worktree_root =
+        fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+    (
+        util::normalize_path_for_comparison(&cwd),
+        util::normalize_path_for_comparison(&worktree_root),
+    )
+}
+
 async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
     if is_bare_repository().await? {
         return Err(CliError::fatal("this operation must be run in a work tree")
@@ -1349,20 +1370,21 @@ async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
     let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
     let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
     if workdir == storage {
-        let storage = fs::canonicalize(&storage).map_err(|error| {
-            CliError::io(format!(
-                "failed to resolve repository storage path '{}': {error}",
-                storage.display()
-            ))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
+        let storage =
+            util::normalize_canonical_path(fs::canonicalize(&storage).map_err(|error| {
+                CliError::io(format!(
+                    "failed to resolve repository storage path '{}': {error}",
+                    storage.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?);
 
         return storage
             .parent()
             .map(PathBuf::from)
             .ok_or_else(CliError::repo_not_found);
     }
-    Ok(workdir)
+    Ok(util::normalize_canonical_path(workdir))
 }
 
 /// Resolve `rev-parse --git-path <path>` according to ADR-I1053-01:

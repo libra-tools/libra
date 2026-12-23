@@ -234,18 +234,48 @@ fn pkce_challenge(verifier: &str) -> String {
 }
 
 fn browser_open(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let cmd = ("open", vec![url]);
     #[cfg(target_os = "windows")]
-    let cmd = ("cmd", vec!["/C", "start", "", url]);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let cmd = ("xdg-open", vec![url]);
+    {
+        use std::os::windows::process::CommandExt as _;
 
-    Command::new(cmd.0)
-        .args(cmd.1)
-        .spawn()
-        .map(|_| true)
-        .unwrap_or(false)
+        let Ok(url_arg) = windows_browser_url_argument(url) else {
+            return false;
+        };
+        let mut cmd = Command::new("cmd");
+        // `start` consumes the first quoted argument as the window title.
+        // Pass the escaped OAuth URL as one raw argument so cmd.exe cannot
+        // split its query string at `&` before handing it to the browser.
+        cmd.arg("/C").arg("start").arg("").raw_arg(url_arg);
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn().map(|_| true).unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| true)
+            .unwrap_or(false)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| true)
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_browser_url_argument(url: &str) -> std::io::Result<String> {
+    libra_core::utils::shell_cmd::escape_windows_cmd_arg(url)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
 }
 
 async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> CliResult<String> {
@@ -586,6 +616,20 @@ mod tests {
                 .bytes()
                 .all(|byte| { byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' })
         );
+    }
+
+    #[test]
+    fn windows_browser_url_keeps_ampersand_query_parameters_intact() {
+        let url = "https://libra.tools/cli/authorize?user_code=ABCDEFGH&callback_port=51234&state=s3cr3t&code_challenge=pkce-challenge";
+        let escaped = windows_browser_url_argument(url).expect("escape Windows browser URL");
+        assert_eq!(escaped, format!("\"{url}\""));
+        assert!(
+            escaped.contains(
+                "?user_code=ABCDEFGH&callback_port=51234&state=s3cr3t&code_challenge=pkce-challenge"
+            ),
+            "all OAuth query parameters must remain in the single start argument: {escaped}"
+        );
+        assert!(windows_browser_url_argument("https://libra.tools/a\nb").is_err());
     }
 }
 

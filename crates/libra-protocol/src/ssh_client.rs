@@ -1162,7 +1162,10 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
             "userknownhostsfile" if !known_hosts_seen => {
                 known_hosts_seen = true;
                 let first = first_ssh_config_path_value(value);
-                if first.eq_ignore_ascii_case("none") || first == "/dev/null" {
+                if first.eq_ignore_ascii_case("none")
+                    || first == "/dev/null"
+                    || (cfg!(windows) && is_windows_nul_device_path(&first))
+                {
                     known_hosts = KnownHostsDestination::Disabled;
                 } else if !first.is_empty() {
                     let home = home_directory().unwrap_or_default();
@@ -1192,6 +1195,24 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
         strict_host_key_checking,
         proxy_active,
     })
+}
+
+/// Recognize Win32's null device as OpenSSH reports it from `ssh -G` on
+/// Windows. OpenSSH treats `NUL`, `NUL:`, and the explicit `\\.\NUL` device
+/// spelling as a disabled known-hosts destination.
+fn is_windows_nul_device_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    let trimmed = trimmed
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if trimmed.eq_ignore_ascii_case("nul") || trimmed.eq_ignore_ascii_case("nul:") {
+        return true;
+    }
+    trimmed
+        .strip_prefix(r"\\.\")
+        .or_else(|| trimmed.strip_prefix("//./"))
+        .is_some_and(|rest| rest.eq_ignore_ascii_case("nul") || rest.eq_ignore_ascii_case("nul:"))
 }
 
 /// Cryptographically wire-validated SSH host-key candidate (ADR-SHK-04, SHK-05/06).
@@ -1390,7 +1411,10 @@ fn append_known_hosts_entries(path: &std::path::Path, entries: &[String]) -> io:
     if entries.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent)?;
     }
     let needs_leading_newline = match std::fs::File::open(path) {
@@ -5288,6 +5312,68 @@ identityfile ~/.ssh/id_ed25519
         .expect("hostname must parse");
         assert_eq!(target_devnull.known_hosts, KnownHostsDestination::Disabled);
         assert!(!target_devnull.allows_interactive_host_key_confirmation());
+    }
+
+    #[test]
+    fn windows_nul_known_hosts_device_spellings_are_recognized() {
+        for value in [
+            "NUL",
+            "nul",
+            "NuL:",
+            r"\\.\NUL",
+            r"\\.\nul:",
+            "//./NUL",
+            r#""\\.\NUL""#,
+        ] {
+            assert!(
+                is_windows_nul_device_path(value),
+                "{value:?} must be recognized as Win32 NUL"
+            );
+        }
+        for value in ["none", "/dev/null", r"C:\Temp\NUL", r"\\.\NUL-file"] {
+            assert!(
+                !is_windows_nul_device_path(value),
+                "{value:?} must not be treated as bare Win32 NUL"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_ssh_g_output_treats_windows_nul_known_hosts_as_disabled() {
+        for spelling in ["NUL", "NUL:", r"\\.\NUL", r"\\.\nul:"] {
+            let target = parse_ssh_g_output(
+                &format!(
+                    "hostname example.com\nport 22\nstricthostkeychecking ask\nuserknownhostsfile {spelling}\n"
+                ),
+                22,
+            )
+            .expect("hostname must parse");
+            assert_eq!(
+                target.known_hosts,
+                KnownHostsDestination::Disabled,
+                "UserKnownHostsFile {spelling}"
+            );
+            assert!(!target.allows_interactive_host_key_confirmation());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn append_known_hosts_to_bare_filename_skips_empty_parent() {
+        let name = format!(".libra-known-hosts-bare-parent-{}.tmp", std::process::id());
+        let path = std::path::Path::new(&name);
+        assert!(
+            path.parent()
+                .is_some_and(|parent| parent.as_os_str().is_empty()),
+            "fixture must exercise the empty-parent path"
+        );
+        let entries = vec!["example.com ssh-ed25519 AAAA".to_string()];
+        append_known_hosts_entries(path, &entries)
+            .expect("bare filename must not create_dir_all on an empty parent");
+        let written = std::fs::read_to_string(path).expect("read appended bare known_hosts");
+        assert!(written.contains("example.com ssh-ed25519 AAAA"));
+        std::fs::remove_file(path).expect("remove bare known_hosts fixture");
     }
 
     #[test]

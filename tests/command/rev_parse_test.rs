@@ -12,6 +12,10 @@ use super::*;
 /// the canonical worktree root.
 fn assert_show_toplevel_stdout_eq(output: &std::process::Output, expected: &std::path::Path) {
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.trim().starts_with(r"\\?\"),
+        "--show-toplevel leaked a Windows verbatim prefix: {stdout:?}"
+    );
     let actual = std::path::PathBuf::from(stdout.trim());
     assert_eq!(
         actual
@@ -824,6 +828,16 @@ fn test_rev_parse_show_prefix_in_subdir() {
         "src/",
         "show-prefix in subdir should be 'src/'"
     );
+
+    let nested = subdir.join("nested");
+    std::fs::create_dir_all(&nested).expect("create nested subdir");
+    let nested_output = run_libra_command(&["rev-parse", "--show-prefix"], &nested);
+    assert_cli_success(&nested_output, "rev-parse --show-prefix in nested subdir");
+    assert_eq!(
+        String::from_utf8_lossy(&nested_output.stdout).trim(),
+        "src/nested/",
+        "show-prefix components must use '/' separators"
+    );
 }
 
 #[test]
@@ -847,6 +861,41 @@ fn test_rev_parse_show_cdup_in_subdir() {
         stdout.trim(),
         "../../",
         "show-cdup in a/b should be '../../'"
+    );
+
+    let deeper = subdir.join("c");
+    std::fs::create_dir_all(&deeper).expect("create deeper subdir");
+    let deeper_output = run_libra_command(&["rev-parse", "--show-cdup"], &deeper);
+    assert_cli_success(&deeper_output, "rev-parse --show-cdup in a/b/c");
+    assert_eq!(
+        String::from_utf8_lossy(&deeper_output.stdout).trim(),
+        "../../../",
+        "show-cdup depth must follow the normalized relative path"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_rev_parse_show_prefix_and_cdup_normalize_case_alias_cwd() {
+    let repo = create_committed_repo_via_cli();
+    let actual = repo.path().join("CaseDir").join("SubDir");
+    std::fs::create_dir_all(&actual).expect("create mixed-case subdir");
+    let alias = repo.path().join("casedir").join("subdir");
+
+    let prefix = run_libra_command(&["rev-parse", "--show-prefix"], &alias);
+    assert_cli_success(&prefix, "show-prefix through Windows case alias");
+    assert_eq!(
+        String::from_utf8_lossy(&prefix.stdout).trim(),
+        "CaseDir/SubDir/",
+        "canonicalized cwd must match canonicalized worktree root"
+    );
+
+    let cdup = run_libra_command(&["rev-parse", "--show-cdup"], &alias);
+    assert_cli_success(&cdup, "show-cdup through Windows case alias");
+    assert_eq!(
+        String::from_utf8_lossy(&cdup.stdout).trim(),
+        "../../",
+        "case-only cwd differences must not inflate cdup depth"
     );
 }
 

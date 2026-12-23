@@ -2918,19 +2918,14 @@ fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<Strin
             Err(_) => canonicalize_typed_value(value, ConfigValueType::Bool),
         },
         ConfigValueType::Path => {
-            // git --path: expand a leading `~`/`~/` to the home directory.
-            // `~user` expansion is not supported (returned unchanged).
-            if value == "~"
-                && let Some(home) = crate::utils::util::home_dir()
-            {
-                return Ok(home.to_string_lossy().into_owned());
-            }
-            if let Some(rest) = value.strip_prefix("~/")
-                && let Some(home) = crate::utils::util::home_dir()
-            {
-                return Ok(home.join(rest).to_string_lossy().into_owned());
-            }
-            Ok(value.to_string())
+            // Git --path: expand a leading `~`, `~/`, or `~\` against the
+            // home directory. `~user` expansion remains unsupported.
+            Ok(crate::utils::util::expand_tilde_with_home(
+                value,
+                crate::utils::util::home_dir().as_deref(),
+            )
+            .to_string_lossy()
+            .into_owned())
         }
         ConfigValueType::Color => {
             crate::utils::config_color::parse_color_value(value).map_err(|error| {

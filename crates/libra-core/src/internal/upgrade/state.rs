@@ -737,6 +737,7 @@ pub fn record_acceptance_floors(
             source: InstallDirError::Io {
                 name: FLOORS_FILE_NAME.to_string(),
                 detail: "could not spawn the floors-merge worker".into(),
+                raw_os_error: None,
             },
         });
     }
@@ -778,6 +779,7 @@ pub fn record_acceptance_floors(
                                  main-lock fallback was unavailable; this attempt's floors were \
                                  not persisted"
                             .into(),
+                        raw_os_error: None,
                     },
                 }),
             }

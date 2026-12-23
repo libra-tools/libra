@@ -2870,6 +2870,70 @@ async fn test_config_typed_get() {
     assert_eq!(String::from_utf8_lossy(&e.stdout).trim(), "false");
 }
 
+#[test]
+fn test_config_typed_path_expands_windows_tilde() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
+    let raw = r"~\.gitignore";
+    let expected = p.join(".libra-test-home").join(".gitignore");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "path.winRead", raw], p),
+        "store raw Windows-tilde path",
+    );
+    let read = run_libra_command(
+        &["config", "--local", "--type=path", "--get", "path.winRead"],
+        p,
+    );
+    assert_cli_success(&read, "--type=path expands ~\\");
+    assert_eq!(
+        std::path::PathBuf::from(String::from_utf8_lossy(&read.stdout).trim()),
+        expected,
+        "`~\\...` must expand to the home directory, not remain literal"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "--path", "path.winWrite", raw], p),
+        "--path set expands ~\\",
+    );
+    let stored = run_libra_command(&["config", "--local", "--get", "path.winWrite"], p);
+    assert_cli_success(&stored, "read expanded stored path");
+    assert_eq!(
+        std::path::PathBuf::from(String::from_utf8_lossy(&stored.stdout).trim()),
+        expected
+    );
+}
+
+#[test]
+fn test_config_doctor_canonical_path_avoids_windows_verbatim_prefix() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "--global",
+                "user.email",
+                "doctor@example.com",
+            ],
+            p,
+        ),
+        "create global config for doctor",
+    );
+    let doctor = run_libra_command(&["--json", "config", "doctor", "--global-schema"], p);
+    assert_cli_success(&doctor, "config doctor --global-schema");
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let canonical = report["data"]["canonical_path"]
+        .as_str()
+        .expect("doctor must report the canonical global config path");
+    assert!(
+        !canonical.starts_with(r"\\?\"),
+        "config doctor canonical_path leaked a Windows verbatim prefix: {canonical}"
+    );
+}
+
 /// `--type=<bool|int|path>` (and the `--bool`/`--int`/`--path` shortcuts) also
 /// apply when SETTING: the value is validated and canonicalized before storage,
 /// matching `git config --type` (e.g. `yes` → `true`, `1k` → `1024`). An
