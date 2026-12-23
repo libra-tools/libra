@@ -3,6 +3,8 @@
 //! These tests run against local loopback LFS servers and isolate HOME/XDG config
 //! under the temporary workspace so they never touch the user's profile or vault.
 
+#![recursion_limit = "256"]
+
 use std::{
     collections::HashMap,
     fs,
