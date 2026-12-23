@@ -1537,6 +1537,21 @@ pub fn try_lock(file: &File) -> io::Result<bool> {
     Err(error)
 }
 
+/// Release the byte-zero exclusive lock acquired by [`try_lock`] or
+/// [`lock_blocking`]. A `LockFileEx` lock is also released when its handle
+/// closes; this exists for callers that keep the handle alive after unlocking.
+pub fn unlock(file: &File) -> io::Result<()> {
+    // SAFETY: `OVERLAPPED` is zeroed for byte zero, matching `try_lock`.
+    let mut offset: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `offset` is a zeroed `OVERLAPPED` for byte zero and `file` is a live handle.
+    let result = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut offset) };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Return `true` when a live exclusive lock over the requested byte range
 /// conflicts with an existing lock held by another process. A successful probe
 /// immediately unlocks before returning `false`.
@@ -1855,6 +1870,9 @@ mod tests {
         let second = open_private_lock_at(&private, OsStr::new("lock")).unwrap();
         assert!(try_lock(&first).unwrap());
         assert!(!try_lock(&second).unwrap());
+        unlock(&first).unwrap();
+        assert!(try_lock(&second).unwrap());
+        unlock(&second).unwrap();
         drop(first);
         assert!(try_lock(&second).unwrap());
     }

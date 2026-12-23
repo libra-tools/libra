@@ -2419,16 +2419,64 @@ async fn sr08c_rejects_chained_multihop_symlink_escape_cycles_backslash_and_forb
                 ok_target.to_str().expect("utf8"),
             ],
         );
-        assert!(
-            out.status.success(),
-            "valid multi-hop symlink chain should succeed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            fs::read(ok_target.join("a/l1")).expect("read via valid chain"),
-            b"ok-target\n"
-        );
+        // Windows can refuse symlink creation (`ERROR_PRIVILEGE_NOT_HELD`, 1314)
+        // when Developer Mode is off and the process is not elevated. Restore
+        // must then fail explicitly with that actionable error instead of
+        // silently dropping the links.
+        #[cfg(windows)]
+        let symlinks_supported = {
+            let probe_target = home.join("symlink-probe-target");
+            let probe_link = home.join("symlink-probe-link");
+            fs::write(&probe_target, b"probe").expect("write symlink probe target");
+            let refused = std::os::windows::fs::symlink_file(&probe_target, &probe_link)
+                .err()
+                .is_some_and(|error| error.raw_os_error() == Some(1314));
+            let _ = fs::remove_file(&probe_link);
+            let _ = fs::remove_file(&probe_target);
+            !refused
+        };
+        #[cfg(not(windows))]
+        let symlinks_supported = true;
+
+        if symlinks_supported {
+            assert!(
+                out.status.success(),
+                "valid multi-hop symlink chain should succeed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                fs::symlink_metadata(ok_target.join("a/l1"))
+                    .expect("stat materialized symlink")
+                    .file_type()
+                    .is_symlink(),
+                "the restored chain must be a real symlink"
+            );
+            assert_eq!(
+                fs::read_link(ok_target.join("a/l2"))
+                    .expect("read_link l2")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                "../README.md"
+            );
+            assert_eq!(
+                fs::read(ok_target.join("a/l1")).expect("read via valid chain"),
+                b"ok-target\n"
+            );
+        } else {
+            assert!(
+                !out.status.success(),
+                "a refused symlink must fail explicitly, never be silently dropped"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("ERROR_PRIVILEGE_NOT_HELD") && err.contains("1314"),
+                "expected the actionable symlink privilege error, got: {err}"
+            );
+            assert!(
+                !ok_target.exists(),
+                "a refused symlink restore must leave no target directory"
+            );
+        }
     }
 }
 

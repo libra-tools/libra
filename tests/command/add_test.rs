@@ -2627,19 +2627,28 @@ fn test_literal_pathspecs_global_add_matrix() {
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
-    fs::write(p.join("x.txt"), "x\n").unwrap();
-    fs::write(p.join("*.txt"), "star\n").unwrap();
+    // NTFS forbids `*.txt`, so Windows uses `[a].txt`: a valid file name that
+    // is still a real glob metacharacter (`[a]` matches `a.txt`).
+    #[cfg(unix)]
+    let (literal_name, glob_match_name) = ("*.txt", "x.txt");
+    #[cfg(not(unix))]
+    let (literal_name, glob_match_name) = ("[a].txt", "a.txt");
+    fs::write(p.join(glob_match_name), "x\n").unwrap();
+    fs::write(p.join(literal_name), "star\n").unwrap();
 
-    // L4: literal mode only stages the file named `*.txt`.
-    let out = run_libra_command(&["--literal-pathspecs", "add", "--", "*.txt"], p);
+    // L4: literal mode only stages the file literally named like the pattern.
+    let out = run_libra_command(&["--literal-pathspecs", "add", "--", literal_name], p);
     assert_cli_success(&out, "L4 literal add");
     let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
     let names = String::from_utf8_lossy(&cached.stdout);
-    assert!(names.contains("*.txt"), "{names}");
-    assert!(!names.contains("x.txt"), "{names}");
+    assert!(names.contains(literal_name), "{names}");
+    assert!(!names.contains(glob_match_name), "{names}");
 
     // L8: flag after the subcommand is accepted.
-    let after = run_libra_command(&["add", "--literal-pathspecs", "-n", "--", "x.txt"], p);
+    let after = run_libra_command(
+        &["add", "--literal-pathspecs", "-n", "--", glob_match_name],
+        p,
+    );
     assert_cli_success(&after, "L8 flag after subcommand");
 
     // L7: --no-literal-pathspecs restores glob.
@@ -2650,14 +2659,14 @@ fn test_literal_pathspecs_global_add_matrix() {
             "add",
             "-n",
             "--",
-            "*.txt",
+            literal_name,
         ],
         p,
     );
     assert_cli_success(&restored, "L7 restore glob");
     let preview = String::from_utf8_lossy(&restored.stdout);
     assert!(
-        preview.contains("x.txt") || preview.contains("*.txt"),
+        preview.contains(glob_match_name) || preview.contains(literal_name),
         "L7 glob preview: {preview}"
     );
 }
@@ -4246,14 +4255,20 @@ fn test_add_pathspec_from_file_cquote() {
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
-    fs::write(p.join("qu\"ote.txt"), "q\n").unwrap();
+    // NTFS forbids `"` in file names; Windows exercises the same C-quote
+    // decoder with an octal UTF-8 escape that yields `caf\u{e9}.txt`.
+    #[cfg(unix)]
+    let (decoded_name, quoted_line) = ("qu\"ote.txt", "\"qu\\\"ote.txt\"\n");
+    #[cfg(not(unix))]
+    let (decoded_name, quoted_line) = ("caf\u{e9}.txt", "\"caf\\303\\251.txt\"\n");
+    fs::write(p.join(decoded_name), "q\n").unwrap();
     fs::write(p.join("we ird.txt"), "w\n").unwrap();
 
     // P6: C-quoted lines decode to the real file names.
     let out = run_libra_command_with_stdin(
         &["add", "--pathspec-from-file=-"],
         p,
-        "\"qu\\\"ote.txt\"\n\"we ird.txt\"\n",
+        &format!("{quoted_line}\"we ird.txt\"\n"),
     );
     assert!(
         out.status.success(),
@@ -4262,7 +4277,10 @@ fn test_add_pathspec_from_file_cquote() {
     );
     let index_bytes = fs::read(p.join(".libra/index")).unwrap();
     let staged = |needle: &[u8]| index_bytes.windows(needle.len()).any(|w| w == needle);
-    assert!(staged(b"qu\"ote.txt"), "the quoted name must be staged");
+    assert!(
+        staged(decoded_name.as_bytes()),
+        "the quoted name must be staged"
+    );
     assert!(staged(b"we ird.txt"), "the spaced name must be staged");
 
     // P7: an unterminated quote is 128 with a from-file diagnostic, zero writes.

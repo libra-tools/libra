@@ -259,7 +259,7 @@ async fn ordinary_lfs_server_falls_back_to_full_transfer() {
             .download_object(&wrong_oid, data.len() as u64, &dest, None)
             .await
             .expect_err("incorrect object bytes must fail checksum verification");
-        assert!(error.to_string().contains("Checksum mismatch"), "{error:#}");
+        assert!(error.to_string().contains("checksum mismatch"), "{error:#}");
         assert_eq!(
             fs::read_to_string(&dest).unwrap(),
             libra::utils::lfs::format_pointer_string(&wrong_oid, data.len() as u64),
@@ -1592,10 +1592,13 @@ async fn prior_chunk_cli_upload_consumes_cached_layout_and_rejects_source_change
             "/repo.git/info/lfs/libra/media/v1/manifests/{id}/chunks/{hash}",
             put({
                 let puts = puts.clone();
-                move || {
+                // Drain the chunk body before answering: responding while the
+                // request body is still unread aborts the connection on Windows.
+                move |body: Bytes| {
                     let puts = puts.clone();
                     async move {
                         puts.fetch_add(1, Ordering::SeqCst);
+                        let _ = body;
                         StatusCode::NO_CONTENT
                     }
                 }

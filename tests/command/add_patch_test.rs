@@ -9,6 +9,19 @@ use super::{
     run_libra_command, run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
 };
 
+/// Editor command for `add -p` hunk editing. Windows gets a `.cmd` wrapper
+/// (PowerShell performs the edit) because `python3` may resolve to the Windows
+/// Store stub and the editor path is handed to `cmd.exe`.
+#[cfg(windows)]
+fn windows_hunk_editor(dir: &Path, name: &str, powershell: &str) -> String {
+    let path = dir.join(name).with_extension("cmd");
+    let script = format!(
+        "@echo off\r\nset \"LIBRA_EDIT_FILE=%~1\"\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"{powershell}\"\r\n"
+    );
+    fs::write(&path, script).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
 fn create_committed_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     init_repo_via_cli(repo.path());
@@ -533,6 +546,8 @@ fn test_t3701_selective_multi_file_tc0042() {
 fn test_add_patch_edit_hunk_matrix() {
     let repo = create_committed_repo();
     let root = repo.path();
+    #[cfg(windows)]
+    let editor_dir = tempdir().expect("editor dir");
     commit_file(root, "e.txt", "line 1\nline 2\nline 3\n", "e-base");
     fs::write(root.join("e.txt"), "line 1\nEDIT-ME\nline 3\n").unwrap();
 
@@ -553,15 +568,22 @@ fn test_add_patch_edit_hunk_matrix() {
 
     // E2: rewrite the `+` line; line numbers are recounted on parse.
     fs::write(root.join("e.txt"), "line 1\nEDIT-ME\nline 3\n").unwrap();
-    let e2 = run_libra_command_with_stdin_and_env(
-        &["add", "-p", "e.txt"],
-        root,
-        "e\n",
-        &[(
-            "GIT_EDITOR",
-            "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace('+EDIT-ME','+EDITED'))\"",
-        )],
-    );
+    let e2 = {
+        #[cfg(unix)]
+        let editor = "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace('+EDIT-ME','+EDITED'))\"".to_string();
+        #[cfg(windows)]
+        let editor = windows_hunk_editor(
+            editor_dir.path(),
+            "edit-hunk-e2",
+            "$p=$env:LIBRA_EDIT_FILE; $t=[IO.File]::ReadAllText($p); [IO.File]::WriteAllText($p, $t.Replace('+EDIT-ME','+EDITED'))",
+        );
+        run_libra_command_with_stdin_and_env(
+            &["add", "-p", "e.txt"],
+            root,
+            "e\n",
+            &[("GIT_EDITOR", editor.as_str())],
+        )
+    };
     assert_cli_success(&e2, "E2");
     let cached = cached_diff(root);
     assert!(cached.contains("+EDITED"), "{cached}");
@@ -570,15 +592,23 @@ fn test_add_patch_edit_hunk_matrix() {
 
     // E3: garbage edit, `n` discards.
     fs::write(root.join("e.txt"), "line 1\nEDIT-ME\nline 3\n").unwrap();
-    let e3 = run_libra_command_with_stdin_and_env(
-        &["add", "-p", "e.txt"],
-        root,
-        "e\nn\nq\n",
-        &[(
-            "GIT_EDITOR",
-            "python3 -c \"import sys; open(sys.argv[1],'w').write('not a hunk\\n')\"",
-        )],
-    );
+    let e3 = {
+        #[cfg(unix)]
+        let editor =
+            "python3 -c \"import sys; open(sys.argv[1],'w').write('not a hunk\\n')\"".to_string();
+        #[cfg(windows)]
+        let editor = windows_hunk_editor(
+            editor_dir.path(),
+            "edit-hunk-e3",
+            "[IO.File]::WriteAllText($env:LIBRA_EDIT_FILE, 'not a hunk' + [string][char]10)",
+        );
+        run_libra_command_with_stdin_and_env(
+            &["add", "-p", "e.txt"],
+            root,
+            "e\nn\nq\n",
+            &[("GIT_EDITOR", editor.as_str())],
+        )
+    };
     assert_cli_success(&e3, "E3");
     assert!(
         stdout(&e3).contains(
@@ -594,15 +624,22 @@ fn test_add_patch_edit_hunk_matrix() {
     );
 
     // E4: emptying the buffer aborts the edit (hunk left unchanged).
-    let e4 = run_libra_command_with_stdin_and_env(
-        &["add", "-p", "e.txt"],
-        root,
-        "e\nq\n",
-        &[(
-            "GIT_EDITOR",
-            "python3 -c \"import sys; open(sys.argv[1],'w').close()\"",
-        )],
-    );
+    let e4 = {
+        #[cfg(unix)]
+        let editor = "python3 -c \"import sys; open(sys.argv[1],'w').close()\"".to_string();
+        #[cfg(windows)]
+        let editor = windows_hunk_editor(
+            editor_dir.path(),
+            "edit-hunk-e4",
+            "[IO.File]::WriteAllText($env:LIBRA_EDIT_FILE, '')",
+        );
+        run_libra_command_with_stdin_and_env(
+            &["add", "-p", "e.txt"],
+            root,
+            "e\nq\n",
+            &[("GIT_EDITOR", editor.as_str())],
+        )
+    };
     assert_cli_success(&e4, "E4");
     assert!(
         !cached_diff(root).contains("EDIT-ME"),

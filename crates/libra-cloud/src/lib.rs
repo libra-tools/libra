@@ -6663,17 +6663,34 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     #[serial(cwd, env)]
-    async fn capture_spool_owner_keeps_every_run_on_windows() {
-        // Windows cannot prove that a run's owner exited, so even a marker
-        // of this host is kept and reported.
+    async fn capture_spool_owner_cleans_exited_runs_and_keeps_unprovable_ones_on_windows() {
+        // Windows proves liveness through OpenProcess/GetExitCodeProcess: a
+        // residue whose owner exited is reclaimed, while a marker naming this
+        // process (fail-closed same-pid rule) or a missing marker stays.
         let _repo = enter_isolated_libra_repo().await;
-        let run = plant_residue("run-windows", Some(&marker_bytes(&marker_for(1))));
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let exited_pid = child.id();
+        assert!(child.wait().expect("reap child").success());
+        drop(child);
+
+        let gone = plant_residue("run-gone", Some(&marker_bytes(&marker_for(exited_pid))));
+        let own = plant_residue(
+            "run-own",
+            Some(&marker_bytes(&marker_for(std::process::id()))),
+        );
         let missing = plant_residue("run-missing", None);
         let mock = libra_core::utils::d1_client::test_support::MockD1::spawn().await;
         let report = sync_with_tuning(&mock, &Arc::new(InMemory::new()), &Default::default())
             .await
             .expect("sync");
-        for kept in [&run, &missing] {
+        assert!(!gone.exists(), "a run whose owner exited is reclaimed");
+        for kept in [&own, &missing] {
             assert!(kept.exists());
             let note = note_for(&report.spool_warnings, kept);
             assert!(note.contains("kept the leftover"), "{note}");
