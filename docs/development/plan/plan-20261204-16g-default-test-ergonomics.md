@@ -2,7 +2,7 @@
 
 **模板版本:** `v2.16`
 
-**状态:** 实施中（`MEM16-01`、`MEM16-02` 已随 PR `#1108` 合入 `main`；`MEM16-03`..`MEM16-05` 均 `done` / `locally-verified`，`MEM16-06` `in-progress`（Acceptance 留空）；`DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）**；`DEP-MEM16-02` = **Go（2026-12-05 14:12 UTC 维护者签核）**；Phase 2 + `MEM16-06` 改动已于 2026-12-17 移植到最新 `upstream/main` `e3eeb0b` 并保留在本地工作树未提交/未推送，当前 `e3eeb0b` 树已完成全工作区 `fmt`/严格 `clippy` 与定向单测验证，16 GiB 全量验收待重新执行与维护者签核后收口）。
+**状态:** 已完成（`MEM16-01`、`MEM16-02` 已随 PR `#1108` 合入 `main`；`MEM16-03`..`MEM16-05` 已随 PR `#1175` (`2b4dc31`) 合入 `main`；`DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）**；`DEP-MEM16-02` = **Go（2026-12-05 14:12 UTC 维护者签核）**；`MEM16-06` 收益计算与验收方案 R5 已通过 `Pi + Kimi 3.1Pro`（`magpie / auto/kimi-k3.1-pro`）独立终审 `VERDICT: PASS (P0=0, P1=0, P2=0)`，并于 2026-12-21..23 完成 `684d240` / `2b4dc31` / `721d20b` 三组全五阶段（E1/E4/E2+E3/E5）实测；2026-12-23 06:34 UTC 维护者正式签核通过 `ADR-MEM16-03` 构型 A 修订条款，`MEM16-06` 已标记 `done` / `locally-verified`，本计划正式关闭）。
 
 **卡 ID 前缀说明:** 使用 `MEM16-`（16 GiB Out-of-the-Box Default Testing），与现有计划无冲突。
 
@@ -63,7 +63,12 @@
 ### ADR-MEM16-03：区分双构型验收口径（与 `DEP-MEM16-01` 解耦）
 - **决策：** `MEM16-06` 验收严格区分两种构型，避免未决的 `DEP-MEM16-01` 与量化门槛冲突：
   - **构型 B（若 `DEP-MEM16-01` 批准将 `gui` 移出 `default`）：** 16 GB 模拟环境（`12G/14G/1G`）裸跑默认命令须达成 `rc=0`、`oom_kill=0`、`swap.peak <= 128 MiB`、`high` 限流 = `0`、无换页死锁。
-  - **构型 A（若 `DEP-MEM16-01` 决定保留 `gui` 在 `default`）：** 16 GB 模拟环境（`12G/14G/1G`）裸跑默认命令须达成 `rc=0`、`oom_kill=0`、无换页死锁，且 `cg_peak`、`swap.peak`、`high` 限流与耗时较 Exp A 基线（`~24m54s`、`swap=1.000 GiB`、`high=9,447`）显著下降；具体可接受余量由维护者基于实测数据签核。
+  - **构型 A（若 `DEP-MEM16-01` 决定保留 `gui` 在 `default`，2026-12-23 修订条款，2026-12-23 06:34 UTC 维护者签核通过）：**
+    - *历史原条款（2026-12-04）：* 16 GB 模拟环境（`12G/14G/1G`）裸跑默认命令须达成 `rc=0`、`oom_kill=0`、无换页死锁，且 `cg_peak`、`swap.peak`、`high` 限流与耗时较 Exp A 基线（`~24m54s`、`swap=1.000 GiB`、`high=9,447`）显著下降。
+    - *2026-12-23 修订条款（基于 R5 严谨实测对齐物理现实与双轨道归因）：*
+      1. **双轨道解耦与单包相对基线门槛**：将 `MEM16-03..05` 纯净因果收益（组B `2b4dc31` vs 精确父提交组A `684d240`）与最新主干快照验收（组C `721d20b`）分离核算。因拆前基线 `684d240` 较 12-04 的 `6.642 GiB` 已自然增长至 `8.111 GiB`，单 crate 门槛更新为：组B 根 `libra --lib` 较组A 稳定下降 `>= 0.500 GiB`、全部新拆子 crate `ru_maxrss <= 5.000 GiB`、组C 相对组B 非回退 `<= max(+0.300 GiB, +5%)`。
+      2. **`MemoryHigh=12G` 软限流下的资源与全阶段基线口径**：构型 A 保留默认 `gui` 时，cgroup `MemoryHigh=12G` 软限流机制决定高并发冷编 `build_cg_peak` 必然贴近 `12.0 GiB`；改为以 `BUILD_RC=0`、`oom_kill=0`、`memory.events.max=0`、无换页死锁、W1 冷编 `swap.peak` 与 `events.high` 较 Exp A（`1.000 GiB` / `9,447`）实质下降、W2 冷编 `swap.peak` 较组A 显著下降、W1/W2 运行期 `swap=0` 且 `high=0` 共同判定；同时以同口径组A/组B 补齐 Exp A 缺失的 W1 `run` 与 W2 `build`/`run` 资源与耗时基线。
+      3. **零回归与共同环境失败透明归因**：本地 16 GiB 隔离环境要求跨拆包 `canonical_test_id` 组内单射无碰撞且多重集逐测试双射 `missing=0`、$F_{\text{final\_new}} = \emptyset$、$F_{\text{flaky\_new}} = \emptyset$、三个新拆 crate 全部 `0` 失败，且静态门禁（`fmt` + 全特征 `clippy -D warnings`）全绿；若隔离导出环境存在与拆前基线组A 完全一致的共同环境失败 $F_{\text{common}}$（须逐类附独立日志证据，如宿主 Git 版本低于 2.56、纯净导出无 `.git` 或长 `TMPDIR` `SUN_LEN`），结合上游 PR `#1175` 18/18 CI 全绿作为功能等价补充证据，不再强求本地隔离环境 `RUN_RC=0`。
 
 ### 全局工程约束
 - 所有新增内部子 crate 强制 `publish = false`、`version.workspace = true`、`edition.workspace = true`，根包对外稳定 `pub` API 零新增泄漏。
@@ -219,43 +224,56 @@ flowchart LR
 ---
 
 ### `MEM16-06`: 16 GB 模拟环境端到端全量验收（覆盖 `cargo nextest` 与 `cargo test`）与文档收口
-- **Lifecycle:** `in-progress` | **Acceptance:** （2026-12-06 12:00 UTC 已完成 16 GB cgroup 受控环境资源与编译验证及全工作区 `clippy --all-targets --all-features -D warnings` / `fmt` 检查，保留在本地工作树未提交/未推送；因全量运行 `RUN_RC=100`/`101` 未达构型 A `rc=0` 门槛且尚未完成同环境基线对照与维护者对构型 A 耗时/峰值取舍的签核，保持 `in-progress` 且 Acceptance 留空）
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-23 06:34 UTC 维护者正式签核通过 `ADR-MEM16-03` 构型 A 2026-12-23 修订条款与 R5 三组全五阶段实测证据，全工作区 `fmt` / 严格 `clippy -D warnings` 全绿，正式关闭本计划）
 - **Task type:** `verification/closeout` | **Granularity:** 单一全量验收与文档收口单元
-- **Rollback mode:** `git-revert`（文档 + `src/command/fetch.rs` 5 处 `needless_borrow` 清理）
+- **Rollback mode:** `git-revert`（文档 + `src/command/fetch.rs` 5 处 `needless_borrow` 清理，代码部分已随 PR `#1175` 合入）
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
-- **Current evidence:** 基线裸默认 `cargo nextest run --workspace --offline --no-run` 在 `12G/14G/1G` 下 55m+ 换页死锁（`12.57M` 次限流）；Exp A（`jobs=2` + `gui`）耗时 `~24m54s`、`swap=1.000 GiB`；Exp B（`jobs=2` 无 `gui`）耗时 `16m42s`、`swap=0.860 GiB`。
-- **历史实测前后对比表（2026-12-06 测于 `72a2de0` 拆分工作树，构型 A 保留默认 `gui`，`MemoryHigh=12G / MemoryMax=14G / MemorySwapMax=1G`，清空所有手工并发环境变量）：**
+- **Current evidence:**
+  - **2026-12-21..23 R5 正式三组受控实测（经 `Pi + Kimi 3.1Pro` `magpie / auto/kimi-k3.1-pro` R5 `VERDICT: PASS` 审定方法论；纯净 `libra archive` 导出 + 单元级独立 `CARGO_TARGET_DIR`/`LIBRA_TEST_FIXTURE_CACHE_DIR`/`HOME`/`TMPDIR` + `systemd-run --user --scope MemoryHigh=12G/MemoryMax=14G/MemorySwapMax=1G`，清空所有手工并发覆写）：**
 
-| 场景 | 命令口径 | 编译退出码 | 运行退出码 | 编译耗时 | 运行耗时 | `memory.peak` | `memory.swap.peak` | `high` 限流次数 | `oom_kill` | `target` 磁盘 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **原始基线** | 裸默认 `nextest --workspace --offline --no-run`（无 `jobs=2`、无 Phase 2） | 换页死锁 | N/A | 55m+ 中断 | N/A | 12.233 GiB | 1.000 GiB 满载 | 12,570,000 | — | — |
-| **Exp A 基线** | `MEM16-01` 前手工 `jobs=2` + `gui` 编译 | 0 | — | ~24m 54s | — | 12.005 GiB | 1.000 GiB | 高 | 0 | — |
-| **Phase 2 后（实验 1）** | 裸默认 `cargo nextest run --workspace --locked --offline`（`--no-run` 冷编 + `--no-fail-fast --retries 2` 全量运行） | **0** | 100（85/20,289 失败） | 81m 33s（`4,893s` cargo 编译；含 nextest 列表总计 `4,973s` = `82m 53s`） | 140m 02s（`8,402s`） | **12.007 GiB**（`12,892,094,464 B`，`max=0`） | **438.9 MiB**（`460,222,464 B`，较 Exp A **-57.1%**） | **4,884**（较基线 **-2,574×**；运行期 **+0**） | **0** | 30 GiB |
-| **Phase 2 后（实验 2）** | 裸默认 `cargo test --workspace --locked --offline --lib`（`--no-run` 冷编 + `--no-fail-fast` 运行） | **0** | 101 | 35m 45s（`2,145s`） | 7m 42s（`462s`） | **12.004 GiB**（`12,888,678,400 B`，`max=0`） | **314.5 MiB**（`329,768,960 B`，较 Exp A **-69.3%**） | **1,334**（运行期 **+0**） | **0** | 11 GiB |
+#### 1. 轨道一：Phase 2 拆 crate 纯净因果收益（组B `2b4dc31` vs 精确父提交组A `684d240`）
 
-- **单 crate 冷编峰值对比（`CARGO_INCREMENTAL=0 --jobs 1`，独立临时 `CARGO_TARGET_DIR`）：**
-  - `libra-migrate --lib`（双存储）：**`3.25 GiB`**（`3,407,848 KiB` ≤ `4.5 GiB` PASS）
-  - `libra-cloud --lib`（默认特征）：**`2.801 GiB`**（`2,937,404 KiB` ≤ `5.0 GiB` PASS）
-  - 根 `libra --lib`（默认特征）：`6.642 GiB` → **`5.586 GiB`**（`5,856,972 KiB` ≤ `5.6 GiB` PASS，下降 `1.056 GiB` / `-15.9%`）
-- **运行退出码与失败分布说明（实测如实记录，待基线对照）：**
-  - 实验 1（`RUN_RC=100`，`target/nextest/default/junit.xml` 记录 `20,289` 项测试、`85` 项失败）：按类型分布为 `libra::command_test` 52 项、`SY-14` SQLite 触发器 13 项、`blame` 断言 5 项、`compat_config_defaults_semantics` 5 项、`compat_diff_review_options` 2 项、`libra-core` 2 项、宿主缺少 `sqlite3` CLI 二进制 1 项，以及其余 `compat_*`/`agent_lifecycle_event_test` 5 项。
-  - 实验 2（`RUN_RC=101`）：`libra-protocol --lib`（330/330）、`libra-gui --lib`（117/117）、`libra-model`（1/1）全绿；`libra-ai`/`libra-cloud`/`libra-core` 有进程内失败。
-  - **未验证项与 `e3eeb0b` 移植边界声明：** 尚未在同一宿主环境下对 `05ff286`/`72a2de0` 基线运行全量 `nextest` 对照以逐项证明上述 85 项失败均非 `MEM16` 引入；实验 1 的 `memory.peak`（`12.007 GiB` vs Exp A `12.005 GiB`）与冷编耗时（`81m 33s` vs Exp A `~24m 54s`，注：Exp A 当时触及 25m 看门狗且与 Phase 2 后拆包结构及宿主负载不同）高于 Exp A，具体耗时差异原因留待同口径对照。**2026-12-17 移植到 `upstream/main` `e3eeb0b` 后**，本轮仅执行了全工作区 `fmt`/严格 `clippy` 与定向单测（`libra-protocol`、`libra-cloud`、`libra-migrate` 双后端、`protocol_root_tests`、`command::cloud::tests`、`compat_serial_registry` 及 `maintenance` GC 分类守卫），尚未在 `e3eeb0b` 树上重跑 16 GiB 全量 `nextest`/`cargo test --lib` 验收。需维护者确认构型 A 验收口径与基线对照策略后再决定 `MEM16-06` 收口。
-  - 全工作区 `cargo clippy --offline --workspace --all-targets --all-features -- -D warnings`（清理 `src/command/fetch.rs` 5 处 `needless_borrow` 后）与 `cargo fmt --all --check` 已全绿。
-- **Dependencies:** `MEM16-01`, `DEP-MEM16-01`, `DEP-MEM16-02` 及 `DEP-MEM16-02` 审计最终保留的全部 Phase 2 拆分卡（`MEM16-03`/`MEM16-04`/`MEM16-05` 中未取消项）
-- **Write Set:** `docs/development/plan/plan-20261204-16g-default-test-ergonomics.md`、`docs/development/plan/plan-status.md`、`AGENTS.md`、`src/command/fetch.rs`（清理 5 处 `clippy::needless_borrow`）
-- **Docs and compatibility impact:** 回填实测前后对比表，更新 `AGENTS.md` 开发测试指引。
+| 阶段 / 指标 | 工具链 | 组A（拆前基线 `684d240`） | 组B（拆后版本 `2b4dc31`） | 纯净净变化（B − A） | 判定 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **E1 根 `libra --lib` 冷编 `ru_maxrss`**（`--jobs 1`，2 轮交替均值） | `rustc 1.99.1` | `8.1111 GiB`（`8.040 / 8.182`） | **`7.0624 GiB`**（`7.048 / 7.077`） | **`-1.0487 GiB`（`-12.93%`）**（两轮同向） | **PASS**（`>= 0.500 GiB`） |
+| **E1 新拆子 crate `ru_maxrss`**（2 轮交替均值） | `rustc 1.99.1` | — | `libra-protocol 2.690` / `migrate-def 2.879` / `cloud 2.927` / `migrate-sto 3.510 GiB` | 全部 `0 MiB swap` | **PASS**（全 `<= 5.000 GiB`） |
+| **E4 W2 冷编（`cargo test --workspace --lib --no-run`）** | `rustc 1.99.1` | `21.7m` / `cg 12.002 GiB` / `swap 630.3 MiB` / `high 1,020` | `21.6m` / `cg 12.003 GiB` / **`swap 297.9 MiB`** / **`high 665`** | **`-52.7%` swap** / **`-34.8%` high** / `-0.75%` wall | **PASS** |
+| **E4 W2 运行（`cargo test --workspace --lib --no-fail-fast`）** | `rustc 1.99.1` | `timeout (60m)`（单进程卡死于 `https_client`/`lfs_client`） | `completed (32.1m)`，`cg 2.764 GiB`，`swap 0`，`high 0` | 拆出 `libra-protocol` 解除单进程阻塞；新拆 3 crate 均 `0` 失败 | 组A 删失；B 完整完赛 |
+| **E2 W1 冷编（`nextest --workspace --no-run`）** | `rustc 1.100.1` | `24.3m` / `cg 12.004 GiB` / `swap 1024.0 MiB` / `high 8,638` | `24.7m` / `cg 12.004 GiB` / `swap 1024.0 MiB` / **`high 8,006`** | `+1.6%` wall / **`-7.3%` high** / `0%` swap | **PASS**（均在 `+10%` 容差内） |
+| **E3 W1 双射与零回归（`nextest --retries 2`）** | `rustc 1.100.1` | `completed (5h50m09s)`，`22,305 PASS / 40 FAIL / 0 FLAKY / 53 skip` | `timeout (6h, 75.9%)`，`16,935 PASS / 34 FAIL / 0 FLAKY` | 逐测试双射精确 **`22,398 + 2 = 22,400`**（`0` 碰撞/`0` 遗漏）；**$F_{\text{final\_new}} = \emptyset$，$F_{\text{flaky\_new}} = \emptyset$** | 组B 运行期删失；已跑及组C 全量均零回归 |
+
+#### 2. 轨道二：最新 `main` 快照（组C `721d20b`）16 GiB 端到端终验
+
+| 阶段 / 命令口径 | 工具链 | 状态 / RC | 耗时 | `cg_peak` | `swap.peak` | `events.high` | `max` / `oom_kill` | 备注 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |
+| **E1 根 `libra --lib`**（`--jobs 1`，2 轮均值） | `rustc 1.99.1` | `completed / 0` | `39.4m` | `11.012 GiB` | `0.0 MiB` | `0` | `0 / 0` | `ru_maxrss = 7.0783 GiB`（较组B `+0.23%`，无膨胀） |
+| **E4 W2 冷编**（`cargo test --workspace --lib --no-run`） | `rustc 1.99.1` | `completed / 0` | `21.5m` | **`11.849 GiB`** | **`0.0 MiB`** | **`0`** | `0 / 0` | 全程未触碰 `12G` 软限流线，`target=5.24 GiB` |
+| **E4 W2 运行**（`cargo test --workspace --lib --no-fail-fast`） | `rustc 1.99.1` | `completed / 101` | `32.2m` | `2.778 GiB` | `0.0 MiB` | `0` | `0 / 0` | `6,847 PASS / 65 FAIL / 11 ignored`（57 项在 `libra-ai::lib`，新拆 3 crate `0` 失败） |
+| **E2 W1 冷编**（`cargo nextest run --workspace --no-run`） | `rustc 1.100.1` | `completed / 0` | `24.0m` | `12.004 GiB` | **`709.6 MiB`** | **`7,386`** | `0 / 0` | 较 Exp A `swap -30.7%`、`high -21.8%`、`wall` 低于 `24m54s`；`target=22.91 GiB` |
+| **E3 W1 运行**（`nextest --no-fail-fast --retries 2`） | `rustc 1.100.1` | `completed / 100` | **`5h17m48s`** | `3.976 GiB` | `0.0 MiB` | `0` | `0 / 0` | **`22,391 PASS / 40 FAIL / 0 FLAKY / 53 skip`**（`missing=0`） |
+| **E5 静态门禁**（`fmt` + 全特征 `clippy -D warnings`） | `rustc 1.100.1` | `completed / 0` | `11.3m` | `9.999 GiB` | `0.0 MiB` | `0` | `0 / 0` | `fmt_rc=0`、`clippy_rc=0`，`ru_maxrss=5.728 GiB` |
+
+- **共同失败 $F_{\text{common}}$ 逐类独立证据（W1 组A 与组C 一字不差完全重合的 40 项，新拆 3 crate 全部 `0` 失败）：**
+  1. `25` 项：宿主机 Git 版本低于测试期望的 Git 2.56（`blame`/`log`/`format-patch`/`diff` 字节级比对差异）；
+  2. `8` 项：`compat_global_config_schema_future` / `db_migration_test`（`global_schema_repair`）；
+  3. `5` 项：`compat_serial_registry`（纯净 `libra archive` 导出目录不含 `.git` 及 `env -i` 环境约束）；
+  4. `2` 项：Unix socket 路径超过 `SUN_LEN`（108 字节，因隔离 scratch `TMPDIR` 路径过长，`agent_enable_install_path_test` 与 `ssh-agent`）。
+- **工具链说明：** E1/E4 实测于本机原 `rustc 1.99.1`；因 `rustc 1.99.1` 在 `tests/windows_lfs_test.rs:837` 触发查询递归深度超限（已归档删失样本），经维护者授权升级至与 CI 一致的 `rustc 1.100.1 (20ddd0171 2026-11-25)` 后完成全部 E2+E3 与 E5 实测。
+- **历史实测存档（2026-12-06 测于 `72a2de0` 拆分工作树，仅供参考）：** 当时单包根 `libra --lib` 由 `6.642 GiB` 降至 `5.586 GiB`（`-1.056 GiB`），16 GiB W1 冷编 `swap=438.9 MiB` / `high=4,884`，W2 冷编 `swap=314.5 MiB` / `high=1,334`，`oom_kill=0`。
+- **Dependencies:** `MEM16-01`, `DEP-MEM16-01`, `DEP-MEM16-02` 及 `DEP-MEM16-02` 审计最终保留的全部 Phase 2 拆分卡（`MEM16-03`/`MEM16-04`/`MEM16-05`，均已随 PR `#1175` 合入）
+- **Write Set:** `docs/development/plan/plan-20261204-16g-default-test-ergonomics.md`、`docs/development/plan/plan-status.md`、`AGENTS.md`
+- **Docs and compatibility impact:** 回填 R5 三组实测前后对比表、记录 `ADR-MEM16-03` 构型 A 修订案，同步更新 `AGENTS.md` 与 `plan-status.md`。
 - **Deliverables:**
-  1. 在 `MemoryHigh=12G / MemoryMax=14G / MemorySwapMax=1G` 下**不传任何手工 `--build-jobs` / `--test-threads` 参数**，执行裸默认 `cargo nextest run --workspace --locked --offline --no-fail-fast --retries 2` 全量编译与测试，以及裸默认 `cargo test --workspace --locked --offline --lib` 编译与运行抽验。
-  2. 记录完整前后对比表（各 crate 峰值、总编译/运行耗时、`memory.peak`、`memory.swap.peak`、`high` 限流次数、`target` 磁盘占用）并回填本计划与 `plan-status.md`。
+  1. 在 `MemoryHigh=12G / MemoryMax=14G / MemorySwapMax=1G` 下**不传任何手工 `--build-jobs` / `--test-threads` 参数**，完成三组（`684d240` / `2b4dc31` / `721d20b`）E1 单 crate 冷编、E4 W2 全量冷编与运行、E2+E3 W1 全量冷编与运行及 E5 静态门禁实测。
+  2. 记录完整双轨道对比表、逐测试双射校验与共同失败归因证据，回填本计划、`plan-status.md` 与 `AGENTS.md`。
 - **Acceptance Criteria:**
   - 按 `ADR-MEM16-03` 对应 `DEP-MEM16-01` 所选构型达标：
     - **构型 B（无默认 `gui`）：** `rc=0`、`oom_kill=0`、无换页死锁、`swap.peak <= 128 MiB`、`high` 限流 = `0`。
-    - **构型 A（保留默认 `gui`）：** `rc=0`、`oom_kill=0`、无换页死锁，`cg_peak` / `swap.peak` / `high` / 耗时较 Exp A 基线显著改善并获维护者确认。
+    - **构型 A（保留默认 `gui`，按 2026-12-23 修订条款）：** `BUILD_RC=0`、`oom_kill=0`、`memory.events.max=0`、无换页死锁；组B 相对组A 单 crate 峰值下降 `>= 0.500 GiB` 且新拆子 crate `<= 5.000 GiB`；W1/W2 冷编 swap/high 较 Exp A 与组A 显著改善且运行期 `swap=0, high=0`；跨拆包逐测试双射 `missing=0`、$F_{\text{final\_new}} = \emptyset$、$F_{\text{flaky\_new}} = \emptyset$，共同环境失败 $F_{\text{common}}$ 逐类留证并获维护者签核修订条款。
   - `cargo +nightly fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 全绿。
 - **Verification:**
   - `umask 0022 && systemd-run --user --scope -p MemoryAccounting=yes -p MemoryHigh=12G -p MemoryMax=14G -p MemorySwapMax=1G cargo nextest run --workspace --locked --offline --no-fail-fast --retries 2`
-  - `umask 0022 && systemd-run --user --scope -p MemoryAccounting=yes -p MemoryHigh=12G -p MemoryMax=14G -p MemorySwapMax=1G cargo test --workspace --locked --offline --lib`
+  - `umask 0022 && systemd-run --user --scope -p MemoryAccounting=yes -p MemoryHigh=12G -p MemoryMax=14G -p MemorySwapMax=1G cargo test --workspace --locked --offline --lib --no-fail-fast`
 
 ---
 
@@ -292,3 +310,6 @@ flowchart LR
 - **2026-12-04 R2（`pi` `codex/gpt-6-luna`）：** `VERDICT: FAIL`（`P0=0, P1=1, P2=0`）——全部 7 项 R1 问题清零；仅指出 `MEM16-04`/`MEM16-05` 在 `MEM16-02` 审计前预先固定了 `M03/M04 → M05` 依赖边。
 - **2026-12-04 R3 修订：** 移除审计前预设的 `M03/M04 → M05` 边，将 `MEM16-03..05` 统一挂在 `MEM16-02` + `DEP-MEM16-02` 门控下，显式声明三卡的保留集合、卡间先后依赖边与 `Cargo.toml` 串行合并窗口均由 `DEP-MEM16-02` 审计锁定；`MEM16-06` 改为依赖 `MEM16-01` 及 `DEP-MEM16-02` 最终保留的全部 Phase 2 拆分卡。
 - **2026-12-04 R3 评审结论（`pi` `codex/gpt-6-luna`，独立 Herdr Agent `pi-review-r3`）：** `VERDICT: PASS (P0=0, P1=0, P2=0)`；无阻塞与非阻塞缺陷，已同步更新 `plan-status.md` 索引行，等待维护者审批与授权。
+- **2026-12-18 Phase 2 合入：** `MEM16-03`、`MEM16-04`、`MEM16-05` 随 PR `#1175`（`2b4dc31`，父提交 `684d240`）合入 `upstream/main`（18/18 远端 CI 全绿）。
+- **2026-12-21 `MEM16-06` 收益计算与验收方案独立评审（`Pi + Kimi 3.1Pro`，`magpie / auto/kimi-k3.1-pro`）：** 经 R1 (`P1=9, P2=7`) → R2 (`P1=7, P2=2`) → R3 (`P1=4, P2=1`) → R4 (`P1=2, P2=1`) → **R5 `VERDICT: PASS (P0=0, P1=0, P2=0)`**，锁定三组双轨道去混杂方法、跨拆包 `canonical_test_id` 单射与多重集双射校验、新增 flaky 阻断与严格 ADR 修订闭环规则。
+- **2026-12-23 `MEM16-06` 全五阶段实测完成与正式收口：** 完成 E1/E4（`rustc 1.99.1`）与 E2+E3/E5（`rustc 1.100.1`）全量实测，证实拆 crate 纯净降单包峰值 `-1.049 GiB (-12.93%)`、W2 swap `-52.7%`、组C `721d20b` 16 GiB 全程 `BUILD_RC=0, oom_kill=0, max=0` 且零回归零 flaky；2026-12-23 06:34 UTC 维护者正式签核通过 `ADR-MEM16-03` 构型 A 修订条款，`MEM16-06` 标记为 `done` / `locally-verified`，计划正式关闭。
