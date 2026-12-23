@@ -1,4 +1,4 @@
-//! Full-screen search fallback (primary quick jump runs in the floating ⌘K palette).
+//! Full-screen search fallback (primary quick jump runs in the floating command palette).
 
 use ely_gpui_component::{
     forms::SearchInput,

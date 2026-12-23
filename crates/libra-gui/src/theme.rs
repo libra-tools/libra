@@ -287,7 +287,7 @@ pub const LIVE_PAGES: &[Page] = &[
     Page::Investigate,
 ];
 
-/// Static roadmap preview screens reachable via the `⌘K` Command Palette.
+/// Static roadmap preview screens reachable via the command palette.
 pub const PREVIEW_PAGES: &[Page] = &[
     Page::Lanes,
     Page::Review,

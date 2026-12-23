@@ -115,7 +115,12 @@ pub fn render(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> AnyElement {
                                                 ),
                                         )
                                         .child(muted(
-                                            "Zoom the engineering data grid, typography, and telemetry panels (⌘+ / ⌘− / ⌘0).",
+                                            format!(
+                                                "Zoom the engineering data grid, typography, and telemetry panels ({} / {} / {}).",
+                                                crate::desktop::shortcut_label("+"),
+                                                crate::desktop::shortcut_label("−"),
+                                                crate::desktop::shortcut_label("0")
+                                            ),
                                             p,
                                         ))
                                         .child(

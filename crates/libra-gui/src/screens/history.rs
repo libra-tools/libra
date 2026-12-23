@@ -881,7 +881,10 @@ fn empty_detail(s: &Desktop) -> String {
             .unwrap_or("Open a Libra repository to inspect commit history.")
             .to_string(),
         Some(snap) if snap.history.is_empty() => {
-            "Create your first commit with `libra commit` and press ⌘R to refresh.".to_string()
+            format!(
+                "Create your first commit with `libra commit` and press {} to refresh.",
+                crate::desktop::shortcut_label("R")
+            )
         }
         _ => "Clear the search box or switch the attribution filter back to All.".to_string(),
     }

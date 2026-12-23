@@ -1021,19 +1021,70 @@ fn opencode_add_usage(out: &mut ExtractionSummary, tokens: &Value) {
 }
 
 // Pure lexical projection: it never reads provider files or guesses a host home.
+fn strip_opencode_verbatim_prefix(value: &str) -> &str {
+    value
+        .strip_prefix(r"\\?\")
+        .or_else(|| value.strip_prefix("//?/"))
+        .unwrap_or(value)
+}
+
+fn opencode_windows_drive(value: &str) -> Option<char> {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        .then(|| char::from(bytes[0]).to_ascii_uppercase())
+}
+
+fn opencode_is_windows_drive_path(value: &str) -> bool {
+    opencode_windows_drive(value).is_some()
+}
+
+fn opencode_component_eq(left: &str, right: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        left.to_lowercase() == right.to_lowercase()
+    } else {
+        left == right
+    }
+}
+
+fn opencode_paths_equal(left: &str, right: &str) -> bool {
+    opencode_component_eq(
+        left,
+        right,
+        opencode_is_windows_drive_path(left) && opencode_is_windows_drive_path(right),
+    )
+}
+
 fn opencode_path(value: &str, absolute: bool) -> Option<String> {
     if value.is_empty()
         || value.len() > OPENCODE_MAX_KEY_BYTES
-        || value.contains(['\0', '\\'])
+        || value.contains('\0')
         || value.contains("[redacted:")
-        || value.starts_with('~')
-        || value.contains("://")
-        || value.starts_with('/') != absolute
     {
         return None;
     }
+    let normalized = strip_opencode_verbatim_prefix(value).replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('~')
+        || normalized.contains("://")
+        || normalized.contains('\0')
+        || normalized.contains("[redacted:")
+    {
+        return None;
+    }
+    let drive = opencode_windows_drive(&normalized);
+    let is_absolute = normalized.starts_with('/') || drive.is_some();
+    if is_absolute != absolute {
+        return None;
+    }
+    let (root, remainder) = if let Some(drive) = drive {
+        (format!("{drive}:/"), &normalized[3..])
+    } else if let Some(remainder) = normalized.strip_prefix('/') {
+        ("/".to_string(), remainder)
+    } else {
+        (String::new(), normalized.as_str())
+    };
     let mut parts = Vec::new();
-    for part in value.split('/') {
+    for part in remainder.split('/') {
         match part {
             "" | "." => (),
             ".." => {
@@ -1043,13 +1094,57 @@ fn opencode_path(value: &str, absolute: bool) -> Option<String> {
         }
     }
     if parts.is_empty() {
-        return absolute.then(|| "/".to_string());
+        return absolute.then_some(root);
     }
-    Some(format!(
-        "{}{}",
-        if absolute { "/" } else { "" },
-        parts.join("/")
-    ))
+    Some(format!("{root}{}", parts.join("/")))
+}
+
+fn opencode_strip_subpath_root(directory: &str, subpath: &str) -> Option<String> {
+    let drive = opencode_windows_drive(directory);
+    let case_insensitive = drive.is_some();
+    let prefix = drive.map_or_else(|| "/".to_string(), |drive| format!("{drive}:/"));
+    let remainder = &directory[prefix.len()..];
+    let directory_parts: Vec<&str> = remainder
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let subpath_parts: Vec<&str> = subpath.split('/').filter(|part| !part.is_empty()).collect();
+    if subpath_parts.len() > directory_parts.len() {
+        return None;
+    }
+    let start = directory_parts.len() - subpath_parts.len();
+    for (directory_part, subpath_part) in directory_parts[start..].iter().zip(subpath_parts.iter())
+    {
+        if !opencode_component_eq(directory_part, subpath_part, case_insensitive) {
+            return None;
+        }
+    }
+    let remaining = &directory_parts[..start];
+    if remaining.is_empty() {
+        Some(prefix)
+    } else {
+        Some(format!("{prefix}{}", remaining.join("/")))
+    }
+}
+
+fn opencode_child_prefix(root: &str) -> String {
+    if root.ends_with('/') {
+        root.to_string()
+    } else {
+        format!("{root}/")
+    }
+}
+
+fn opencode_strip_root_prefix<'a>(absolute: &'a str, root: &str) -> Option<&'a str> {
+    let prefix = opencode_child_prefix(root);
+    if opencode_is_windows_drive_path(root) {
+        absolute
+            .get(..prefix.len())
+            .filter(|head| head.to_lowercase() == prefix.to_lowercase())
+            .map(|_| &absolute[prefix.len()..])
+    } else {
+        absolute.strip_prefix(&prefix)
+    }
 }
 
 #[derive(Clone)]
@@ -1074,12 +1169,9 @@ impl OpenCodeLocation {
         let root = if subpath.is_empty() {
             directory.clone()
         } else {
-            directory.strip_suffix(&format!("/{subpath}"))?.to_string()
+            opencode_strip_subpath_root(&directory, &subpath)?
         };
-        Some(Self {
-            directory,
-            root: if root.is_empty() { "/".into() } else { root },
-        })
+        Some(Self { directory, root })
     }
 }
 
@@ -1120,7 +1212,11 @@ impl OpenCodeFiles {
     }
 
     fn register(&mut self, location: &OpenCodeLocation, out: &mut ExtractionSummary) {
-        if self.roots.contains(&location.root) {
+        if self
+            .roots
+            .iter()
+            .any(|root| opencode_paths_equal(root, &location.root))
+        {
             return;
         }
         if self.roots.len() >= OPENCODE_MAX_ROOTS {
@@ -1143,28 +1239,33 @@ impl OpenCodeFiles {
         if snapshot {
             return opencode_path(raw, false);
         }
-        let absolute = if raw.starts_with('/') {
+        let normalized_raw = strip_opencode_verbatim_prefix(raw).replace('\\', "/");
+        let raw_is_absolute =
+            normalized_raw.starts_with('/') || opencode_is_windows_drive_path(&normalized_raw);
+        let absolute = if raw_is_absolute {
             opencode_path(raw, true)?
         } else {
             let current = self.current.as_ref()?;
             if raw.len() > OPENCODE_MAX_KEY_BYTES
-                || raw.contains(['\0', '\\'])
+                || raw.contains('\0')
                 || raw.starts_with('~')
                 || raw.contains("[redacted:")
             {
                 return None;
             }
             opencode_path(
-                &format!("{}/{}", current.directory.trim_end_matches('/'), raw),
+                &format!(
+                    "{}/{}",
+                    current.directory.trim_end_matches('/'),
+                    normalized_raw
+                ),
                 true,
             )?
         };
         self.roots
             .iter()
             .filter_map(|root| {
-                let prefix = format!("{}/", root.trim_end_matches('/'));
-                absolute
-                    .strip_prefix(&prefix)
+                opencode_strip_root_prefix(&absolute, root)
                     .filter(|path| !path.is_empty())
                     .map(|path| (root.len(), path))
             })
@@ -2106,5 +2207,70 @@ mod tests {
         assert!(out2.prompts.is_empty());
         let out3 = extract_opencode(b"{\"unexpected\": true}");
         assert!(out3.prompts.is_empty(), "non-array document yields empty");
+    }
+
+    #[test]
+    fn opencode_windows_paths_normalize_and_match_case_insensitively() {
+        assert_eq!(
+            opencode_path(r"C:\repo\src\lib.rs", true),
+            Some("C:/repo/src/lib.rs".to_string())
+        );
+        assert_eq!(
+            opencode_path(r"\\?\D:\repo\sub\a.rs", true),
+            Some("D:/repo/sub/a.rs".to_string())
+        );
+        assert_eq!(
+            opencode_path("//?/d:/Repo/mixed\\slash/File.rs", true),
+            Some("D:/Repo/mixed/slash/File.rs".to_string())
+        );
+        assert_eq!(
+            opencode_path(r"src\lib.rs", false),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            opencode_path(r"C:\repo\src\..\lib.rs", true),
+            Some("C:/repo/lib.rs".to_string())
+        );
+        for invalid in [
+            r"C:\..\escape.rs",
+            r"C:\repo\..\..\escape.rs",
+            r"C:relative.rs",
+            r"~\repo\a.rs",
+            "https://example.invalid/a.rs",
+            r"C:\repo\[redacted:key]",
+            "C:\\repo\\bad\0.rs",
+        ] {
+            let absolute = !invalid.starts_with('~') && !invalid.starts_with("https://");
+            assert_eq!(
+                opencode_path(invalid, absolute),
+                None,
+                "invalid Windows path: {invalid:?}"
+            );
+        }
+        assert_eq!(opencode_path(r"C:\repo", false), None);
+        assert_eq!(opencode_path("src/lib.rs", true), None);
+
+        let info = serde_json::json!({
+            "location": {"directory": r"c:\Repo\Sub"},
+            "subpath": "sub",
+        });
+        let mut out = ExtractionSummary::default();
+        let files = OpenCodeFiles::new(Some(&info), &[], &mut out);
+        let current = files.current.as_ref().expect("windows location");
+        assert_eq!(current.root, "C:/Repo");
+        assert!(!out.partial, "{:?}", out.warnings);
+        assert_eq!(
+            files.relative(r"\\?\C:\REPO\SUB\Src\Lib.rs", false),
+            Some("SUB/Src/Lib.rs".to_string())
+        );
+        assert_eq!(
+            files.relative(r"..\other.rs", false),
+            Some("other.rs".to_string())
+        );
+        assert_eq!(
+            files.relative(r"..\..\outside.rs", false),
+            None,
+            "parent traversal must not escape the registered root"
+        );
     }
 }

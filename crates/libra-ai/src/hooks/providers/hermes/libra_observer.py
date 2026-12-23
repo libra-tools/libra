@@ -50,6 +50,22 @@ _PHASE = {
 }
 # Events where Hermes v1.0.2 hook kwargs omit turn_id/message_id.
 _BOUNDARY_EVENTS = {"on_session_finalize", "agent_loop_stopped"}
+# Non-secret Windows OS plumbing needed after the observer clears the child env.
+_WINDOWS_OBSERVER_ENV = (
+    "SystemRoot",
+    "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
+    "SystemDrive",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "ProgramData",
+)
 
 
 def register(ctx) -> None:
@@ -72,11 +88,20 @@ def _callback(event: str):
     return run
 
 
+def _env_value_is_safe(value) -> bool:
+    return isinstance(value, str) and not any(ch in value for ch in "\x00\r\n")
+
+
 def _observer_env() -> dict:
     env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": os.environ.get("HOME", ""),
     }
+    if os.name == "nt":
+        for name in _WINDOWS_OBSERVER_ENV:
+            value = os.environ.get(name)
+            if value is not None and _env_value_is_safe(value):
+                env[name] = value
     home = os.environ.get("HERMES_HOME", "")
     if (
         home
@@ -101,6 +126,9 @@ def _forward(event: str, kwargs: dict) -> None:
     frame = _frame(event, kwargs)
     if frame is None:
         return
+    run_options = {}
+    if os.name == "nt":
+        run_options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         result = subprocess.run(
             [_libra_binary(), "agent", "hooks", "hermes", "observe"],
@@ -111,6 +139,7 @@ def _forward(event: str, kwargs: dict) -> None:
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            **run_options,
         )
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         _diagnostic(f"observe failed: {type(exc).__name__}")
@@ -418,6 +447,23 @@ def _outcome(event: str, kwargs: dict) -> str:
     return "completed"
 
 
+def _strip_windows_verbatim_prefix(value: str) -> str:
+    if value.startswith("\\\\?\\"):
+        rest = value[4:]
+        if rest[:4].lower() == "unc\\":
+            return "\\\\" + rest[4:]
+        return rest
+    return value
+
+
+def _paths_equal(left: Path, right: Path) -> bool:
+    if os.name == "nt":
+        left_text = _strip_windows_verbatim_prefix(str(left))
+        right_text = _strip_windows_verbatim_prefix(str(right))
+        return os.path.normcase(left_text) == os.path.normcase(right_text)
+    return left == right
+
+
 def admit(payload: dict) -> str:
     platform = payload.get("platform")
     created = payload.get("created_source")
@@ -430,11 +476,14 @@ def admit(payload: dict) -> str:
     root = payload.get("verified_root")
     if not isinstance(cwd, str) or cwd == "" or not isinstance(root, str) or root == "":
         return "refuse"
+    if os.name == "nt":
+        cwd = _strip_windows_verbatim_prefix(cwd)
+        root = _strip_windows_verbatim_prefix(root)
     cwd_path = Path(cwd)
     root_path = Path(root)
     if not cwd_path.is_absolute() or not root_path.is_absolute():
         return "refuse"
-    if _has_dot(cwd_path) or _has_dot(root_path) or cwd_path != root_path:
+    if _has_dot(cwd_path) or _has_dot(root_path) or not _paths_equal(cwd_path, root_path):
         return "refuse"
     caller = payload.get("caller_profile")
     if not isinstance(caller, str) or caller == "":

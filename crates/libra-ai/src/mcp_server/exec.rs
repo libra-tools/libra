@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 
 use super::{output, protocol, tools};
 use crate::utils::error::{CliError, CliResult};
+#[cfg(windows)]
+use crate::windows_job::{CREATE_NO_WINDOW, WindowsJobGuard};
 
 const READ_SLOTS: usize = 4;
 const REAP_BUDGET: Duration = Duration::from_secs(1);
@@ -140,6 +142,11 @@ pub fn execute_read_tool_for_actor(
         .stderr(Stdio::null());
     #[cfg(any(target_os = "linux", windows))]
     let memory_limit = worker_memory_limit();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -176,12 +183,15 @@ pub fn execute_read_tool_for_actor(
         .spawn()
         .map_err(|_| "read worker could not be started".to_string())?;
     #[cfg(windows)]
-    if !assign_windows_memory_job(child.id(), memory_limit) {
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(slot);
-        return Err("read worker memory limit could not be applied".to_string());
-    }
+    let _windows_job = match assign_windows_memory_job(&child, memory_limit) {
+        Some(job) => job,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(slot);
+            return Err("read worker memory limit could not be applied".to_string());
+        }
+    };
     let request = json!({"name": name, "arguments": arguments, "actor": actor});
     let bytes = serde_json::to_vec(&request)
         .map_err(|_| "read worker request could not be encoded".to_string())?;
@@ -526,50 +536,10 @@ fn macos_resident_bytes(pid: u32) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn assign_windows_memory_job(pid: u32, bytes: u64) -> bool {
-    use std::mem::size_of;
-
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::{
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-            Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-                PROCESS_TERMINATE,
-            },
-        },
-    };
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return false;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        info.ProcessMemoryLimit = bytes as usize;
-        let set = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        let process: HANDLE = OpenProcess(
-            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        );
-        let assigned =
-            !process.is_null() && AssignProcessToJobObject(job, process) != 0 && set != 0;
-        if !process.is_null() {
-            CloseHandle(process);
-        }
-        CloseHandle(job);
-        assigned
-    }
+fn assign_windows_memory_job(child: &std::process::Child, bytes: u64) -> Option<WindowsJobGuard> {
+    let job = WindowsJobGuard::new(Some(bytes)).ok()?;
+    job.assign(child.id()).ok()?;
+    Some(job)
 }
 
 fn parse_worker_result(stdout: &[u8]) -> Result<Value, String> {
@@ -1537,5 +1507,37 @@ mod tests {
             !storage.join("private").join("capture.db").exists(),
             "pure-redb test must never create .libra/private/capture.db"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_memory_job_guard_kills_worker_when_dropped() {
+        use std::{
+            os::windows::process::CommandExt as _,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/V:OFF", "/S", "/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::windows_job::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn worker fixture");
+        let job = super::assign_windows_memory_job(&child, 512 * 1024 * 1024)
+            .expect("assign worker to memory job");
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().expect("wait for worker").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            child.try_wait().expect("wait for worker").is_some(),
+            "dropping the memory job guard must kill the worker tree"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

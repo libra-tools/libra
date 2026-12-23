@@ -120,8 +120,29 @@ where
                 };
                 args.push(hook_program);
                 args.extend(normalized_args);
+                let interpreter_program = interpreter.to_string_lossy().into_owned();
+                let is_batch_interpreter = interpreter
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("cmd")
+                            || extension.eq_ignore_ascii_case("bat")
+                    });
+                if is_batch_interpreter {
+                    let batch_command =
+                        build_windows_cmd_batch_command(&interpreter_program, &args)?;
+                    return Ok(WindowsHookCommand {
+                        program: windows_cmd_program(),
+                        args: vec![
+                            "/V:OFF".to_string(),
+                            "/S".to_string(),
+                            "/C".to_string(),
+                            batch_command,
+                        ],
+                    });
+                }
                 return Ok(WindowsHookCommand {
-                    program: interpreter.to_string_lossy().into_owned(),
+                    program: interpreter_program,
                     args,
                 });
             }

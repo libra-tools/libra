@@ -430,7 +430,7 @@ impl ExecEnv {
             .spawn_cwd
             .canonicalize()
             .unwrap_or_else(|_| self.spawn_cwd.clone());
-        command.current_dir(canonical_cwd);
+        command.current_dir(crate::utils::util::strip_verbatim_prefix(&canonical_cwd));
         if self.clear_env {
             command.env_clear();
         }
@@ -944,6 +944,78 @@ pub(crate) mod windows_sandbox {
         Ok(absolute)
     }
 
+    fn is_windows_batch_program(program: &Path) -> bool {
+        program
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            })
+    }
+
+    fn windows_cmd_program(environment: &WindowsEnvironment) -> PathBuf {
+        let from_environment = environment
+            .get("COMSPEC")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                environment
+                    .get("SystemRoot")
+                    .or_else(|| environment.get("WINDIR"))
+                    .filter(|value| !value.is_empty())
+                    .map(|root| Path::new(root).join("System32").join("cmd.exe"))
+            });
+        let from_host = std::env::var_os("COMSPEC")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("SystemRoot")
+                    .or_else(|| std::env::var_os("WINDIR"))
+                    .filter(|value| !value.is_empty())
+                    .map(|root| Path::new(&root).join("System32").join("cmd.exe"))
+            });
+        from_environment
+            .into_iter()
+            .chain(from_host)
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+    }
+
+    fn prepare_windows_program(
+        program: PathBuf,
+        args: &[String],
+        cwd: &Path,
+        environment: &WindowsEnvironment,
+    ) -> io::Result<(PathBuf, Vec<String>)> {
+        if !is_windows_batch_program(&program) {
+            return Ok((program, args.to_vec()));
+        }
+        let command_program = windows_cmd_program(environment);
+        let command_text = command_program.to_string_lossy();
+        let resolved_cmd = resolve_windows_program(&command_text, cwd, environment)?;
+        let program_text = program.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows batch program path is not valid UTF-8",
+            )
+        })?;
+        let escaped_program = crate::utils::shell_cmd::escape_windows_cmd_arg(program_text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let forwarded: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let batch_command =
+            crate::utils::shell_cmd::format_windows_shell_command(&escaped_program, &forwarded)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        Ok((
+            resolved_cmd,
+            vec![
+                "/V:OFF".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                batch_command,
+            ],
+        ))
+    }
+
     fn resolve_windows_program(
         program: &str,
         cwd: &Path,
@@ -1124,7 +1196,9 @@ pub(crate) mod windows_sandbox {
         let environment = WindowsEnvironment::collect(exec_env)?;
         let cwd = canonical_cwd(exec_env)?;
         let resolved_program = resolve_windows_program(program, &cwd, &environment)?;
-        let mut command_line = build_windows_command_line(&resolved_program, args)?;
+        let (resolved_program, command_args) =
+            prepare_windows_program(resolved_program, args, &cwd, &environment)?;
+        let mut command_line = build_windows_command_line(&resolved_program, &command_args)?;
         let application_name = wide_nul(resolved_program.as_os_str())?;
         let current_directory = wide_nul(cwd.as_os_str())?;
         let environment_block = environment.to_block()?;
@@ -3543,6 +3617,84 @@ mod tests {
             output.stdout,
             output.stderr
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn exec_env_into_command_strips_verbatim_current_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical = temp.path().canonicalize().expect("canonical cwd");
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        let env = ExecEnv {
+            command: vec!["cmd.exe".to_string()],
+            cwd: canonical.clone(),
+            spawn_cwd: canonical.clone(),
+            env: HashMap::new(),
+            clear_env: false,
+            stdin: None,
+            timeout_ms: Some(1_000),
+            sandbox: SandboxType::None,
+            sandbox_permissions: SandboxPermissions::UseDefault,
+            justification: None,
+            arg0: None,
+            new_session: false,
+            allowlist_proxy_services: None,
+            protected_mount_cleanup_paths: Vec::new(),
+            seccomp_policy_path: None,
+        };
+        let (command, _) = env.into_command().expect("exec env should build");
+        let cwd = command
+            .as_std()
+            .get_current_dir()
+            .expect("command cwd should be set");
+        assert_eq!(cwd, crate::utils::util::strip_verbatim_prefix(&canonical));
+        assert!(!cwd.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_restricted_sandbox_dispatches_batch_shim() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let shim = cwd.path().join("sandbox-shim.cmd");
+        std::fs::write(&shim, "@echo off\r\necho batch-shim %~1\r\nexit /b 0\r\n")
+            .expect("write batch shim");
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![cwd.path().to_path_buf()],
+            network_access: NetworkAccess::Denied,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allow_metadata_writes: false,
+        };
+        let sandbox = ToolSandboxContext {
+            policy,
+            permissions: SandboxPermissions::UseDefault,
+        };
+        let runtime = SandboxRuntimeConfig {
+            enforcement: SandboxEnforcement::Required,
+            ..SandboxRuntimeConfig::default()
+        };
+        let output = crate::sandbox::run_command_spec(
+            CommandSpec {
+                program: shim.to_string_lossy().into_owned(),
+                args: vec!["hello world".to_string()],
+                cwd: cwd.path().to_path_buf(),
+                env: HashMap::new(),
+                clear_env: false,
+                stdin: None,
+                timeout_ms: Some(10_000),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+                justification: None,
+            },
+            64 * 1024,
+            Some(sandbox),
+            Some(&runtime),
+            None,
+            None,
+        )
+        .await
+        .expect("restricted-token sandbox should dispatch .cmd programs");
+        assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
+        assert_eq!(output.stdout.trim(), "batch-shim hello world");
     }
 
     #[cfg(target_os = "windows")]

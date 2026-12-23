@@ -59,10 +59,10 @@ pub fn hermes_version_text_is_supported(text: &str) -> bool {
 /// probe clears `HERMES_HOME` because a new profile has no dependency
 /// environment and would make the version command fail closed.
 pub fn hermes_runtime_is_supported() -> bool {
-    let output = Command::new("hermes")
-        .arg("--version")
-        .env_remove("HERMES_HOME")
-        .output();
+    let Some(mut command) = hermes_version_command() else {
+        return false;
+    };
+    let output = command.env_remove("HERMES_HOME").output();
     let Ok(output) = output else {
         return false;
     };
@@ -72,6 +72,99 @@ pub fn hermes_runtime_is_supported() -> bool {
     let text = String::from_utf8_lossy(&output.stdout);
     let err = String::from_utf8_lossy(&output.stderr);
     hermes_version_text_is_supported(&format!("{text}\n{err}"))
+}
+
+#[cfg(not(windows))]
+fn hermes_version_command() -> Option<Command> {
+    let mut command = Command::new("hermes");
+    command.arg("--version");
+    Some(command)
+}
+
+#[cfg(windows)]
+fn windows_hermes_cmd_program() -> PathBuf {
+    std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .filter(|value| !value.is_empty())
+                .map(|root| Path::new(&root).join("System32").join("cmd.exe"))
+        })
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn find_windows_hermes_program() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let raw_extensions = std::env::var("PATHEXT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    let extensions: Vec<String> = raw_extensions
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            if extension.starts_with('.') {
+                extension.to_string()
+            } else {
+                format!(".{extension}")
+            }
+        })
+        .collect();
+    for directory in std::env::split_paths(&path) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        for extension in &extensions {
+            let candidate = directory.join(format!("hermes{extension}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let direct = directory.join("hermes");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn hermes_version_command() -> Option<Command> {
+    use std::{ffi::OsString, os::windows::process::CommandExt as _};
+
+    let program = crate::utils::util::strip_verbatim_prefix(&find_windows_hermes_program()?);
+    let is_batch = program
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    let mut command = if is_batch {
+        let program_text = program.to_str()?;
+        let escaped_program = crate::utils::shell_cmd::escape_windows_cmd_arg(program_text).ok()?;
+        let version_arg = [OsString::from("--version")];
+        let batch_command =
+            crate::utils::shell_cmd::format_windows_shell_command(&escaped_program, &version_arg)
+                .ok()?;
+        let mut command = Command::new(windows_hermes_cmd_program());
+        command
+            .arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{batch_command}\""));
+        command
+    } else {
+        let mut command = Command::new(program);
+        command.arg("--version");
+        command
+    };
+    command.creation_flags(crate::windows_job::CREATE_NO_WINDOW);
+    Some(command)
 }
 
 pub fn install_hermes_hooks(options: &ProviderInstallOptions) -> Result<()> {
@@ -852,6 +945,65 @@ mod tests {
     }
 
     #[test]
+    fn hermes_observer_preserves_windows_runtime_env_and_hides_console() {
+        let home = tempfile::tempdir().expect("home");
+        let script = home.path().join("plugin.py");
+        fs::write(&script, PLUGIN_INIT).expect("write plugin");
+        let check = r#"
+import importlib.util, sys, types
+spec = importlib.util.spec_from_file_location("observer_env_test", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+base = {
+    "PATH": r"C:\Windows\System32",
+    "HOME": r"C:\Users\Alice",
+    "SystemRoot": r"C:\Windows",
+    "WINDIR": r"C:\Windows",
+    "USERPROFILE": r"C:\Users\Alice",
+    "APPDATA": r"C:\Users\Alice\AppData\Roaming",
+    "LOCALAPPDATA": r"C:\Users\Alice\AppData\Local",
+    "TEMP": r"C:\Temp",
+    "TMP": "bad\nvalue",
+    "COMSPEC": r"C:\Windows\System32\cmd.exe",
+    "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    "SystemDrive": "C:",
+    "HOMEDRIVE": "C:",
+    "HOMEPATH": r"\Users\Alice",
+    "ProgramData": r"C:\ProgramData",
+    "SECRET_API_KEY": "secret",
+}
+mod.os = types.SimpleNamespace(name="nt", environ=base)
+env = mod._observer_env()
+for key in ("SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "COMSPEC", "PATHEXT", "SystemDrive", "HOMEDRIVE", "HOMEPATH", "ProgramData"):
+    assert env[key] == base[key], (key, env)
+assert "TMP" not in env, env
+assert "SECRET_API_KEY" not in env, env
+captured = {}
+def fake_run(*args, **kwargs):
+    captured.update(kwargs)
+    return types.SimpleNamespace(returncode=0, stderr=b"")
+mod.subprocess = types.SimpleNamespace(run=fake_run, CREATE_NO_WINDOW=0x08000000, DEVNULL=-3, PIPE=-1)
+mod._frame = lambda event, kwargs: {"cwd": r"C:\Repo"}
+mod._libra_binary = lambda: "libra"
+mod._forward("post_llm_call", {})
+assert captured["creationflags"] == 0x08000000, captured
+assert captured["env"]["SystemRoot"] == r"C:\Windows", captured
+"#;
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(check)
+            .arg(&script)
+            .output()
+            .expect("run python3 observer env check");
+        assert!(
+            output.status.success(),
+            "python check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn hermes_plugin_forwards_real_fields_and_does_not_forge_cli() {
         let home = tempfile::tempdir().expect("home");
         fs::create_dir(home.path().join(".libra")).unwrap();
@@ -1083,5 +1235,39 @@ assert finalize_frame is not None and finalize_frame["cwd"] == repo_dir, finaliz
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn hermes_version_probe_discovers_cmd_shim() {
+        let dir = tempfile::tempdir().expect("hermes bin dir");
+        fs::write(
+            dir.path().join("hermes.cmd"),
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" echo Hermes Agent v0.23.2\r\n\
+             exit /b 0\r\n",
+        )
+        .expect("write hermes.cmd fixture");
+        let original_path = std::env::var_os("PATH");
+        let original_pathext = std::env::var_os("PATHEXT");
+        // SAFETY: serialized via #[serial(env)] and restored below.
+        unsafe {
+            std::env::set_var("PATH", dir.path());
+            std::env::set_var("PATHEXT", ".CMD;.EXE");
+        }
+        let supported = hermes_runtime_is_supported();
+        // SAFETY: same serialized test; restore parent environment.
+        unsafe {
+            match original_path {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+            match original_pathext {
+                Some(value) => std::env::set_var("PATHEXT", value),
+                None => std::env::remove_var("PATHEXT"),
+            }
+        }
+        assert!(supported, "hermes.cmd --version probe must succeed");
     }
 }

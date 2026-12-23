@@ -349,6 +349,56 @@ pub(crate) fn normalize_macos_system_directory_alias(path: &Path) -> PathBuf {
     }
 }
 
+fn provider_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let path = crate::utils::util::strip_verbatim_prefix(path);
+        let root = crate::utils::util::strip_verbatim_prefix(root);
+        windows_provider_relative_path(&path, &root)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+}
+
+#[cfg(windows)]
+fn windows_provider_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    use std::{ffi::OsStr, path::Component};
+
+    fn case_insensitive_eq(left: &OsStr, right: &OsStr) -> bool {
+        crate::utils::path_case::fold_path_key(&left.to_string_lossy())
+            == crate::utils::path_case::fold_path_key(&right.to_string_lossy())
+    }
+
+    fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                case_insensitive_eq(left.as_os_str(), right.as_os_str())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(left), Component::Normal(right)) => case_insensitive_eq(left, right),
+            _ => false,
+        }
+    }
+
+    let mut path_components = path.components();
+    for root_component in root.components() {
+        let path_component = path_components.next()?;
+        if !component_eq(root_component, path_component) {
+            return None;
+        }
+    }
+    let mut relative = PathBuf::new();
+    for component in path_components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        relative.push(name);
+    }
+    Some(relative)
+}
+
 pub(crate) fn env_provider_dir(var: &str) -> Option<PathBuf> {
     let raw = std::env::var_os(var)?;
     if raw.is_empty() {
@@ -370,7 +420,9 @@ fn provider_root_containing(adapter: &dyn ObservedAgent, canonical_path: &Path) 
         .into_iter()
         .find_map(|root| {
             let root = root.canonicalize().ok()?;
-            canonical_path.starts_with(&root).then_some(root)
+            provider_relative_path(canonical_path, &root)
+                .is_some()
+                .then_some(root)
         })
 }
 
@@ -598,7 +650,7 @@ pub fn open_provider_directory_for_discovery(
         return Ok(None);
     }
     for root in configured_provider_roots(adapter) {
-        if !path.starts_with(&root) {
+        if provider_relative_path(path, &root).is_none() {
             continue;
         }
         return match crate::utils::windows_fs::open_tree(path) {
@@ -1184,10 +1236,10 @@ fn securely_open_provider_file(
     }
     let path = normalize_macos_system_directory_alias(path);
     for root in configured_provider_roots(adapter) {
-        let Ok(relative) = path.strip_prefix(&root) else {
+        let Some(relative) = provider_relative_path(&path, &root) else {
             continue;
         };
-        let file = open_beneath_no_follow(&root, relative)?;
+        let file = open_beneath_no_follow(&root, &relative)?;
         let source_id = relative.to_string_lossy().into_owned();
         return Ok(Some((file, source_id)));
     }
@@ -1707,6 +1759,49 @@ mod tests {
             }
             _ => panic!("expected File source"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_provider_relative_path_strips_verbatim_and_ignores_case() {
+        let root = Path::new(r"C:\Users\Alice\.claude");
+        let path = Path::new(r"\\?\c:\users\ALICE\.CLAUDE\projects\MyRepo\session.jsonl");
+        assert_eq!(
+            provider_relative_path(path, root),
+            Some(PathBuf::from(r"projects\MyRepo\session.jsonl")),
+            "relative components must preserve the queried path's spelling"
+        );
+        assert!(
+            provider_relative_path(Path::new(r"c:\Users\Alice2\.claude\a.jsonl"), root).is_none()
+        );
+        assert!(
+            provider_relative_path(
+                Path::new(r"\\?\c:\Users\Alice\.claude\..\outside.jsonl"),
+                root
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(env)]
+    fn secure_open_accepts_verbatim_case_variant_provider_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = HomeGuard::set(home.path());
+        let path = make_claude_transcript(home.path(), "s.jsonl", b"windows-provider");
+        let canonical = path.canonicalize().unwrap();
+        let case_variant = PathBuf::from(canonical.to_string_lossy().to_ascii_uppercase());
+        let agent = ClaudeCodeObservedAgent::new();
+        let adapter: &dyn ObservedAgent = &agent;
+        let (mut file, source_id) = securely_open_provider_file(adapter, &case_variant)
+            .unwrap()
+            .expect("verbatim case-variant path must stay inside the provider root");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+        assert_eq!(bytes, b"windows-provider");
+        assert!(!source_id.starts_with(r"\\?\"));
+        assert!(source_id.to_ascii_lowercase().ends_with("s.jsonl"));
     }
 
     #[cfg(unix)]
