@@ -428,7 +428,33 @@ pub(super) fn boot_id() -> Option<String> {
         let id = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
         (!id.is_empty()).then_some(id)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SystemTimeOfDayInformation,
+        };
+
+        // `SYSTEM_TIMEOFDAY_INFORMATION` is exactly 48 bytes; a larger buffer
+        // makes this query fail with STATUS_INFO_LENGTH_MISMATCH. Its first
+        // field (`BootTime`) is the same FILETIME for every process of a boot.
+        let mut information = [0u64; 6];
+        let mut returned = 0u32;
+        // SAFETY: `information` is 8-byte aligned and exactly the 48 bytes the
+        // SystemTimeOfDayInformation class writes; `returned` is live for the call.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemTimeOfDayInformation,
+                information.as_mut_ptr().cast(),
+                std::mem::size_of_val(&information) as u32,
+                &mut returned,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        Some(format!("windows-boot-filetime:{}", information[0]))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -2237,20 +2263,17 @@ pub(super) fn owner_exited(
             );
         }
     }
-    #[cfg(target_os = "macos")]
+    // Windows has no PID namespaces either (like macOS); a marker that records
+    // one cannot have been written on this platform.
+    #[cfg(not(target_os = "linux"))]
     if marker.pid_namespace.is_some() || me.pid_namespace.is_some() {
         return Err("it records a PID namespace, which this platform does not have".to_string());
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = probe;
-        Err("this platform cannot prove that the run's owner has exited".to_string())
+    if marker.pid == me.pid {
+        return Err("it names this very process".to_string());
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     {
-        if marker.pid == me.pid {
-            return Err("it names this very process".to_string());
-        }
         let pid = match i32::try_from(marker.pid) {
             Ok(pid) if pid > 0 => pid,
             _ => return Err(format!("its pid {} names no single process", marker.pid)),
@@ -2265,6 +2288,62 @@ pub(super) fn owner_exited(
             )),
             Err(error) => Err(format!("its process {pid} could not be checked ({error})")),
         }
+    }
+    #[cfg(windows)]
+    {
+        let _ = probe;
+        if marker.pid == 0 {
+            return Err(format!("its pid {} names no single process", marker.pid));
+        }
+        windows_process_exited(marker.pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = probe;
+        Err("this platform cannot prove that the run's owner has exited".to_string())
+    }
+}
+
+/// Windows process-liveness proof: `Ok(())` only when the OS shows that `pid`
+/// names no live process. Exited processes, access-denied errors, and failed
+/// queries all stay fail-closed until the OS proves they are gone.
+#[cfg(windows)]
+pub(super) fn windows_process_exited(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: OpenProcess only queries the process; a returned handle is closed
+    // exactly once below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            // ERROR_INVALID_PARAMETER proves no process currently owns `pid`.
+            Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(()),
+            // The pid exists under another privilege level: keep it fail-closed.
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => Err(format!(
+                "its process {pid} exists but cannot be checked (permission denied)"
+            )),
+            _ => Err(format!("its process {pid} could not be checked ({error})")),
+        };
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `handle` is a live process handle that was just opened.
+    let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` was returned by OpenProcess and is closed exactly once here.
+    let _ = unsafe { CloseHandle(handle) };
+    if queried == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!("its process {pid} could not be checked ({error})"));
+    }
+    if exit_code == STILL_ACTIVE as u32 {
+        Err(format!(
+            "its process {pid} is still running (or the pid has been reused)"
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -3018,6 +3097,56 @@ pub(super) mod redb_test_helpers {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn owner_exit_proof_uses_windows_process_liveness() {
+        use std::process::{Command, Stdio};
+
+        use super::{OWNER_MARKER_TOOL, OwnerMarker, ProcessIdentity, owner_exited, signal_zero};
+
+        let me = ProcessIdentity::current();
+        assert!(
+            me.boot_id.is_some(),
+            "Windows must expose a boot identity for owner markers"
+        );
+        let marker = |pid: u32| OwnerMarker {
+            tool: OWNER_MARKER_TOOL.to_string(),
+            pid,
+            pid_namespace: me.pid_namespace.clone(),
+            boot_id: me.boot_id.clone(),
+            host: me.host.clone(),
+            started_at_unix_ms: 0,
+            libra_version: "test".to_string(),
+        };
+
+        // The current process is alive: never reclaim its own run directory.
+        let err = owner_exited(&marker(me.pid), &me, signal_zero)
+            .expect_err("the current pid must be refused as still running");
+        assert!(err.contains("this very process"), "{err}");
+
+        // A pid whose process has exited is provably dead and reclaimable.
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let child_pid = child.id();
+        assert!(child.wait().expect("wait for child").success());
+        drop(child);
+        assert_eq!(
+            owner_exited(&marker(child_pid), &me, signal_zero),
+            Ok(()),
+            "an exited child pid must be proven gone"
+        );
+
+        // Invalid pid 0 stays fail-closed.
+        let zero =
+            owner_exited(&marker(0), &me, signal_zero).expect_err("pid 0 names no single process");
+        assert!(zero.contains("names no single process"), "{zero}");
+    }
+
     #[cfg(feature = "storage-redb")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]

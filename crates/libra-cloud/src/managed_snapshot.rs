@@ -1435,7 +1435,11 @@ fn staging_owner_provably_exited(marker: &StagingOwnerMarker, me: &StagingOwnerM
         }
         std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        snapshot::windows_process_exited(marker.pid).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -1452,14 +1456,23 @@ struct ExclusiveCaptureLock {
 impl ExclusiveCaptureLock {
     fn acquire(libra_dir: &Path) -> ManagedResult<Self> {
         let lock_path = libra_dir.join(CAPTURE_LOCK_FILE);
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && (meta.file_type().is_symlink() || !meta.is_file())
+        let existing_meta = fs::symlink_metadata(&lock_path).ok();
+        if let Some(meta) = &existing_meta
+            && is_symlink_or_non_regular(meta)
         {
             return Err(ManagedCloudError::SourceUnsupported(format!(
                 "SOURCE_UNSUPPORTED: capture lock path '{}' must not be a symbolic link or directory",
                 lock_path.display()
             )));
         }
+        // Windows probes the existing lock file through a metadata-only handle
+        // that does not follow reparse points, then proves the opened handle is
+        // the same `(volume_serial, file_index)` before trusting the lock.
+        #[cfg(windows)]
+        let pre_open_identity = match existing_meta {
+            Some(_) => Some(file_identity_from_path_nofollow(&lock_path)?),
+            None => None,
+        };
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -1467,12 +1480,55 @@ impl ExclusiveCaptureLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let file = opts.open(&lock_path).map_err(|e| {
             ManagedCloudError::Generic(format!(
                 "failed to open managed snapshot capture lock '{}': {e}",
                 lock_path.display()
             ))
         })?;
+        #[cfg(windows)]
+        {
+            let meta = file.metadata().map_err(|e| {
+                ManagedCloudError::Generic(format!(
+                    "failed to inspect managed snapshot capture lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            if is_symlink_or_non_regular(&meta) {
+                return Err(ManagedCloudError::SourceUnsupported(format!(
+                    "SOURCE_UNSUPPORTED: capture lock path '{}' must not be a symbolic link or directory",
+                    lock_path.display()
+                )));
+            }
+            let opened_identity = file_identity_from_handle(&file)?;
+            if let Some(expected) = pre_open_identity
+                && opened_identity != expected
+            {
+                return Err(ManagedCloudError::SourceUnsupported(format!(
+                    "SOURCE_UNSUPPORTED: capture lock path '{}' changed identity while opening",
+                    lock_path.display()
+                )));
+            }
+            let locked = libra_core::utils::windows_fs::try_lock(&file).map_err(|e| {
+                ManagedCloudError::Generic(format!(
+                    "failed to acquire exclusive capture lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            if !locked {
+                return Err(ManagedCloudError::SourceUnsupported(
+                    "SOURCE_UNSUPPORTED: another managed snapshot capture currently holds the exclusive capture lock"
+                        .to_string(),
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1505,6 +1561,18 @@ impl Drop for ExclusiveCaptureLock {
         // SAFETY: unlocking our own open descriptor on drop is safe.
         unsafe {
             let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ExclusiveCaptureLock {
+    fn drop(&mut self) {
+        if let Err(error) = libra_core::utils::windows_fs::unlock(&self._file) {
+            tracing::debug!(
+                error = %error,
+                "failed to unlock managed snapshot capture lock"
+            );
         }
     }
 }
@@ -2506,7 +2574,7 @@ impl HashingFileWriter {
                 path.display()
             ))
         })?;
-        let identity = file_identity_from_meta(&meta);
+        let identity = file_identity_from_open_file(&file, &meta)?;
         Ok((
             Self {
                 writer: BufWriter::new(file),
@@ -3244,45 +3312,141 @@ fn extract_logical_sql_value(
 // File System Scanning, Fingerprinting & Chunk Packing
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    volume_serial: u64,
+    #[cfg(windows)]
+    file_index: u64,
 }
 
+#[cfg(unix)]
 fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+/// Windows identity of an open handle: `(volume_serial, file_index)`.
+#[cfg(windows)]
+fn file_identity_from_handle(file: &File) -> ManagedResult<FileIdentity> {
+    let (volume_serial, file_index) = libra_core::utils::windows_fs::identity(file)
+        .map_err(|e| ManagedCloudError::Generic(format!("query Windows file identity: {e}")))?;
+    Ok(FileIdentity {
+        volume_serial,
+        file_index,
+    })
+}
+
+/// Windows pre-open identity probe: a metadata-only `CreateFileW` handle that
+/// does not follow a final reparse point and is verified to be a regular file.
+#[cfg(windows)]
+fn file_identity_from_path_nofollow(path: &Path) -> ManagedResult<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|e| {
+            ManagedCloudError::Generic(format!(
+                "open '{}' for Windows file identity: {e}",
+                path.display()
+            ))
+        })?;
+    let info = libra_core::utils::windows_fs::information(&file).map_err(|e| {
+        ManagedCloudError::Generic(format!(
+            "inspect Windows file identity for '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(ManagedCloudError::SourceUnsupported(format!(
+            "SOURCE_UNSUPPORTED: '{}' is a symbolic link or non-regular file",
+            path.display()
+        )));
+    }
+    file_identity_from_handle(&file)
+}
+
+/// Identity of the file behind an open handle: Unix uses its `fstat` metadata
+/// (`dev`, `ino`); Windows asks the handle for `(volume_serial, file_index)`.
+fn file_identity_from_open_file(file: &File, meta: &fs::Metadata) -> ManagedResult<FileIdentity> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        FileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }
+        let _ = file;
+        Ok(file_identity_from_meta(meta))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
-        FileIdentity {}
+        file_identity_from_handle(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        Ok(FileIdentity::default())
     }
 }
 
-/// Open a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK`) and verify that
-/// `fstat` matches both `lstat` and any expected `(dev, ino)` identity.
+/// True for symbolic links, Windows directory reparse points (symlinks and
+/// junctions), and any other non-regular entry.
+fn is_symlink_or_non_regular(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink() || !meta.is_file()
+}
+
+/// Open a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on
+/// Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and verify that the opened
+/// handle matches both the pre-open metadata identity and any expected identity.
 fn open_regular_file_nofollow(
     path: &Path,
     expected_identity: Option<FileIdentity>,
 ) -> ManagedResult<(File, fs::Metadata)> {
     let lstat = fs::symlink_metadata(path)
         .map_err(|e| ManagedCloudError::Generic(format!("stat '{}': {e}", path.display())))?;
-    if lstat.file_type().is_symlink() || !lstat.is_file() {
+    if is_symlink_or_non_regular(&lstat) {
         return Err(ManagedCloudError::SourceUnsupported(format!(
             "SOURCE_UNSUPPORTED: '{}' is a symbolic link or non-regular file",
             path.display()
         )));
     }
-    let lstat_id = file_identity_from_meta(&lstat);
+    let lstat_id = {
+        #[cfg(unix)]
+        {
+            file_identity_from_meta(&lstat)
+        }
+        #[cfg(windows)]
+        {
+            file_identity_from_path_nofollow(path)?
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = &lstat;
+            FileIdentity::default()
+        }
+    };
     if let Some(expected) = expected_identity
         && lstat_id != expected
     {
@@ -3299,6 +3463,13 @@ fn open_regular_file_nofollow(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
@@ -3313,13 +3484,13 @@ fn open_regular_file_nofollow(
     let fstat = file
         .metadata()
         .map_err(|e| ManagedCloudError::Generic(format!("fstat '{}': {e}", path.display())))?;
-    if fstat.file_type().is_symlink() || !fstat.is_file() {
+    if is_symlink_or_non_regular(&fstat) {
         return Err(ManagedCloudError::SourceUnsupported(format!(
             "SOURCE_UNSUPPORTED: opened descriptor for '{}' is not a regular file",
             path.display()
         )));
     }
-    let fstat_id = file_identity_from_meta(&fstat);
+    let fstat_id = file_identity_from_open_file(&file, &fstat)?;
     if fstat_id != lstat_id {
         return Err(ManagedCloudError::SourceUnsupported(format!(
             "SOURCE_UNSUPPORTED: file '{}' changed identity (dev/ino) between stat and open",
@@ -3425,7 +3596,7 @@ fn fingerprint_regular_file(
     expected_identity: Option<FileIdentity>,
 ) -> ManagedResult<FileFingerprint> {
     let (mut file, fstat) = open_regular_file_nofollow(path, expected_identity)?;
-    let identity = file_identity_from_meta(&fstat);
+    let identity = file_identity_from_open_file(&file, &fstat)?;
     let mode = octal_mode_from_metadata(&fstat)?;
     let mtime_nanos = fstat
         .modified()
@@ -3457,7 +3628,7 @@ fn fingerprint_regular_file(
 
 fn read_and_fingerprint_regular_file(path: &Path) -> ManagedResult<(Vec<u8>, FileFingerprint)> {
     let (mut file, fstat) = open_regular_file_nofollow(path, None)?;
-    let identity = file_identity_from_meta(&fstat);
+    let identity = file_identity_from_open_file(&file, &fstat)?;
     let mode = octal_mode_from_metadata(&fstat)?;
     let mtime_nanos = fstat
         .modified()
@@ -4234,9 +4405,20 @@ fn scan_libra_internal_objects(
     if let Ok(entries) = fs::read_dir(libra_dir) {
         for entry in entries.flatten() {
             let name = raw_os_bytes(&entry.file_name());
+            // `object-index-repair-locks` / `-tmp` hold per-invocation lock-holder
+            // metadata (pid, timestamp, UUID) that is rewritten on every command;
+            // its byte size changes with the pid's digit count. The inventory is
+            // embedded in the content-addressed `catalog.v1`, so volatile lock
+            // churn must stay out of it or identical snapshots produce new chunks.
             if matches!(
                 name.as_slice(),
-                b"objects" | b"index" | b"lfs" | b"hooks" | b"managed-snapshots"
+                b"objects"
+                    | b"index"
+                    | b"lfs"
+                    | b"hooks"
+                    | b"managed-snapshots"
+                    | b"object-index-repair-locks"
+                    | b"object-index-repair-tmp"
             ) {
                 continue;
             }
@@ -5373,7 +5555,13 @@ where
             capture_libra.display()
         ))
     })?;
+    #[cfg(unix)]
     let repo_libra_identity = file_identity_from_meta(&capture_libra_meta);
+    #[cfg(not(unix))]
+    let repo_libra_identity = {
+        let _ = &capture_libra_meta;
+        FileIdentity::default()
+    };
 
     // Clean up provably exited staging leftovers in the live repo `.libra/managed-snapshots/`.
     let cleanup_warnings = cleanup_stale_staging_dirs(&initial_libra);
@@ -6223,4 +6411,167 @@ pub async fn execute_managed_snapshot(
 
     // `staged` drops here and automatically deletes its private staging directory.
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_capture_tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn exclusive_capture_lock_rejects_a_second_holder_until_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let libra_dir = dir.path().join(".libra");
+        fs::create_dir_all(&libra_dir).expect("create .libra");
+
+        let held = ExclusiveCaptureLock::acquire(&libra_dir).expect("first capture lock");
+        let err = match ExclusiveCaptureLock::acquire(&libra_dir) {
+            Ok(_) => panic!("a second capture lock must be refused while the first is held"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                &err,
+                ManagedCloudError::SourceUnsupported(message)
+                    if message
+                        == "SOURCE_UNSUPPORTED: another managed snapshot capture currently holds the exclusive capture lock"
+            ),
+            "unexpected contention error: {err:?}"
+        );
+
+        drop(held);
+        let reacquired =
+            ExclusiveCaptureLock::acquire(&libra_dir).expect("drop must release the capture lock");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn windows_file_identity_verification_fails_closed_when_the_file_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tracked.txt");
+        fs::write(&path, b"original bytes").expect("write original");
+
+        let pre_open = file_identity_from_path_nofollow(&path).expect("pre-open identity");
+        let (file, meta) =
+            open_regular_file_nofollow(&path, Some(pre_open)).expect("matching identity opens");
+        let held = file_identity_from_open_file(&file, &meta).expect("held identity");
+        assert_eq!(pre_open, held);
+        assert_ne!(held, FileIdentity::default());
+        drop(file);
+
+        // Recreating the path assigns a new NTFS file index, so the captured
+        // identity must fail closed even though the bytes are identical.
+        fs::remove_file(&path).expect("unlink original");
+        fs::write(&path, b"original bytes").expect("write replacement");
+
+        let err = open_regular_file_nofollow(&path, Some(held))
+            .expect_err("a replaced file must fail closed against the expected identity");
+        assert!(
+            matches!(
+                err,
+                ManagedCloudError::SourceUnsupported(ref message)
+                    if message.contains("changed identity")
+            ),
+            "unexpected identity error: {err:?}"
+        );
+
+        let (replacement, meta) =
+            open_regular_file_nofollow(&path, None).expect("replacement opens without expectation");
+        assert_ne!(
+            file_identity_from_open_file(&replacement, &meta).expect("replacement identity"),
+            held
+        );
+    }
+
+    #[test]
+    fn staging_owner_marker_is_reclaimed_only_after_the_owner_exits() {
+        let me = StagingOwnerMarker::current();
+        assert!(
+            me.boot_id.is_some(),
+            "Windows must expose a boot identity for crash-marker proofs"
+        );
+
+        let alive = StagingOwnerMarker {
+            pid: me.pid,
+            ..me.clone()
+        };
+        assert!(!staging_owner_provably_exited(&alive, &me));
+
+        let zero = StagingOwnerMarker {
+            pid: 0,
+            ..me.clone()
+        };
+        assert!(!staging_owner_provably_exited(&zero, &me));
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let child_pid = child.id();
+        assert!(child.wait().expect("wait for child").success());
+        drop(child);
+
+        let exited = StagingOwnerMarker {
+            pid: child_pid,
+            ..me.clone()
+        };
+        assert!(
+            staging_owner_provably_exited(&exited, &me),
+            "an exited child pid must be reclaimable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod excluded_runtime_inventory_tests {
+    use super::*;
+
+    /// The catalog embeds the inventory and is content-addressed, so excluded
+    /// runtime accounting must not pick up per-invocation lock-holder metadata
+    /// (pid/timestamp/UUID) whose byte length changes between commands.
+    #[test]
+    fn object_index_repair_lock_churn_keeps_the_excluded_runtime_inventory_stable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let libra_dir = dir.path().join(".libra");
+        let lock_dir = libra_dir.join("object-index-repair-locks");
+        fs::create_dir_all(&lock_dir).expect("create repair lock dir");
+        fs::create_dir_all(libra_dir.join("object-index-repair-tmp")).expect("create tmp dir");
+        fs::write(libra_dir.join("COMMIT_EDITMSG"), b"fixed").expect("write runtime file");
+
+        let scan = || {
+            let mut acc = ScanAccumulator::new(ManagedProfile::RepositoryV1);
+            scan_libra_internal_objects(&libra_dir, &mut acc, false).expect("scan .libra");
+            acc.excluded_runtime
+        };
+
+        fs::write(
+            lock_dir.join("object-index-repair-generation.lock"),
+            b"{\"pid\":12}",
+        )
+        .expect("write lock holder metadata");
+        let first = scan();
+
+        fs::write(
+            lock_dir.join("object-index-repair-generation.lock"),
+            b"{\"pid\":123456,\"purpose\":\"replay\",\"started_at_ms\":1797995693462}",
+        )
+        .expect("rewrite lock holder metadata");
+        fs::write(lock_dir.join("abc.lock"), b"more per-invocation metadata")
+            .expect("add another lock file");
+        let second = scan();
+
+        assert_eq!(
+            first, second,
+            "volatile repair-lock metadata must not change the inventory"
+        );
+        assert_eq!(
+            first,
+            (1, 5),
+            "only the stable .libra runtime file is counted"
+        );
+    }
 }

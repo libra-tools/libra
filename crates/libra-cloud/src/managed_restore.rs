@@ -6400,8 +6400,102 @@ fn materialize_verified_symlinks(
                 ))
             })?;
         }
+        #[cfg(windows)]
+        {
+            create_windows_restored_symlink(restored_root, sym, verified, &dest)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return Err(ManagedCloudError::SourceUnsupported(format!(
+                "restored symlink '{}' cannot be materialized on this platform",
+                sym.raw_comps.join("/")
+            )));
+        }
     }
     Ok(())
+}
+
+/// Create a restored symlink on Windows.
+///
+/// Windows symlinks are typed at creation (`SYMLINK_FLAG_DIRECTORY` or file),
+/// so the target is resolved through the verified symlink graph and the
+/// already-materialized worktree first. When Windows refuses the operation with
+/// `ERROR_PRIVILEGE_NOT_HELD` (Developer Mode disabled and not elevated), fail
+/// with an actionable error instead of silently dropping the link.
+#[cfg(windows)]
+fn create_windows_restored_symlink(
+    restored_root: &Path,
+    sym: &VerifiedSymlink,
+    verified: &[VerifiedSymlink],
+    dest: &Path,
+) -> ManagedResult<()> {
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    let target_is_dir = windows_symlink_target_is_directory(restored_root, sym, verified);
+    let created = if target_is_dir {
+        std::os::windows::fs::symlink_dir(&sym.target, dest)
+    } else {
+        std::os::windows::fs::symlink_file(&sym.target, dest)
+    };
+    created.map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+            ManagedCloudError::Generic(format!(
+                "create restored symlink '{}' -> '{}' failed with Windows ERROR_PRIVILEGE_NOT_HELD (1314): enable Developer Mode or run as Administrator so snapshot symlinks can be materialized: {error}",
+                dest.display(),
+                sym.target
+            ))
+        } else {
+            ManagedCloudError::Generic(format!(
+                "create restored symlink '{}' -> '{}': {error}",
+                dest.display(),
+                sym.target
+            ))
+        }
+    })
+}
+
+/// Resolve `sym.target` through the verified symlink graph (the same walk the
+/// restore validator performed) and report whether the final target is an
+/// already-materialized directory of `restored_root`.
+#[cfg(windows)]
+fn windows_symlink_target_is_directory(
+    restored_root: &Path,
+    sym: &VerifiedSymlink,
+    verified: &[VerifiedSymlink],
+) -> bool {
+    let graph: BTreeMap<&[String], &VerifiedSymlink> = verified
+        .iter()
+        .map(|entry| (entry.norm_comps.as_slice(), entry))
+        .collect();
+    let mut resolved = sym.norm_comps[..sym.norm_comps.len().saturating_sub(1)].to_vec();
+    let mut pending: Vec<&str> = sym.target.split('/').rev().collect();
+    let mut hops = 0usize;
+    while let Some(segment) = pending.pop() {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                resolved.pop();
+            }
+            name => {
+                resolved.push(normalize_collision_component(name));
+                while let Some(next) = graph.get(resolved.as_slice()) {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return false;
+                    }
+                    resolved.pop();
+                    for next_segment in next.target.split('/').rev() {
+                        pending.push(next_segment);
+                    }
+                }
+            }
+        }
+    }
+    let mut target_path = restored_root.to_path_buf();
+    for component in &resolved {
+        target_path.push(component);
+    }
+    fs::metadata(&target_path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn verify_dir_tree_contains_no_symlinks(dir: &Path) -> ManagedResult<()> {
@@ -6495,7 +6589,7 @@ fn verify_final_restored_invariants(
     }
 
     // Verify all materialized symlinks resolve strictly within staging_target and outside .libra/.git/Agent dirs.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if !verified_symlinks.is_empty() {
         let canon_root = fs::canonicalize(staging_target).map_err(|e| {
             ManagedCloudError::IntegrityFailed(format!("canonicalize staging root: {e}"))
@@ -6544,7 +6638,7 @@ fn verify_final_restored_invariants(
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = (staging_target, verified_symlinks);
 
     let kind = parse_hash_kind_str(obj_fmt)?;

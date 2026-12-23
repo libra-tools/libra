@@ -1565,7 +1565,19 @@ mod tests {
             fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let lock_contents = fs::read_to_string(&lock_path).unwrap();
+        // A second instance is refused while the guard is held.
+        assert!(matches!(
+            acquire_control_lock(&lock_path),
+            Err(ControlLockError::AlreadyHeld { .. })
+        ));
+        // Windows byte-range locks are mandatory, so a second handle cannot read
+        // the locked bytes (`ERROR_LOCK_VIOLATION`, os error 33). Read the
+        // holder pid through the handle that owns the lock instead.
+        let mut lock_file = &guard.file;
+        lock_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut lock_contents = String::new();
+        // `Read` is a Unix-only import in this module; call it explicitly.
+        std::io::Read::read_to_string(&mut lock_file, &mut lock_contents).unwrap();
         assert!(lock_contents.contains(&std::process::id().to_string()));
         assert!(!lock_contents.contains(&token));
         drop(guard);

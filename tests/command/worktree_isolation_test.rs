@@ -3440,16 +3440,35 @@ fn linked_cherry_pick_edit_message_isolated() {
     // command under a PTY — otherwise `edit_cherry_pick_message` (the only
     // writer of `CHERRY_PICK_MSG`) is never reached, and the test would stay
     // green if the buffer moved to common storage.
+    // Windows resolves `core.editor` through `cmd.exe`, so use a native `.cmd`
+    // script there instead of relying on a POSIX `sh` being on PATH.
+    #[cfg(windows)]
+    let recorder = parent.path().join("record-editor.cmd");
+    #[cfg(not(windows))]
     let recorder = parent.path().join("record-editor.sh");
     let record_to = parent.path().join("edited-paths.txt");
-    fs::write(
-        &recorder,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 0\n",
-            record_to.display()
-        ),
-    )
-    .expect("write editor script");
+    #[cfg(windows)]
+    {
+        fs::write(
+            &recorder,
+            format!(
+                "@echo off\r\necho %~1>>\"{}\"\r\nexit /b 0\r\n",
+                record_to.display()
+            ),
+        )
+        .expect("write editor script");
+    }
+    #[cfg(not(windows))]
+    {
+        fs::write(
+            &recorder,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 0\n",
+                record_to.display()
+            ),
+        )
+        .expect("write editor script");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3493,14 +3512,26 @@ fn linked_cherry_pick_edit_message_isolated() {
             .canonicalize()
             .unwrap_or_else(|_| wt.join(".libra")),
     );
-    assert_eq!(
-        edited,
-        expected_gitdir
-            .join("CHERRY_PICK_MSG")
-            .to_string_lossy()
-            .as_ref(),
+    let expected = expected_gitdir.join("CHERRY_PICK_MSG");
+    #[cfg(windows)]
+    let matches_expected = {
+        // Windows editors receive `\` or mixed separators, a verbatim prefix or
+        // a differently-cased drive letter; compare normalized paths.
+        let norm = |value: &std::path::Path| {
+            libra::utils::util::normalize_path_for_comparison(value)
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        norm(std::path::Path::new(edited)) == norm(&expected)
+    };
+    #[cfg(not(windows))]
+    let matches_expected = edited == expected.to_string_lossy();
+    assert!(
+        matches_expected,
         "the editor was handed the LINKED worktree's own buffer, not main's; \
-         pty said: {pty_output}"
+         expected: {}, got: {edited}; pty said: {pty_output}",
+        expected.display()
     );
     assert!(
         !main.join(".libra").join("CHERRY_PICK_MSG").exists(),
@@ -5200,8 +5231,31 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     }
     cmd.cwd(cwd);
     cmd.env_clear();
+    // ConPTY runs `cmd.exe`, which needs the minimal Windows runtime block
+    // kept by the rest of the suite after `env_clear()`.
+    #[cfg(windows)]
+    for key in [
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    cmd.env(
+        "PATH",
+        std::env::var_os("PATH").unwrap_or_else(|| "C:\\Windows\\System32;C:\\Windows".into()),
+    );
+    #[cfg(not(windows))]
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env(
         "LIBRA_CONFIG_GLOBAL_DB",
@@ -5218,14 +5272,27 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     drop(pair.slave);
     // Drain the master, or the child blocks once the pty buffer fills.
     let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+    // ConPTY opens by asking the terminal for the cursor position (`ESC[6n`)
+    // and stalls the console until it is answered; portable_pty does not reply,
+    // so answer like a terminal emulator would (`ESC[<row>;<col>R`).
+    #[cfg(windows)]
+    let mut pty_writer = pair.master.take_writer().expect("pty writer");
     let drain = std::thread::spawn(move || {
         let mut sink = Vec::new();
         let mut buf = [0_u8; 4096];
+        #[cfg(windows)]
+        let mut answered_cursor_query = false;
         while let Ok(read) = reader.read(&mut buf) {
             if read == 0 {
                 break;
             }
             sink.extend_from_slice(&buf[..read]);
+            #[cfg(windows)]
+            if !answered_cursor_query && sink.windows(4).any(|window| window == b"\x1b[6n") {
+                answered_cursor_query = true;
+                let _ = std::io::Write::write_all(&mut pty_writer, b"\x1b[1;1R");
+                let _ = std::io::Write::flush(&mut pty_writer);
+            }
         }
         sink
     });
