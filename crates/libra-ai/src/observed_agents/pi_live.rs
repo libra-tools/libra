@@ -476,24 +476,21 @@ fn header_matches(bytes: &[u8], session_id: &str, cwd: &str) -> bool {
         && pi_cwds_match(recorded_cwd, cwd)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(not(windows))]
+fn pi_cwds_match(recorded: &str, verified: &str) -> bool {
+    recorded == verified
+}
+
+#[cfg(windows)]
 fn pi_cwds_match(recorded: &str, verified: &str) -> bool {
     if recorded == verified {
         return true;
     }
-    #[cfg(windows)]
-    {
-        let recorded = crate::utils::util::strip_verbatim_prefix(Path::new(recorded));
-        let verified = crate::utils::util::strip_verbatim_prefix(Path::new(verified));
-        if !recorded.is_absolute() || !verified.is_absolute() {
-            return false;
-        }
-        windows_pi_components_eq(&recorded, &verified)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    let recorded = crate::utils::util::strip_verbatim_prefix(Path::new(recorded));
+    let verified = crate::utils::util::strip_verbatim_prefix(Path::new(verified));
+    recorded.is_absolute()
+        && verified.is_absolute()
+        && windows_pi_components_eq(&recorded, &verified)
 }
 
 #[cfg(windows)]
