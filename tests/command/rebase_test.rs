@@ -7939,6 +7939,7 @@ fn eol_consumer_rebase_accepts_clean_representation_and_preserves_real_edits(aut
 }
 
 fn rebase_signing_env(home: &std::path::Path) -> Vec<(String, String)> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut env = vec![
         ("HOME".to_string(), home.display().to_string()),
         (
