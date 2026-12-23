@@ -61,6 +61,31 @@ flowchart TD
   `fetch_negative_refspec_filters_before_duplicate_destination_1265`。当前文档只记录
   实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
 
+### Issue #1265：bounded `fetch --prefetch` refspec slice
+
+固定行为参考是 Git `2b8f67cf026274450a444a363100d33b45040298` 的
+`t/t5582-fetch-negative-refspec.sh` 中 `--prefetch correctly modifies refspecs`、
+`--prefetch succeeds when refspec becomes empty` 与
+`--prefetch succeeds with empty command line refspec` 三项；引用这些场景不表示完整
+脚本已经执行。本 slice 的实现与验收边界如下：
+
+- 负向 refspec 原样保留，继续参与既有 source-side inclusion-then-exclusion 过滤。
+- 正向 refspec 若没有 destination，或 source 以 `refs/tags/` 开头，则在 prefetch
+  专用转换中移除；不过滤其它普通 source。
+- 每个存活正向映射保持 source 与 wildcard 不变并添加强制 `+`。destination 去掉
+  一个前导 `refs/`（若存在）后加 `refs/prefetch/` 前缀，而不是写入普通
+  remote-tracking namespace。
+- 配置或显式 refspec 经上述过滤后没有正向项时（包括 tag-only 选择），成功执行为空
+  no-op，不启用普通 remote-HEAD fallback。既有 `--no-tags` 与 tagOpt 处理保持独立，
+  不把 `--prefetch` 写成隐式全 tag 抓取。
+- 此 slice 不改变独立 `maintenance` `prefetch` task，也不宣称两者等价；不改 push/pull
+  语义，不吸收完整 t5582 或 Issue #1265 的其它 residual。
+
+原生 Windows patched/pristine SQLite 与 pure-Redb focused A/B、既有 negative-refspec
+controls、CP-19 coverage-ledger reconciliation、nightly fmt 与 strict Clippy 均为
+pending。完整固定版本 t5582 是单独的外部验收门，仍 pending；本开发记录不登记测试、
+CI 或交付提交结果。
+
 ## 实现历史
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。

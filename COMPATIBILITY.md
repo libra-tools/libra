@@ -2446,3 +2446,23 @@ the existing `No refs in common` error with exit status 1. `push -v` and
 `push --verbose` are accepted as compatibility no-ops; this does not claim
 Git's general verbose output. This bounded slice uses `Refs #1265` and does not
 change fetch, pull, prefetch, or earlier Issue #1265 evidence.
+
+### Fetch prefetch refspec rewrite (#1265)
+
+`fetch --prefetch` preserves negative refspecs. It filters positive refspecs
+that have no destination or whose source starts with `refs/tags/`. Every
+surviving mapping retains its source and becomes forced (`+`); its destination
+has one leading `refs/` removed, when present, and is then placed under
+`refs/prefetch/`. Thus `refs/remotes/origin/main` maps to
+`refs/prefetch/remotes/origin/main`.
+
+If filtering leaves no positive refspec, including a configured or explicit
+tag-only selection, prefetch succeeds as an empty no-op without ordinary
+remote-HEAD fallback. Existing `--no-tags` behavior applies. This fetch flag
+does not change or establish equivalence with the separate maintenance
+`prefetch` task.
+
+This entry is bounded to the prefetch cases in upstream t5582 at Git
+`2b8f67cf026274450a444a363100d33b45040298`. It uses `Refs #1265` only and does
+not claim full t5582 acceptance, Issue #1265 closure, test or CI results, or a
+delivery commit.

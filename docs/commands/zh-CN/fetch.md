@@ -85,6 +85,17 @@ branch upstream 配置。fetch prune 与 `remote prune` 会保留反向映射后
 
 ## 选项
 
+`--prefetch` 保留负向 refspec，并过滤没有 destination 或 source 以
+`refs/tags/` 开头的正向 refspec。每个存活映射保持 source 不变并变为强制
+（`+`）；其 destination 先去掉一个前导 `refs/`（若有），再加上
+`refs/prefetch/` 前缀。例如 `refs/remotes/origin/main` 改写为
+`refs/prefetch/remotes/origin/main`。
+
+如果过滤后没有正向 refspec（包括配置或命令行显式选择仅有 tag 的情况），
+prefetch 以成功的空 no-op 结束，不回退为抓取远端普通 `HEAD`。既有
+`--no-tags` 行为继续适用。此 fetch 标志不表示独立的 `maintenance`
+`prefetch` 任务具有等价语义。
+
 `--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致），并在非 dry-run 人读输出中省略 `-> FETCH_HEAD` 计划行；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件但仍在 stderr 打印计划中的 `-> FETCH_HEAD` 行（即使与 `--no-write-fetch-head` 组合亦然）。
 
 多远程 fetch（`--all`、`--multiple`、`fetch.all`）中单个 remote 失败不再中止：其余 remote 照常抓取（已成功者的引用、对象、`FETCH_HEAD` 记录、pack `.keep` 锁清理以及人读/porcelain 输出均保留），每个失败 remote 输出 `error: could not fetch '<remote>' (exit code: <n>)`，全部尝试后以第一个失败 remote 的稳定码整体失败。配置错误仍在任何传输前 fail-closed。
@@ -114,6 +125,7 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 | `--negotiation-tip <commit>` | 把协商 `have` 集限制为从给定提交或 ref 可达的提交（可重复）。本地传输同样生效（以限定集计算可达对象差集）。缺失/无法解析的 tip 会报错。 | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | 从远程获取每个标签到本地 `refs/tags/*`（覆盖默认的 auto-follow 和 `remote.<name>.tagOpt`）。 | `libra fetch origin --tags` |
 | `--no-tags` | 完全不获取标签，连从已获取提交可达的标签也不获取（覆盖默认的 auto-follow）。 | `libra fetch origin --no-tags` |
+| `--prefetch` | 保留负向项；过滤无 destination 的正向项及 source 为 `refs/tags/*` 的正向项，并将存活 destination 去掉一个前导 `refs/` 后强制写入 `refs/prefetch/*`。tag-only 空选择成功且不回退 remote HEAD；独立于 maintenance prefetch。 | `libra fetch --prefetch --no-tags origin` |
 | `--no-auto-gc` | fetch 后不运行 repack/gc。为对齐 Git 而接受的 no-op：Libra 的 fetch 从不触发自动 gc，故无可禁用。 | `libra fetch origin --no-auto-gc` |
 | `--no-progress` | 不在 stderr 显示进度条（“Receiving objects” spinner / 远端进度），对齐 `git fetch --no-progress`。 | `libra fetch origin --no-progress` |
 | `-p`, `--prune` | fetch 之后，删除不再是有效配置 refspec 映射目标的 `refs/remotes/<remote>/*` 远程跟踪引用；在 `--mirror` 远程（`+refs/*:refs/*`）上则删除源已不再通告的镜像 ref（锁定短名如 `main` 会跳过）。一次性显式 refspec 会保留当前配置映射的 destination、普通全远程范围以及本次选中目标。删除加一条审计 reflog 条目在同一个事务中执行。非 mirror fetch 下本地分支、标签、`refs/remotes/<remote>/HEAD` 和其他远程永远不会被触碰。带 `--dry-run` 时只报告陈旧引用而不删除。未传标志时，`fetch.prune` / `remote.<name>.prune` 配置可把修剪设为默认开启（见上文《抓取相关的 config 默认值》）；CLI 标志始终优先。 | `libra fetch origin -p` |
