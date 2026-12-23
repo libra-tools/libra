@@ -198,29 +198,74 @@ pub fn pi_runtime_is_installed() -> bool {
 }
 
 /// Find `pi` in `path`, purely so tests can supply a fixture `PATH`. Only an
-/// executable regular file counts.
+/// executable regular file counts; Windows searches `PATHEXT` (falling back
+/// to `.COM;.EXE;.BAT;.CMD`) so npm-style `pi.cmd` shims are discoverable.
 pub fn pi_binary_on_path(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path = path?;
+    #[cfg(windows)]
+    {
+        pi_binary_on_path_with_pathext(path, std::env::var_os("PATHEXT").as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        for directory in std::env::split_paths(path) {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = directory.join("pi");
+            let Ok(metadata) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+fn pi_binary_on_path_with_pathext(
+    path: &std::ffi::OsStr,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let raw_extensions = pathext
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let extensions: Vec<String> = raw_extensions
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            if extension.starts_with('.') {
+                extension.to_string()
+            } else {
+                format!(".{extension}")
+            }
+        })
+        .collect();
     for directory in std::env::split_paths(path) {
         if directory.as_os_str().is_empty() {
             continue;
         }
-        let name = if cfg!(windows) { "pi.exe" } else { "pi" };
-        let candidate = directory.join(name);
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
+        for extension in &extensions {
+            let candidate = directory.join(format!("pi{extension}"));
+            let Ok(metadata) = std::fs::metadata(&candidate) else {
                 continue;
+            };
+            if metadata.is_file() {
+                return Some(candidate);
             }
         }
-        return Some(candidate);
     }
     None
 }
@@ -744,6 +789,37 @@ mod path_slot {
 #[cfg(all(test, not(unix)))]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn pi_binary_on_path_discovers_windows_pathext_shims() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cmd = dir.path().join("pi.cmd");
+        std::fs::write(&cmd, "@echo off\r\nexit /b 0\r\n").expect("write pi.cmd");
+        let lookup = |ext: Option<&str>| {
+            pi_binary_on_path_with_pathext(dir.path().as_os_str(), ext.map(std::ffi::OsStr::new))
+        };
+        let assert_same_file = |found: Option<PathBuf>, expected: &Path| {
+            let found = found.expect("expected Pi shim");
+            assert_eq!(found.parent(), expected.parent());
+            assert_eq!(
+                found
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_ascii_lowercase),
+                expected
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_ascii_lowercase)
+            );
+        };
+        assert_same_file(lookup(Some(".CMD;.EXE")), &cmd);
+        assert_same_file(lookup(None), &cmd);
+        let exe = dir.path().join("pi.exe");
+        std::fs::write(&exe, b"fixture").expect("write pi.exe");
+        assert_same_file(lookup(Some(".CMD;.EXE")), &cmd);
+        assert_same_file(lookup(Some(".EXE;.CMD")), &exe);
+    }
 
     // Without pinned directory handles creation is refused and nothing,
     // not even the `.pi` directory, is written.

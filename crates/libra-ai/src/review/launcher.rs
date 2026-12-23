@@ -189,7 +189,9 @@ pub fn build_reviewer_command(
     if !is_launchable_reviewer(slug) {
         return Err(unsupported_reviewer_error(slug));
     }
-    let workspace = plan.workspace_root.display().to_string();
+    let workspace_root = crate::utils::util::strip_verbatim_prefix(&plan.workspace_root);
+    let scratch_dir = crate::utils::util::strip_verbatim_prefix(&plan.scratch_dir);
+    let workspace = workspace_root.display().to_string();
     let (program, args): (&str, Vec<String>) = match slug {
         "codex" => (
             "codex",
@@ -202,7 +204,7 @@ pub fn build_reviewer_command(
                 "read-only".into(),
                 "--json".into(),
                 "-o".into(),
-                plan.scratch_dir
+                scratch_dir
                     .join(CODEX_LAST_MESSAGE_FILE)
                     .display()
                     .to_string(),
@@ -297,12 +299,17 @@ pub struct SpawnedReviewer {
     /// killed after the direct child was reaped (drain-grace path) and
     /// so the run store can record it for orphaned-run cancel.
     pub pgid: Option<u32>,
-    /// The child's kernel start time (`/proc/<pid>/stat` field 22, in
-    /// clock ticks; Linux only, `None` elsewhere). Recorded alongside
+    /// The child's kernel start time (`/proc/<pid>/stat` field 22 on Linux,
+    /// creation FILETIME on Windows). Recorded alongside
     /// the pid/pgid as process *provenance*: pids are reused, so an
     /// orphaned-run cancel must never SIGKILL a recorded pgid unless
     /// the process at that pid still has this exact start time.
     pub start_ticks: Option<u64>,
+    /// Kill-on-close Windows Job Object containing the reviewer and every
+    /// descendant it starts. Dropped only after the child is reaped or the
+    /// reviewer is deliberately cancelled.
+    #[cfg(windows)]
+    windows_job: Option<crate::windows_job::WindowsJobGuard>,
 }
 
 impl SpawnedReviewer {
@@ -310,17 +317,23 @@ impl SpawnedReviewer {
     /// reap it. Used by both the cancel path and the per-reviewer
     /// timeout; safe to call after the child already exited.
     pub async fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.windows_job.take() {
+            let _ = job.terminate(1);
+            drop(job);
+        }
         if let Some(pgid) = self.pgid {
             kill_process_group(pgid);
         }
-        // Tokio's kill() sends SIGKILL to the direct child and reaps it.
+        // Tokio's kill() sends SIGKILL/TerminateProcess to the direct child
+        // and reaps it.
         let _ = self.child.kill().await;
     }
 }
 
-/// Send SIGKILL to a whole process group (unix; no-op elsewhere).
-/// Guarded against pgid 0/1 so a corrupt value can never signal "every
-/// process in our group" or init.
+/// Send SIGKILL to a whole Unix process group, or terminate the Windows
+/// process-tree leader. Guarded against IDs 0/1 so a corrupt value can never
+/// signal the wrong process.
 pub(crate) fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
     if pgid > 1 {
@@ -331,12 +344,32 @@ pub(crate) fn kill_process_group(pgid: u32) {
             libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if pgid > 1 {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+
+        // SAFETY: OpenProcess returns null or a fresh process handle owned
+        // immediately below. Failure (e.g. exited process) is benign.
+        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pgid) };
+        if !raw.is_null() {
+            // SAFETY: `raw` is a valid process handle returned above.
+            let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+            // SAFETY: `process` remains live for the call.
+            unsafe {
+                TerminateProcess(process.as_raw_handle() as HANDLE, 1);
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pgid;
 }
 
-/// Whether any process in the group is still alive (unix; `false`
-/// elsewhere — non-unix cannot probe groups).
+/// Whether any process in the group is still alive.
 pub(crate) fn process_group_alive(pgid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -346,29 +379,96 @@ pub(crate) fn process_group_alive(pgid: u32) -> bool {
         // SAFETY: signal 0 only probes deliverability, sends nothing.
         unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::{HANDLE, STILL_ACTIVE},
+            System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        if pgid <= 1 {
+            return false;
+        }
+        // SAFETY: OpenProcess returns null or a fresh query-only handle.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pgid) };
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: `raw` is a valid process handle owned by this scope.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut exit_code = 0u32;
+        // SAFETY: both the handle and exit-code pointer are valid.
+        let ok = unsafe { GetExitCodeProcess(process.as_raw_handle() as HANDLE, &mut exit_code) };
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pgid;
         false
     }
 }
 
-/// The kernel start time of `pid` in clock ticks (`/proc/<pid>/stat`
-/// field 22). `None` when the process does not exist, `/proc` is
-/// unreadable, or the platform is not Linux.
+/// The kernel start time of `pid`: Linux `/proc/<pid>/stat` field 22 (clock
+/// ticks), or the Windows process creation FILETIME. `None` when the process
+/// does not exist or the platform cannot expose a creation timestamp.
 ///
 /// This is the process-provenance anchor for the orphaned-run cancel:
 /// a (pid, start_ticks) pair uniquely identifies a process incarnation,
 /// so a recorded reviewer pgid whose current start time does not match
-/// the recorded one is a *reused* pid — an unrelated process that must
-/// never be killed.
+/// the recorded one is a *reused* pid and must never be killed.
 pub fn process_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         parse_stat_start_ticks(&stat)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::{FILETIME, HANDLE},
+            System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: OpenProcess returns null or a fresh query-only handle.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a valid process handle owned by this scope.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut creation = zero;
+        let mut exit_time = zero;
+        let mut kernel_time = zero;
+        let mut user_time = zero;
+        // SAFETY: the handle is live and all four FILETIME outputs are valid.
+        let ok = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle() as HANDLE,
+                &mut creation,
+                &mut exit_time,
+                &mut kernel_time,
+                &mut user_time,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
@@ -388,25 +488,199 @@ fn parse_stat_start_ticks(stat: &str) -> Option<u64> {
     tail.split_whitespace().nth(19)?.parse().ok()
 }
 
+#[cfg(windows)]
+fn reviewer_env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[cfg(windows)]
+fn reviewer_pathextensions(env: &[(String, String)]) -> Vec<String> {
+    let raw = reviewer_env_value(env, "PATHEXT")
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATHEXT").ok())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    let mut extensions: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            if extension.starts_with('.') {
+                extension.to_string()
+            } else {
+                format!(".{extension}")
+            }
+        })
+        .collect();
+    if extensions.is_empty() {
+        extensions = [".COM", ".EXE", ".BAT", ".CMD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    extensions
+}
+
+#[cfg(windows)]
+fn resolve_windows_reviewer_program(
+    program: &Path,
+    workspace_root: &Path,
+    env: &[(String, String)],
+) -> Option<PathBuf> {
+    let program = crate::utils::util::strip_verbatim_prefix(program);
+    let extensions = reviewer_pathextensions(env);
+    let find_in = |base: &Path| -> Option<PathBuf> {
+        if base.is_file() {
+            return Some(base.to_path_buf());
+        }
+        if base.extension().is_none() {
+            for extension in &extensions {
+                let mut candidate = base.as_os_str().to_os_string();
+                candidate.push(extension);
+                let candidate = PathBuf::from(candidate);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    };
+    if program.is_absolute() {
+        return find_in(&program);
+    }
+    if program.to_string_lossy().contains(['\\', '/']) {
+        return find_in(&workspace_root.join(&program));
+    }
+    let path_env = reviewer_env_value(env, "PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    for directory in std::env::split_paths(&path_env) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(found) = find_in(&directory.join(&program)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn reviewer_cmd_program(env: &[(String, String)]) -> PathBuf {
+    let from_environment = reviewer_env_value(env, "COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            reviewer_env_value(env, "SystemRoot")
+                .or_else(|| reviewer_env_value(env, "WINDIR"))
+                .filter(|value| !value.is_empty())
+                .map(|root| Path::new(root).join("System32").join("cmd.exe"))
+        });
+    let from_host = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .filter(|value| !value.is_empty())
+                .map(|root| Path::new(&root).join("System32").join("cmd.exe"))
+        });
+    from_environment
+        .into_iter()
+        .chain(from_host)
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn reviewer_spawn_error(command: &ReviewerCommand, source: std::io::Error) -> ReviewerLaunchError {
+    ReviewerLaunchError::Spawn {
+        slug: command.slug.clone(),
+        program: command.program.display().to_string(),
+        source,
+    }
+}
+
+#[cfg(windows)]
+fn configured_reviewer_command(
+    command: &ReviewerCommand,
+    workspace_root: &Path,
+) -> Result<tokio::process::Command, ReviewerLaunchError> {
+    use std::ffi::OsString;
+
+    let resolved = resolve_windows_reviewer_program(&command.program, workspace_root, &command.env)
+        .unwrap_or_else(|| crate::utils::util::strip_verbatim_prefix(&command.program));
+    let is_batch = resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    if !is_batch {
+        let mut cmd = tokio::process::Command::new(resolved);
+        cmd.args(&command.args);
+        return Ok(cmd);
+    }
+    let program_text = resolved.to_str().ok_or_else(|| {
+        reviewer_spawn_error(
+            command,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "resolved Windows reviewer shim is not valid UTF-8",
+            ),
+        )
+    })?;
+    let escaped_program = crate::utils::shell_cmd::escape_windows_cmd_arg(program_text)
+        .map_err(|error| reviewer_spawn_error(command, std::io::Error::other(error.to_string())))?;
+    let args: Vec<OsString> = command.args.iter().cloned().map(OsString::from).collect();
+    let batch_command =
+        crate::utils::shell_cmd::format_windows_shell_command(&escaped_program, &args).map_err(
+            |error| reviewer_spawn_error(command, std::io::Error::other(error.to_string())),
+        )?;
+    let mut cmd = tokio::process::Command::new(reviewer_cmd_program(&command.env));
+    cmd.arg("/V:OFF")
+        .arg("/S")
+        .arg("/C")
+        .raw_arg(format!("\"{batch_command}\""));
+    Ok(cmd)
+}
+
+#[cfg(not(windows))]
+fn configured_reviewer_command(
+    command: &ReviewerCommand,
+    _workspace_root: &Path,
+) -> Result<tokio::process::Command, ReviewerLaunchError> {
+    let mut cmd = tokio::process::Command::new(&command.program);
+    cmd.args(&command.args);
+    Ok(cmd)
+}
+
 /// Spawn a reviewer with the module's security contract applied
-/// (`env_clear` + allowlist, piped stdio, own process group, ETXTBSY
+/// (`env_clear` + allowlist, piped stdio, own process group/job, ETXTBSY
 /// retry, `kill_on_drop` reap guard). The working directory is ALWAYS
-/// `workspace_root` — the isolated workspace; there is no override.
+/// `workspace_root`, the isolated workspace; there is no override.
 pub async fn spawn_reviewer(
     command: &ReviewerCommand,
     workspace_root: &Path,
 ) -> Result<SpawnedReviewer, ReviewerLaunchError> {
-    let mut cmd = tokio::process::Command::new(&command.program);
-    cmd.args(&command.args)
-        .env_clear()
+    let workspace_root = crate::utils::util::strip_verbatim_prefix(workspace_root);
+    let mut cmd = configured_reviewer_command(command, &workspace_root)?;
+    cmd.env_clear()
         .envs(command.env.iter().cloned())
-        .current_dir(workspace_root)
+        .current_dir(&workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::windows_job::CREATE_NO_WINDOW);
+    #[cfg(windows)]
+    let windows_job = crate::windows_job::WindowsJobGuard::new(None)
+        .map_err(|error| reviewer_spawn_error(command, error))?;
 
     // Bounded ETXTBSY (os error 26) retry: a concurrent fork can hold a
     // just-written executable's write fd open across exec; retrying
@@ -428,6 +702,14 @@ pub async fn spawn_reviewer(
             }
         }
     };
+    #[cfg(windows)]
+    if let Some(pid) = child.id()
+        && let Err(error) = windows_job.assign(pid)
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(reviewer_spawn_error(command, error));
+    }
     // Reviewers get no input: drop the piped stdin so they see EOF
     // immediately instead of blocking on a read.
     drop(child.stdin.take());
@@ -440,6 +722,8 @@ pub async fn spawn_reviewer(
         child,
         pgid,
         start_ticks,
+        #[cfg(windows)]
+        windows_job: Some(windows_job),
     })
 }
 
@@ -671,5 +955,129 @@ mod tests {
                 "missing Windows reviewer environment variable {required}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reviewer_plan_strips_verbatim_paths_in_argv() {
+        let mut plan = plan();
+        plan.workspace_root = PathBuf::from(r"\\?\C:\ws\root");
+        plan.scratch_dir = PathBuf::from(r"\\?\C:\runs\r1\reviewers");
+        let codex = build_reviewer_command("codex", &plan).expect("codex launchable");
+        assert_eq!(codex.args[2], r"C:\ws\root");
+        assert_eq!(
+            codex.args[8],
+            r"C:\runs\r1\reviewers\codex.last-message.raw.tmp"
+        );
+        let opencode = build_reviewer_command("opencode", &plan).expect("opencode launchable");
+        assert_eq!(opencode.args[2], r"C:\ws\root");
+        assert!(codex.args.iter().all(|arg| !arg.contains(r"\\?\")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_identity_helpers_probe_live_process() {
+        let own = std::process::id();
+        assert!(process_start_ticks(own).is_some());
+        assert_eq!(process_start_ticks(own), process_start_ticks(own));
+        assert!(process_group_alive(own));
+        assert_eq!(process_start_ticks(0), None);
+        assert!(!process_group_alive(0));
+        assert!(!process_group_alive(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reviewer_spawns_cmd_shim_and_kills_tree() {
+        use std::time::{Duration, Instant};
+
+        use tokio::io::AsyncBufReadExt as _;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let canonical_workspace = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        let tools = tempfile::tempdir().expect("tools");
+        let shim = tools.path().join("fixture-reviewer.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\n\
+             echo reviewer-cmd-ok %~1\r\n\
+             echo cwd=%CD%\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .expect("write cmd reviewer shim");
+
+        let mut env = reviewer_env_allowlist();
+        env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT")
+        });
+        let mut path_entries = vec![tools.path().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        let combined_path = std::env::join_paths(path_entries)
+            .expect("join PATH")
+            .to_string_lossy()
+            .into_owned();
+        env.push(("PATH".to_string(), combined_path));
+        env.push(("PATHEXT".to_string(), ".CMD;.EXE".to_string()));
+
+        let command = ReviewerCommand {
+            slug: "codex".to_string(),
+            program: PathBuf::from("fixture-reviewer"),
+            args: vec!["hello world".to_string()],
+            env: env.clone(),
+            timeout: DEFAULT_REVIEWER_TIMEOUT,
+        };
+        let mut spawned = spawn_reviewer(&command, &canonical_workspace)
+            .await
+            .expect("spawn cmd reviewer");
+        let pid = spawned.pgid.expect("reviewer pid");
+        assert!(spawned.start_ticks.is_some());
+        assert_eq!(process_start_ticks(pid), spawned.start_ticks);
+        assert!(process_group_alive(pid));
+
+        let mut stdout =
+            tokio::io::BufReader::new(spawned.child.stdout.take().expect("reviewer stdout"));
+        let mut first = String::new();
+        stdout
+            .read_line(&mut first)
+            .await
+            .expect("read reviewer marker");
+        assert_eq!(first.trim(), "reviewer-cmd-ok hello world");
+        let mut second = String::new();
+        stdout
+            .read_line(&mut second)
+            .await
+            .expect("read reviewer cwd");
+        let expected_cwd = crate::utils::util::strip_verbatim_prefix(&canonical_workspace);
+        assert_eq!(
+            second.trim().to_ascii_lowercase(),
+            format!("cwd={}", expected_cwd.display()).to_ascii_lowercase()
+        );
+
+        spawned.kill_tree().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_group_alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!process_group_alive(pid), "kill_tree left reviewer alive");
+
+        let mut dropped = spawn_reviewer(&command, &canonical_workspace)
+            .await
+            .expect("spawn reviewer for Drop test");
+        let dropped_pid = dropped.pgid.expect("drop-test reviewer pid");
+        let _stdout = dropped.child.stdout.take();
+        drop(dropped);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_group_alive(dropped_pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !process_group_alive(dropped_pid),
+            "dropping SpawnedReviewer must close the kill-on-close job"
+        );
     }
 }

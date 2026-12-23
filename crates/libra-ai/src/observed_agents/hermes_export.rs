@@ -6,6 +6,7 @@
 //! <output-file>`. OpenCode trust is never consulted.
 
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -26,6 +27,8 @@ use crate::internal::ai::{
     capture_scope::{CaptureCommitDeadline, CaptureScope},
     export_job::{self, IdleOutcome},
 };
+#[cfg(windows)]
+use crate::windows_job::{CREATE_NO_WINDOW, WindowsJobGuard};
 
 /// Live hook budget from the four-provider contract. A later explicit retry
 /// uses a new deadline; this one is not extended in place.
@@ -473,6 +476,108 @@ async fn export_under_lease(
     spawn_and_read_hermes_export(trust, request, deadline).await
 }
 
+fn hermes_export_command(
+    trust: &HermesExporterTrust,
+    request: &HermesLiveRequest,
+    output: &Path,
+) -> Result<Command, HermesLiveError> {
+    let args: Vec<OsString> = EXPORT_ARGV
+        .iter()
+        .map(OsString::from)
+        .chain([
+            OsString::from(request.session_id.as_str()),
+            output.as_os_str().to_os_string(),
+        ])
+        .collect();
+    let mut child = configured_hermes_export_command(&trust.record.path, &args)?;
+    let cwd = crate::utils::util::strip_verbatim_prefix(&request.cwd);
+    child
+        .current_dir(&cwd)
+        .env_clear()
+        .env("PWD", &cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(not(windows))]
+    child.env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    {
+        for name in WINDOWS_HERMES_ENV_ALLOWLIST {
+            if let Some(value) = std::env::var_os(name) {
+                child.env(name, value);
+            }
+        }
+        child.creation_flags(CREATE_NO_WINDOW);
+    }
+    // The account default profile is a different database. Forward only an
+    // absolute HERMES_HOME so an isolated profile is the one that is read.
+    if let Some(home) = forwarded_hermes_home() {
+        child.env("HERMES_HOME", home);
+    }
+    Ok(child)
+}
+
+#[cfg(windows)]
+fn windows_hermes_cmd_program() -> PathBuf {
+    std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .filter(|value| !value.is_empty())
+                .map(|root| Path::new(&root).join("System32").join("cmd.exe"))
+        })
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn configured_hermes_export_command(
+    path: &Path,
+    args: &[OsString],
+) -> Result<Command, HermesLiveError> {
+    let program = crate::utils::util::strip_verbatim_prefix(path);
+    let is_batch = program
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    let mut command = if is_batch {
+        let program_text = program.to_str().ok_or(HermesLiveError::Unavailable)?;
+        let escaped_program = crate::utils::shell_cmd::escape_windows_cmd_arg(program_text)
+            .map_err(|_| HermesLiveError::Unavailable)?;
+        let batch_command =
+            crate::utils::shell_cmd::format_windows_shell_command(&escaped_program, args)
+                .map_err(|_| HermesLiveError::Unavailable)?;
+        let mut command = Command::new(windows_hermes_cmd_program());
+        command
+            .arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{batch_command}\""));
+        command
+    } else {
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    };
+    command.creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn configured_hermes_export_command(
+    path: &Path,
+    args: &[OsString],
+) -> Result<Command, HermesLiveError> {
+    let mut command = Command::new(path);
+    command.args(args);
+    Ok(command)
+}
+
 async fn spawn_and_read_hermes_export(
     trust: &HermesExporterTrust,
     request: &HermesLiveRequest,
@@ -483,33 +588,19 @@ async fn spawn_and_read_hermes_export(
     if output.exists() {
         return Err(HermesLiveError::Unavailable);
     }
-    let mut child = Command::new(&trust.record.path);
-    child
-        .args(EXPORT_ARGV)
-        .arg(&request.session_id)
-        .arg(&output)
-        .current_dir(&request.cwd)
-        .env_clear()
-        .env("PWD", &request.cwd);
-    #[cfg(not(windows))]
-    child.env("PATH", "/usr/bin:/bin");
+    let mut child = hermes_export_command(trust, request, &output)?;
     #[cfg(windows)]
-    for name in WINDOWS_HERMES_ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
-            child.env(name, value);
+    let windows_job = WindowsJobGuard::new(None).map_err(|_| HermesLiveError::Unavailable)?;
+    let mut child = child.spawn().map_err(|_| HermesLiveError::Unavailable)?;
+    #[cfg(windows)]
+    {
+        let pid = child.id().ok_or(HermesLiveError::Unavailable)?;
+        if windows_job.assign(pid).is_err() {
+            child.start_kill().ok();
+            let _ = timeout(Duration::from_millis(200), child.wait()).await;
+            return Ok(HermesLiveRead::empty(true, true));
         }
     }
-    // The account default profile is a different database. Forward only an
-    // absolute HERMES_HOME so an isolated profile is the one that is read.
-    if let Some(home) = forwarded_hermes_home() {
-        child.env("HERMES_HOME", home);
-    }
-    child
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = child.spawn().map_err(|_| HermesLiveError::Unavailable)?;
     let budget = HERMES_LIVE_DEADLINE.min(deadline.saturating_duration_since(Instant::now()));
     if budget.is_zero() {
         child.start_kill().ok();
@@ -895,5 +986,65 @@ pub async fn export_for_live_capture(
                 Err(HermesLiveError::Unavailable)
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_hermes_export_command_dispatches_cmd_and_strips_verbatim_cwd() {
+        let home = tempfile::tempdir().expect("home");
+        let work = tempfile::tempdir().expect("work");
+        let cwd = work.path().canonicalize().expect("canonical cwd");
+        assert!(cwd.to_string_lossy().starts_with(r"\\?\"));
+        let script = home.path().join("hermes.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n\
+             echo %CD%>\"%~dp0cwd.txt\"\r\n\
+             echo exported>\"%~7\"\r\n",
+        )
+        .expect("write hermes.cmd");
+        let output = home.path().join("export.jsonl");
+        let trust = HermesExporterTrust {
+            record: TrustRecord {
+                path: script.canonicalize().expect("canonical hermes shim"),
+                sha256: String::new(),
+                device: 0,
+                inode: 0,
+                mtime: 0,
+            },
+        };
+        let request = HermesLiveRequest {
+            session_id: "session-1".to_string(),
+            profile: "default".to_string(),
+            cwd: cwd.clone(),
+            source: HermesLiveSource::Export,
+        };
+        let mut command =
+            hermes_export_command(&trust, &request, &output).expect("build hermes export command");
+        let result = command.output().await.expect("run hermes.cmd exporter");
+        assert!(
+            result.status.success(),
+            "hermes.cmd export failed: stderr={}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output)
+                .expect("read export output")
+                .trim(),
+            "exported"
+        );
+        let observed_cwd = std::fs::read_to_string(home.path().join("cwd.txt"))
+            .expect("read exporter cwd")
+            .trim()
+            .to_ascii_lowercase();
+        let expected_cwd = crate::utils::util::strip_verbatim_prefix(&cwd)
+            .display()
+            .to_string()
+            .to_ascii_lowercase();
+        assert_eq!(observed_cwd, expected_cwd);
     }
 }

@@ -1,6 +1,6 @@
 //! Borderless Deep Blueprint desktop shell with continuous engineering grid,
-//! global layout zoom (`⌘+`/`⌘-`/`⌘0`), expandable telemetry command deck,
-//! per-surface isolated state, and floating `⌘K` command palette.
+//! global layout zoom shortcuts, expandable telemetry command deck,
+//! per-surface isolated state, and a floating command palette.
 
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
@@ -82,6 +82,14 @@ pub enum Page {
     Lanes,
     History,
     Sessions,
+}
+
+pub(crate) fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
 }
 
 impl Page {
@@ -179,22 +187,22 @@ impl Page {
         }
     }
 
-    pub fn shortcut(self) -> Option<&'static str> {
+    pub fn shortcut(self) -> Option<String> {
         match self {
-            Self::Overview => Some("⌘1"),
-            Self::History => Some("⌘2"),
-            Self::Sessions => Some("⌘3"),
-            Self::Operations => Some("⌘4"),
-            Self::Memory => Some("⌘5"),
-            Self::Reviews => Some("⌘6"),
-            Self::Investigate => Some("⌘7"),
-            Self::Settings => Some("⌘,"),
+            Self::Overview => Some(shortcut_label("1")),
+            Self::History => Some(shortcut_label("2")),
+            Self::Sessions => Some(shortcut_label("3")),
+            Self::Operations => Some(shortcut_label("4")),
+            Self::Memory => Some(shortcut_label("5")),
+            Self::Reviews => Some(shortcut_label("6")),
+            Self::Investigate => Some(shortcut_label("7")),
+            Self::Settings => Some(shortcut_label(",")),
             _ => None,
         }
     }
 }
 
-/// One executable entry in the floating `⌘K` Command Palette.
+/// One executable entry in the floating command palette.
 #[derive(Clone)]
 enum PaletteEntry {
     OpenPage(Page),
@@ -303,22 +311,22 @@ impl Desktop {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.bind_keys([
-            KeyBinding::new("cmd-k", OpenSearch, Some("LibraDesktop")),
+            KeyBinding::new("secondary-k", OpenSearch, Some("LibraDesktop")),
             KeyBinding::new("escape", CloseOverlay, Some("LibraDesktop")),
-            KeyBinding::new("cmd-r", RefreshData, Some("LibraDesktop")),
-            KeyBinding::new("cmd-e", ToggleExpandCanvas, Some("LibraDesktop")),
-            KeyBinding::new("cmd-=", ZoomIn, Some("LibraDesktop")),
-            KeyBinding::new("cmd-+", ZoomIn, Some("LibraDesktop")),
-            KeyBinding::new("cmd--", ZoomOut, Some("LibraDesktop")),
-            KeyBinding::new("cmd-0", ZoomReset, Some("LibraDesktop")),
-            KeyBinding::new("cmd-,", OpenSettings, Some("LibraDesktop")),
-            KeyBinding::new("cmd-1", JumpOverview, Some("LibraDesktop")),
-            KeyBinding::new("cmd-2", JumpHistory, Some("LibraDesktop")),
-            KeyBinding::new("cmd-3", JumpSessions, Some("LibraDesktop")),
-            KeyBinding::new("cmd-4", JumpOperations, Some("LibraDesktop")),
-            KeyBinding::new("cmd-5", JumpMemory, Some("LibraDesktop")),
-            KeyBinding::new("cmd-6", JumpReviews, Some("LibraDesktop")),
-            KeyBinding::new("cmd-7", JumpInvestigate, Some("LibraDesktop")),
+            KeyBinding::new("secondary-r", RefreshData, Some("LibraDesktop")),
+            KeyBinding::new("secondary-e", ToggleExpandCanvas, Some("LibraDesktop")),
+            KeyBinding::new("secondary-=", ZoomIn, Some("LibraDesktop")),
+            KeyBinding::new("secondary-+", ZoomIn, Some("LibraDesktop")),
+            KeyBinding::new("secondary--", ZoomOut, Some("LibraDesktop")),
+            KeyBinding::new("secondary-0", ZoomReset, Some("LibraDesktop")),
+            KeyBinding::new("secondary-,", OpenSettings, Some("LibraDesktop")),
+            KeyBinding::new("secondary-1", JumpOverview, Some("LibraDesktop")),
+            KeyBinding::new("secondary-2", JumpHistory, Some("LibraDesktop")),
+            KeyBinding::new("secondary-3", JumpSessions, Some("LibraDesktop")),
+            KeyBinding::new("secondary-4", JumpOperations, Some("LibraDesktop")),
+            KeyBinding::new("secondary-5", JumpMemory, Some("LibraDesktop")),
+            KeyBinding::new("secondary-6", JumpReviews, Some("LibraDesktop")),
+            KeyBinding::new("secondary-7", JumpInvestigate, Some("LibraDesktop")),
             KeyBinding::new("up", MoveUp, Some("LibraDesktop")),
             KeyBinding::new("down", MoveDown, Some("LibraDesktop")),
             KeyBinding::new("enter", ConfirmSelection, Some("LibraDesktop")),
@@ -627,7 +635,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Open the floating `⌘K` Command Palette while keeping the active workspace visible.
+    /// Open the floating command palette while keeping the active workspace visible.
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = true;
         self.health_open = false;
@@ -741,15 +749,27 @@ impl Desktop {
 
         for (label, entry) in [
             (
-                "Expand or collapse topology canvas",
+                "Expand or collapse topology canvas".to_string(),
                 PaletteEntry::ToggleExpand,
             ),
-            ("Zoom in layout (⌘+)", PaletteEntry::ZoomIn),
-            ("Zoom out layout (⌘-)", PaletteEntry::ZoomOut),
-            ("Reset layout zoom to 100% (⌘0)", PaletteEntry::ZoomReset),
-            ("Refresh repository snapshot", PaletteEntry::Refresh),
             (
-                "Toggle blueprint dark and light theme",
+                format!("Zoom in layout ({})", shortcut_label("+")),
+                PaletteEntry::ZoomIn,
+            ),
+            (
+                format!("Zoom out layout ({})", shortcut_label("-")),
+                PaletteEntry::ZoomOut,
+            ),
+            (
+                format!("Reset layout zoom to 100% ({})", shortcut_label("0")),
+                PaletteEntry::ZoomReset,
+            ),
+            (
+                "Refresh repository snapshot".to_string(),
+                PaletteEntry::Refresh,
+            ),
+            (
+                "Toggle blueprint dark and light theme".to_string(),
                 PaletteEntry::ToggleTheme,
             ),
         ] {
@@ -1306,7 +1326,7 @@ fn top_bar(
                         .color(p.fg_muted),
                 )
                 .child(muted("Tools", p))
-                .child(mono("⌘K").text_color(p.fg_subtle)),
+                .child(mono(shortcut_label("K")).text_color(p.fg_subtle)),
         )
         .child(div().flex_1())
         // Global layout zoom stepper (- 100% +).
@@ -1389,7 +1409,7 @@ fn top_bar(
         .child(
             IconButton::new("refresh-btn", IconName::RefreshCw)
                 .size(ControlSize::Sm)
-                .tooltip("Refresh snapshot (⌘R)")
+                .tooltip(format!("Refresh snapshot ({})", shortcut_label("R")))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.refresh(cx);
                 })),
@@ -1462,7 +1482,7 @@ fn preview_notice_bar(p: &Palette) -> gpui::Div {
         ))
 }
 
-/// Floating `⌘K` Command Palette rendered over the engineering blueprint grid.
+/// Floating command palette rendered over the engineering blueprint grid.
 fn command_palette_overlay(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> impl IntoElement {
     let entries = s.palette_entries();
     let highlighted = s.palette_index.min(entries.len().saturating_sub(1));
@@ -1552,7 +1572,10 @@ fn command_palette_overlay(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> i
                         .gap_4()
                         .child(muted("↑↓ Navigate", p))
                         .child(muted("↵ Open", p))
-                        .child(muted("⌘+/⌘− Zoom", p))
+                        .child(muted(
+                            format!("{}/{} Zoom", shortcut_label("+"), shortcut_label("−")),
+                            p,
+                        ))
                         .child(div().flex_1())
                         .child(muted("Read-only local index", p)),
                 ),
@@ -1569,9 +1592,9 @@ fn palette_row(
     let (icon, primary, secondary, kind_tag) = match &entry {
         PaletteEntry::OpenPage(page) => {
             let tag = match page_tier(*page) {
-                PageTier::Live => page.shortcut().unwrap_or("Live"),
-                PageTier::System => "System",
-                PageTier::Preview => "Preview",
+                PageTier::Live => page.shortcut().unwrap_or_else(|| "Live".to_string()),
+                PageTier::System => "System".to_string(),
+                PageTier::Preview => "Preview".to_string(),
             };
             (
                 page_icon(*page),
@@ -1601,31 +1624,31 @@ fn palette_row(
             IconName::RefreshCw,
             "Refresh repository snapshot".to_string(),
             String::new(),
-            "⌘R".to_string(),
+            shortcut_label("R"),
         ),
         PaletteEntry::ToggleExpand => (
             IconName::Layers,
             "Expand or collapse topology canvas".to_string(),
             String::new(),
-            "⌘E".to_string(),
+            shortcut_label("E"),
         ),
         PaletteEntry::ZoomIn => (
             IconName::ArrowUpRight,
             "Zoom in layout".to_string(),
             String::new(),
-            "⌘+".to_string(),
+            shortcut_label("+"),
         ),
         PaletteEntry::ZoomOut => (
             IconName::ArrowDownLeft,
             "Zoom out layout".to_string(),
             String::new(),
-            "⌘-".to_string(),
+            shortcut_label("-"),
         ),
         PaletteEntry::ZoomReset => (
             IconName::Compass,
             "Reset layout zoom (100%)".to_string(),
             String::new(),
-            "⌘0".to_string(),
+            shortcut_label("0"),
         ),
         PaletteEntry::ToggleTheme => (
             IconName::Sun,
@@ -1765,7 +1788,15 @@ fn status_bar(s: &Desktop, mode: Mode, p: &Palette) -> gpui::Div {
     let Some(snapshot) = s.snapshot.as_ref() else {
         return bar
             .child(muted("Reading repository…", p).flex_1())
-            .child(muted("⌘K Commands · ⌘+/⌘− Zoom", p));
+            .child(muted(
+                format!(
+                    "{} Commands · {}/{} Zoom",
+                    shortcut_label("K"),
+                    shortcut_label("+"),
+                    shortcut_label("−")
+                ),
+                p,
+            ));
     };
 
     if let (SourceState::Available, Some(context)) = (&snapshot.state, &snapshot.context) {
@@ -1800,5 +1831,42 @@ fn status_bar(s: &Desktop, mode: Mode, p: &Palette) -> gpui::Div {
         status.push(')');
     }
     bar.child(muted(status, p).flex_1().min_w(px(0.0)).truncate())
-        .child(muted("⌘K Commands", p))
+        .child(muted(format!("{} Commands", shortcut_label("K")), p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_shortcuts_use_secondary_modifier() {
+        let source = include_str!("desktop.rs");
+        let raw_cmd_binding = ["KeyBinding::new(", "\"cmd-"].concat();
+        assert!(
+            !source.contains(&raw_cmd_binding),
+            "desktop shortcuts must use `secondary-` so Windows/Linux bind Ctrl"
+        );
+        let secondary_count = source
+            .lines()
+            .filter(|line| {
+                line.trim_start()
+                    .starts_with("KeyBinding::new(\"secondary-")
+            })
+            .count();
+        assert_eq!(
+            secondary_count, 15,
+            "all 15 desktop shortcuts must use secondary-"
+        );
+    }
+
+    #[test]
+    fn shortcut_labels_match_platform_modifier() {
+        let expected = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        assert_eq!(shortcut_label("K"), expected);
+        assert_eq!(Page::Overview.shortcut(), Some(shortcut_label("1")));
+    }
 }

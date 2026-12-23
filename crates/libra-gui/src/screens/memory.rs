@@ -135,13 +135,15 @@ pub fn render(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> AnyElement {
                             _ => "No matching episodes",
                         },
                         match read.state {
-                            SourceState::Stale => {
-                                "Run `libra memory rebuild` and press ⌘R to refresh the window."
-                            }
+                            SourceState::Stale => format!(
+                                "Run `libra memory rebuild` and press {} to refresh the window.",
+                                crate::desktop::shortcut_label("R")
+                            ),
                             SourceState::Absent => {
                                 "Build the deterministic development-history projection with `libra memory rebuild`."
+                                    .to_string()
                             }
-                            _ => "Clear the search query or switch back to All sources.",
+                            _ => "Clear the search query or switch back to All sources.".to_string(),
                         },
                         p,
                     ))

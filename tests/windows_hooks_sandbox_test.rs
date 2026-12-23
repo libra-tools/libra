@@ -271,6 +271,70 @@ fn local_push_dispatches_shebang_pre_receive_and_warns_on_failing_post_receive()
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn local_push_shebang_cmd_interpreter_is_dispatched_through_cmd() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let remote_dir = workspace.path().join("remote");
+    let local_dir = workspace.path().join("local");
+    let tools_dir = workspace.path().join("tools");
+    fs::create_dir_all(&remote_dir).expect("create remote dir");
+    fs::create_dir_all(&local_dir).expect("create local dir");
+    fs::create_dir_all(&tools_dir).expect("create tools dir");
+
+    init_repo(&remote_dir, true);
+    let hooks_dir = remote_dir.join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("create bare hooks dir");
+    fs::write(
+        hooks_dir.join("pre-receive"),
+        "#!/hook-interpreter.cmd\nignored by cmd interpreter\n",
+    )
+    .expect("write extensionless cmd-interpreter shebang hook");
+    fs::write(
+        tools_dir.join("hook-interpreter.cmd"),
+        "@echo off\r\n\
+         echo shebang-cmd-interpreter-ran>\"%~dp0shebang-interpreter.marker\"\r\n\
+         exit /b 0\r\n",
+    )
+    .expect("write cmd shebang interpreter");
+
+    init_repo(&local_dir, false);
+    let commit = commit_file(
+        &local_dir,
+        "push.txt",
+        "cmd shebang\n",
+        "cmd shebang payload",
+    );
+    assert!(commit.status.success(), "local commit failed");
+
+    let remote_arg = remote_dir.to_string_lossy().into_owned();
+    run_success(
+        &local_dir,
+        &["remote", "add", "origin", remote_arg.as_str()],
+    );
+    let mut paths = vec![tools_dir.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let combined_path = std::env::join_paths(paths)
+        .expect("join PATH")
+        .to_string_lossy()
+        .into_owned();
+    let mut push_command = isolated_command(&local_dir, &["push", "origin", "main"]);
+    push_command.env("PATH", combined_path);
+    let push = push_command.output().expect("run libra push");
+    let output = combined_output(&push);
+    assert!(push.status.success(), "local push failed: {output}");
+    assert!(
+        !output.contains("os error 193"),
+        "shebang .cmd interpreter was launched directly instead of through cmd: {output}"
+    );
+    assert!(
+        tools_dir.join("shebang-interpreter.marker").is_file(),
+        "shebang .cmd interpreter did not run: {output}"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn windows_only_hooks_sandbox_suite_is_noop_off_windows() {}

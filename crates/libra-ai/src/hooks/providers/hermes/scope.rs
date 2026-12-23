@@ -3,7 +3,7 @@
 //! The verified worktree root comes from the caller. This module does not
 //! look up a global profile, an event field, or a Hermes home.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Worktree fact already checked by capture scope. `profile` is the profile
 /// recorded for this session, not a value read from configuration.
@@ -148,10 +148,14 @@ pub fn verified_hook_worktree(
         .worktree_root
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("hermes scope cwd is not the verified worktree"))?;
-    let reported = std::path::Path::new(reported_cwd)
+    let reported_path = Path::new(reported_cwd);
+    if !reported_path.is_absolute() || has_dot_component(reported_path) {
+        anyhow::bail!("hermes scope cwd is not the verified worktree");
+    }
+    let reported = reported_path
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("hermes scope cwd is not the verified worktree"))?;
-    if reported != root {
+    if !cwd_equals_verified(&reported, &root) {
         anyhow::bail!("hermes scope cwd is not the verified worktree");
     }
     Ok(HermesVerifiedWorktree {
@@ -177,12 +181,53 @@ fn cwd_equals_verified(cwd: &Path, root: &Path) -> bool {
     if has_dot_component(cwd) || has_dot_component(root) {
         return false;
     }
-    cwd == root
+    #[cfg(windows)]
+    {
+        let cwd = crate::utils::util::strip_verbatim_prefix(cwd);
+        let root = crate::utils::util::strip_verbatim_prefix(root);
+        windows_path_components_eq(&cwd, &root)
+    }
+    #[cfg(not(windows))]
+    {
+        cwd == root
+    }
 }
 
 fn has_dot_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    path.to_string_lossy()
+        .split(std::path::is_separator)
+        .any(|segment| matches!(segment, "." | ".."))
+}
+
+#[cfg(windows)]
+fn windows_path_components_eq(left: &Path, right: &Path) -> bool {
+    use std::{ffi::OsStr, path::Component};
+
+    fn case_insensitive_eq(left: &OsStr, right: &OsStr) -> bool {
+        crate::utils::path_case::fold_path_key(&left.to_string_lossy())
+            == crate::utils::path_case::fold_path_key(&right.to_string_lossy())
+    }
+
+    fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                case_insensitive_eq(left.as_os_str(), right.as_os_str())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(left), Component::Normal(right)) => case_insensitive_eq(left, right),
+            _ => false,
+        }
+    }
+
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) if component_eq(left, right) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -666,5 +711,70 @@ mod tests {
         assert!(!row.launchable_investigate);
         assert!(agent_for(AgentKind::Hermes).as_hooks().is_some());
         assert!(live_capture_matches_hook_installable(AgentKind::Hermes));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn hermes_scope_windows_accepts_verbatim_and_case_variant_cwd() {
+        let root = PathBuf::from(r"C:\Users\Alice\Repo");
+        let verified = HermesVerifiedWorktree {
+            root: root.clone(),
+            profile: "default".to_string(),
+        };
+        for cwd in [
+            r"\\?\c:\users\alice\REPO",
+            r"C:\USERS\ALICE\repo",
+            r"c:/users/alice/repo",
+        ] {
+            let candidate = HermesScopeCandidate {
+                platform: Some("cli".to_string()),
+                created_source: None,
+                user_id: None,
+                cwd: Some(cwd.to_string()),
+                recorded_profile: Some("default".to_string()),
+            };
+            assert_eq!(
+                admit_receiver(&verified, &candidate),
+                HermesScopeDecision::Admit,
+                "{cwd}"
+            );
+        }
+        for cwd in [
+            r"\\?\C:\Users\Alice\Repo\nested",
+            r"C:\Users\Alice\Repo\..\Repo",
+            r"C:\Users\Alice\Repo\.",
+            "repo",
+        ] {
+            let candidate = HermesScopeCandidate {
+                platform: Some("cli".to_string()),
+                created_source: None,
+                user_id: None,
+                cwd: Some(cwd.to_string()),
+                recorded_profile: Some("default".to_string()),
+            };
+            assert_eq!(
+                admit_receiver(&verified, &candidate),
+                HermesScopeDecision::Refuse("hermes scope cwd is not the verified worktree"),
+                "{cwd}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hermes_scope_rejects_dot_components_on_unix() {
+        let verified = HermesVerifiedWorktree {
+            root: PathBuf::from("/repo"),
+            profile: "default".to_string(),
+        };
+        for cwd in ["/repo/.", "/repo/../repo", "repo"] {
+            let candidate = HermesScopeCandidate {
+                platform: Some("cli".to_string()),
+                created_source: None,
+                user_id: None,
+                cwd: Some(cwd.to_string()),
+                recorded_profile: Some("default".to_string()),
+            };
+            assert!(!admit_receiver(&verified, &candidate).is_admit(), "{cwd}");
+        }
     }
 }

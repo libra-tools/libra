@@ -486,7 +486,13 @@ fn resolve_capture_scope_cwd(scope_input: &CaptureScopeInput) -> Result<Verified
         )
         .into());
     }
-    let verified_cwd = canonical_reported.to_str().ok_or_else(|| {
+    // Import persists repository roots with `normalize_canonical_path`, so use
+    // the same ordinary Win32 spelling for the verified capture cwd. Otherwise
+    // Windows live capture records `\\?\...` while an imported session holds
+    // `C:\...`, and the catalog treats the same worktree as a session-identity
+    // conflict on replay. Long paths keep the verbatim prefix for safety.
+    let verified_cwd = crate::utils::util::normalize_canonical_path(canonical_reported);
+    let verified_cwd = verified_cwd.to_str().ok_or_else(|| {
         HookEnvelopeInvalid("hook cwd is not valid UTF-8 after canonicalization".to_string())
     })?;
     Ok(VerifiedCaptureScope {

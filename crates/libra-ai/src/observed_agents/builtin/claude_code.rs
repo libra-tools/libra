@@ -631,7 +631,8 @@ impl TranscriptPreparer for ClaudeCodeObservedAgent {
 /// `-run-media-eli-data-gitmono-libra`). Upstream changes to this rule are
 /// caught by the pinned vectors in `claude_session_dir_resolve`.
 pub fn claude_project_slug(cwd: &Path) -> String {
-    cwd.to_string_lossy()
+    crate::utils::util::strip_verbatim_prefix(cwd)
+        .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
@@ -779,6 +780,11 @@ mod tests {
         assert_eq!(claude_project_slug(Path::new("/")), "-");
         assert_eq!(claude_project_slug(Path::new("/a b/中文")), "-a-b---"); // non-ASCII → '-'
         assert_eq!(claude_project_slug(Path::new("/p/🚀x")), "-p--x"); // non-BMP → '-' (per char)
+        #[cfg(windows)]
+        assert_eq!(
+            claude_project_slug(Path::new(r"\\?\C:\Users\alice\repo")),
+            "C--Users-alice-repo"
+        );
 
         let home = tempfile::tempdir().unwrap();
         let _g = HomeGuard::set(home.path());

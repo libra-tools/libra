@@ -114,6 +114,26 @@ pub const RPC_ENV_PASSTHROUGH_ALLOWLIST: &[&str] = &[
     "LIBRA_AGENT_PROTOCOL_DEBUG",
 ];
 
+#[cfg(windows)]
+const WINDOWS_RPC_ENV_PASSTHROUGH_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
+    "SystemDrive",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "ProgramData",
+];
+
+#[cfg(not(windows))]
+const WINDOWS_RPC_ENV_PASSTHROUGH_ALLOWLIST: &[&str] = &[];
+
 /// Typed classification for RPC failures (AG-18). Attached to the
 /// `anyhow` chain via `.context(...)` so callers can `downcast_ref`
 /// instead of substring-matching over messages that may embed
@@ -315,7 +335,7 @@ impl RpcAgent {
         repo_root: Option<&std::path::Path>,
         extra_env_allowlist: &[String],
     ) -> Result<Self> {
-        let mut command = Command::new(&binary.binary_path);
+        let mut command = configured_rpc_command(&binary)?;
         command
             .env_clear()
             .env(
@@ -330,7 +350,10 @@ impl RpcAgent {
         // parent actually has set). `env_clear()` above guarantees anything
         // not on this list — including every credential/endpoint variable —
         // stays out of the child.
-        for name in RPC_ENV_PASSTHROUGH_ALLOWLIST {
+        for name in RPC_ENV_PASSTHROUGH_ALLOWLIST
+            .iter()
+            .chain(WINDOWS_RPC_ENV_PASSTHROUGH_ALLOWLIST.iter())
+        {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
@@ -346,7 +369,10 @@ impl RpcAgent {
             }
         }
         if let Some(root) = repo_root {
-            command.env("LIBRA_REPO_ROOT", root);
+            command.env(
+                "LIBRA_REPO_ROOT",
+                crate::utils::util::strip_verbatim_prefix(root),
+            );
         }
         // Retry briefly on ETXTBSY (os error 26): when another thread in
         // this process forks while a just-written executable still has a
@@ -810,6 +836,60 @@ impl RpcAgent {
         *guard = Some(methods.clone());
         Ok(methods)
     }
+}
+
+#[cfg(windows)]
+fn windows_rpc_cmd_program() -> PathBuf {
+    let from_host = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .filter(|value| !value.is_empty())
+                .map(|root| std::path::Path::new(&root).join("System32").join("cmd.exe"))
+        });
+    from_host
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn configured_rpc_command(binary: &RpcAgentBinary) -> Result<Command> {
+    use std::os::windows::process::CommandExt as _;
+
+    let program = crate::utils::util::strip_verbatim_prefix(&binary.binary_path);
+    let is_batch = program
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    let mut command = if is_batch {
+        let program_text = program
+            .to_str()
+            .ok_or_else(|| anyhow!("Windows RPC batch binary path is not valid UTF-8"))?;
+        let escaped_program = crate::utils::shell_cmd::escape_windows_cmd_arg(program_text)?;
+        let batch_command =
+            crate::utils::shell_cmd::format_windows_shell_command(&escaped_program, &[])?;
+        let mut command = Command::new(windows_rpc_cmd_program());
+        command
+            .arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{batch_command}\""));
+        command
+    } else {
+        Command::new(program)
+    };
+    command.creation_flags(crate::windows_job::CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn configured_rpc_command(binary: &RpcAgentBinary) -> Result<Command> {
+    Ok(Command::new(&binary.binary_path))
 }
 
 /// RAII helper for [`RpcAgent::spawn`]: kills + reaps the wrapped
@@ -1580,5 +1660,63 @@ mod tests {
             format!("{err:#}").contains("does not advertise method 'read_transcript'"),
             "expected capability gate error, got: {err:#}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(rpc_path_env, env)]
+    fn windows_cmd_shim_launches_with_os_env_and_strips_repo_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("libra-agent-cmdprobe.cmd");
+        std::fs::write(
+            &shim,
+            "@echo off\r\n\
+             setlocal DisableDelayedExpansion\r\n\
+             set \"SYSROOT=%SystemRoot:\\=\\\\%\"\r\n\
+             set \"REPO=%LIBRA_REPO_ROOT:\\=\\\\%\"\r\n\
+             set /p _req1=\r\n\
+             echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"methods\":[\"capabilities\",\"env_probe\"]}}\r\n\
+             set /p _req2=\r\n\
+             echo {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sysroot\":\"%SYSROOT%\",\"repo\":\"%REPO%\",\"secret\":\"%LIBRA_TEST_SECRET%\"}}\r\n",
+        )
+        .unwrap();
+        let shim = shim.canonicalize().expect("canonical cmd shim");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let canonical_repo = repo.canonicalize().expect("canonical repo");
+        let original_secret = std::env::var_os("LIBRA_TEST_SECRET");
+        // SAFETY: serialized via #[serial(rpc_path_env, env)] and restored below.
+        unsafe {
+            std::env::set_var("LIBRA_TEST_SECRET", "rpc-secret-must-not-leak");
+        }
+        let mut agent = RpcAgent::spawn_in_repo(
+            RpcAgentBinary {
+                slug: "cmdprobe".to_string(),
+                binary_path: shim,
+            },
+            Some(&canonical_repo),
+        )
+        .expect("spawn batch RPC shim");
+        let methods = agent.negotiate_capabilities().expect("negotiate methods");
+        let result = agent.invoke("env_probe", None).expect("invoke env probe");
+        // SAFETY: same serialized test; restore parent environment.
+        unsafe {
+            match original_secret {
+                Some(previous) => std::env::set_var("LIBRA_TEST_SECRET", previous),
+                None => std::env::remove_var("LIBRA_TEST_SECRET"),
+            }
+        }
+        assert!(methods.iter().any(|method| method == "env_probe"));
+        assert!(
+            !result["sysroot"].as_str().unwrap_or_default().is_empty(),
+            "SystemRoot must be forwarded after env_clear: {result}"
+        );
+        assert_eq!(
+            result["repo"],
+            crate::utils::util::strip_verbatim_prefix(&canonical_repo)
+                .display()
+                .to_string()
+        );
+        assert_eq!(result["secret"], "");
     }
 }

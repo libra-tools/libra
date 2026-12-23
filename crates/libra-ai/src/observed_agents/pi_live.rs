@@ -12,7 +12,7 @@
 //! consulted here; an explicit Pi session directory is not granted a root and
 //! yields no source (the caller degrades to a metadata-only checkpoint).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::{io::Write, time::Duration};
 use std::{
     path::{Component, Path},
@@ -21,9 +21,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::builtin::pi::open_pi_provider_directory_for_source;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::transcript_source::{
     PinnedEntryType, open_file_beneath_pinned_provider_directory,
     read_dir_pinned_provider_directory,
@@ -32,7 +32,7 @@ use super::{
     AgentKind,
     builtin::pi::{PiDiscoveryLimits, pi_session_id_is_valid},
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::internal::ai::authorized_read::{
     AUTHORIZED_READ_HELPER_ARG, AUTHORIZED_READ_HELPER_CAP_ENV, AUTHORIZED_READ_HELPER_MAX_CAP,
     AUTHORIZED_READ_HELPER_MODE_ENV, RegisteredHelperOutput, StrictBoundedRead,
@@ -104,6 +104,7 @@ pub fn default_pi_session_directory(cwd: &Path) -> Option<std::path::PathBuf> {
     {
         return Some(session_dir);
     }
+    let cwd = crate::utils::util::strip_verbatim_prefix(cwd);
     let cwd = cwd.to_str()?;
     let trimmed = cwd.trim_start_matches(['/', '\\']);
     let encoded: String = trimmed
@@ -139,12 +140,12 @@ pub async fn read_pi_session_source_until(
     else {
         return PiSessionSourceRead::Absent;
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = control;
         PiSessionSourceRead::Failed
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -156,33 +157,31 @@ pub async fn read_pi_session_source_until(
         let Ok(encoded) = serde_json::to_string(&control) else {
             return PiSessionSourceRead::Failed;
         };
-        let mut command = match pi_helper_program() {
-            Some(program) => {
-                let mut command = tokio::process::Command::new(program);
-                command.arg(AUTHORIZED_READ_HELPER_ARG);
-                command
+        if let Some(mut command) = pi_helper_command() {
+            command
+                .env(AUTHORIZED_READ_HELPER_CAP_ENV, cap.to_string())
+                .env(AUTHORIZED_READ_HELPER_MODE_ENV, encoded);
+            match run_registered_bounded_helper_until(command, &[], cap.saturating_add(9), deadline)
+                .await
+            {
+                RegisteredHelperOutput::Output(frame) => decode_source_frame(&frame, cap),
+                RegisteredHelperOutput::DeadlineExceeded => PiSessionSourceRead::DeadlineExceeded,
+                RegisteredHelperOutput::Failed => PiSessionSourceRead::Failed,
             }
-            None => match registered_helper_command(AUTHORIZED_READ_HELPER_ARG) {
-                Some(command) => command,
-                None => {
-                    let Ok(executable) = std::env::current_exe() else {
-                        return PiSessionSourceRead::Failed;
-                    };
-                    let mut command = tokio::process::Command::new(executable);
-                    command.arg(AUTHORIZED_READ_HELPER_ARG);
-                    command
+        } else {
+            #[cfg(windows)]
+            {
+                let selection = select_pi_session_source(&control, cap);
+                if Instant::now() >= deadline {
+                    PiSessionSourceRead::DeadlineExceeded
+                } else {
+                    decode_source_status(selection.status, selection.bytes)
                 }
-            },
-        };
-        command
-            .env(AUTHORIZED_READ_HELPER_CAP_ENV, cap.to_string())
-            .env(AUTHORIZED_READ_HELPER_MODE_ENV, encoded);
-        match run_registered_bounded_helper_until(command, &[], cap.saturating_add(9), deadline)
-            .await
-        {
-            RegisteredHelperOutput::Output(frame) => decode_source_frame(&frame, cap),
-            RegisteredHelperOutput::DeadlineExceeded => PiSessionSourceRead::DeadlineExceeded,
-            RegisteredHelperOutput::Failed => PiSessionSourceRead::Failed,
+            }
+            #[cfg(not(windows))]
+            {
+                PiSessionSourceRead::Failed
+            }
         }
     }
 }
@@ -216,10 +215,33 @@ fn source_control(
 
 /// The built libra binary for integration tests. Production resolves the
 /// helper through `registered_helper_command` or the running executable.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn pi_helper_program() -> Option<std::path::PathBuf> {
     std::env::var_os("LIBRA_TEST")?;
     std::env::var_os("LIBRA_TEST_PI_SOURCE_HELPER").map(std::path::PathBuf::from)
+}
+
+#[cfg(any(unix, windows))]
+fn pi_helper_command() -> Option<tokio::process::Command> {
+    if let Some(program) = pi_helper_program() {
+        let mut command = tokio::process::Command::new(program);
+        command.arg(AUTHORIZED_READ_HELPER_ARG);
+        return Some(command);
+    }
+    if let Some(command) = registered_helper_command(AUTHORIZED_READ_HELPER_ARG) {
+        return Some(command);
+    }
+    #[cfg(unix)]
+    {
+        let executable = std::env::current_exe().ok()?;
+        let mut command = tokio::process::Command::new(executable);
+        command.arg(AUTHORIZED_READ_HELPER_ARG);
+        Some(command)
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 fn safe_absolute(path: &Path) -> bool {
@@ -229,7 +251,7 @@ fn safe_absolute(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn decode_source_frame(frame: &[u8], cap: u64) -> PiSessionSourceRead {
     if frame.len() < 9 {
         return PiSessionSourceRead::Failed;
@@ -242,8 +264,13 @@ fn decode_source_frame(frame: &[u8], cap: u64) -> PiSessionSourceRead {
     if length > cap || frame.len() as u64 != length.saturating_add(9) {
         return PiSessionSourceRead::Failed;
     }
+    decode_source_status(status, frame[9..].to_vec())
+}
+
+#[cfg(any(unix, windows))]
+fn decode_source_status(status: u8, bytes: Vec<u8>) -> PiSessionSourceRead {
     match status {
-        PI_SOURCE_COMPLETE => PiSessionSourceRead::Bytes(frame[9..].to_vec()),
+        PI_SOURCE_COMPLETE => PiSessionSourceRead::Bytes(bytes),
         PI_SOURCE_OVERSIZE => PiSessionSourceRead::Oversize,
         PI_SOURCE_READ_ERROR => PiSessionSourceRead::Failed,
         PI_SOURCE_ABSENT => PiSessionSourceRead::Absent,
@@ -254,7 +281,7 @@ fn decode_source_frame(frame: &[u8], cap: u64) -> PiSessionSourceRead {
 
 /// Helper entry point: decode one control and answer with one frame. Called
 /// from the shared helper dispatcher before the ordinary CLI starts.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn run_pi_session_source_helper_if_requested(cap: u64, mode: &str) -> Option<i32> {
     if !mode.starts_with('{') {
         return None;
@@ -266,12 +293,12 @@ pub(crate) fn run_pi_session_source_helper_if_requested(cap: u64, mode: &str) ->
     Some(run_pi_session_source_helper(cap, control))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn run_pi_session_source_helper_if_requested(_cap: u64, _mode: &str) -> Option<i32> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn run_pi_session_source_helper(cap: u64, control: PiSourceControl) -> i32 {
     let selection = select_pi_session_source(&control, cap);
     if write_source_frame(selection.status, &selection.bytes) {
@@ -293,11 +320,11 @@ fn failure(status: u8) -> SourceSelection {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn select_pi_session_source(control: &PiSourceControl, cap: u64) -> SourceSelection {
     if control.mode != PI_SESSION_SOURCE_MODE
         || !pi_session_id_is_valid(&control.session_id)
-        || !control.cwd.starts_with('/')
+        || !safe_absolute(Path::new(&control.cwd))
         || control.remaining_ms == 0
         || control.max_entries == 0
         || control.max_header_bytes == 0
@@ -379,7 +406,7 @@ fn select_pi_session_source(control: &PiSourceControl, cap: u64) -> SourceSelect
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn select_pi_session_source(_control: &PiSourceControl, _cap: u64) -> SourceSelection {
     failure(PI_SOURCE_READ_ERROR)
 }
@@ -430,7 +457,7 @@ pub mod pi_source_status {
 }
 
 /// First parsed line must be Pi's session header for this id and cwd.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn header_matches(bytes: &[u8], session_id: &str, cwd: &str) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
@@ -441,12 +468,66 @@ fn header_matches(bytes: &[u8], session_id: &str, cwd: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return false;
     };
+    let Some(recorded_cwd) = value.get("cwd").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
     value.get("type").and_then(serde_json::Value::as_str) == Some("session")
         && value.get("id").and_then(serde_json::Value::as_str) == Some(session_id)
-        && value.get("cwd").and_then(serde_json::Value::as_str) == Some(cwd)
+        && pi_cwds_match(recorded_cwd, cwd)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+fn pi_cwds_match(recorded: &str, verified: &str) -> bool {
+    if recorded == verified {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let recorded = crate::utils::util::strip_verbatim_prefix(Path::new(recorded));
+        let verified = crate::utils::util::strip_verbatim_prefix(Path::new(verified));
+        if !recorded.is_absolute() || !verified.is_absolute() {
+            return false;
+        }
+        windows_pi_components_eq(&recorded, &verified)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_pi_components_eq(left: &Path, right: &Path) -> bool {
+    use std::{ffi::OsStr, path::Component};
+
+    fn case_insensitive_eq(left: &OsStr, right: &OsStr) -> bool {
+        crate::utils::path_case::fold_path_key(&left.to_string_lossy())
+            == crate::utils::path_case::fold_path_key(&right.to_string_lossy())
+    }
+
+    fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+        match (left, right) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                case_insensitive_eq(left.as_os_str(), right.as_os_str())
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(left), Component::Normal(right)) => case_insensitive_eq(left, right),
+            _ => false,
+        }
+    }
+
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) if component_eq(left, right) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn write_source_frame(status: u8, bytes: &[u8]) -> bool {
     let mut out = std::io::stdout().lock();
     out.write_all(&[status]).is_ok()
@@ -455,7 +536,7 @@ fn write_source_frame(status: u8, bytes: &[u8]) -> bool {
         && out.flush().is_ok()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn test_stall(stage: &str) {
     if std::env::var_os("LIBRA_TEST").is_none() {
         return;
@@ -620,5 +701,75 @@ mod tests {
             std::env::set_var("PI_CODING_AGENT_DIR", "/tmp/../escape/pi-agent");
         }
         assert_eq!(default_pi_session_directory(cwd), Some(default_dir));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn windows_pi_session_directory_and_source_roundtrip() {
+        let home = tempfile::tempdir().expect("home");
+        let _guard = PiEnvGuard::clear(home.path());
+        let repo = tempfile::tempdir().expect("repo");
+        let cwd = repo.path().canonicalize().expect("canonical cwd");
+        assert!(cwd.to_string_lossy().starts_with(r"\\?\"));
+
+        let directory = default_pi_session_directory(&cwd).expect("default Windows session dir");
+        let folder = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("session folder name");
+        assert!(
+            !folder.contains('?'),
+            "verbatim prefix leaked into {folder}"
+        );
+        let plain = crate::utils::util::strip_verbatim_prefix(&cwd);
+        let encoded: String = plain
+            .to_string_lossy()
+            .trim_start_matches(['/', '\\'])
+            .chars()
+            .map(|ch| match ch {
+                '/' | '\\' | ':' => '-',
+                other => other,
+            })
+            .collect();
+        assert_eq!(folder, format!("--{encoded}--"));
+
+        let session_id = "019d0000-0000-7000-8000-000000000001";
+        std::fs::create_dir_all(&directory).expect("create session directory");
+        let payload = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": session_id,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": plain.to_string_lossy().to_ascii_lowercase(),
+            })
+        );
+        std::fs::write(
+            directory.join(format!("2026-01-01T00-00-00Z_{session_id}.jsonl")),
+            &payload,
+        )
+        .expect("write session source");
+
+        let read = read_pi_session_source_until(
+            &directory,
+            session_id,
+            &cwd,
+            PiDiscoveryLimits::default(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(read, PiSessionSourceRead::Bytes(payload.into_bytes()));
+
+        let expired = read_pi_session_source_until(
+            &directory,
+            session_id,
+            &cwd,
+            PiDiscoveryLimits::default(),
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(expired, PiSessionSourceRead::DeadlineExceeded);
     }
 }
