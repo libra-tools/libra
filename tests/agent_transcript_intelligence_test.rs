@@ -5832,7 +5832,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             for (relative, pin) in [
                 (
                     "crates/libra-ai/src/observed_agents/builtin/pi.rs",
-                    "13395a4dae05de84ff6cd20f26a180f39f9ff7aabadcf665d90bbd0b0d7277e0",
+                    "83c5a62ff526f5e446049603a03e07e1a1897999810c87dd12992065e95258b8",
                 ),
                 (
                     "crates/libra-ai/src/capture/snapshot.rs",
