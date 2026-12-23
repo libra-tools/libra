@@ -246,6 +246,365 @@ pub const fn has_storage_queue() -> bool {
     cfg!(feature = "storage-queue")
 }
 
+/// Atomically replace `dst` with `src` on Windows using write-through
+/// `MoveFileExW`, retrying transient `ERROR_ACCESS_DENIED` failures for up to
+/// one second while the destination is not read-only.
+///
+/// `MoveFileExW` can report `ERROR_ACCESS_DENIED` when another process still
+/// holds a transient handle to the destination even though it permits deletion
+/// sharing. Callers surface the returned I/O error with their own context.
+#[cfg(windows)]
+pub fn durable_replace_file_windows(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::{
+        fs,
+        os::windows::ffi::OsStrExt as _,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::ERROR_ACCESS_DENIED,
+        Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+    };
+
+    let source: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        // SAFETY: both paths are NUL-terminated UTF-16 buffers alive for the
+        // synchronous `MoveFileExW` call.
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        let retryable = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            && fs::metadata(dst).is_ok_and(|metadata| !metadata.permissions().readonly());
+        if !retryable || Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(windows)]
+mod windows_private {
+    use std::{
+        ffi::{OsStr, c_void},
+        fs::File,
+        io,
+        os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
+        path::{Component, Path, PathBuf, Prefix},
+        ptr,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SHARING_VIOLATION, LocalFree},
+        Security::{
+            ACL,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+                GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+            },
+            DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            READ_CONTROL, WRITE_DAC,
+        },
+    };
+
+    use crate::utils::windows_fs;
+
+    struct OwnedLocal(*mut c_void);
+
+    impl Drop for OwnedLocal {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 API documented to use LocalAlloc.
+                let _ = unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn current_user_owns(file: &File) -> io::Result<bool> {
+        let sid_text = windows_fs::current_user_sid_string()?;
+        let wide_sid: Vec<u16> = OsStr::new(&sid_text).encode_wide().chain(Some(0)).collect();
+        let mut current_sid: PSID = ptr::null_mut();
+        // SAFETY: `wide_sid` is NUL-terminated UTF-16 and the returned SID is freed by
+        // `OwnedLocal` after the comparison.
+        if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut current_sid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let current_sid = OwnedLocal(current_sid);
+        let mut owner: PSID = ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `file` is a live handle and all output pointers are valid local storage.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _descriptor = OwnedLocal(descriptor);
+        if owner.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: both SIDs are valid and remain live for the comparison.
+        Ok(unsafe { EqualSid(owner, current_sid.0) } != 0)
+    }
+
+    pub(super) fn ensure_private_handle(file: &File) -> io::Result<()> {
+        if windows_fs::validate_private(file).is_ok() {
+            return Ok(());
+        }
+        if !current_user_owns(file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows path must be owned by the current user",
+            ));
+        }
+        let info = windows_fs::information(file)?;
+        let is_directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let inheritance = if is_directory { "OICI" } else { "" };
+        let sid = windows_fs::current_user_sid_string()?;
+        let sddl = format!("D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)");
+        let wide_sddl: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+        let mut raw_descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `wide_sddl` is NUL-terminated UTF-16 and the returned descriptor is
+        // owned by `raw_descriptor` until dropped below.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1,
+                &mut raw_descriptor,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let raw_descriptor = OwnedLocal(raw_descriptor);
+        let mut present = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0;
+        // SAFETY: `raw_descriptor` is a valid security descriptor and all output pointers
+        // are writable local storage.
+        if unsafe {
+            GetSecurityDescriptorDacl(raw_descriptor.0, &mut present, &mut dacl, &mut defaulted)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if present == 0 || dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private Windows ACL descriptor has no DACL",
+            ));
+        }
+        // SAFETY: `file` was opened with WRITE_DAC, `dacl` is valid until
+        // `raw_descriptor` is dropped, and SetSecurityInfo copies the DACL.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        drop(raw_descriptor);
+        windows_fs::validate_private(file)
+    }
+
+    fn transient_race_error(err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::NotFound
+            || err.kind() == io::ErrorKind::PermissionDenied
+            || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    }
+
+    fn open_directory_component_shared(path: &Path) -> io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = windows_fs::information(&file)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private Windows path must be a real non-reparse directory",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn open_directory_shared(path: &Path) -> io::Result<File> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut parts = absolute.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private Windows directory must be absolute",
+            ));
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private Windows directory must use a local drive",
+            ));
+        }
+        if !matches!(parts.next(), Some(Component::RootDir)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private Windows directory must be rooted",
+            ));
+        }
+        let mut current = PathBuf::from(prefix.as_os_str());
+        current.push("\\");
+        let mut final_directory = None;
+        for component in parts {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "private Windows directory contains a non-normal component",
+                ));
+            };
+            windows_fs::validate_component(name)?;
+            current.push(name);
+            final_directory = Some(open_directory_component_shared(&current)?);
+        }
+        if let Some(directory) = final_directory {
+            Ok(directory)
+        } else {
+            open_directory_component_shared(&current)
+        }
+    }
+
+    fn repair_private_directory_acl(path: &Path, pinned: &File) -> io::Result<()> {
+        let acl_handle = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = windows_fs::information(&acl_handle)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            || windows_fs::identity(&acl_handle)? != windows_fs::identity(pinned)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private Windows directory changed during ACL validation",
+            ));
+        }
+        ensure_private_handle(&acl_handle)?;
+        drop(acl_handle);
+        windows_fs::validate_private(pinned)
+    }
+
+    pub(super) fn ensure_private_directory(path: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut parent_created = false;
+        loop {
+            match windows_fs::create_private_directory(path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => break,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !parent_created => {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    parent_created = true;
+                }
+                Err(err) if transient_race_error(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Use share-all handles while validating/repairing an existing
+        // directory: concurrent initializers may hold a GENERIC_WRITE handle
+        // while fsyncing the same directory, and `open_tree`'s read-only share
+        // mode would surface a transient ERROR_SHARING_VIOLATION.
+        loop {
+            match open_directory_shared(path) {
+                Ok(pinned) => {
+                    if windows_fs::validate_private(&pinned).is_ok() {
+                        return Ok(());
+                    }
+                    match repair_private_directory_acl(path, &pinned) {
+                        Ok(()) => return Ok(()),
+                        Err(err) if transient_race_error(&err) && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) if transient_race_error(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Ensure `path` is a real, non-reparse directory with a protected owner-only
+/// Windows DACL (current user + SYSTEM), creating it or repairing an inherited
+/// DACL on an existing current-user-owned directory.
+#[cfg(windows)]
+pub fn ensure_private_directory_windows(path: &std::path::Path) -> std::io::Result<()> {
+    windows_private::ensure_private_directory(path)
+}
+
+/// Repair a current-user-owned file or directory handle to a protected
+/// owner-only Windows DACL. The caller must open `file` with `WRITE_DAC` access
+/// and verify it refers to the intended non-reparse object.
+#[cfg(windows)]
+pub fn ensure_private_handle_windows(file: &std::fs::File) -> std::io::Result<()> {
+    windows_private::ensure_private_handle(file)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -309,6 +668,38 @@ mod tests {
                 .expect("sqlite-only build must default to sqlite");
             assert_eq!(default_resolved, StorageBackendKind::Sqlite);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_directory_and_file_helpers_repair_inherited_dacl() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            READ_CONTROL, WRITE_DAC,
+        };
+
+        let root = tempdir().expect("create Windows ACL helper tempdir");
+        let dir = root.path().join("inherited-private");
+        std::fs::create_dir(&dir).expect("create inherited directory");
+        ensure_private_directory_windows(&dir).expect("secure existing directory");
+        let directory_handle =
+            crate::utils::windows_fs::open_tree(&dir).expect("open secured directory");
+        crate::utils::windows_fs::validate_private(&directory_handle)
+            .expect("repaired directory must pass private ACL validation");
+
+        let file_path = dir.join("lock");
+        std::fs::write(&file_path, b"").expect("create inherited lock file");
+        let acl_handle = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&file_path)
+            .expect("open lock file for ACL repair");
+        ensure_private_handle_windows(&acl_handle).expect("repair inherited file DACL");
+        crate::utils::windows_fs::validate_private(&acl_handle)
+            .expect("repaired file must pass private ACL validation");
     }
 
     #[cfg(feature = "storage-redb")]

@@ -153,6 +153,27 @@ pub fn config_migration_lock_path(scope_dir: &Path) -> PathBuf {
     scope_dir.join(CONFIG_MIGRATION_LOCK_FILE)
 }
 
+/// Return the platform default system configuration database path.
+///
+/// Windows uses `%ProgramData%\libra\config.db` (falling back to
+/// `C:\ProgramData\libra\config.db` when `ProgramData` is unset or empty);
+/// other platforms use `/etc/libra/config.db`.
+#[must_use]
+pub fn default_system_config_db_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        program_data.join("libra").join(CONFIG_SQLITE_FILE_NAME)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/libra/config.db")
+    }
+}
+
 /// Validate that `role` is a scoped external configuration role
 /// (`GlobalConfig` or `SystemConfig`).
 pub(crate) fn validate_config_scope_role(role: DatabaseRole) -> StorageResult<()> {
@@ -402,38 +423,12 @@ impl ConfigScopeAuthority {
 
 #[cfg(windows)]
 fn durable_atomic_rename_config_manifest(tmp_path: &Path, final_path: &Path) -> StorageResult<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let source: Vec<u16> = tmp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination: Vec<u16> = final_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `source` and `destination` are NUL-terminated UTF-16 buffers alive
-    // for the duration of `MoveFileExW`.
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(StorageBackendError::io(
+    crate::storage::durable_replace_file_windows(tmp_path, final_path).map_err(|err| {
+        StorageBackendError::io(
             "atomically rename config-format.json temp file with write-through",
-            io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
+            err,
+        )
+    })
 }
 
 #[cfg(not(windows))]
@@ -1671,7 +1666,87 @@ fn is_scope_dir_non_writable_for_lock_create(scope_dir: &Path, dir_meta: &fs::Me
         }
         false
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::{os::windows::ffi::OsStrExt as _, ptr};
+
+        use windows_sys::Win32::{
+            Foundation::{
+                CloseHandle, ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT, INVALID_HANDLE_VALUE,
+            },
+            Storage::FileSystem::{
+                CreateFileW, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
+            },
+        };
+
+        // `FILE_ATTRIBUTE_READONLY` on a Windows directory does not restrict
+        // NTFS child creation. Probe the effective `FILE_ADD_FILE` access right
+        // instead, plus the volume's read-only flag.
+        const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+        let _ = dir_meta;
+        let wide: Vec<u16> = scope_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut volume_buf = vec![0u16; wide.len().saturating_add(16).max(260)];
+        // SAFETY: `wide` is NUL-terminated and `volume_buf` is writable.
+        let volume_path_ok = unsafe {
+            GetVolumePathNameW(
+                wide.as_ptr(),
+                volume_buf.as_mut_ptr(),
+                u32::try_from(volume_buf.len()).unwrap_or(u32::MAX),
+            )
+        } != 0;
+        if volume_path_ok {
+            let mut flags = 0u32;
+            // SAFETY: `volume_buf` is NUL-terminated by `GetVolumePathNameW`
+            // and `flags` is writable.
+            let volume_info_ok = unsafe {
+                GetVolumeInformationW(
+                    volume_buf.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut flags,
+                    ptr::null_mut(),
+                    0,
+                )
+            } != 0;
+            if volume_info_ok && (flags & FILE_READ_ONLY_VOLUME) != 0 {
+                return true;
+            }
+        }
+        // SAFETY: `wide` is NUL-terminated. `FILE_ADD_FILE` performs the
+        // kernel's effective DACL access check without creating an entry.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_ADD_FILE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            return matches!(
+                err.raw_os_error(),
+                Some(code)
+                    if code == ERROR_ACCESS_DENIED as i32
+                        || code == ERROR_WRITE_PROTECT as i32
+            );
+        }
+        // SAFETY: `handle` is an exclusively owned valid directory handle.
+        let _ = unsafe { CloseHandle(handle) };
+        false
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = scope_dir;
         dir_meta.permissions().readonly()
@@ -7148,6 +7223,89 @@ mod tests {
         assert_eq!(repo_role_err.stable_code_str(), "LBR-IO-001");
     }
 
+    #[cfg(windows)]
+    fn run_icacls_for_test(dir: &Path, args: &[String]) -> io::Result<()> {
+        let output = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "icacls failed (status={:?}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn deny_directory_file_creation_for_test(dir: &Path) -> io::Result<()> {
+        let sid = crate::utils::windows_fs::current_user_sid_string()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let user = format!("*{sid}");
+        run_icacls_for_test(
+            dir,
+            &[
+                "/inheritance:r".to_string(),
+                "/grant:r".to_string(),
+                format!("{user}:(OI)(CI)F"),
+                "SYSTEM:(OI)(CI)F".to_string(),
+                "/deny".to_string(),
+                format!("{user}:(OI)(CI)(WD,AD)"),
+            ],
+        )
+    }
+
+    #[cfg(windows)]
+    struct WindowsDirectoryAclRestoreGuard {
+        dirs: Vec<PathBuf>,
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsDirectoryAclRestoreGuard {
+        fn drop(&mut self) {
+            for dir in &self.dirs {
+                let _ = std::process::Command::new("icacls")
+                    .arg(dir)
+                    .arg("/reset")
+                    .output();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scope_dir_write_probe_uses_effective_acl_not_readonly_attribute() {
+        let root = tempfile::tempdir().expect("create Windows write-probe tempdir");
+        let dir = root.path().join("scope");
+        fs::create_dir(&dir).expect("create scope dir");
+
+        let mut perms = fs::metadata(&dir).expect("stat scope dir").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dir, perms).expect("set readonly attribute on scope dir");
+        let attr_meta = fs::metadata(&dir).expect("stat readonly-attribute scope dir");
+        assert!(
+            !is_scope_dir_non_writable_for_lock_create(&dir, &attr_meta),
+            "FILE_ATTRIBUTE_READONLY on a Windows directory must not be treated as effective non-writability"
+        );
+        let mut writable_perms = attr_meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable_perms.set_readonly(false);
+        fs::set_permissions(&dir, writable_perms).expect("clear readonly attribute on scope dir");
+
+        let _restore = WindowsDirectoryAclRestoreGuard {
+            dirs: vec![dir.clone()],
+        };
+        deny_directory_file_creation_for_test(&dir)
+            .expect("apply deny-FILE_ADD_FILE directory DACL");
+        let denied_meta = fs::metadata(&dir).expect("stat ACL-denied scope dir");
+        assert!(
+            is_scope_dir_non_writable_for_lock_create(&dir, &denied_meta),
+            "a DACL denying FILE_ADD_FILE must classify the directory as non-writable"
+        );
+    }
+
     #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
     #[tokio::test]
     async fn config_scope_bounded_lock_shared_concurrency_and_timeout_error() {
@@ -7813,8 +7971,15 @@ mod tests {
             fs::set_permissions(&ro_sys_dir, fs::Permissions::from_mode(0o555))
                 .expect("chmod 0555 read-only system dir");
         }
-
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let _ro_sys_acl_guard = {
+            deny_directory_file_creation_for_test(&ro_sys_dir)
+                .expect("apply deny-FILE_ADD_FILE DACL to read-only SystemConfig dir");
+            WindowsDirectoryAclRestoreGuard {
+                dirs: vec![ro_sys_dir.clone()],
+            }
+        };
+        #[cfg(all(not(unix), not(windows)))]
         {
             let mut perms = fs::metadata(&ro_sys_dir)
                 .expect("stat ro system dir")

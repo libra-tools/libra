@@ -267,7 +267,6 @@ fn has_live_redb_writer_lock(path: &Path) -> bool {
     // non-blocking exclusive range lock: a conflict means a live writer exists.
     let file = match fs::OpenOptions::new()
         .read(true)
-        .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)
     {

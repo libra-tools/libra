@@ -858,7 +858,7 @@ fn resolve_system_config_path_strict() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
         return Some(PathBuf::from(path));
     }
-    Some(PathBuf::from("/etc/libra/config.db"))
+    Some(crate::storage::config_store::default_system_config_db_path())
 }
 
 /// Fail-closed cascade resolver for `ssh.strictHostKeyChecking` taking explicit

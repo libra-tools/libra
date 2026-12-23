@@ -908,38 +908,12 @@ fn ensure_durable_directory_sync_supported() -> StorageResult<()> {
 /// directory entry replacement reaches durable storage before returning.
 #[cfg(windows)]
 fn durable_atomic_rename(tmp_path: &Path, final_path: &Path) -> StorageResult<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let source: Vec<u16> = tmp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination: Vec<u16> = final_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: Both `source` and `destination` are valid NUL-terminated UTF-16
-    // buffers alive for the duration of the synchronous Win32 syscall.
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(StorageBackendError::io(
+    crate::storage::durable_replace_file_windows(tmp_path, final_path).map_err(|err| {
+        StorageBackendError::io(
             "atomically rename storage-format.json temp file with write-through",
-            io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
+            err,
+        )
+    })
 }
 
 /// Atomically replace `final_path` with `tmp_path` on non-Windows platforms.

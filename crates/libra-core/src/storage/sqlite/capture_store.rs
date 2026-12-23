@@ -7,16 +7,24 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbErr,
-    QueryResult, Statement, TransactionTrait, Value,
+    AccessMode, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction,
+    DbBackend, DbErr, ExecResult, IsolationLevel, QueryResult, Statement, TransactionError,
+    TransactionOptions, TransactionSession, TransactionTrait, Value,
 };
 
 use crate::{
@@ -174,13 +182,13 @@ async fn connect_sqlite_capture(
                 .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Delete)
         }
     });
-    Database::connect(options)
+    in_capture_sqlite_runtime(Database::connect(options))
         .await
         .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "connect capture sqlite", err))
 }
 
-async fn check_sqlite_capture_schema_version(
-    conn: &DatabaseConnection,
+async fn check_sqlite_capture_schema_version<C: ConnectionTrait>(
+    conn: &C,
 ) -> StorageResult<Option<i64>> {
     let current = current_schema_version_for_role(conn, DatabaseRole::Capture)
         .await
@@ -199,7 +207,9 @@ async fn check_sqlite_capture_schema_version(
     Ok(current)
 }
 
-async fn apply_capture_schema_if_needed(conn: &DatabaseConnection) -> StorageResult<()> {
+async fn apply_capture_schema_if_needed<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+) -> StorageResult<()> {
     let current = check_sqlite_capture_schema_version(conn).await?;
     let latest = latest_schema_version_for_role(DatabaseRole::Capture)
         .map_err(|err| StorageBackendError::io("lookup latest capture schema version", err))?;
@@ -253,7 +263,7 @@ async fn table_exists_in_txn<C: ConnectionTrait>(
     Ok(row.is_some())
 }
 
-async fn ensure_batch_internal_tables(txn: &DatabaseTransaction) -> StorageResult<()> {
+async fn ensure_batch_internal_tables<C: ConnectionTrait>(txn: &C) -> StorageResult<()> {
     let backend = txn.get_database_backend();
     for (sql, ctx) in [
         (CREATE_DEDUP_KEYS_SQL, "create capture_dedup_keys"),
@@ -297,12 +307,356 @@ impl Drop for SqliteCreatePublishGuard {
     }
 }
 
+#[cfg(windows)]
+fn ensure_sqlite_capture_parent_dir_windows(parent: &Path) -> StorageResult<()> {
+    let is_private_parent =
+        parent.file_name().and_then(|name| name.to_str()) == Some(crate::storage::PRIVATE_SUBDIR);
+    if !is_private_parent {
+        return fs::create_dir_all(parent)
+            .map_err(|err| StorageBackendError::io("create sqlite capture parent dir", err));
+    }
+
+    crate::storage::ensure_private_directory_windows(parent)
+        .map_err(|err| StorageBackendError::io("secure sqlite capture private parent dir", err))
+}
+
+/// Dedicated runtime for SQLx pool-connection return tasks. SQLx 0.9's
+/// `PoolConnection::drop` spawns `return_to_pool` on the current Tokio
+/// runtime. If the caller runs a single-threaded runtime that stops polling
+/// immediately after dropping the store, that task would otherwise keep the
+/// SQLite worker and its Windows file handle alive indefinitely.
+fn capture_sqlite_runtime_handle() -> Option<&'static tokio::runtime::Handle> {
+    static HANDLE: OnceLock<Option<tokio::runtime::Handle>> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            let handle = runtime.handle().clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+            std::thread::Builder::new()
+                .name("libra-sqlite-capture-io".to_string())
+                .spawn(move || {
+                    ready_tx.send(()).ok();
+                    runtime.block_on(std::future::pending::<()>());
+                })
+                .ok()?;
+            ready_rx.recv().ok()?;
+            Some(handle)
+        })
+        .as_ref()
+}
+
+struct CaptureRuntimeFuture<F> {
+    inner: Option<Pin<Box<F>>>,
+    handle: Option<&'static tokio::runtime::Handle>,
+}
+
+impl<F: Future> Future for CaptureRuntimeFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let handle = self.handle;
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Pending;
+        };
+        if let Some(handle) = handle {
+            let _guard = handle.enter();
+            inner.as_mut().poll(cx)
+        } else {
+            inner.as_mut().poll(cx)
+        }
+    }
+}
+
+impl<F> Drop for CaptureRuntimeFuture<F> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            if let Some(handle) = self.handle {
+                let _guard = handle.enter();
+                drop(inner);
+            } else {
+                drop(inner);
+            }
+        }
+    }
+}
+
+fn in_capture_sqlite_runtime<F: Future>(future: F) -> CaptureRuntimeFuture<F> {
+    CaptureRuntimeFuture {
+        inner: Some(Box::pin(future)),
+        handle: capture_sqlite_runtime_handle(),
+    }
+}
+
+#[derive(Debug)]
+struct CaptureSqliteConnection {
+    inner: DatabaseConnection,
+}
+
+impl CaptureSqliteConnection {
+    fn new(inner: DatabaseConnection) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for CaptureSqliteConnection {
+    fn get_database_backend(&self) -> DbBackend {
+        self.inner.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        in_capture_sqlite_runtime(self.inner.execute_raw(stmt)).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        in_capture_sqlite_runtime(self.inner.execute_unprepared(sql)).await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        in_capture_sqlite_runtime(self.inner.query_one_raw(stmt)).await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        in_capture_sqlite_runtime(self.inner.query_all_raw(stmt)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionTrait for CaptureSqliteConnection {
+    type Transaction = CaptureSqliteTransaction;
+
+    async fn begin(&self) -> Result<Self::Transaction, DbErr> {
+        let txn = in_capture_sqlite_runtime(self.inner.begin()).await?;
+        Ok(CaptureSqliteTransaction::new(txn))
+    }
+
+    async fn begin_with_config(
+        &self,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<Self::Transaction, DbErr> {
+        let txn =
+            in_capture_sqlite_runtime(self.inner.begin_with_config(isolation_level, access_mode))
+                .await?;
+        Ok(CaptureSqliteTransaction::new(txn))
+    }
+
+    async fn begin_with_options(
+        &self,
+        options: TransactionOptions,
+    ) -> Result<Self::Transaction, DbErr> {
+        let txn = in_capture_sqlite_runtime(self.inner.begin_with_options(options)).await?;
+        Ok(CaptureSqliteTransaction::new(txn))
+    }
+
+    async fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(
+                &'c Self::Transaction,
+            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
+            + Send,
+        T: Send,
+        E: std::fmt::Display + std::fmt::Debug + Send,
+    {
+        let txn = self.begin().await.map_err(TransactionError::Connection)?;
+        let result = callback(&txn).await.map_err(TransactionError::Transaction);
+        if result.is_ok() {
+            txn.commit().await.map_err(TransactionError::Connection)?;
+        } else {
+            txn.rollback().await.map_err(TransactionError::Connection)?;
+        }
+        result
+    }
+
+    async fn transaction_with_config<F, T, E>(
+        &self,
+        callback: F,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(
+                &'c Self::Transaction,
+            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
+            + Send,
+        T: Send,
+        E: std::fmt::Display + std::fmt::Debug + Send,
+    {
+        let txn = self
+            .begin_with_config(isolation_level, access_mode)
+            .await
+            .map_err(TransactionError::Connection)?;
+        let result = callback(&txn).await.map_err(TransactionError::Transaction);
+        if result.is_ok() {
+            txn.commit().await.map_err(TransactionError::Connection)?;
+        } else {
+            txn.rollback().await.map_err(TransactionError::Connection)?;
+        }
+        result
+    }
+}
+
+struct CaptureSqliteTransaction {
+    inner: Option<DatabaseTransaction>,
+}
+
+impl CaptureSqliteTransaction {
+    fn new(inner: DatabaseTransaction) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn inner(&self) -> Result<&DatabaseTransaction, DbErr> {
+        self.inner.as_ref().ok_or_else(|| {
+            DbErr::Custom("capture sqlite transaction has already been completed".to_string())
+        })
+    }
+
+    async fn commit(mut self) -> Result<(), DbErr> {
+        let Some(inner) = self.inner.take() else {
+            return Ok(());
+        };
+        in_capture_sqlite_runtime(inner.commit()).await
+    }
+
+    async fn rollback(mut self) -> Result<(), DbErr> {
+        let Some(inner) = self.inner.take() else {
+            return Ok(());
+        };
+        in_capture_sqlite_runtime(inner.rollback()).await
+    }
+}
+
+impl Drop for CaptureSqliteTransaction {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            if let Some(handle) = capture_sqlite_runtime_handle() {
+                let _guard = handle.enter();
+                drop(inner);
+            } else {
+                drop(inner);
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for CaptureSqliteTransaction {
+    fn get_database_backend(&self) -> DbBackend {
+        self.inner
+            .as_ref()
+            .map_or(DbBackend::Sqlite, ConnectionTrait::get_database_backend)
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        self.inner()?.execute_raw(stmt).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        self.inner()?.execute_unprepared(sql).await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        self.inner()?.query_one_raw(stmt).await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        self.inner()?.query_all_raw(stmt).await
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionTrait for CaptureSqliteTransaction {
+    type Transaction = DatabaseTransaction;
+
+    async fn begin(&self) -> Result<Self::Transaction, DbErr> {
+        self.inner()?.begin().await
+    }
+
+    async fn begin_with_config(
+        &self,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<Self::Transaction, DbErr> {
+        self.inner()?
+            .begin_with_config(isolation_level, access_mode)
+            .await
+    }
+
+    async fn begin_with_options(
+        &self,
+        options: TransactionOptions,
+    ) -> Result<Self::Transaction, DbErr> {
+        self.inner()?.begin_with_options(options).await
+    }
+
+    async fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(
+                &'c Self::Transaction,
+            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
+            + Send,
+        T: Send,
+        E: std::fmt::Display + std::fmt::Debug + Send,
+    {
+        self.inner()?.transaction(callback).await
+    }
+
+    async fn transaction_with_config<F, T, E>(
+        &self,
+        callback: F,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(
+                &'c Self::Transaction,
+            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
+            + Send,
+        T: Send,
+        E: std::fmt::Display + std::fmt::Debug + Send,
+    {
+        self.inner()?
+            .transaction_with_config(callback, isolation_level, access_mode)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionSession for CaptureSqliteTransaction {
+    async fn commit(self) -> Result<(), DbErr> {
+        CaptureSqliteTransaction::commit(self).await
+    }
+
+    async fn rollback(self) -> Result<(), DbErr> {
+        CaptureSqliteTransaction::rollback(self).await
+    }
+}
+
 /// SQLite-backed implementation of [`CaptureStore`] and [`AgentBridgeStore`].
 #[derive(Debug, Clone)]
 pub struct SqliteCaptureStore {
-    conn: DatabaseConnection,
+    conn: Arc<CaptureSqliteConnection>,
     path: PathBuf,
     read_only: bool,
+    close_on_drop: bool,
+}
+
+impl Drop for SqliteCaptureStore {
+    fn drop(&mut self) {
+        if !self.close_on_drop || Arc::strong_count(&self.conn) != 1 {
+            return;
+        }
+        // Dropping a SQLx SQLite pool only signals its background worker to
+        // shut down, leaving the OS file handle briefly open. Close the pool
+        // synchronously so Windows can unlink the database immediately after
+        // the last store is dropped (including inside current-thread runtimes:
+        // SQLx's return tasks run on the dedicated runtime above, so waiting
+        // here cannot deadlock the caller's executor).
+        let _ = futures::executor::block_on(self.conn.inner.close_by_ref());
+    }
 }
 
 impl SqliteCaptureStore {
@@ -322,6 +676,9 @@ impl SqliteCaptureStore {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        #[cfg(windows)]
+        ensure_sqlite_capture_parent_dir_windows(&parent)?;
+        #[cfg(not(windows))]
         fs::create_dir_all(&parent)
             .map_err(|err| StorageBackendError::io("create sqlite capture parent dir", err))?;
         if fs::symlink_metadata(&path).is_ok() {
@@ -380,9 +737,10 @@ impl SqliteCaptureStore {
         guard.committed = true;
 
         Ok(Self {
-            conn,
+            conn: Arc::new(CaptureSqliteConnection::new(conn)),
             path,
             read_only: false,
+            close_on_drop: true,
         })
     }
 
@@ -394,13 +752,15 @@ impl SqliteCaptureStore {
                 resource: "capture sqlite database".to_string(),
             });
         }
-        let conn =
-            connect_sqlite_capture(&path, false, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?;
+        let conn = CaptureSqliteConnection::new(
+            connect_sqlite_capture(&path, false, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?,
+        );
         apply_capture_schema_if_needed(&conn).await?;
         Ok(Self {
-            conn,
+            conn: Arc::new(conn),
             path,
             read_only: false,
+            close_on_drop: true,
         })
     }
 
@@ -412,21 +772,25 @@ impl SqliteCaptureStore {
                 resource: "capture sqlite database".to_string(),
             });
         }
-        let conn = connect_sqlite_capture(&path, true, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?;
+        let conn = CaptureSqliteConnection::new(
+            connect_sqlite_capture(&path, true, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?,
+        );
         let _ = check_sqlite_capture_schema_version(&conn).await?;
         Ok(Self {
-            conn,
+            conn: Arc::new(conn),
             path,
             read_only: true,
+            close_on_drop: true,
         })
     }
 
     /// Wrap an already-opened capture [`DatabaseConnection`].
     pub fn from_connection(conn: DatabaseConnection, read_only: bool) -> Self {
         Self {
-            conn,
+            conn: Arc::new(CaptureSqliteConnection::new(conn)),
             path: PathBuf::new(),
             read_only,
+            close_on_drop: false,
         }
     }
 
@@ -470,7 +834,7 @@ impl SqliteCaptureStore {
         Ok(())
     }
 
-    async fn begin_write(&self) -> StorageResult<DatabaseTransaction> {
+    async fn begin_write(&self) -> StorageResult<CaptureSqliteTransaction> {
         self.ensure_writable()?;
         let txn = self.conn.begin().await.map_err(|err| {
             map_sqlite_db_err(DatabaseRole::Capture, "begin capture write tx", err)
@@ -1187,7 +1551,7 @@ impl AgentBridgeStore for SqliteCaptureStore {
         bridge_session_id: &str,
     ) -> StorageResult<Option<AgentBridgeSessionRecord>> {
         validate_non_empty_no_nul(bridge_session_id, "bridge_session_id")?;
-        get_bridge_session_in(&self.conn, bridge_session_id).await
+        get_bridge_session_in(self.conn.as_ref(), bridge_session_id).await
     }
 
     async fn set_bridge_session_state(
@@ -3511,6 +3875,33 @@ fn _assert_db_err_import(_err: DbErr) {}
 #[cfg(test)]
 mod create_guard_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_capture_store_drop_closes_file_on_current_thread_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.db");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        runtime.block_on(async {
+            let store = SqliteCaptureStore::create(&db_path)
+                .await
+                .expect("create sqlite capture store");
+            store
+                .put_copy_receipt(&CaptureCatalogCopyReceiptRecord {
+                    id: 1,
+                    copied_at: "2026-12-22T00:00:00Z".to_string(),
+                })
+                .await
+                .expect("write capture copy receipt");
+            drop(store);
+        });
+        fs::remove_file(&db_path).unwrap_or_else(|err| {
+            panic!("dropping SqliteCaptureStore did not release Windows file handle: {err}")
+        });
+    }
 
     #[test]
     fn sqlite_create_publish_guard_rolls_back_on_drop_and_keeps_on_commit() {

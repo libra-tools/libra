@@ -117,7 +117,7 @@ impl ConfigScope {
                 if let Some(p) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
                     return Some(PathBuf::from(p));
                 }
-                Some(PathBuf::from("/etc/libra/config.db"))
+                Some(crate::storage::config_store::default_system_config_db_path())
             }
             ConfigScope::Worktree => {
                 let gitdir = crate::utils::util::request_worktree_gitdir().ok()?;

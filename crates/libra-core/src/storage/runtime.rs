@@ -552,22 +552,19 @@ pub async fn init_redb_repository_storage(
         .map_err(|err| StorageBackendError::io("initialize redb repository", err))?;
     let redb_dir = common_storage.join(REDB_SUBDIR);
     let private_dir = common_storage.join(PRIVATE_SUBDIR);
-    fs::create_dir_all(&redb_dir)
-        .map_err(|err| StorageBackendError::io("create .libra/redb directory", err))?;
     #[cfg(windows)]
     {
-        if let Err(err) = crate::utils::windows_fs::create_private_directory(&private_dir) {
-            let valid_existing_dir = err.kind() == io::ErrorKind::AlreadyExists
-                && fs::symlink_metadata(&private_dir)
-                    .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir());
-            if !valid_existing_dir {
-                return Err(StorageBackendError::io(
-                    "create .libra/private directory",
-                    err,
-                ));
-            }
-        }
+        // `.libra` anchors cloud snapshot spools and `.libra/private` holds
+        // private capture state. Both must carry a protected current-user +
+        // SYSTEM DACL; repair an inherited DACL when a caller pre-created the
+        // storage directory before initialization.
+        crate::storage::ensure_private_directory_windows(common_storage)
+            .map_err(|err| StorageBackendError::io("secure .libra storage root", err))?;
+        crate::storage::ensure_private_directory_windows(&private_dir)
+            .map_err(|err| StorageBackendError::io("secure .libra/private directory", err))?;
     }
+    fs::create_dir_all(&redb_dir)
+        .map_err(|err| StorageBackendError::io("create .libra/redb directory", err))?;
     #[cfg(not(windows))]
     {
         fs::create_dir_all(&private_dir)
