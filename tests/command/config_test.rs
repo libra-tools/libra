@@ -2870,13 +2870,11 @@ async fn test_config_typed_get() {
     assert_eq!(String::from_utf8_lossy(&e.stdout).trim(), "false");
 }
 
-#[tokio::test]
-#[serial(cwd)]
-async fn test_config_typed_path_expands_windows_tilde() {
+#[test]
+fn test_config_typed_path_expands_windows_tilde() {
     let temp = tempdir().unwrap();
-    test::setup_with_new_libra_in(temp.path()).await;
-    let _guard = test::ChangeDirGuard::new(temp.path());
     let p = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
     let raw = r"~\.gitignore";
     let expected = p.join(".libra-test-home").join(".gitignore");
 
@@ -2907,9 +2905,8 @@ async fn test_config_typed_path_expands_windows_tilde() {
     );
 }
 
-#[tokio::test]
-#[serial(cwd)]
-async fn test_config_doctor_canonical_path_avoids_windows_verbatim_prefix() {
+#[test]
+fn test_config_doctor_canonical_path_avoids_windows_verbatim_prefix() {
     let temp = tempdir().unwrap();
     let p = temp.path();
     assert_cli_success(
