@@ -319,6 +319,12 @@ pub struct ShowFileChange {
     pub status: String,
 }
 
+/// Repository-relative paths are always emitted with Git's `/` separators on
+/// every platform, including machine-readable and name-only output.
+fn display_repo_path(path: &Path) -> String {
+    crate::utils::index_path::normalize(&path.to_string_lossy()).into_owned()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ShowTagData {
     pub tag_name: String,
@@ -1101,7 +1107,7 @@ async fn show_commit(
                     continue;
                 }
                 let display_path = crate::command::diff::render::quote_c_style_path(
-                    &file.path.to_string_lossy(),
+                    &display_repo_path(&file.path),
                     quote_path,
                 );
                 rendered_lines.push_str(&format!("{status}\t{display_path}\n"));
@@ -1136,7 +1142,7 @@ async fn show_commit(
                 output.push('\n');
                 for file in changed_files {
                     let display_path = crate::command::diff::render::quote_c_style_path(
-                        &file.path.to_string_lossy(),
+                        &display_repo_path(&file.path),
                         quote_path,
                     );
                     output.push_str(&format!("{display_path}\n"));
@@ -1305,7 +1311,7 @@ fn build_raw_lines_with_quote(
                 (None, None) => continue,
             };
         let display_path =
-            crate::command::diff::render::quote_c_style_path(&path.to_string_lossy(), quote_path);
+            crate::command::diff::render::quote_c_style_path(&display_repo_path(path), quote_path);
         out.push_str(&format!(
             ":{old_mode} {new_mode} {old_sha} {new_sha} {status}\t{display_path}\n"
         ));
@@ -2179,7 +2185,7 @@ async fn collect_commit_output(
         files: files
             .into_iter()
             .map(|file| ShowFileChange {
-                path: file.path.display().to_string(),
+                path: display_repo_path(&file.path),
                 status: change_type_name(file.status).to_string(),
             })
             .collect(),
@@ -2380,6 +2386,14 @@ async fn collect_reference_names(commit_id: ObjectHash) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::utils::error::StableErrorCode;
+
+    #[test]
+    fn display_repo_path_normalizes_native_separators() {
+        assert_eq!(
+            display_repo_path(&PathBuf::from("sub").join("a.txt")),
+            "sub/a.txt"
+        );
+    }
 
     #[test]
     fn build_raw_lines_reports_adds_deletes_and_mode_only_changes() {

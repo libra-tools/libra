@@ -176,20 +176,57 @@ fn parse_naive_iso_datetime(value: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
+/// Current local time with a fixed UTC offset, honoring a Windows `TZ` override
+/// when present and otherwise falling back to `chrono::Local`.
+pub fn local_now_fixed() -> DateTime<FixedOffset> {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override()
+        && let Some(now) = local_now_fixed_in_tz(&tz)
+    {
+        return now;
+    }
+    Local::now().fixed_offset()
+}
+
+/// Resolve an exact Unix epoch in local time, honoring the Windows `TZ`
+/// override when present.
+pub fn local_from_timestamp(timestamp: i64) -> LocalResult<DateTime<FixedOffset>> {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override()
+        && let Some(local) = local_from_timestamp_in_tz(timestamp, &tz)
+    {
+        return LocalResult::Single(local);
+    }
+    Local
+        .timestamp_opt(timestamp, 0)
+        .map(|datetime| datetime.fixed_offset())
+}
+
+/// Resolve a timezone-less civil datetime in local time, preserving DST gaps
+/// (`None`) and folds (`Ambiguous(earliest, latest)`) while honoring the
+/// Windows `TZ` override when present.
+pub fn local_from_naive(naive: &NaiveDateTime) -> LocalResult<DateTime<FixedOffset>> {
+    #[cfg(windows)]
+    if let Some(tz) = windows_tz_override()
+        && let Some(result) = local_from_naive_in_tz(naive, &tz)
+    {
+        return result;
+    }
+    Local
+        .from_local_datetime(naive)
+        .map(|datetime| datetime.fixed_offset())
+}
+
 /// Resolve an exact Unix epoch to the UTC offset active at that instant in the
 /// Windows `TZ` override when present, otherwise the process local timezone.
 fn commit_date_from_epoch(timestamp: i64, fallback_offset: i32) -> CommitLocalDate {
-    #[cfg(windows)]
-    if let Some(tz) = windows_tz_override() {
-        return commit_date_from_epoch_in_tz(timestamp, fallback_offset, &tz);
-    }
     commit_date_from_epoch_local(timestamp, fallback_offset)
 }
 
 /// Resolve an exact Unix epoch in the process local timezone to determine the
 /// local UTC offset active at that instant.
 fn commit_date_from_epoch_local(timestamp: i64, fallback_offset: i32) -> CommitLocalDate {
-    let offset_seconds = match Local.timestamp_opt(timestamp, 0) {
+    let offset_seconds = match local_from_timestamp(timestamp) {
         LocalResult::Single(dt) => dt.offset().local_minus_utc(),
         LocalResult::Ambiguous(a, b) => {
             if a.timestamp() <= b.timestamp() {
@@ -199,22 +236,6 @@ fn commit_date_from_epoch_local(timestamp: i64, fallback_offset: i32) -> CommitL
             }
         }
         LocalResult::None => fallback_offset,
-    };
-    CommitLocalDate {
-        timestamp,
-        offset_seconds,
-    }
-}
-
-#[cfg(windows)]
-fn commit_date_from_epoch_in_tz(
-    timestamp: i64,
-    fallback_offset: i32,
-    tz: &jiff::tz::TimeZone,
-) -> CommitLocalDate {
-    let offset_seconds = match jiff::Timestamp::from_second(timestamp) {
-        Ok(instant) => tz.to_offset(instant).seconds(),
-        Err(_) => fallback_offset,
     };
     CommitLocalDate {
         timestamp,
@@ -419,15 +440,11 @@ fn parse_commit_english_month_date(lower: &str) -> Option<CommitLocalDate> {
 /// - DST spring-forward gap (nonexistent wall time): roll forward across the
 ///   DST transition gap into the post-transition offset.
 fn resolve_commit_local_naive(naive: NaiveDateTime) -> Option<CommitLocalDate> {
-    #[cfg(windows)]
-    if let Some(tz) = windows_tz_override() {
-        return resolve_commit_local_naive_in_tz(naive, &tz);
-    }
     resolve_commit_local_naive_local(naive)
 }
 
 fn resolve_commit_local_naive_local(naive: NaiveDateTime) -> Option<CommitLocalDate> {
-    let pick_earliest = |res: LocalResult<DateTime<Local>>| -> Option<CommitLocalDate> {
+    let pick_earliest = |res: LocalResult<DateTime<FixedOffset>>| -> Option<CommitLocalDate> {
         let dt = match res {
             LocalResult::Single(dt) => dt,
             LocalResult::Ambiguous(a, b) => {
@@ -445,16 +462,14 @@ fn resolve_commit_local_naive_local(naive: NaiveDateTime) -> Option<CommitLocalD
         })
     };
 
-    if let Some(resolved) = pick_earliest(Local.from_local_datetime(&naive)) {
+    if let Some(resolved) = pick_earliest(local_from_naive(&naive)) {
         return Some(resolved);
     }
 
-    let pre_offset = Local
-        .from_local_datetime(&(naive - chrono::Duration::hours(2)))
+    let pre_offset = local_from_naive(&(naive - chrono::Duration::hours(2)))
         .earliest()
         .map(|dt| dt.offset().local_minus_utc());
-    let post_offset = Local
-        .from_local_datetime(&(naive + chrono::Duration::hours(2)))
+    let post_offset = local_from_naive(&(naive + chrono::Duration::hours(2)))
         .latest()
         .map(|dt| dt.offset().local_minus_utc());
     let gap_secs = match (pre_offset, post_offset) {
@@ -462,32 +477,7 @@ fn resolve_commit_local_naive_local(naive: NaiveDateTime) -> Option<CommitLocalD
         _ => 3600,
     };
     let shifted = naive + chrono::Duration::seconds(gap_secs);
-    pick_earliest(Local.from_local_datetime(&shifted))
-}
-
-#[cfg(windows)]
-fn resolve_commit_local_naive_in_tz(
-    naive: NaiveDateTime,
-    tz: &jiff::tz::TimeZone,
-) -> Option<CommitLocalDate> {
-    let civil = jiff::civil::DateTime::new(
-        i16::try_from(naive.year()).ok()?,
-        i8::try_from(naive.month()).ok()?,
-        i8::try_from(naive.day()).ok()?,
-        i8::try_from(naive.hour()).ok()?,
-        i8::try_from(naive.minute()).ok()?,
-        i8::try_from(naive.second()).ok()?,
-        0,
-    )
-    .ok()?;
-    // Jiff's `Compatible` disambiguation matches Git/glibc
-    // `mktime(tm_isdst=-1)`: earlier occurrence in a fold, and roll forward
-    // with the post-transition offset across a spring-forward gap.
-    let zoned = tz.to_ambiguous_zoned(civil).compatible().ok()?;
-    Some(CommitLocalDate {
-        timestamp: zoned.timestamp().as_second(),
-        offset_seconds: zoned.offset().seconds(),
-    })
+    pick_earliest(local_from_naive(&shifted))
 }
 
 fn parse_commit_date_at<Tz: TimeZone>(value: &str, now: DateTime<Tz>) -> Option<CommitLocalDate> {
@@ -522,13 +512,7 @@ fn parse_commit_date_at<Tz: TimeZone>(value: &str, now: DateTime<Tz>) -> Option<
 /// Returns `None` for any other format so callers fall back to their existing
 /// signature date parser.
 pub fn parse_commit_date(value: &str) -> Option<CommitLocalDate> {
-    #[cfg(windows)]
-    if let Some(tz) = windows_tz_override()
-        && let Some(now) = commit_now_in_tz(&tz)
-    {
-        return parse_commit_date_at(value, now);
-    }
-    parse_commit_date_at(value, Local::now())
+    parse_commit_date_at(value, local_now_fixed())
 }
 
 #[cfg(windows)]
@@ -553,10 +537,69 @@ fn resolve_windows_timezone(spec: &str) -> Option<jiff::tz::TimeZone> {
 }
 
 #[cfg(windows)]
-fn commit_now_in_tz(tz: &jiff::tz::TimeZone) -> Option<DateTime<FixedOffset>> {
-    let timestamp = jiff::Timestamp::try_from(std::time::SystemTime::now()).ok()?;
-    let offset = FixedOffset::east_opt(tz.to_offset(timestamp).seconds())?;
-    offset.timestamp_opt(timestamp.as_second(), 0).single()
+fn local_now_fixed_in_tz(tz: &jiff::tz::TimeZone) -> Option<DateTime<FixedOffset>> {
+    let now = chrono::Utc::now();
+    let instant = jiff::Timestamp::from_second(now.timestamp()).ok()?;
+    let offset = FixedOffset::east_opt(tz.to_offset(instant).seconds())?;
+    offset
+        .timestamp_opt(now.timestamp(), now.timestamp_subsec_nanos())
+        .single()
+}
+
+#[cfg(windows)]
+fn local_from_timestamp_in_tz(
+    timestamp: i64,
+    tz: &jiff::tz::TimeZone,
+) -> Option<DateTime<FixedOffset>> {
+    let instant = jiff::Timestamp::from_second(timestamp).ok()?;
+    let offset = FixedOffset::east_opt(tz.to_offset(instant).seconds())?;
+    offset.timestamp_opt(timestamp, 0).single()
+}
+
+#[cfg(windows)]
+fn chrono_naive_to_jiff(naive: &NaiveDateTime) -> Option<jiff::civil::DateTime> {
+    jiff::civil::DateTime::new(
+        i16::try_from(naive.year()).ok()?,
+        i8::try_from(naive.month()).ok()?,
+        i8::try_from(naive.day()).ok()?,
+        i8::try_from(naive.hour()).ok()?,
+        i8::try_from(naive.minute()).ok()?,
+        i8::try_from(naive.second()).ok()?,
+        i32::try_from(naive.nanosecond()).ok()?,
+    )
+    .ok()
+}
+
+#[cfg(windows)]
+fn local_from_naive_in_tz(
+    naive: &NaiveDateTime,
+    tz: &jiff::tz::TimeZone,
+) -> Option<LocalResult<DateTime<FixedOffset>>> {
+    let civil = chrono_naive_to_jiff(naive)?;
+    let ambiguous = tz.to_ambiguous_zoned(civil);
+    match ambiguous.offset() {
+        jiff::tz::AmbiguousOffset::Unambiguous { offset } => {
+            let fixed = FixedOffset::east_opt(offset.seconds())?;
+            Some(LocalResult::Single(
+                fixed.from_local_datetime(naive).single()?,
+            ))
+        }
+        jiff::tz::AmbiguousOffset::Gap { .. } => Some(LocalResult::None),
+        jiff::tz::AmbiguousOffset::Fold { before, after } => {
+            let before_dt = FixedOffset::east_opt(before.seconds())?
+                .from_local_datetime(naive)
+                .single()?;
+            let after_dt = FixedOffset::east_opt(after.seconds())?
+                .from_local_datetime(naive)
+                .single()?;
+            let (earliest, latest) = if before_dt.timestamp() <= after_dt.timestamp() {
+                (before_dt, after_dt)
+            } else {
+                (after_dt, before_dt)
+            };
+            Some(LocalResult::Ambiguous(earliest, latest))
+        }
+    }
 }
 
 /// The value `now`/`all` maps to: far enough in the future that any real
@@ -594,10 +637,7 @@ fn unit_seconds(unit: &str) -> Option<i64> {
 
 fn local_midnight(date: NaiveDate) -> Option<i64> {
     let naive = date.and_hms_opt(0, 0, 0)?;
-    Local
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.timestamp())
+    local_from_naive(&naive).single().map(|dt| dt.timestamp())
 }
 
 fn relative_ago(value: &str) -> Option<i64> {
@@ -618,7 +658,7 @@ fn relative_ago(value: &str) -> Option<i64> {
         return None;
     }
     let seconds = unit_seconds(unit)?;
-    let now = Local::now().timestamp();
+    let now = local_now_fixed().timestamp();
     Some(now - number.saturating_mul(seconds))
 }
 
@@ -638,7 +678,7 @@ pub fn parse_expiry_date(value: &str) -> Result<i64, ExpiryDateError> {
         _ => {}
     }
 
-    let now = Local::now();
+    let now = local_now_fixed();
     let today = now.date_naive();
     let special: Option<i64> = match lower.as_str() {
         "today" => local_midnight(today),
@@ -649,7 +689,7 @@ pub fn parse_expiry_date(value: &str) -> Result<i64, ExpiryDateError> {
         "tomorrow" => Some(now.timestamp() + 86_400),
         "noon" => today
             .and_hms_opt(12, 0, 0)
-            .and_then(|naive| Local.from_local_datetime(&naive).single())
+            .and_then(|naive| local_from_naive(&naive).single())
             .map(|dt| dt.timestamp()),
         "midnight" => local_midnight(today),
         _ => None,
@@ -662,7 +702,7 @@ pub fn parse_expiry_date(value: &str) -> Result<i64, ExpiryDateError> {
         return Ok(ts);
     }
 
-    if let Some(ts) = parse_absolute(trimmed, now) {
+    if let Some(ts) = parse_absolute(trimmed) {
         return Ok(ts);
     }
 
@@ -671,7 +711,7 @@ pub fn parse_expiry_date(value: &str) -> Result<i64, ExpiryDateError> {
     })
 }
 
-fn parse_absolute(value: &str, now: DateTime<Local>) -> Option<i64> {
+fn parse_absolute(value: &str) -> Option<i64> {
     // `YYYY-MM-DD` → local midnight.
     if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         return local_midnight(date);
@@ -683,14 +723,14 @@ fn parse_absolute(value: &str, now: DateTime<Local>) -> Option<i64> {
     // `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS` (no offset) → local time.
     for format in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(value, format)
-            && let Some(dt) = Local.from_local_datetime(&naive).single()
+            && let Some(dt) = local_from_naive(&naive).single()
         {
             return Some(dt.timestamp());
         }
     }
     // RFC 2822-style `Fri Jun 4 15:46:55 2010` (no zone) → local time.
     if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y")
-        && let Some(dt) = Local.from_local_datetime(&naive).single()
+        && let Some(dt) = local_from_naive(&naive).single()
     {
         return Some(dt.timestamp());
     }
@@ -701,7 +741,6 @@ fn parse_absolute(value: &str, now: DateTime<Local>) -> Option<i64> {
     if let Ok(ts) = value.parse::<i64>() {
         return Some(ts);
     }
-    let _ = now.day();
     None
 }
 
@@ -939,6 +978,15 @@ mod tests {
         let two_hours = parse_commit_date("2 hours ago").expect("2 hours ago");
         assert_eq!(two_hours.offset_seconds, 28_800);
         assert_eq!(now.timestamp - two_hours.timestamp, 2 * 3600);
+        assert_eq!(local_now_fixed().offset().local_minus_utc(), 28_800);
+        assert_eq!(
+            local_from_timestamp(1_714_537_800)
+                .single()
+                .expect("timestamp resolves in fixed TZ")
+                .offset()
+                .local_minus_utc(),
+            28_800
+        );
         assert_eq!(
             parse_commit_date("today").expect("today").offset_seconds,
             28_800
@@ -952,6 +1000,18 @@ mod tests {
         drop(tz);
 
         let tz = ScopedEnvVar::set("TZ", "America/New_York");
+        let gap_naive = NaiveDateTime::parse_from_str("2024-03-10 02:30:00", "%Y-%m-%d %H:%M:%S")
+            .expect("gap naive");
+        assert!(matches!(local_from_naive(&gap_naive), LocalResult::None));
+        let fold_naive = NaiveDateTime::parse_from_str("2024-11-03 01:30:00", "%Y-%m-%d %H:%M:%S")
+            .expect("fold naive");
+        match local_from_naive(&fold_naive) {
+            LocalResult::Ambiguous(earliest, latest) => {
+                assert_eq!(earliest.timestamp(), 1_730_611_800);
+                assert_eq!(latest.timestamp(), 1_730_615_400);
+            }
+            other => panic!("expected DST fold ambiguity, got {other:?}"),
+        }
         assert_eq!(
             parse_commit_date("2024-03-10 02:30:00"),
             Some(CommitLocalDate {

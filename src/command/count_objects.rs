@@ -205,11 +205,38 @@ fn raw_alternate_paths(paths: &[PathBuf]) -> CliResult<Vec<String>> {
     paths
         .iter()
         .map(|path| {
-            path.to_str().map(str::to_owned).ok_or_else(|| {
+            #[cfg(windows)]
+            let display = {
+                let normalized =
+                    crate::utils::util::normalize_canonical_path(path.to_path_buf());
+                normalized.to_str().map(|text| {
+                    crate::utils::index_path::normalize(text).into_owned()
+                })
+            };
+            #[cfg(not(windows))]
+            let display = path.to_str().map(str::to_owned);
+            display.ok_or_else(|| {
                 CliError::io("alternate path is not valid UTF-8; use text output to inspect its escaped bytes")
             })
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn windows_alternate_display_path(path: &Path) -> String {
+    let normalized = crate::utils::util::normalize_canonical_path(path.to_path_buf());
+    crate::utils::index_path::normalize(&normalized.to_string_lossy()).into_owned()
+}
+
+fn render_alternate_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        quote_c_style(windows_alternate_display_path(path))
+    }
+    #[cfg(not(windows))]
+    {
+        quote_c_style(path)
+    }
 }
 
 fn render_human(census: &Census, human_readable: bool, alternates: &[PathBuf]) {
@@ -229,7 +256,7 @@ fn render_human(census: &Census, human_readable: bool, alternates: &[PathBuf]) {
             render_size(census.size_garbage_bytes.unwrap_or(0), human_readable)
         );
         for alternate in alternates {
-            println!("alternate: {}", quote_c_style(alternate));
+            println!("alternate: {}", render_alternate_path(alternate));
         }
     } else if human_readable {
         println!(
@@ -535,6 +562,17 @@ mod tests {
         );
         assert_eq!(quote_c_style("/tmp/é"), r#""/tmp/\303\251""#);
         assert_eq!(quote_c_style("/tmp/a\\b"), r#""/tmp/a\\b""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alternate_display_path_uses_forward_slashes_and_strips_verbatim_prefix() {
+        assert_eq!(
+            super::windows_alternate_display_path(std::path::Path::new(
+                r"\\?\D:\repo\.libra\objects"
+            )),
+            "D:/repo/.libra/objects"
+        );
     }
 
     #[cfg(unix)]

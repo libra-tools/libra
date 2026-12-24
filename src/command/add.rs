@@ -628,7 +628,7 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
     // `run_add` flushes right before each index write so durable markers
     // never lag behind index content; the end flush publishes any remainder.
     util::objects_storage()?.begin_object_index_batch();
-    let result = match run_add(&args).await {
+    let mut result = match run_add(&args).await {
         Ok(result) => {
             let batch_storage = util::objects_storage()?;
             let stored_objects = batch_storage.pending_object_index_batch_count();
@@ -645,6 +645,7 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
             return Err(error);
         }
     };
+    normalize_add_output_paths(&mut result);
 
     if args.patch {
         if result.wrote_index() {
@@ -3960,6 +3961,44 @@ fn render_add_output(
     Ok(())
 }
 
+/// Machine and human `add` output always exposes Git-style `/` separators for
+/// worktree-relative paths, regardless of the host separator.
+fn normalize_add_output_paths(output: &mut AddOutput) {
+    fn normalize(path: &mut String) {
+        *path = crate::utils::index_path::normalize(path).into_owned();
+    }
+    for path in &mut output.added {
+        normalize(path);
+    }
+    for path in &mut output.modified {
+        normalize(path);
+    }
+    for path in &mut output.removed {
+        normalize(path);
+    }
+    for path in &mut output.refreshed {
+        normalize(path);
+    }
+    for path in &mut output.ignored {
+        normalize(path);
+    }
+    for failure in &mut output.failed {
+        normalize(&mut failure.path);
+    }
+    for path in &mut output.missing {
+        normalize(path);
+    }
+    for rejection in &mut output.chmod_rejected {
+        normalize(&mut rejection.path);
+    }
+    for path in &mut output.sparse_paths {
+        normalize(path);
+    }
+    for path in &mut output.intent_to_add {
+        normalize(path);
+    }
+}
+
 /// Render the `--dry-run` preview: one line per would-be-changed path,
 /// suffixed with the explicit `(dry run, no files were staged)` footer.
 fn render_dry_run(w: &mut impl Write, result: &AddOutput) -> CliResult<()> {
@@ -4992,6 +5031,30 @@ fn gen_blob_from_file(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn add_output_paths_use_forward_slashes() {
+        let mut output = AddOutput::empty(true);
+        let native = PathBuf::from("sub")
+            .join("a.txt")
+            .to_string_lossy()
+            .into_owned();
+        output.added.push(native.clone());
+        output.intent_to_add.push(native.clone());
+        output.failed.push(AddFailure {
+            path: native.clone(),
+            message: "failed".to_string(),
+        });
+        output.chmod_rejected.push(ChmodRejection {
+            path: native,
+            flip: "+x".to_string(),
+        });
+        normalize_add_output_paths(&mut output);
+        assert_eq!(output.added, vec!["sub/a.txt".to_string()]);
+        assert_eq!(output.intent_to_add, vec!["sub/a.txt".to_string()]);
+        assert_eq!(output.failed[0].path, "sub/a.txt");
+        assert_eq!(output.chmod_rejected[0].path, "sub/a.txt");
+    }
 
     /// WT-05: the `add -N` entry is the empty blob with zeroed stat data and
     /// the index v3 intent-to-add extended flag set (and skip-worktree clear).

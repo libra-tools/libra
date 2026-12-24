@@ -3099,7 +3099,9 @@ fn rev_parse_issue1053_linked_index() {
     let gd_out = run_libra_command(&["rev-parse", "--absolute-git-dir"], &wt_dir);
     assert_cli_success(&gd_out, "linked worktree --absolute-git-dir");
     let linked_gitdir = std::path::PathBuf::from(String::from_utf8_lossy(&gd_out.stdout).trim());
-    let main_gitdir = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize main");
+    let main_gitdir = libra_core::utils::util::normalize_canonical_path(
+        fs::canonicalize(repo.path().join(".libra")).expect("canonicalize main"),
+    );
     assert_ne!(
         linked_gitdir, main_gitdir,
         "linked worktree must have its own private gitdir"
@@ -3112,7 +3114,9 @@ fn rev_parse_issue1053_linked_index() {
         !printed.starts_with('/'),
         "linked worktree --git-path index must be relative to cwd, got: {printed}"
     );
-    let wt_canon = fs::canonicalize(&wt_dir).expect("canonicalize wt");
+    let wt_canon = libra_core::utils::util::normalize_canonical_path(
+        fs::canonicalize(&wt_dir).expect("canonicalize wt"),
+    );
     assert_eq!(
         normalize_joined_path(&wt_canon, &printed),
         linked_gitdir.join("index")
@@ -3145,8 +3149,12 @@ fn rev_parse_issue1053_linked_hooks() {
         !printed.starts_with('/'),
         "linked worktree --git-path hooks/pre-commit must be relative to cwd, got: {printed}"
     );
-    let wt_canon = fs::canonicalize(&wt_dir).expect("canonicalize wt");
-    let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize main repo");
+    let wt_canon = libra_core::utils::util::normalize_canonical_path(
+        fs::canonicalize(&wt_dir).expect("canonicalize wt"),
+    );
+    let repo_canon = libra_core::utils::util::normalize_canonical_path(
+        fs::canonicalize(repo.path()).expect("canonicalize main repo"),
+    );
     assert_eq!(
         normalize_joined_path(&wt_canon, &printed),
         repo_canon.join(".libra/hooks/pre-commit")

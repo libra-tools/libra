@@ -24,8 +24,6 @@ pub struct WorkdirPathProjector {
     workdir: PathBuf,
     cwd: PathBuf,
     cwd_inside_workdir: bool,
-    current_base_abs: PathBuf,
-    workdir_abs: PathBuf,
 }
 
 fn absolutize_from(path: &Path, cwd: &Path) -> PathBuf {
@@ -41,20 +39,13 @@ impl WorkdirPathProjector {
     }
 
     pub fn from_parts(workdir: PathBuf, cwd: PathBuf) -> Self {
-        let workdir_abs = util::normalize_path_for_comparison(&absolutize_from(&workdir, &cwd));
-        let cwd_abs = util::normalize_path_for_comparison(&absolutize_from(&cwd, &cwd));
-        let cwd_inside_workdir = cwd_abs.starts_with(&workdir_abs);
-        let current_base_abs = if cwd_inside_workdir {
-            cwd_abs
-        } else {
-            workdir_abs.clone()
-        };
+        let workdir_abs = absolutize_from(&workdir, &cwd);
+        let cwd_abs = absolutize_from(&cwd, &cwd);
+        let cwd_inside_workdir = util::is_sub_path(&cwd_abs, &workdir_abs);
         Self {
             workdir,
             cwd,
             cwd_inside_workdir,
-            current_base_abs,
-            workdir_abs,
         }
     }
 
@@ -67,10 +58,13 @@ impl WorkdirPathProjector {
     }
 
     pub fn sort_base(&self) -> PathBuf {
-        self.cwd
-            .strip_prefix(&self.workdir)
-            .map(Path::to_path_buf)
-            .unwrap_or_default()
+        if self.cwd_inside_workdir {
+            util::try_to_relative(&self.cwd, &self.workdir)
+                .filter(|relative| relative != Path::new("."))
+                .unwrap_or_default()
+        } else {
+            PathBuf::new()
+        }
     }
 
     pub fn to_absolute(&self, path: impl AsRef<Path>) -> PathBuf {
@@ -79,29 +73,19 @@ impl WorkdirPathProjector {
 
     pub fn to_current(&self, path: impl AsRef<Path>) -> PathBuf {
         let joined = self.workdir.join(path.as_ref());
-        let path_abs = util::normalize_path_for_comparison(&absolutize_from(&joined, &self.cwd));
-        match pathdiff::diff_paths(&path_abs, &self.current_base_abs) {
-            Some(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
-            Some(relative) => relative,
-            None => util::to_relative(
-                &joined,
-                if self.cwd_inside_workdir {
-                    &self.cwd
-                } else {
-                    &self.workdir
-                },
-            ),
-        }
+        let path_abs = absolutize_from(&joined, &self.cwd);
+        let base = if self.cwd_inside_workdir {
+            &self.cwd
+        } else {
+            &self.workdir
+        };
+        util::try_to_relative(&path_abs, base).unwrap_or(joined)
     }
 
     pub fn to_workdir(&self, path: impl AsRef<Path>) -> PathBuf {
-        let path_abs =
-            util::normalize_path_for_comparison(&absolutize_from(path.as_ref(), &self.cwd));
-        match pathdiff::diff_paths(&path_abs, &self.workdir_abs) {
-            Some(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
-            Some(relative) => relative,
-            None => util::to_relative(path.as_ref(), &self.workdir),
-        }
+        let path_abs = absolutize_from(path.as_ref(), &self.cwd);
+        util::try_to_relative(&path_abs, &self.workdir)
+            .unwrap_or_else(|| path.as_ref().to_path_buf())
     }
 }
 
@@ -458,6 +442,7 @@ mod tests {
         assert_eq!(projector.to_workdir(""), PathBuf::from("."));
         assert_eq!(projector.to_workdir("."), PathBuf::from("."));
         assert_eq!(projector.to_workdir("a/b.txt"), PathBuf::from("a/b.txt"));
+        assert_eq!(projector.sort_base(), PathBuf::new());
     }
 
     #[test]

@@ -412,7 +412,7 @@ pub fn resolve_target_hooks_dir(
     configured_hooks_path: Option<&str>,
 ) -> PathBuf {
     if let Some(raw) = configured_hooks_path.filter(|s| !s.trim().is_empty()) {
-        let path = PathBuf::from(raw.trim());
+        let path = libra_core::utils::util::expand_tilde(raw.trim());
         if path.is_absolute() {
             return path;
         }
@@ -2594,5 +2594,41 @@ mod windows_hook_dispatch_tests {
             parse_windows_shebang(b"#!/usr/bin/env -S FOO=bar bash -e\n").expect("env -S shebang");
         assert_eq!(split.interpreter, "bash");
         assert_eq!(split.args, vec!["-e".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod hooks_path_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::resolve_target_hooks_dir;
+
+    fn expected_hooks_path(storage_dir: &Path, raw: &str) -> PathBuf {
+        let expanded = libra_core::utils::util::expand_tilde(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            storage_dir.parent().unwrap_or(storage_dir).join(expanded)
+        }
+    }
+
+    #[test]
+    fn resolve_target_hooks_dir_expands_slash_and_backslash_tilde_forms() {
+        let storage_dir = Path::new("worktree").join(".libra");
+        assert_eq!(
+            resolve_target_hooks_dir(&storage_dir, Some("~/hooks")),
+            expected_hooks_path(&storage_dir, "~/hooks")
+        );
+        assert_eq!(
+            resolve_target_hooks_dir(&storage_dir, Some("~\\hooks")),
+            expected_hooks_path(&storage_dir, "~\\hooks")
+        );
+        assert_eq!(
+            resolve_target_hooks_dir(&storage_dir, Some("policy-hooks")),
+            storage_dir
+                .parent()
+                .unwrap_or(&storage_dir)
+                .join("policy-hooks")
+        );
     }
 }

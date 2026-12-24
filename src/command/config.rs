@@ -2920,12 +2920,11 @@ fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<Strin
         ConfigValueType::Path => {
             // Git --path: expand a leading `~`, `~/`, or `~\` against the
             // home directory. `~user` expansion remains unsupported.
-            Ok(crate::utils::util::expand_tilde_with_home(
+            let expanded = crate::utils::util::expand_tilde_with_home(
                 value,
                 crate::utils::util::home_dir().as_deref(),
-            )
-            .to_string_lossy()
-            .into_owned())
+            );
+            Ok(crate::utils::index_path::normalize(&expanded.to_string_lossy()).into_owned())
         }
         ConfigValueType::Color => {
             crate::utils::config_color::parse_color_value(value).map_err(|error| {
@@ -3156,6 +3155,7 @@ async fn handle_get(
 
     if !use_cascade
         && scope != ConfigScope::Local
+        && !crate::internal::config::git_config_env_scope_active(scope)
         && let Some(path) = scope.get_config_path()
         && path.exists()
         && let Err(error) = std::fs::File::open(&path)
@@ -3196,12 +3196,13 @@ async fn handle_get(
             let mut all_entries = Vec::new();
             for s in ConfigScope::SYSTEM_TO_LOCAL_ORDER {
                 let has_db = if s != ConfigScope::Local {
-                    s.get_config_path().is_some_and(|path| path.exists())
+                    crate::internal::config::git_config_env_scope_active(s)
+                        || s.get_config_path().is_some_and(|path| path.exists())
                 } else {
                     crate::utils::util::try_get_storage_path(None).is_ok()
                 };
                 if has_db {
-                    let scope_entries = match ScopedConfig::get_regexp(s, key).await {
+                    let scope_entries = match scoped_get_regexp(s, key).await {
                         Ok(entries) => entries,
                         Err(e) if should_skip_config_scope_read_error(s, &e) => Vec::new(),
                         Err(e) => {
@@ -3251,7 +3252,7 @@ async fn handle_get(
         } else {
             let mut explicit_not_found: Option<String> = None;
             let mut explicit_entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> =
-                match ScopedConfig::get_regexp(scope, key).await {
+                match scoped_get_regexp(scope, key).await {
                     Ok(entries) => entries
                         .into_iter()
                         // Reserved namespace: suppress stale DB `upgrade.*` rows.
@@ -3449,7 +3450,7 @@ async fn handle_get(
             }
             cascaded
         } else {
-            match ScopedConfig::get_all(scope, key).await {
+            match scoped_get_all(scope, key).await {
                 Ok(entries) => entries
                     .into_iter()
                     .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
@@ -3577,7 +3578,7 @@ async fn handle_get(
                 }
                 all_cands
             } else {
-                match ScopedConfig::get_all(scope, key).await {
+                match scoped_get_all(scope, key).await {
                     Ok(entries) => entries
                         .into_iter()
                         .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
@@ -3628,7 +3629,7 @@ async fn handle_get(
                     .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
             }
         } else {
-            match ScopedConfig::get(scope, key).await {
+            match scoped_get(scope, key).await {
                 Ok(opt) => opt.map(|e| (e, ResolvedGetOrigin::Scope(scope))),
                 Err(err) => {
                     return handle_explicit_read_error(
@@ -3677,16 +3678,18 @@ async fn handle_get(
                         let mut keys = Vec::new();
                         for s in ConfigScope::CASCADE_ORDER {
                             if s != ConfigScope::Local {
-                                let Some(path) = s.get_config_path() else {
-                                    continue;
-                                };
-                                if !path.exists() {
-                                    continue;
+                                if !crate::internal::config::git_config_env_scope_active(s) {
+                                    let Some(path) = s.get_config_path() else {
+                                        continue;
+                                    };
+                                    if !path.exists() {
+                                        continue;
+                                    }
                                 }
                             } else if crate::utils::util::try_get_storage_path(None).is_err() {
                                 continue;
                             }
-                            if let Ok(entries) = ScopedConfig::list_all(s).await {
+                            if let Ok(entries) = scoped_list_all(s).await {
                                 for e in entries {
                                     if !keys.contains(&e.key) {
                                         keys.push(e.key);
@@ -3696,7 +3699,7 @@ async fn handle_get(
                         }
                         keys
                     } else {
-                        ScopedConfig::list_all(scope)
+                        scoped_list_all(scope)
                             .await
                             .unwrap_or_default()
                             .into_iter()
@@ -3873,7 +3876,7 @@ fn write_config_file(
     }
     let target = Path::new(path);
     let existing = match std::fs::read_to_string(target) {
-        Ok(text) => text,
+        Ok(text) => libra_core::utils::util::strip_utf8_bom_str(&text).to_string(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Creating a new file is only meaningful for an assignment.
             let is_set = matches!(
@@ -4379,10 +4382,12 @@ fn read_git_config_file(path: &Path) -> CliResult<Vec<(String, String)>> {
         ))
         .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    Ok(parse_git_config_text(&text))
+    let text = libra_core::utils::util::strip_utf8_bom_str(&text);
+    Ok(parse_git_config_text(text))
 }
 
 fn parse_git_config_text(text: &str) -> Vec<(String, String)> {
+    let text = libra_core::utils::util::strip_utf8_bom_str(text);
     let mut entries = Vec::new();
     let mut section = String::new();
     let mut logical_lines = Vec::new();
@@ -4649,6 +4654,7 @@ async fn handle_list(
 ) -> CliResult<()> {
     if !use_cascade
         && scope != ConfigScope::Local
+        && !crate::internal::config::git_config_env_scope_active(scope)
         && let Some(path) = scope.get_config_path()
         && path.exists()
         && let Err(error) = std::fs::File::open(&path)
@@ -4759,7 +4765,7 @@ async fn handle_list(
         // List vault.env.* entries across scopes
         let mut entries = Vec::new();
         for s in ConfigScope::CASCADE_ORDER {
-            if s != ConfigScope::Local {
+            if s != ConfigScope::Local && !crate::internal::config::git_config_env_scope_active(s) {
                 let Some(path) = s.get_config_path() else {
                     continue;
                 };
@@ -4767,7 +4773,7 @@ async fn handle_list(
                     continue;
                 }
             }
-            if let Ok(scope_entries) = ScopedConfig::get_by_prefix(s, "vault.env.").await {
+            if let Ok(scope_entries) = scoped_get_by_prefix(s, "vault.env.").await {
                 for e in scope_entries {
                     let plaintext_warning = if !e.encrypted && is_sensitive_key(&e.key) {
                         " [PLAINTEXT]"
@@ -4832,7 +4838,8 @@ async fn handle_list(
             ConfigScope::Local => !(use_cascade && try_get_storage_path(None).is_err()),
             ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
                 if use_cascade {
-                    s.get_config_path().is_some_and(|path| path.exists())
+                    crate::internal::config::git_config_env_scope_active(s)
+                        || s.get_config_path().is_some_and(|path| path.exists())
                 } else {
                     true
                 }
@@ -4840,7 +4847,7 @@ async fn handle_list(
         };
 
         if has_db {
-            let scope_entries = match ScopedConfig::list_all(s).await {
+            let scope_entries = match scoped_list_all(s).await {
                 Ok(entries) => entries,
                 Err(e) if use_cascade && should_skip_config_scope_read_error(s, &e) => Vec::new(),
                 Err(_e) if use_cascade && s == ConfigScope::Local => Vec::new(),
@@ -5027,7 +5034,7 @@ async fn handle_list(
 }
 
 async fn list_ssh_key_entries(scope: ConfigScope) -> CliResult<Vec<ConfigSshKeyEntry>> {
-    let mut entries = ScopedConfig::get_by_prefix(scope, "vault.ssh.")
+    let mut entries = scoped_get_by_prefix(scope, "vault.ssh.")
         .await
         .map_err(CliError::from_legacy_string)?
         .into_iter()
@@ -5763,6 +5770,7 @@ fn render_edit_text(entries: &[ConfigKvEntry]) -> String {
 }
 
 fn parse_strict_git_config_text(text: &str) -> Result<Vec<(String, String)>, String> {
+    let text = libra_core::utils::util::strip_utf8_bom_str(text);
     let mut entries = Vec::new();
     let mut section = String::new();
     for (index, raw) in text.lines().enumerate() {
@@ -6945,13 +6953,74 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
 // Cascade helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+async fn env_scope_entries(scope: ConfigScope) -> Result<Option<Vec<ConfigKvEntry>>, String> {
+    crate::internal::config::read_git_config_env_scope_entries(scope)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn scoped_get(scope: ConfigScope, key: &str) -> Result<Option<ConfigKvEntry>, String> {
+    if let Some(entries) = env_scope_entries(scope).await? {
+        return Ok(entries
+            .into_iter()
+            .rev()
+            .find(|entry| crate::internal::config::config_key_matches(&entry.key, key)));
+    }
+    ScopedConfig::get(scope, key).await
+}
+
+async fn scoped_get_all(scope: ConfigScope, key: &str) -> Result<Vec<ConfigKvEntry>, String> {
+    if let Some(entries) = env_scope_entries(scope).await? {
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| crate::internal::config::config_key_matches(&entry.key, key))
+            .collect());
+    }
+    ScopedConfig::get_all(scope, key).await
+}
+
+async fn scoped_list_all(scope: ConfigScope) -> Result<Vec<ConfigKvEntry>, String> {
+    if let Some(entries) = env_scope_entries(scope).await? {
+        return Ok(entries);
+    }
+    ScopedConfig::list_all(scope).await
+}
+
+async fn scoped_get_by_prefix(
+    scope: ConfigScope,
+    prefix: &str,
+) -> Result<Vec<ConfigKvEntry>, String> {
+    if let Some(entries) = env_scope_entries(scope).await? {
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| entry.key.starts_with(prefix))
+            .collect());
+    }
+    ScopedConfig::get_by_prefix(scope, prefix).await
+}
+
+async fn scoped_get_regexp(
+    scope: ConfigScope,
+    pattern: &str,
+) -> Result<Vec<ConfigKvEntry>, String> {
+    if let Some(entries) = env_scope_entries(scope).await? {
+        let regex = regex::Regex::new(pattern)
+            .map_err(|error| format!("invalid regex pattern '{pattern}': {error}"))?;
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| regex.is_match(&entry.key))
+            .collect());
+    }
+    ScopedConfig::get_regexp(scope, pattern).await
+}
+
 async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>, String> {
     for scope in ConfigScope::CASCADE_ORDER {
         if scope == ConfigScope::Local {
             if crate::utils::util::try_get_storage_path(None).is_err() {
                 continue;
             }
-        } else {
+        } else if !crate::internal::config::git_config_env_scope_active(scope) {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };
@@ -6959,7 +7028,7 @@ async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>,
                 continue;
             }
         }
-        match ScopedConfig::get(scope, key).await {
+        match scoped_get(scope, key).await {
             Ok(Some(v)) => return Ok(Some((v, scope))),
             Ok(None) => continue,
             Err(e) if should_skip_config_scope_read_error(scope, &e) => continue,
@@ -6978,7 +7047,7 @@ async fn get_all_cascaded(key: &str) -> Result<Vec<(ConfigKvEntry, ConfigScope)>
             if crate::utils::util::try_get_storage_path(None).is_err() {
                 continue;
             }
-        } else {
+        } else if !crate::internal::config::git_config_env_scope_active(scope) {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };
@@ -6986,7 +7055,7 @@ async fn get_all_cascaded(key: &str) -> Result<Vec<(ConfigKvEntry, ConfigScope)>
                 continue;
             }
         }
-        match ScopedConfig::get_all(scope, key).await {
+        match scoped_get_all(scope, key).await {
             Ok(values) => {
                 for v in values {
                     out.push((v, scope));
@@ -7261,6 +7330,23 @@ mod tests {
             .filter(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v)
             .collect()
+    }
+
+    #[test]
+    fn parse_git_config_text_strips_leading_utf8_bom() {
+        let entries = parse_git_config_text("\u{feff}[demo]\nkey = value\n");
+        assert_eq!(entries, vec![("demo.key".to_string(), "value".to_string())]);
+    }
+
+    #[test]
+    fn read_git_config_file_strips_leading_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("bom.gitconfig");
+        std::fs::write(&cfg, b"\xEF\xBB\xBF[demo]\nkey = value\n").unwrap();
+        assert_eq!(
+            read_git_config_file(&cfg).expect("read BOM-prefixed config"),
+            vec![("demo.key".to_string(), "value".to_string())]
+        );
     }
 
     #[tokio::test]

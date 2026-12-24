@@ -57,13 +57,24 @@ fn basic_add_json_output() {
 #[test]
 fn basic_add_with_file() {
     let repo = create_committed_repo_via_cli();
-    std::fs::write(repo.path().join("msg.txt"), "note from file\n").unwrap();
+    std::fs::write(
+        repo.path().join("msg.txt"),
+        b"\xEF\xBB\xBFnote from file\r\nsecond line\r\n",
+    )
+    .unwrap();
     let output = run_libra_command(&["notes", "add", "-F", "msg.txt"], repo.path());
     assert_cli_success(&output, "notes add -F");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("Added note to"),
         "unexpected stdout: {stdout}"
+    );
+    let shown = run_libra_command(&["notes", "show"], repo.path());
+    assert_cli_success(&shown, "notes show BOM/CRLF file");
+    assert_eq!(
+        shown.stdout,
+        b"note from file\nsecond line\n".as_slice(),
+        "BOM and CRLF from -F must be normalized"
     );
 }
 

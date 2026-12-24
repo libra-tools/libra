@@ -118,22 +118,31 @@ fn managed_relative(common: &Path, path: &Path) -> io::Result<(PathBuf, PathBuf)
             .map_err(|error| context("resolve common worktree storage", common, error))?,
     );
     let absolute = absolute(path)?;
-    let common_cmp = util::normalize_path_for_comparison(&common_absolute);
-    let canonical_cmp = util::normalize_path_for_comparison(&canonical);
-    let absolute_cmp = util::normalize_path_for_comparison(&absolute);
-    let relative = absolute_cmp
-        .strip_prefix(&common_cmp)
-        .or_else(|_| absolute_cmp.strip_prefix(&canonical_cmp))
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "worktree directory '{}' is outside common storage '{}'",
-                    path.display(),
-                    canonical.display()
-                ),
-            )
-        })?;
+    let relative = if cfg!(windows) {
+        util::strip_prefix_case_insensitive(&absolute, &common_absolute)
+            .or_else(|| util::strip_prefix_case_insensitive(&absolute, &canonical))
+    } else {
+        absolute
+            .strip_prefix(&common_absolute)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                absolute
+                    .strip_prefix(&canonical)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "worktree directory '{}' is outside common storage '{}'",
+                path.display(),
+                canonical.display()
+            ),
+        )
+    })?;
     if !relative.starts_with("worktree")
         || relative
             .components()

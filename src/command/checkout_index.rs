@@ -1027,10 +1027,13 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn lexical_rel_to_workdir(cwd: &Path, workdir: &Path) -> Option<String> {
-    let norm_cwd = util::normalize_path_for_comparison(&lexical_normalize(cwd));
-    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
-    let rel = norm_cwd.strip_prefix(&norm_work).ok()?;
-    let key = index_path::key_from_path(rel)?;
+    let norm_cwd = lexical_normalize(cwd);
+    let norm_work = lexical_normalize(workdir);
+    if !util::is_sub_path(&norm_cwd, &norm_work) {
+        return None;
+    }
+    let rel = util::try_to_relative(&norm_cwd, &norm_work)?;
+    let key = index_path::key_from_path(&rel)?;
     if key.is_empty() || key == "." {
         None
     } else {
@@ -1042,15 +1045,18 @@ fn resolve_user_path_to_index_key(raw: &str, cwd: &Path, workdir: &Path) -> Opti
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
+    let norm_work = lexical_normalize(workdir);
     let candidate = Path::new(raw);
     let abs = if candidate.is_absolute() {
-        util::normalize_path_for_comparison(&lexical_normalize(candidate))
+        lexical_normalize(candidate)
     } else {
-        util::normalize_path_for_comparison(&lexical_normalize(&cwd.join(candidate)))
+        lexical_normalize(&cwd.join(candidate))
     };
-    let rel = abs.strip_prefix(&norm_work).ok()?;
-    let key = index_path::key_from_path(rel)?;
+    if !util::is_sub_path(&abs, &norm_work) {
+        return None;
+    }
+    let rel = util::try_to_relative(&abs, &norm_work)?;
+    let key = index_path::key_from_path(&rel)?;
     let trimmed = key.trim_start_matches("./");
     if trimmed.is_empty() || trimmed == "." {
         None

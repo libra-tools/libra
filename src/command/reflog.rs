@@ -1747,11 +1747,19 @@ impl ReflogFormatter<'_> {
 }
 
 fn format_datetime_checked(timestamp: i64) -> CliResult<String> {
-    let naive = chrono::DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
+    chrono::DateTime::from_timestamp(timestamp, 0).ok_or_else(|| {
         CliError::fatal(format!("invalid reflog timestamp '{timestamp}'"))
             .with_stable_code(StableErrorCode::RepoCorrupt)
     })?;
-    let local = naive.with_timezone(&chrono::Local);
+    let local = match crate::utils::approxidate::local_from_timestamp(timestamp) {
+        ::chrono::LocalResult::Single(local) | ::chrono::LocalResult::Ambiguous(local, _) => local,
+        ::chrono::LocalResult::None => {
+            return Err(
+                CliError::fatal(format!("invalid reflog timestamp '{timestamp}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+    };
 
     let git_format = "%a %b %d %H:%M:%S %Y %z";
     Ok(local.format(git_format).to_string())

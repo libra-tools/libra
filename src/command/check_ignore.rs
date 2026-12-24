@@ -168,10 +168,27 @@ pub async fn execute_safe(args: CheckIgnoreArgs, output: &OutputConfig) -> CliRe
     };
 
     let workdir = util::working_dir();
+    let ignore_case = if index.is_some() {
+        crate::utils::path_case::effective_ignore_case()
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!("failed to read core.ignorecase: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+            })?
+    } else {
+        false
+    };
     let quote_path = resolve_quote_path().await?;
 
     if args.stdin && !output.is_json() {
-        return stream_stdin(&args, output, &workdir, index.as_ref(), quote_path);
+        return stream_stdin(
+            &args,
+            output,
+            &workdir,
+            index.as_ref(),
+            ignore_case,
+            quote_path,
+        );
     }
 
     let paths = if args.stdin {
@@ -182,7 +199,12 @@ pub async fn execute_safe(args: CheckIgnoreArgs, output: &OutputConfig) -> CliRe
 
     let mut results = Vec::with_capacity(paths.len());
     for path_str in paths {
-        results.push(classify_path(&path_str, &workdir, index.as_ref())?);
+        results.push(classify_path(
+            &path_str,
+            &workdir,
+            index.as_ref(),
+            ignore_case,
+        )?);
     }
 
     let any_ignored = results.iter().any(|entry| entry.ignored);
@@ -216,6 +238,7 @@ fn classify_path(
     path_str: &str,
     workdir: &Path,
     index: Option<&Index>,
+    ignore_case: bool,
 ) -> CliResult<CheckIgnoreEntry> {
     let none = |ignored: bool| CheckIgnoreEntry {
         path: path_str.to_string(),
@@ -238,22 +261,29 @@ fn classify_path(
     };
     // Collapse `.`/`..` lexically (no filesystem/symlink resolution — the path
     // need not exist) so containment can be checked safely.
-    let normalized = util::normalize_path_for_comparison(&normalize_lexical(&raw));
-    let normalized_workdir = util::normalize_path_for_comparison(workdir);
-    let Ok(relative) = normalized.strip_prefix(&normalized_workdir) else {
+    let normalized = normalize_lexical(&raw);
+    let normalized_workdir = normalize_lexical(workdir);
+    if !util::is_sub_path(&normalized, &normalized_workdir) {
+        return Err(
+            CliError::fatal(format!("path '{path_str}' is outside the repository"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+    let Some(relative) = util::try_to_relative(&normalized, &normalized_workdir) else {
         return Err(
             CliError::fatal(format!("path '{path_str}' is outside the repository"))
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
         );
     };
-    let relative_key = relative.to_string_lossy().replace('\\', "/");
+    let relative_key = index_path::normalize(&relative.to_string_lossy()).into_owned();
 
     // Without --no-index, a tracked path is reported as NOT ignored (an explicit
     // `add` overrides the ignore rules), matching Git. The key is the
     // repo-relative path so absolute and relative inputs resolve identically.
     if let Some(index) = index
-        && index.tracked(&relative_key, 0)
+        && util::index_tracks_path(index, &relative_key, ignore_case)
     {
         return Ok(none(false));
     }
@@ -295,12 +325,12 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// inside it (so output reads `sub/.gitignore`, not an absolute path), using
 /// Git-style `/` separators on Windows.
 fn display_source(source: &Path, workdir: &Path) -> String {
-    let source = util::normalize_path_for_comparison(source);
-    let workdir = util::normalize_path_for_comparison(workdir);
-    let rendered = source
-        .strip_prefix(&workdir)
-        .unwrap_or(&source)
-        .to_string_lossy();
+    let rendered = if util::is_sub_path(source, workdir) {
+        util::try_to_relative(source, workdir).unwrap_or_else(|| source.to_path_buf())
+    } else {
+        source.to_path_buf()
+    };
+    let rendered = rendered.to_string_lossy();
     index_path::normalize(&rendered).into_owned()
 }
 
@@ -369,6 +399,7 @@ fn stream_stdin(
     output: &OutputConfig,
     workdir: &Path,
     index: Option<&Index>,
+    ignore_case: bool,
     quote_path: bool,
 ) -> CliResult<()> {
     use std::io::Write;
@@ -405,7 +436,7 @@ fn stream_stdin(
         } else {
             raw
         };
-        let entry = classify_path(&path_str, workdir, index)?;
+        let entry = classify_path(&path_str, workdir, index, ignore_case)?;
         if entry.ignored || (args.verbose && entry.source.is_some()) {
             any_match = true;
         }
@@ -674,6 +705,21 @@ mod tests {
         let rendered = display_source(source, workdir);
         assert_eq!(rendered, ".git/info/exclude");
         assert_eq!(quote_c_style(&rendered, true), ".git/info/exclude");
+    }
+
+    #[test]
+    fn tracked_lookup_honors_ignorecase() {
+        use git_internal::{hash::ObjectHash, internal::index::IndexEntry};
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "readme.md".to_string(),
+            ObjectHash::default(),
+            0,
+        ));
+        assert!(util::index_tracks_path(&index, "README.MD", true));
+        assert!(!util::index_tracks_path(&index, "README.MD", false));
+        assert!(util::index_tracks_path(&index, "readme.md", false));
     }
 
     #[test]

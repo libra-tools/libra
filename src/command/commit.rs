@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::{DateTime, Local, LocalResult, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone, Utc};
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
@@ -1638,7 +1638,7 @@ fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDa
             && let Ok(ts) = after_at.parse::<i64>()
         {
             let timestamp = timestamp_from_i64(source, value, ts)?;
-            let offset_seconds = match Local.timestamp_opt(ts, 0) {
+            let offset_seconds = match crate::utils::approxidate::local_from_timestamp(ts) {
                 LocalResult::Single(dt) => dt.offset().local_minus_utc(),
                 LocalResult::Ambiguous(a, b) => {
                     if a.timestamp() <= b.timestamp() {
@@ -1647,7 +1647,9 @@ fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDa
                         b.offset().local_minus_utc()
                     }
                 }
-                LocalResult::None => Local::now().offset().local_minus_utc(),
+                LocalResult::None => crate::utils::approxidate::local_now_fixed()
+                    .offset()
+                    .local_minus_utc(),
             };
             return Ok(SignatureDate {
                 timestamp,
@@ -1701,7 +1703,11 @@ fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDa
     if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
     {
-        return resolve_local_datetime(source, value, Local.from_local_datetime(&naive));
+        return resolve_local_datetime(
+            source,
+            value,
+            crate::utils::approxidate::local_from_naive(&naive),
+        );
     }
 
     let timestamp = parse_date(trimmed).map_err(|error| CommitError::InvalidDate {
@@ -1741,6 +1747,7 @@ pub(crate) async fn create_commit_signatures(
         author_identity.name,
         author_identity.email,
     );
+    apply_local_now_to_signature(&mut author);
     if let Some(value) = author_date_override {
         apply_signature_date(&mut author, "--date", value)?;
     } else if let Some(value) = env_date("GIT_AUTHOR_DATE") {
@@ -1752,6 +1759,7 @@ pub(crate) async fn create_commit_signatures(
         committer_identity.name.clone(),
         committer_identity.email.clone(),
     );
+    apply_local_now_to_signature(&mut committer);
     if let Some(value) = env_date("GIT_COMMITTER_DATE") {
         apply_signature_date(&mut committer, "GIT_COMMITTER_DATE", &value)?;
     }
@@ -1771,6 +1779,7 @@ pub(crate) async fn create_author_signature() -> Result<(Signature, UserIdentity
         author_identity.name.clone(),
         author_identity.email.clone(),
     );
+    apply_local_now_to_signature(&mut author);
     if let Some(value) = env_date("GIT_AUTHOR_DATE") {
         apply_signature_date(&mut author, "GIT_AUTHOR_DATE", &value)?;
     }
@@ -1784,10 +1793,17 @@ pub(crate) async fn create_committer_signature() -> Result<(Signature, UserIdent
         committer_identity.name.clone(),
         committer_identity.email.clone(),
     );
+    apply_local_now_to_signature(&mut committer);
     if let Some(value) = env_date("GIT_COMMITTER_DATE") {
         apply_signature_date(&mut committer, "GIT_COMMITTER_DATE", &value)?;
     }
     Ok((committer, committer_identity))
+}
+
+fn apply_local_now_to_signature(signature: &mut Signature) {
+    let now = crate::utils::approxidate::local_now_fixed();
+    signature.timestamp = usize::try_from(now.timestamp()).unwrap_or(signature.timestamp);
+    signature.timezone = now.format("%z").to_string();
 }
 
 fn first_message_line(message: &str) -> String {
@@ -3125,6 +3141,7 @@ async fn run_commit_with_index(
             Some(
                 tokio::fs::read_to_string(&merge_msg_path)
                     .await
+                    .map(|text| libra_core::utils::util::strip_utf8_bom_str(&text).to_string())
                     .map_err(|e| CommitError::MessageFileRead {
                         path: merge_msg_path.display().to_string(),
                         detail: e.to_string(),
@@ -3139,6 +3156,7 @@ async fn run_commit_with_index(
             Some(
                 tokio::fs::read_to_string(&merge_msg_path)
                     .await
+                    .map(|text| libra_core::utils::util::strip_utf8_bom_str(&text).to_string())
                     .map_err(|e| CommitError::MessageFileRead {
                         path: merge_msg_path.display().to_string(),
                         detail: e.to_string(),
@@ -3165,6 +3183,7 @@ async fn run_commit_with_index(
             Some(
                 tokio::fs::read_to_string(&merge_msg_path)
                     .await
+                    .map(|text| libra_core::utils::util::strip_utf8_bom_str(&text).to_string())
                     .map_err(|e| CommitError::MessageFileRead {
                         path: merge_msg_path.display().to_string(),
                         detail: e.to_string(),
@@ -4319,7 +4338,9 @@ async fn resolve_commit_template(args: &CommitArgs) -> Result<Option<String>, Co
             });
         }
     };
-    Ok(Some(content))
+    Ok(Some(
+        libra_core::utils::util::strip_utf8_bom_str(&content).to_string(),
+    ))
 }
 
 /// Render the unified diff for `commit -v` / `commit --amend -v`.
@@ -4649,6 +4670,11 @@ pub(crate) fn cleanup_commit_message_with_comment_char(
     mode: CleanupMode,
     comment_char: char,
 ) -> String {
+    let message = if matches!(mode, CleanupMode::Verbatim) {
+        message
+    } else {
+        libra_core::utils::util::strip_utf8_bom_str(message)
+    };
     match mode {
         CleanupMode::Verbatim => message.to_string(),
         CleanupMode::Scissors => {
@@ -5068,7 +5094,11 @@ const NON_UTF8_COMMIT_MESSAGE_WARNING: &str =
 /// as non-conforming. Every byte that does not begin a valid non-noncharacter
 /// UTF-8 scalar is mapped from ISO-8859-1 (Latin-1) into two-byte UTF-8.
 fn ensure_commit_message_utf8(bytes: &[u8]) -> (String, bool) {
-    libra_core::utils::i18n::ensure_utf8_bytes(bytes)
+    let (text, stripped_invalid) = libra_core::utils::i18n::ensure_utf8_bytes(bytes);
+    (
+        libra_core::utils::util::strip_utf8_bom_str(&text).to_string(),
+        stripped_invalid,
+    )
 }
 
 async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
@@ -5140,8 +5170,9 @@ async fn read_message_file_arg(
         return Err(CommitError::NulInCommitMessage);
     }
     if let Some(enc) = commit_encoding {
+        let decoded = libra_core::utils::i18n::decode_to_utf8(raw_bytes, Some(enc));
         Ok((
-            libra_core::utils::i18n::decode_to_utf8(raw_bytes, Some(enc)),
+            libra_core::utils::util::strip_utf8_bom_str(&decoded).to_string(),
             false,
         ))
     } else {
@@ -5158,8 +5189,9 @@ fn read_commit_message_file_encoded(
         detail: error.to_string(),
     })?;
     if let Some(enc) = commit_encoding {
+        let decoded = libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc));
         Ok((
-            libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+            libra_core::utils::util::strip_utf8_bom_str(&decoded).to_string(),
             false,
         ))
     } else {
@@ -5212,8 +5244,9 @@ pub(crate) async fn edit_message_file_encoded(
                     detail: error.to_string(),
                 })?;
             if let Some(enc) = commit_encoding {
+                let decoded = libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc));
                 Ok((
-                    libra_core::utils::i18n::decode_to_utf8(&raw_bytes, Some(enc)),
+                    libra_core::utils::util::strip_utf8_bom_str(&decoded).to_string(),
                     false,
                 ))
             } else {
@@ -7627,9 +7660,9 @@ fn format_ssh_verify_time(
     // back to `ts`. During a DST fall-back fold two distinct instants share the
     // same local wall-clock string, so emit an unambiguous UTC `YYYYMMDDHHMMSSZ`
     // timestamp natively accepted by `ssh-keygen -Overify-time`.
-    if let Some(local_dt) = Local.timestamp_opt(ts, 0).single()
+    if let LocalResult::Single(local_dt) = crate::utils::approxidate::local_from_timestamp(ts)
         && matches!(
-            Local.from_local_datetime(&local_dt.naive_local()),
+            crate::utils::approxidate::local_from_naive(&local_dt.naive_local()),
             chrono::LocalResult::Single(_)
         )
     {
@@ -9376,6 +9409,7 @@ async fn new_reflog_context(commit_id: &str, message: &str) -> ReflogContext {
 mod test {
     use std::env;
 
+    use chrono::Local;
     use git_internal::internal::object::{ObjectTrait, signature::Signature};
     use serial_test::serial;
     use tempfile::tempdir;
@@ -10291,11 +10325,31 @@ mod test {
             cleanup_commit_message_with_comment_char("raw \n\n", CleanupMode::Verbatim, ';'),
             "raw \n\n"
         );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char(
+                "\u{feff}# Please enter the commit message\r\n",
+                CleanupMode::Strip,
+                '#'
+            ),
+            ""
+        );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char(
+                "\u{feff}subject\r\n\r\nbody\r\n",
+                CleanupMode::Strip,
+                '#'
+            ),
+            "subject\n\nbody\n"
+        );
         assert_eq!(parse_comment_char(None), '#');
         assert_eq!(parse_comment_char(Some(";")), ';');
         assert_eq!(parse_comment_char(Some("auto")), '#');
         assert_eq!(parse_comment_char(Some("")), '#');
         assert_eq!(parse_comment_char(Some("##")), '#');
+
+        let (stripped, invalid) = ensure_commit_message_utf8(b"\xEF\xBB\xBFsubject\r\n");
+        assert_eq!(stripped, "subject\r\n");
+        assert!(!invalid);
     }
 }
 

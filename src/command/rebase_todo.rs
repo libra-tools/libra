@@ -349,6 +349,7 @@ fn format_instruction_line(instruction: &TodoInstruction) -> String {
 
 /// Parse a todo buffer. `#` comments and blank lines are ignored (T10).
 pub fn parse_todo(text: &str) -> Result<Vec<TodoInstruction>, TodoParseError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut instructions = Vec::new();
     for (index, raw_line) in text.lines().enumerate() {
         let number = index + 1;
@@ -601,6 +602,18 @@ d nnn4444
                     commit: Some("nnn4444".into())
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn parse_todo_ignores_leading_utf8_bom() {
+        let parsed =
+            parse_todo("\u{feff}pick aaa1111 # keep\n").expect("BOM-prefixed todo must parse");
+        assert_eq!(
+            parsed,
+            vec![TodoInstruction::Pick {
+                commit: "aaa1111".into()
+            }]
         );
     }
 

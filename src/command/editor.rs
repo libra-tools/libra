@@ -170,11 +170,11 @@ pub(crate) async fn edit_message_with_options(
         cmd.env(key, value);
     }
     match cmd.status() {
-        Ok(code) if code.success() => {
-            std::fs::read_to_string(path).map_err(|error| EditorError::ReadBuffer {
+        Ok(code) if code.success() => std::fs::read_to_string(path)
+            .map(|text| libra_core::utils::util::strip_utf8_bom_str(&text).to_string())
+            .map_err(|error| EditorError::ReadBuffer {
                 detail: error.to_string(),
-            })
-        }
+            }),
         Err(error) if abort_on_failure => Err(EditorError::Launch {
             editor: editor.to_string(),
             detail: error.to_string(),
@@ -189,6 +189,14 @@ pub(crate) async fn edit_message_with_options(
 #[cfg(test)]
 mod tests {
     use super::pick_sequence_editor;
+
+    #[test]
+    fn editor_buffer_strips_one_leading_bom() {
+        assert_eq!(
+            libra_core::utils::util::strip_utf8_bom_str("\u{feff}message\r\n"),
+            "message\r\n"
+        );
+    }
 
     #[test]
     fn sequence_editor_precedence() {
