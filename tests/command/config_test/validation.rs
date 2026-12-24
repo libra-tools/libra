@@ -285,10 +285,10 @@ fn test_cf_60_predicates() {
     assert!(get.stdout.is_empty());
 }
 
-#[test]
+#[tokio::test]
 #[serial(cwd, env)]
-fn test_cf_61_predicates() {
-    use std::process::Command;
+async fn test_cf_61_predicates() {
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -310,24 +310,18 @@ fn test_cf_61_predicates() {
             "initialize store",
         );
     }
-    let query = |db: &std::path::Path, sql: &str| {
-        Command::new("sqlite3")
-            .arg(db)
-            .arg(sql)
-            .output()
-            .expect("sqlite3 available")
-    };
-    let make_future = |db: &std::path::Path| {
-        let out = query(db, "SELECT MAX(version) FROM configuration_schema_versions");
-        let latest: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let future = latest + 1;
-        let sql = format!(
-            "INSERT INTO configuration_schema_versions(version,name,applied_at) VALUES({future},'future','x')"
-        );
-        assert!(query(db, &sql).status.success());
-    };
     for (scope, db) in [("--global", &global), ("--system", &system)] {
-        make_future(db.as_path());
+        let conn = Database::connect(format!("sqlite://{}?mode=rw", db.display()))
+            .await
+            .expect("open configuration store");
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO configuration_schema_versions(version,name,applied_at) \
+             SELECT MAX(version) + 1, 'future', 'x' FROM configuration_schema_versions",
+        ))
+        .await
+        .expect("insert a newer schema version");
+        conn.close().await.expect("close configuration store");
         let out = run_libra_command_with_env(&["config", scope, "--list"], &repo, &envs);
         assert_eq!(out.status.code(), Some(128), "{scope} future schema");
         let stderr = String::from_utf8_lossy(&out.stderr);
