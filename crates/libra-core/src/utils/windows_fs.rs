@@ -232,6 +232,7 @@ pub(crate) fn clear_readonly_attribute(file: &File) -> io::Result<()> {
 /// Clear the read-only attribute on `path` itself without following a symbolic
 /// link or reparse point at the final component.
 pub(crate) fn clear_path_readonly(path: &Path) -> io::Result<()> {
+    let path = crate::utils::path_ntfs::to_extended_length_path_if_needed(path);
     let wide = wide(path.as_os_str())?;
     // SAFETY: `wide` is NUL-terminated and all output/handle ownership is local.
     let handle = unsafe {

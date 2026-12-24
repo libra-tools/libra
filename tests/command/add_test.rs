@@ -7519,3 +7519,35 @@ fn csr2_01_t3705_add_sparse_rules_enforcement() {
         "skip-worktree entry c must survive add --sparse --renormalize"
     );
 }
+
+#[test]
+fn add_commit_and_lfs_track_work_in_a_long_repo_root() {
+    let temp = tempdir().unwrap();
+    let mut repo = temp.path().join("long-repo");
+    while repo.to_string_lossy().len() < 195 {
+        repo.push("windows-long-repository-root");
+    }
+    fs::create_dir_all(&repo).unwrap();
+    assert!(
+        repo.to_string_lossy().len() >= 195,
+        "test repository root must be at least 195 characters: {}",
+        repo.display()
+    );
+
+    i1062_ok(&repo, &["init"]);
+    i1062_ok(&repo, &["config", "user.name", "Long Path Tester"]);
+    i1062_ok(&repo, &["config", "user.email", "long-path@example.test"]);
+    i1062_ok(&repo, &["lfs", "track", "*.bin"]);
+
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    fs::write(repo.join("nested/file.txt"), "long path payload\n").unwrap();
+    i1062_ok(&repo, &["add", ".libra_attributes", "nested/file.txt"]);
+    i1062_ok(&repo, &["commit", "--no-verify", "-m", "long path commit"]);
+
+    let status = i1062_ok(&repo, &["status", "--porcelain"]);
+    assert!(
+        status.is_empty(),
+        "long-path repository must be clean after commit: {}",
+        String::from_utf8_lossy(&status)
+    );
+}

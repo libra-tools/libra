@@ -20,7 +20,7 @@ use crate::{
     internal::db::{
         DatabaseRole, begin_write_transaction,
         schema::{create_database_for_role, establish_connection_for_role},
-        sqlite_pool_options,
+        sqlite_filename_for_path, sqlite_pool_options,
     },
     storage::{
         backend::StorageBackendKind,
@@ -349,9 +349,10 @@ impl SqliteGitStateStore {
     pub async fn open_read_only(path: impl AsRef<Path>) -> StorageResult<Self> {
         crate::utils::util::check_protected_repository_path(path.as_ref())
             .map_err(|err| StorageBackendError::io("open sqlite Git state store read-only", err))?;
-        let filename = std::path::absolute(path.as_ref()).map_err(|err| {
+        let absolute = std::path::absolute(path.as_ref()).map_err(|err| {
             StorageBackendError::io("resolve sqlite git state read-only path", err)
         })?;
+        let filename = sqlite_filename_for_path(&absolute);
         if filename.to_str().is_none() {
             return Err(StorageBackendError::BackendInternal {
                 detail: "sqlite repository database path must be valid UTF-8".to_string(),

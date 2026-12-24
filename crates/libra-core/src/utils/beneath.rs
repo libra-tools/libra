@@ -236,7 +236,8 @@ fn path_identity_nofollow(path: &Path) -> io::Result<RootIdentity> {
 
 #[cfg(windows)]
 fn path_identity_nofollow(path: &Path) -> io::Result<RootIdentity> {
-    let file = open_windows_dir_nofollow(path)?;
+    let path = crate::utils::path_ntfs::to_extended_length_path_if_needed(path);
+    let file = open_windows_dir_nofollow(&path)?;
     file_identity(&file)
 }
 
@@ -284,7 +285,8 @@ fn open_root_uncached(abs: &Path) -> io::Result<fs::File> {
         // Same contract as the Unix arm: `FILE_FLAG_OPEN_REPARSE_POINT`
         // applies to the final component, so a reparse-point root fails
         // closed while junctions above the root resolve normally.
-        open_windows_dir_nofollow(abs)
+        let extended = crate::utils::path_ntfs::to_extended_length_path_if_needed(abs);
+        open_windows_dir_nofollow(&extended)
     }
 }
 
@@ -3751,25 +3753,26 @@ fn assert_final_path_matches(file: &fs::File, expected: &Path) -> io::Result<()>
 
 #[cfg(windows)]
 fn paths_equal_windows(left: &Path, right: &Path) -> bool {
-    left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+    crate::utils::path_case::windows_ordinal_case_key(left.as_os_str())
+        == crate::utils::path_case::windows_ordinal_case_key(right.as_os_str())
 }
 
 #[cfg(windows)]
 fn path_starts_with_windows(candidate: &Path, root: &Path) -> bool {
-    let candidate = candidate.to_string_lossy();
-    let root = root.to_string_lossy();
-    if candidate.len() <= root.len() {
+    let candidate = crate::utils::path_case::windows_ordinal_case_key(candidate.as_os_str());
+    let root = crate::utils::path_case::windows_ordinal_case_key(root.as_os_str());
+    if candidate.len() <= root.len() || !candidate.starts_with(&root) {
         return false;
     }
-    if !candidate
-        .as_bytes()
-        .get(..root.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root.as_bytes()))
+    if root
+        .last()
+        .is_some_and(|unit| *unit == u16::from(b'\\') || *unit == u16::from(b'/'))
     {
-        return false;
+        return true;
     }
-    candidate.as_bytes().get(root.len()) == Some(&b'\\')
-        || candidate.as_bytes().get(root.len()) == Some(&b'/')
+    candidate
+        .get(root.len())
+        .is_some_and(|unit| *unit == u16::from(b'\\') || *unit == u16::from(b'/'))
 }
 
 fn nofollow_identity(root: &fs::File, rel: &Path) -> io::Result<(u64, u64)> {
@@ -3797,7 +3800,7 @@ fn nofollow_identity(root: &fs::File, rel: &Path) -> io::Result<(u64, u64)> {
         };
         let root_path = final_path_name(root.as_raw_handle() as HANDLE)?;
         let dir_path = final_path_name(dir.as_raw_handle() as HANDLE)?;
-        let file = open_windows_nofollow(&dir_path.join(name), false, false, false)?;
+        let file = open_windows_nofollow(&dir_path.join(name), true, false, false)?;
         assert_handle_beneath(&file, &root_path)?;
         drop(dir);
         crate::utils::windows_fs::identity(&file)
@@ -4489,5 +4492,101 @@ mod tests {
 
         release_tx.send(()).expect("release worker");
         worker.join().expect("join worker");
+    }
+
+    #[cfg(windows)]
+    fn clear_thread_cached_root() {
+        CACHED_ROOT.with(|slot| {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+        });
+    }
+
+    #[cfg(windows)]
+    fn long_beneath_test_directory(root: &Path, minimum_units: usize) -> PathBuf {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut directory = root.to_path_buf();
+        while directory.as_os_str().encode_wide().count() < minimum_units {
+            directory.push("beneath-long-path-segment");
+        }
+        fs::create_dir_all(&directory).expect("create long beneath directory");
+        directory
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_beneath_matches_non_ascii_case_alias() {
+        let root_dir = tempfile::tempdir().expect("root");
+        let cafe = root_dir.path().join("Café");
+        fs::create_dir(&cafe).expect("create Café directory");
+        fs::write(cafe.join("inside.txt"), b"non-ascii case ok").expect("write inner file");
+
+        let root = open_root(root_dir.path()).expect("open root");
+        let directory = open_beneath(&root, Path::new("CAFÉ"))
+            .expect("non-ASCII case alias must resolve beneath the root");
+        drop(directory);
+
+        let mut file = open_file_beneath_nonblocking(&root, Path::new("CAFÉ/inside.txt"))
+            .expect("non-ASCII case alias file must open beneath the root");
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut contents).expect("read aliased inner file");
+        assert_eq!(contents, b"non-ascii case ok");
+        clear_thread_cached_root();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_nofollow_entry_accepts_reparse_leaf_entries() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target = tmp.path().join("target-dir");
+        fs::create_dir(&target).expect("create junction target");
+        let junction = tmp.path().join("junction");
+        create_windows_test_reparse(&junction, &target).expect("create junction");
+        let root = open_root(tmp.path()).expect("open root");
+
+        assert!(
+            same_nofollow_entry(&root, Path::new("junction"), Path::new("junction"))
+                .expect("junction leaf identity must be readable without following")
+        );
+        assert!(
+            !same_nofollow_entry(&root, Path::new("junction"), Path::new("target-dir"))
+                .expect("junction identity must differ from its target")
+        );
+
+        let file_target = tmp.path().join("target.txt");
+        fs::write(&file_target, b"content").expect("write symlink target");
+        let file_link = tmp.path().join("file-link");
+        match std::os::windows::fs::symlink_file(&file_target, &file_link) {
+            Ok(()) => assert!(
+                same_nofollow_entry(&root, Path::new("file-link"), Path::new("file-link"))
+                    .expect("symlink leaf identity must be readable without following")
+            ),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1314) => {}
+            Err(error) => panic!("create file symlink: {error}"),
+        }
+        clear_thread_cached_root();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_root_and_file_beneath_beyond_max_path() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root_dir = long_beneath_test_directory(tmp.path(), 260);
+        fs::write(root_dir.join("inside.txt"), b"long path ok").expect("write long-path file");
+
+        let root = open_root(&root_dir).expect("open root beyond MAX_PATH");
+        let mut file = open_file_beneath_nonblocking(&root, Path::new("inside.txt"))
+            .expect("open file beneath root beyond MAX_PATH");
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut contents).expect("read long-path file");
+        assert_eq!(contents, b"long path ok");
+
+        let reopened = open_root(&root_dir).expect("revalidate cached root beyond MAX_PATH");
+        drop(reopened);
+        clear_thread_cached_root();
     }
 }

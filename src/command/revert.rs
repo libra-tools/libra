@@ -36,6 +36,7 @@ use crate::{
     internal::{branch::Branch, head::Head},
     utils::{
         error::{CliError, CliResult, StableErrorCode},
+        index_path,
         object_ext::{BlobExt, TreeExt},
         output::{OutputConfig, emit_json_data},
         path,
@@ -640,14 +641,14 @@ async fn run_revert(args: RevertArgs) -> Result<RevertOutput, RevertError> {
     if !args.no_commit {
         let index =
             Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
-        let index_tree = crate::utils::tree::create_tree_from_index(&index)
+        let index_tree_id = crate::internal::tree_plumbing::compute_tree_id_from_index(&index)
             .map_err(|e| RevertError::LoadObject(e.to_string()))?;
         let head = Head::current_commit()
             .await
             .ok_or_else(|| RevertError::InvalidCommit("HEAD".to_string()))?;
         let head_commit: Commit =
             load_object(&head).map_err(|e| RevertError::LoadObject(e.to_string()))?;
-        if index_tree.id != head_commit.tree_id {
+        if index_tree_id != head_commit.tree_id {
             return Err(RevertError::LocalChangesWouldBeOverwritten);
         }
     }
@@ -1396,15 +1397,16 @@ pub(crate) async fn conclude_stopped_revert(
         format!("could not read the index to check the stopped revert: {error}")
     })?;
     for conflict_path in &state.conflicted_paths {
-        if index.get(conflict_path, 1).is_some()
-            || index.get(conflict_path, 2).is_some()
-            || index.get(conflict_path, 3).is_some()
+        let index_key = index_path::normalize(conflict_path);
+        if index.get(index_key.as_ref(), 1).is_some()
+            || index.get(index_key.as_ref(), 2).is_some()
+            || index.get(index_key.as_ref(), 3).is_some()
         {
             return Err(format!(
                 "unmerged entries remain in '{conflict_path}'; stopped revert was preserved. Resolve the conflict and stage it with 'libra add' before continuing"
             ));
         }
-        let Some(hash) = index.get_hash(conflict_path, 0) else {
+        let Some(hash) = index.get_hash(index_key.as_ref(), 0) else {
             // Removing the path from the index is a valid conflict resolution.
             continue;
         };
@@ -1819,7 +1821,7 @@ async fn revert_single_commit(
             current_modes.insert(path.clone(), merged_mode);
             files_changed += 1;
             if conflicted {
-                conflicted_paths.push(path.display().to_string());
+                conflicted_paths.push(index_key_from_path(path)?);
                 conflicted_entries.push(RevertConflictEntry {
                     path: path.clone(),
                     base: Some((reverted_hash, base_mode)),
@@ -1892,7 +1894,7 @@ async fn revert_single_commit(
                     current_modes.insert(path.clone(), merged_mode);
                     files_changed += 1;
                     if conflicted {
-                        conflicted_paths.push(path.display().to_string());
+                        conflicted_paths.push(index_key_from_path(path)?);
                         conflicted_entries.push(RevertConflictEntry {
                             path: path.clone(),
                             base: None,
@@ -2141,32 +2143,18 @@ fn rebuild_index_from_tree(
 ) -> Result<(), RevertError> {
     for item in &tree.tree_items {
         let full_path = if prefix.is_empty() {
-            PathBuf::from(&item.name)
+            item.name.clone()
         } else {
-            PathBuf::from(prefix).join(&item.name)
+            format!("{prefix}/{}", item.name)
         };
 
         if let TreeItemMode::Tree = item.mode {
             let subtree: Tree =
                 load_object(&item.id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
-            let full_path_str = full_path.to_str().ok_or_else(|| {
-                RevertError::LoadObject(format!("failed to convert path to UTF-8: {full_path:?}"))
-            })?;
-            rebuild_index_from_tree(&subtree, index, full_path_str)?;
+            rebuild_index_from_tree(&subtree, index, &full_path)?;
         } else {
             let blob = git_internal::internal::object::blob::Blob::load(&item.id)?;
-            let mut entry = IndexEntry::new_from_blob(
-                full_path
-                    .to_str()
-                    .ok_or_else(|| {
-                        RevertError::LoadObject(format!(
-                            "failed to convert path to UTF-8: {full_path:?}"
-                        ))
-                    })?
-                    .to_string(),
-                item.id,
-                blob.data.len() as u32,
-            );
+            let mut entry = IndexEntry::new_from_blob(full_path, item.id, blob.data.len() as u32);
             entry.mode = tree_mode_to_index_mode(item.mode);
             index.add(entry);
         }
@@ -2224,7 +2212,8 @@ fn add_index_entry_with_stage(
         let blob: Blob = load_object(&hash).map_err(|e| RevertError::LoadObject(e.to_string()))?;
         blob.data.len() as u32
     };
-    let mut entry = IndexEntry::new_from_blob(path_to_utf8(path)?.to_string(), hash, size);
+    let key = index_key_from_path(path)?;
+    let mut entry = IndexEntry::new_from_blob(key, hash, size);
     entry.mode = tree_mode_to_index_mode(mode);
     entry.flags.stage = stage;
     index.add(entry);
@@ -2269,7 +2258,11 @@ fn reset_workdir_safely_with_conflicts(
     conflicts: &[RevertConflictEntry],
 ) -> Result<(), RevertError> {
     let workdir = util::working_dir();
-    let mut new_tracked_paths: HashSet<PathBuf> = new_index.tracked_files().into_iter().collect();
+    let new_tracked_files = new_index.tracked_files();
+    let mut new_tracked_paths: HashSet<PathBuf> = new_tracked_files
+        .iter()
+        .map(|path| index_path::native_path(path))
+        .collect();
     for conflict in conflicts {
         new_tracked_paths.insert(conflict.path.clone());
     }
@@ -2277,7 +2270,7 @@ fn reset_workdir_safely_with_conflicts(
     let mut current_paths: HashSet<PathBuf> = HashSet::new();
     for stage in 0..=3 {
         for entry in current_index.tracked_entries(stage) {
-            current_paths.insert(PathBuf::from(&entry.name));
+            current_paths.insert(index_path::native_path(Path::new(&entry.name)));
         }
     }
 
@@ -2298,7 +2291,7 @@ fn reset_workdir_safely_with_conflicts(
         }
     }
 
-    for path_buf in new_index.tracked_files() {
+    for path_buf in new_tracked_files {
         let path_str = path_to_utf8(&path_buf)?;
         if let Some(entry) = new_index.get(path_str, 0) {
             if entry.mode & 0o170000 == 0o160000 {
@@ -2320,6 +2313,12 @@ fn reset_workdir_safely_with_conflicts(
     }
 
     Ok(())
+}
+
+fn index_key_from_path(path: &Path) -> Result<String, RevertError> {
+    index_path::key_from_path(path).ok_or_else(|| {
+        RevertError::LoadObject(format!("failed to convert path to UTF-8: {path:?}"))
+    })
 }
 
 fn path_to_utf8(path: &Path) -> Result<&str, RevertError> {

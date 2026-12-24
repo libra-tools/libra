@@ -748,7 +748,7 @@ async fn open_literal_connection(
     ledger_for_role(role)?;
     // Absolute paths also prevent a relative filename starting with `file:`
     // from being interpreted as a SQLite URI (SQLITE_OPEN_URI is enabled).
-    let filename = std::path::absolute(db_path).map_err(|error| {
+    let absolute = std::path::absolute(db_path).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -757,6 +757,7 @@ async fn open_literal_connection(
             ),
         )
     })?;
+    let filename = super::sqlite_filename_for_path(&absolute);
     if filename.to_str().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

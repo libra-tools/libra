@@ -127,12 +127,13 @@ async fn open_workspace_sqlite_conn(
                         "repository database file does not exist".to_string(),
                     ));
                 }
-                let filename = std::path::absolute(&db_path).map_err(|error| {
+                let absolute = std::path::absolute(&db_path).map_err(|error| {
                     CliError::fatal(format!(
                         "cannot resolve repository database path '{}': {error}",
                         db_path.display()
                     ))
                 })?;
+                let filename = db::sqlite_filename_for_path(&absolute);
                 let mut options = sea_orm::ConnectOptions::new("sqlite://workspace-readonly");
                 options.max_connections(1);
                 options.sqlx_logging(false);

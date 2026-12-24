@@ -1051,7 +1051,7 @@ impl ManualUpgrade {
                 .map_err(|_| ManualUpgradeError::Timeout("artifact download"))??;
                 buf
             }
-            #[cfg(any(test, feature = "test-upgrade"))]
+            #[cfg(any(all(test, unix), feature = "test-upgrade"))]
             CandidateSource::Injected(bytes) => bytes,
         };
         finish_manual_install(
@@ -1071,7 +1071,7 @@ enum CandidateSource<'a> {
     /// The signed artifact URL, streamed through the sha256/size gate.
     Download(&'a reqwest::Client),
     /// Test-injected bytes (`test-upgrade` hooks or unit tests only).
-    #[cfg(any(test, feature = "test-upgrade"))]
+    #[cfg(any(all(test, unix), feature = "test-upgrade"))]
     Injected(Vec<u8>),
 }
 

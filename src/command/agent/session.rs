@@ -740,12 +740,13 @@ pub(super) async fn open_sqlite_capture_for_query(
                             "repository database file does not exist".to_string(),
                         ));
                     }
-                    let filename = std::path::absolute(&repo_db).map_err(|err| {
+                    let absolute = std::path::absolute(&repo_db).map_err(|err| {
                         CliError::fatal(format!(
                             "cannot resolve repository database path '{}': {err}",
                             repo_db.display()
                         ))
                     })?;
+                    let filename = crate::internal::db::sqlite_filename_for_path(&absolute);
                     let mut options =
                         sea_orm::ConnectOptions::new("sqlite://capture-fallback-readonly");
                     options.max_connections(1);

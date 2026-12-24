@@ -1,6 +1,7 @@
 //! Implements `clean` to remove untracked files from the working tree.
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use crate::utils::{
     ignore::IgnorePolicy,
     index_path,
     output::{OutputConfig, emit_json_data},
-    path,
+    path, path_case,
     pathspec::PathspecSet,
     util, worktree,
 };
@@ -912,6 +913,77 @@ struct CleanScanResult {
     paths_visited: u64,
 }
 
+/// Case-folded lookup of every tracked file, gitlink, and parent directory.
+///
+/// Worktree spellings are native (`\\`-separated on Windows) while index keys
+/// remain `/`-separated. This lookup is only consulted when the effective
+/// `core.ignorecase` policy is enabled, and every candidate is still confirmed
+/// with `path_case::is_same_file_case_alias` so unrelated files are not kept.
+#[derive(Default)]
+struct TrackedCaseLookup {
+    files_by_fold: HashMap<String, Vec<PathBuf>>,
+    directories_by_fold: HashMap<String, Vec<PathBuf>>,
+    gitlinks_by_fold: HashMap<String, Vec<PathBuf>>,
+}
+
+impl TrackedCaseLookup {
+    fn from_index(index: &Index) -> Self {
+        let mut lookup = Self::default();
+        for stage in 0..=3 {
+            for entry in index.tracked_entries(stage) {
+                let native = index_path::native_path(Path::new(&entry.name));
+                if entry.mode & 0o170000 == 0o160000 {
+                    push_folded_path(&mut lookup.gitlinks_by_fold, &native);
+                } else {
+                    push_folded_path(&mut lookup.files_by_fold, &native);
+                }
+                let mut parent = native.parent();
+                while let Some(directory) = parent {
+                    if directory.as_os_str().is_empty() {
+                        break;
+                    }
+                    push_folded_path(&mut lookup.directories_by_fold, directory);
+                    parent = directory.parent();
+                }
+            }
+        }
+        lookup
+    }
+
+    fn matches_file_alias(&self, workdir: &Path, candidate: &Path) -> bool {
+        matches_folded_alias(&self.files_by_fold, workdir, candidate)
+    }
+
+    fn matches_directory_alias(&self, workdir: &Path, candidate: &Path) -> bool {
+        matches_folded_alias(&self.directories_by_fold, workdir, candidate)
+    }
+
+    fn matches_gitlink_alias(&self, workdir: &Path, candidate: &Path) -> bool {
+        matches_folded_alias(&self.gitlinks_by_fold, workdir, candidate)
+    }
+}
+
+fn push_folded_path(map: &mut HashMap<String, Vec<PathBuf>>, path: &Path) {
+    let key = path_case::fold_path_key(path.to_string_lossy().as_ref());
+    let paths = map.entry(key).or_default();
+    if !paths.iter().any(|existing| existing == path) {
+        paths.push(path.to_path_buf());
+    }
+}
+
+fn matches_folded_alias(
+    map: &HashMap<String, Vec<PathBuf>>,
+    workdir: &Path,
+    candidate: &Path,
+) -> bool {
+    let key = path_case::fold_path_key(candidate.to_string_lossy().as_ref());
+    map.get(&key).is_some_and(|tracked_paths| {
+        tracked_paths
+            .iter()
+            .any(|tracked| path_case::is_same_file_case_alias(workdir, candidate, tracked))
+    })
+}
+
 fn is_layer_owned(relative: &Path, layers: &crate::internal::layer::ExclusionSnapshot) -> bool {
     !layers.is_empty()
         && crate::internal::layer::normalize_key(relative).is_some_and(|key| layers.is_owned(&key))
@@ -1000,6 +1072,13 @@ fn scan_clean_candidates(
     layers: &crate::internal::layer::ExclusionSnapshot,
     remove_nested_repos: bool,
 ) -> Result<CleanScanResult, CleanError> {
+    let ignore_case = path_case::effective_ignore_case_for_dir_sync(workdir)
+        .map_err(|error| CleanError::Config(error.to_string()))?;
+    let tracked_case = if ignore_case {
+        TrackedCaseLookup::from_index(index)
+    } else {
+        TrackedCaseLookup::default()
+    };
     let mut result = CleanScanResult {
         untracked_files: Vec::new(),
         untracked_dirs: Vec::new(),
@@ -1025,6 +1104,8 @@ fn scan_clean_candidates(
         workdir: &Path,
         dir_ignored: bool,
         index: &Index,
+        ignore_case: bool,
+        tracked_case: &TrackedCaseLookup,
         policy: IgnorePolicy,
         exclude_matcher: Option<&ignore::gitignore::Gitignore>,
         layers: &crate::internal::layer::ExclusionSnapshot,
@@ -1059,14 +1140,19 @@ fn scan_clean_candidates(
                 .is_dir();
 
             if is_dir {
-                // Tracked gitlink directories are always protected.
-                if let Some(relative_key) = index_path::key_from_path(relative)
-                    && worktree::index_has_any_stage(index, &relative_key)
-                {
+                // Tracked gitlink directories are always protected. A gitlink
+                // whose on-disk directory casing differs from the index is
+                // protected through the same alias check as tracked files.
+                let exact_gitlink =
+                    index_path::key_from_path(relative).is_some_and(|relative_key| {
+                        worktree::index_has_any_stage(index, &relative_key)
+                    });
+                let gitlink_alias =
+                    ignore_case && tracked_case.matches_gitlink_alias(workdir, relative);
+                if exact_gitlink || gitlink_alias {
                     has_protected = true;
                     continue;
                 }
-
                 // Under Respect or IncludeIgnored, prune ignored/excluded
                 // directories BEFORE calling `fs::read_dir` (and before probing
                 // for nested `.git`/`.libra`) so `-e <dir>` never descends into
@@ -1112,7 +1198,10 @@ fn scan_clean_candidates(
                 let relative_key = index_path::key_from_path(relative).ok_or_else(|| {
                     CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", relative))
                 })?;
-                if worktree::index_has_any_stage(index, &relative_key) {
+                let tracked_file_alias = ignore_case
+                    && (tracked_case.matches_file_alias(workdir, relative)
+                        || tracked_case.matches_gitlink_alias(workdir, relative));
+                if worktree::index_has_any_stage(index, &relative_key) || tracked_file_alias {
                     has_protected = true;
                     continue;
                 }
@@ -1151,6 +1240,8 @@ fn scan_clean_candidates(
                 workdir,
                 subdir_ignored,
                 index,
+                ignore_case,
+                tracked_case,
                 policy,
                 exclude_matcher,
                 layers,
@@ -1174,6 +1265,12 @@ fn scan_clean_candidates(
         if relative.as_os_str().is_empty() {
             return Ok((false, has_removable));
         }
+        // Preserve a tracked parent directory whose on-disk casing differs
+        // from the index, while still having descended to clean its untracked
+        // children above.
+        if ignore_case && tracked_case.matches_directory_alias(workdir, relative) {
+            has_protected = true;
+        }
 
         if !has_protected {
             let should_include = match policy {
@@ -1195,6 +1292,8 @@ fn scan_clean_candidates(
         workdir,
         initial_ignored,
         index,
+        ignore_case,
+        &tracked_case,
         policy,
         exclude_matcher,
         layers,

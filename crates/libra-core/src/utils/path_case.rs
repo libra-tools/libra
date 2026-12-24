@@ -73,6 +73,34 @@ pub fn fold_path_key(path: &str) -> String {
     path.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// Windows NTFS ordinal case key (`OBJ_CASE_INSENSITIVE` / `$UpCase`).
+///
+/// This works on UTF-16 code units directly so non-UTF-8 Windows paths and
+/// non-ASCII characters such as `É` fold exactly like NTFS path lookups.
+#[cfg(windows)]
+pub(crate) fn windows_ordinal_case_key(value: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlUpcaseUnicodeChar(source_character: u16) -> u16;
+    }
+
+    value
+        .encode_wide()
+        .map(|unit| {
+            let unit = if unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                unit
+            };
+            // SAFETY: `RtlUpcaseUnicodeChar` is a pure ntdll value transform
+            // on a single UTF-16 code unit matching NTFS `$UpCase` semantics.
+            unsafe { RtlUpcaseUnicodeChar(unit) }
+        })
+        .collect()
+}
+
 /// Component-aware case-folded prefix check for paths.
 ///
 /// This intentionally compares path components instead of folded path strings,
