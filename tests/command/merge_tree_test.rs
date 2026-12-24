@@ -691,6 +691,13 @@ fn merge_tree_rename_detection_propagates_corrupt_blob_error() {
     );
     commit_file(p, "unrelated.txt", "unrelated\n", "unrelated edit");
 
+    // Keep the source blob out of the current index and worktree so that
+    // rename detection is the first operation that needs to read it.
+    assert_cli_success(
+        &run_libra_command(&["switch", "ours"], p),
+        "checkout rename destination",
+    );
+
     let obj_path = p
         .join(".libra/objects")
         .join(&old_blob_oid[..2])

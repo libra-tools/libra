@@ -6187,21 +6187,13 @@ fn loose_object_ids(p: &Path) -> std::collections::BTreeSet<String> {
 /// of waiting an hour.
 fn prune_unreachable_objects(p: &Path) -> String {
     let objects = p.join(".libra").join("objects");
-    let aged = std::process::Command::new("find")
-        .arg(&objects)
-        .args([
-            "-type",
-            "f",
-            "-exec",
-            "touch",
-            "-t",
-            "200001010000",
-            "{}",
-            ";",
-        ])
-        .status()
-        .expect("spawn find");
-    assert!(aged.success(), "backdate the loose objects");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    for entry in walkdir::WalkDir::new(&objects) {
+        let entry = entry.expect("enumerate loose objects");
+        if entry.file_type().is_file() {
+            super::maintenance_test::auto_maint_helpers::set_file_mtime(entry.path(), old);
+        }
+    }
 
     let first = run_libra_command(&["maintenance", "run", "--task", "gc"], p);
     assert_cli_success(&first, "gc quarantines the unreachable objects");

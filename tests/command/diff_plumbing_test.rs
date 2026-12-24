@@ -4983,7 +4983,7 @@ fn diff_files_no_patch_clears_all_prior_formats_before_patch() {
 
 /// DFP-08 AC1 & AC2 (TC-1074 / TC-1075 / TC-1076; `t4038-diff-combined.sh#21/#24/#25`):
 /// `libra diff-tree -c -M --raw --combined-all-paths [-z] HEAD` on merge commits
-/// with both regular and tab-containing funny filenames, plus `--combined-all-paths`
+/// with both regular and filenames requiring C quoting, plus `--combined-all-paths`
 /// refusal without `-c`/`--cc`.
 #[test]
 fn diff_tree_combined_all_paths_and_funny_names_t4038() {
@@ -5225,9 +5225,14 @@ fn diff_tree_combined_all_paths_and_funny_names_t4038() {
             .contains("--combined-all-paths makes no sense without -c or --cc")
     );
 
-    // Case 2 & 3 (TC-1075 / TC-1076 / t4038#24/#25): tab-containing funny filenames,
+    // Case 2 & 3 (TC-1075 / TC-1076 / t4038#24/#25): filenames requiring C quoting,
     // both C-quoted default and `-z` NUL-separated unquoted.
-    let (l_funny, g_funny) = build_merge_repo("file\tside1", "file\tside2", "file\tmerged");
+    // Windows forbids tabs in names. A non-ASCII byte sequence also requires C quoting.
+    let (l_funny, g_funny) = if cfg!(windows) {
+        build_merge_repo("fileéside1", "fileéside2", "fileémerged")
+    } else {
+        build_merge_repo("file\tside1", "file\tside2", "file\tmerged")
+    };
     let l_q = run_libra_command(
         &[
             "diff-tree",
@@ -6312,7 +6317,11 @@ fn dfp03_diff_tree_always_and_abbrev_flags() {
 fn dfp03_diff_tree_combined_raw_null_funny_names_t4038() {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
-    let funny = "tab\there.txt";
+    let (funny, quoted_name) = if cfg!(windows) {
+        ("tabéhere.txt", "\"tab\\303\\251here.txt\"")
+    } else {
+        ("tab\there.txt", "\"tab\\there.txt\"")
+    };
     fs::write(p.join(funny), "base\n").expect("write funny base");
     assert_cli_success(&run_libra_command(&["add", funny], p), "add funny");
     assert_cli_success(
@@ -6367,8 +6376,8 @@ fn dfp03_diff_tree_combined_raw_null_funny_names_t4038() {
     assert_cli_success(&quoted, "diff-tree -c --raw --combined-all-paths");
     let q_str = out_str(&quoted);
     assert!(
-        q_str.contains("::100644 100644 100644") && q_str.contains("\"tab\\there.txt\""),
-        "expected combined raw record with C-quoted tab filename:\n{q_str}"
+        q_str.contains("::100644 100644 100644") && q_str.contains(quoted_name),
+        "expected combined raw record with C-quoted filename:\n{q_str}"
     );
 
     // NUL-delimited unquoted output (`-c --raw --combined-all-paths -z`).
