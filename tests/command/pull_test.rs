@@ -2655,18 +2655,7 @@ impl PlEnv {
             .env("LIBRA_TEST", "1");
         #[cfg(not(windows))]
         cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        #[cfg(windows)]
-        {
-            for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
-                if let Some(value) = std::env::var_os(key) {
-                    cmd.env(key, value);
-                }
-            }
-            let system_root = std::env::var_os("SYSTEMROOT")
-                .or_else(|| std::env::var_os("WINDIR"))
-                .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-            cmd.env("PATH", PathBuf::from(&system_root).join("System32"));
-        }
+        crate::command::apply_windows_runtime_env(&mut cmd);
         if let Some(llvm_profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", llvm_profile_file);
         }
@@ -7850,11 +7839,11 @@ fn mp201_ac2_depth_with_rebase_accepted_and_executes() {
     let git_up = f2.env.root.join("git_up.git");
     let git_work = f2.env.root.join("git_work");
     let run_git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("/usr/bin/git")
+        let out = std::process::Command::new("git")
             .args(args)
             .current_dir(cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", f2.env.root.join("empty.gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .expect("spawn git");
         assert!(

@@ -5944,6 +5944,8 @@ fn cherry_pick_t3501_12_signoff_dash_tc0484() {
                     .env("GIT_AUTHOR_EMAIL", "t@t")
                     .env("GIT_COMMITTER_NAME", "t")
                     .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", root.join("empty.gitconfig"))
                     .env("HOME", root);
                 cmd.output().expect("git")
             };
