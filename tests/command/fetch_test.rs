@@ -7843,14 +7843,19 @@ fn push_issue1048_ext_git_empty_namespace_stdout() {
 #[test]
 fn push_issue1048_ext_failing_program_exit_128() {
     let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
-    let ls = run_libra_command(&["ls-remote", "ext::false %s"], &pusher);
-    assert_eq!(
-        ls.status.code(),
-        Some(128),
-        "expected exit 128 for ext::false, got {:?}; stderr={}",
-        ls.status.code(),
-        String::from_utf8_lossy(&ls.stderr)
-    );
+    #[cfg(windows)]
+    let transport = {
+        let shell = std::env::var("COMSPEC").expect("Windows command interpreter");
+        assert!(std::path::Path::new(&shell).is_absolute());
+        let program = shell.replace('%', "%%").replace(' ', "% ");
+        format!("ext::{program} /d /c exit 1")
+    };
+    #[cfg(not(windows))]
+    let transport = String::from("ext::/bin/false %s");
+    let ls = run_libra_command(&["ls-remote", &transport], &pusher);
+    let stderr = String::from_utf8_lossy(&ls.stderr);
+    assert_eq!(ls.status.code(), Some(128), "{stderr}");
+    assert!(!stderr.contains("SSH spawn failed"), "{stderr}");
 }
 
 // ---------------------------------------------------------------------------
