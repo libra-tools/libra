@@ -4399,6 +4399,9 @@ impl GitStore for RedbGitStore {
                     if is_live && !req_owned.force {
                         return Ok((false, RenameBranchOutcome::DestinationExists));
                     }
+                    if is_live && req_owned.destination_locked {
+                        return Ok((false, RenameBranchOutcome::DestinationLocked));
+                    }
                     replace_dst_symref = true;
                 }
             }
@@ -4407,6 +4410,9 @@ impl GitStore for RedbGitStore {
             }
             if destination_existed && !req_owned.force {
                 return Ok((false, RenameBranchOutcome::DestinationExists));
+            }
+            if destination_existed && req_owned.destination_locked {
+                return Ok((false, RenameBranchOutcome::DestinationLocked));
             }
 
             // Enforce D/F namespace exclusivity excluding `old_name` inside the

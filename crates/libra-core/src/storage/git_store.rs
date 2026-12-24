@@ -491,6 +491,9 @@ pub struct RenameBranchRequest {
     pub force: bool,
     /// Current worktree identifier (`None` for the main worktree, `Some(id)` for linked).
     pub current_worktree_id: Option<String>,
+    /// Destination policy observed before moving the companion metadata.
+    /// Apply it only if the destination is live in the write transaction.
+    pub destination_locked: bool,
     /// Rename reflog entry appended to `refs/heads/<new_name>` after migrating
     /// `refs/heads/<old_name>` entries. Its `old_oid` and `new_oid` are bound
     /// to the live commit OID observed inside the write transaction.

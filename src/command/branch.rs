@@ -2638,6 +2638,46 @@ pub(crate) fn branch_create_race_competing_oid() -> Option<String> {
     None
 }
 
+async fn destination_policy_with_store(
+    store: &dyn crate::storage::MetadataStore,
+    name: &str,
+) -> Result<Option<BranchError>, BranchError> {
+    use crate::internal::metadata::MetadataKv;
+    if MetadataKv::is_protected_with_store(store, name)
+        .await
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        return Ok(Some(BranchError::Protected(name.to_owned())));
+    }
+    if MetadataKv::is_archived_with_store(store, name)
+        .await
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        return Ok(Some(BranchError::Archived(name.to_owned())));
+    }
+    Ok(None)
+}
+
+async fn check_destination_policy_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+) -> Result<(), BranchError> {
+    use crate::internal::metadata::MetadataKv;
+    if MetadataKv::is_protected_with_conn(conn, name)
+        .await
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        return Err(BranchError::Protected(name.to_owned()));
+    }
+    if MetadataKv::is_archived_with_conn(conn, name)
+        .await
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        return Err(BranchError::Archived(name.to_owned()));
+    }
+    Ok(())
+}
+
 async fn create_branch_impl(
     new_branch: String,
     branch_or_commit: Option<String>,
@@ -3137,6 +3177,15 @@ async fn create_branch_impl(
                 } else {
                     None
                 };
+                if expected_target.is_some() {
+                    let meta =
+                        crate::storage::runtime::open_current_repo_metadata_store_read_only()
+                            .await
+                            .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                    if let Some(error) = destination_policy_with_store(&*meta, &new_branch).await? {
+                        return Err(error);
+                    }
+                }
                 if let Some(other) =
                     Head::branch_checked_out_elsewhere_result_with_store(&*git_store, &new_branch)
                         .await
@@ -3200,6 +3249,9 @@ async fn create_branch_impl(
                                 .map_err(|error| {
                                     BranchError::StorageQueryFailed(error.to_string())
                                 })?;
+                        if existing.is_some() {
+                            check_destination_policy_with_conn(&transaction, &new_branch).await?;
+                        }
                         let expected_commit =
                             existing.as_ref().map(|branch| branch.commit.to_string());
                         if let Some(competing_oid) = branch_create_race_competing_oid() {
@@ -4784,7 +4836,7 @@ async fn rename_branch_impl(
             Ok(Some(_)) => {
                 match crate::internal::symbolic_ref::resolve_symbolic_ref(
                     &new_sym_ref,
-                    &WorktreeScope::Main,
+                    &WorktreeScope::for_request(),
                     true,
                 )
                 .await
@@ -4887,6 +4939,14 @@ async fn rename_branch_impl(
                 .await
                 .map_err(|e| branch_config_write_error("branch metadata", anyhow::anyhow!(e)))?;
 
+            let destination_policy = if force {
+                destination_policy_with_store(&*meta, &new_name).await?
+            } else {
+                None
+            };
+            if destination_exists && let Some(error) = destination_policy {
+                return Err(error);
+            }
             let append_write = crate::internal::reflog::Reflog::build_reflog_write_with_store(
                 &*config_store,
                 &rename_reflog_context,
@@ -5089,7 +5149,10 @@ async fn rename_branch_impl(
                 old_name: old_name.clone(),
                 new_name: new_name.clone(),
                 force,
-                current_worktree_id: crate::utils::util::current_worktree_id(),
+                current_worktree_id: WorktreeScope::for_request()
+                    .worktree_id()
+                    .map(str::to_owned),
+                destination_locked: destination_policy.is_some(),
                 append_reflog: append_write,
             };
             let outcome = git_store.rename_local_branch_atomic(&rename_req).await;
@@ -5127,9 +5190,8 @@ async fn rename_branch_impl(
                         Ok(RenameBranchOutcome::DestinationExists) => {
                             BranchError::AlreadyExists(new_name.clone())
                         }
-                        Ok(RenameBranchOutcome::DestinationLocked) => {
-                            BranchError::Locked(new_name.clone())
-                        }
+                        Ok(RenameBranchOutcome::DestinationLocked) => destination_policy
+                            .unwrap_or_else(|| BranchError::Locked(new_name.clone())),
                         Ok(RenameBranchOutcome::NamespaceConflict { conflicting }) => {
                             BranchError::RefNamespaceConflict {
                                 target: new_name.clone(),
@@ -5271,6 +5333,7 @@ async fn rename_branch_impl(
                 // same write transaction. Live symrefs require `-M`; broken
                 // symrefs (dangling/self/cycle) are replaced atomically.
                 let mut live_dst_is_symref = false;
+                let mut live_dst_resolves = false;
                 if !live_destination_exists {
                     match crate::internal::symbolic_ref::find_with_conn(
                         &txn,
@@ -5283,7 +5346,7 @@ async fn rename_branch_impl(
                             let is_live = match crate::internal::symbolic_ref::resolve_symbolic_ref_with_conn(
                                 &txn,
                                 &new_ref_name,
-                                &WorktreeScope::Main,
+                                &WorktreeScope::for_request(),
                                 true,
                             )
                             .await
@@ -5310,6 +5373,7 @@ async fn rename_branch_impl(
                             if is_live && !force {
                                 return Err(BranchError::AlreadyExists(new_name.clone()));
                             }
+                            live_dst_resolves = is_live;
                             live_dst_is_symref = true;
                         }
                         Ok(None)
@@ -5327,6 +5391,9 @@ async fn rename_branch_impl(
                 }
                 if live_destination_exists && !force {
                     return Err(BranchError::AlreadyExists(new_name.clone()));
+                }
+                if force && (live_destination_exists || live_dst_resolves) {
+                    check_destination_policy_with_conn(&txn, &new_name).await?;
                 }
                 if let Some(conflicting) =
                     Branch::find_df_conflict_with_conn(&txn, &new_name, None, Some(&old_name))
@@ -5832,25 +5899,29 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
             if expected_dst.is_some() && !force {
                 return Err(BranchError::AlreadyExists(new_name.clone()));
             }
-            if force || expected_dst.is_none() {
-                if let Head::Branch(current) = Head::current_result_with_store(&*git_store)
+            if expected_dst.is_some()
+                && let Some(error) = destination_policy_with_store(&*meta, &new_name).await?
+            {
+                return Err(error);
+            }
+            if force
+                && let Head::Branch(current) = Head::current_result_with_store(&*git_store)
                     .await
                     .map_err(map_branch_store_error)?
-                    && current == new_name
-                {
-                    return Err(BranchError::CopyOntoCurrentBranch(new_name.clone()));
-                }
-                if let Some(other) =
-                    Head::branch_checked_out_elsewhere_result_with_store(&*git_store, &new_name)
-                        .await
-                        .map_err(map_branch_store_error)?
-                {
-                    return Err(BranchError::CheckedOutElsewhere(
-                        "copy",
-                        new_name.clone(),
-                        other,
-                    ));
-                }
+                && current == new_name
+            {
+                return Err(BranchError::CopyOntoCurrentBranch(new_name.clone()));
+            }
+            if let Some(other) =
+                Head::branch_checked_out_elsewhere_result_with_store(&*git_store, &new_name)
+                    .await
+                    .map_err(map_branch_store_error)?
+            {
+                return Err(BranchError::CheckedOutElsewhere(
+                    "copy",
+                    new_name.clone(),
+                    other,
+                ));
             }
 
             let old_meta_snapshot = crate::internal::metadata::MetadataKv::list_with_store(
@@ -6403,6 +6474,9 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
                         .is_some();
                 if !force && live_destination_exists {
                     return Err(BranchError::AlreadyExists(new_name.clone()));
+                }
+                if live_destination_exists {
+                    check_destination_policy_with_conn(&txn, &new_name).await?;
                 }
                 if force
                     && let Head::Branch(current) = Head::current_result_with_conn(&txn)
