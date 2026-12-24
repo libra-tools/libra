@@ -6055,7 +6055,7 @@ async fn bounded_scan_caps_clean_tracked_tree() {
 
 #[test]
 fn lf08b_icase_rename_probe() {
-    let repo = tempdir().expect("create lf08b status tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);

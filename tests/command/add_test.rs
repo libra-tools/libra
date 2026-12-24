@@ -7283,7 +7283,7 @@ fn in01_loop2_index_blob() {
 
 #[test]
 fn lf08a_icase_conservative_regression() {
-    let repo = tempdir().expect("create lf08a add tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);
