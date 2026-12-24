@@ -512,7 +512,7 @@ gantt
 | 性能 smoke | `cargo test --test perf_smoke` | 🆕 **仍待建**（性能基线；2026-08-27 复核：`tests/perf_smoke.rs` 不存在。⚠️ 勿与 `tests/code_ui_perf_smoke_test.rs` 混淆——后者是 Code UI 专用 target（`tests/INDEX.md:410`），不承担本计划的性能基线） | 性能基线覆盖的操作 |
 | 互操作 smoke | `cargo test --test git_interop -- --nocapture`（需系统 Git） | 🆕 **仍待建**（GGT-13；2026-08-27 复核：`tests/git_interop.rs` 不存在，`Cargo.toml` 无该 `[[test]]`） | `bundle`/`fast-export`/`pack-objects` |
 | 集成 runner scenario | `cargo run --manifest-path tools/integration-runner/Cargo.toml -- <scenario>` | ⚠️ **待复核（原标「✅ 现有」已失效）**：`tools/` 目录已随 `8f47a4c4e`（v0.19.112，2026-08-10）删除，`git ls-tree HEAD` 零命中；替代机制未定，本行在替代落地前视为「占位」 | 端到端跨命令流 |
-| 文档示例验证 | `cargo test --test compat_command_docs_examples_section` | ✅ 现有（`tests/compat/`） | 所有 `EXAMPLES` 块 |
+| 文档示例验证 | `cargo test --test compat_suite compat_command_docs_examples_section::` | ✅ 现有（`tests/compat/`） | 所有 `EXAMPLES` 块 |
 | Compat matrix 对齐 | `cargo test --test compat_matrix_alignment` | ✅ 现有（`tests/compat/`） | `COMPATIBILITY.md` 与 README 一致性 |
 | Lint/Format | `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` | ✅ 现有 | 全部 |
 | 协议 capability | `cargo test --test protocol_capability_negotiation --features test-network` | ✅ 已建（v0.17.1784，自包含） | 阶段 7 / GGT-14 |
@@ -742,7 +742,7 @@ gantt
 
 **验证**：
 - [ ] `LIBRA_SKIP_WEB_BUILD=1 cargo test --test command_test check_ignore -- --nocapture`
-- [ ] `LIBRA_SKIP_WEB_BUILD=1 cargo test --test compat_command_docs_examples_section -- --nocapture`
+- [ ] `LIBRA_SKIP_WEB_BUILD=1 cargo test --test compat_suite compat_command_docs_examples_section:: -- --nocapture`
 
 ### GGT-04：新增 `check-attr`
 

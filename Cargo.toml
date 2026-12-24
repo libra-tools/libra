@@ -9,6 +9,7 @@ edition = "2024"
 
 [package]
 name = "libra"
+autotests = false
 version.workspace = true
 edition.workspace = true
 license = "MIT"
@@ -200,9 +201,108 @@ syn = { version = "2.0", features = ["full", "visit", "visit-mut"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 jsonschema = { version = "=0.59.0", default-features = false }
 
-# Compatibility-surface integration tests live under tests/compat/. Cargo's
-# default test discovery only picks up *.rs directly under tests/, so each
-# compat surface file must be registered here.
+# Compatibility-surface modules live under tests/compat/ and are included by
+# the explicitly registered compat_suite target below.
+
+# Explicit registrations retained or feature-gated by TBC-01 target census.
+[[test]]
+name = "cloud_storage_backup_test"
+path = "tests/cloud_storage_backup_test.rs"
+
+[[test]]
+name = "command_test"
+path = "tests/command_test.rs"
+
+[[test]]
+name = "media_fastcdc_test"
+path = "tests/media_fastcdc_test.rs"
+required-features = ["fastcdc"]
+
+[[test]]
+name = "network_remotes_test"
+path = "tests/network_remotes_test.rs"
+required-features = ["test-network"]
+
+[[test]]
+name = "protocol_capability_negotiation"
+path = "tests/protocol_capability_negotiation.rs"
+required-features = ["test-network"]
+
+[[test]]
+name = "protocol_timeout_recovery"
+path = "tests/protocol_timeout_recovery.rs"
+required-features = ["test-network"]
+
+[[test]]
+name = "storage_concurrency_stress_test"
+path = "tests/storage_concurrency_stress_test.rs"
+
+[[test]]
+name = "windows_file_primitives_test"
+path = "tests/windows_file_primitives_test.rs"
+
+[[test]]
+name = "zeroize_buffers_test"
+path = "tests/zeroize_buffers_test.rs"
+
+[[test]]
+name = "agent_ai_suite"
+path = "tests/agent_ai_suite.rs"
+
+# Isolate tracing callsites from the Agent/AI workflow tests.
+[[test]]
+name = "agent_checkpoint_span_test"
+path = "tests/agent_checkpoint_span_test.rs"
+
+[[test]]
+name = "agent_clean_span_test"
+path = "tests/agent_clean_span_test.rs"
+
+[[test]]
+name = "agent_hook_span_test"
+path = "tests/agent_hook_span_test.rs"
+
+[[test]]
+name = "agent_investigate_span_test"
+path = "tests/agent_investigate_span_test.rs"
+
+[[test]]
+name = "agent_review_span_test"
+path = "tests/agent_review_span_test.rs"
+
+[[test]]
+name = "agent_rpc_span_test"
+path = "tests/agent_rpc_span_test.rs"
+
+[[test]]
+name = "storage_core_suite"
+path = "tests/storage_core_suite.rs"
+
+# Each Managed Cloud fixture has its own process environment and locks.
+[[test]]
+name = "managed_cloud_delete"
+path = "tests/managed_cloud_delete.rs"
+
+[[test]]
+name = "managed_cloud_restore"
+path = "tests/managed_cloud_restore.rs"
+
+[[test]]
+name = "managed_cloud_snapshot"
+path = "tests/managed_cloud_snapshot.rs"
+
+[[test]]
+name = "managed_cloud_sync"
+path = "tests/managed_cloud_sync.rs"
+
+[[test]]
+name = "misc_core_suite"
+path = "tests/misc_core_suite.rs"
+
+[[test]]
+name = "compat_suite"
+path = "tests/compat_suite.rs"
+
 [[bin]]
 name = "libra-migrate"
 path = "src/bin/libra_migrate.rs"
@@ -229,197 +329,21 @@ path = "tests/codex_capture_local_test.rs"
 required-features = ["test-live-agent"]
 
 [[test]]
-name = "compat_stash_subcommand_surface"
-path = "tests/compat/stash_subcommand_surface.rs"
-
-[[test]]
-name = "compat_pull_strategy_flags_surface"
-path = "tests/compat/pull_strategy_flags_surface.rs"
-
-[[test]]
-name = "compat_bisect_subcommand_surface"
-path = "tests/compat/bisect_subcommand_surface.rs"
-
-[[test]]
-name = "compat_worktree_delete_dir"
-path = "tests/compat/worktree_delete_dir.rs"
-
-[[test]]
-name = "compat_checkout_alias_help"
-path = "tests/compat/checkout_alias_help.rs"
-
-[[test]]
 name = "compat_matrix_alignment"
 path = "tests/compat/matrix_alignment.rs"
-
-[[test]]
-name = "compat_install_alias"
-path = "tests/compat/install_alias_test.rs"
-
-
-[[test]]
-name = "compat_branch_lossy_wrapper_guard"
-path = "tests/compat/branch_lossy_wrapper_guard.rs"
-
-[[test]]
-name = "compat_lfs_client_production_unwrap_guard"
-path = "tests/compat/lfs_client_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_config_production_unwrap_guard"
-path = "tests/compat/config_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_head_production_unwrap_guard"
-path = "tests/compat/head_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_util_production_unwrap_guard"
-path = "tests/compat/util_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_client_storage_production_unwrap_guard"
-path = "tests/compat/client_storage_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_extra_production_unwrap_guard"
-path = "tests/compat/extra_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_all_production_unwrap_guard"
-path = "tests/compat/all_production_unwrap_guard.rs"
-
-[[test]]
-name = "compat_diff_production_expect_guard"
-path = "tests/compat/diff_production_expect_guard.rs"
-
-[[test]]
-name = "cloud_live_resources_test"
-path = "tests/cloud_live_resources_test.rs"
-
-[[test]]
-name = "compat_object_hash_parsing_guard"
-path = "tests/compat/compat_object_hash_parsing_guard.rs"
-
-[[test]]
-name = "compat_agent_run_non_exhaustive_guard"
-path = "tests/compat/agent_run_non_exhaustive_guard.rs"
-
-[[test]]
-name = "compat_help_examples_banner"
-path = "tests/compat/help_examples_banner.rs"
-
-[[test]]
-name = "compat_error_codes_doc_sync"
-path = "tests/compat/error_codes_doc_sync.rs"
 
 [[test]]
 name = "compat_ledger_schema"
 path = "tests/compat/compat_ledger_schema.rs"
 
 [[test]]
-name = "compat_local_push_no_cwd_switch"
-path = "tests/compat/compat_local_push_no_cwd_switch.rs"
-
-[[test]]
 name = "compat_version_surface_sync"
 path = "tests/compat/version_surface_sync.rs"
-
-[[test]]
-name = "compat_worktree_blob_writes"
-path = "tests/compat/compat_worktree_blob_writes.rs"
-
-[[test]]
-name = "compat_index_flag_preservation"
-path = "tests/compat/compat_index_flag_preservation.rs"
-
-[[test]]
-name = "compat_r0_9_doc_closeout"
-path = "tests/compat/r0_9_doc_closeout.rs"
-
-[[test]]
-name = "compat_command_docs_examples_section"
-path = "tests/compat/command_docs_examples_section.rs"
-
-[[test]]
-name = "compat_worktree_docs_v2_layout"
-path = "tests/compat/worktree_docs_v2_layout.rs"
-
-[[test]]
-name = "compat_pseudo_ref_surface"
-path = "tests/compat/pseudo_ref_surface.rs"
-
-[[test]]
-name = "compat_help_flag_descriptions"
-path = "tests/compat/help_flag_descriptions.rs"
-
-[[test]]
-name = "compat_help_no_impl_meta_leak"
-path = "tests/compat/help_no_impl_meta_leak.rs"
-
-[[test]]
-name = "compat_format_patch_flag_surface"
-path = "tests/compat/format_patch_flag_surface.rs"
-
-[[test]]
-name = "compat_format_patch_mail_roundtrip"
-path = "tests/compat/format_patch_mail_roundtrip_test.rs"
-
-[[test]]
-name = "compat_otlp_feature_gate_guard"
-path = "tests/compat/otlp_feature_gate_guard.rs"
-
-[[test]]
-name = "compat_fastcdc_feature_gate_guard"
-path = "tests/compat/fastcdc_feature_gate_guard.rs"
-
-[[test]]
-name = "compat_keyring_feature_gate_guard"
-path = "tests/compat/keyring_feature_gate_guard.rs"
-
-[[test]]
-name = "compat_release_homebrew_verify"
-path = "tests/compat/release_homebrew_verify.rs"
-
-[[test]]
-name = "compat_release_rclone_env_guard"
-path = "tests/compat/release_rclone_env_guard.rs"
-
-[[test]]
-name = "compat_agent_capability_matrix_pin"
-path = "tests/compat/agent_capability_matrix_pin.rs"
-
-[[test]]
-name = "compat_agent_architecture_guard"
-path = "tests/compat/agent_architecture_guard.rs"
-
-[[test]]
-name = "compat_agent_docs_contract"
-path = "tests/compat/agent_docs_contract.rs"
-
-[[test]]
-name = "compat_shared_repo_permissions"
-path = "tests/compat/compat_shared_repo_permissions.rs"
-
-# plan-20261122 WSM-05: aggregated agent_bridge integration suite (14 modules:
-# protocol, stdio, migration, schema, ingress, crash, redaction, workspace,
-# read_methods, security, mutation, approval, checkpoint, vcs).
-# `agent_bridge_span_test` stays standalone for global tracing subscriber isolation.
-[[test]]
-name = "agent_bridge_suite"
-path = "tests/agent_bridge_suite_test.rs"
 
 [[test]]
 name = "agent_bridge_span_test"
 path = "tests/agent_bridge_span_test.rs"
 
-[[test]]
-name = "compat_agent_bridge_schema"
-path = "tests/compat/agent_bridge_schema_test.rs"
-
-# plan-20261122 WSM-05: aggregated agent_mcp integration suite (5 modules:
-# stdio, conformance, envelope, limits, exec).
-# `agent_mcp_span_test` stays standalone for global tracing subscriber isolation.
 [[test]]
 name = "agent_mcp_suite"
 path = "tests/agent_mcp_suite_test.rs"
@@ -429,152 +353,6 @@ path = "tests/agent_mcp_suite_test.rs"
 name = "agent_mcp_span_test"
 path = "tests/agent_mcp_span_test.rs"
 
-[[test]]
-name = "compat_subface_labels"
-path = "tests/compat/subface_labels.rs"
-
-[[test]]
-name = "compat_conflict_status_diff"
-path = "tests/compat/conflict_status_diff_test.rs"
-
-[[test]]
-name = "compat_diff_check_safety"
-path = "tests/compat/diff_check_safety_test.rs"
-
-[[test]]
-name = "compat_clone_shallow_integrity"
-path = "tests/compat/clone_shallow_integrity_test.rs"
-
-[[test]]
-name = "compat_shallow_walk_helper"
-path = "tests/compat/compat_shallow_walk_helper.rs"
-
-[[test]]
-name = "compat_checkout_branch_startpoint"
-path = "tests/compat/checkout_branch_startpoint_test.rs"
-
-[[test]]
-name = "compat_previous_branch_shortcut"
-path = "tests/compat/previous_branch_shortcut_test.rs"
-
-[[test]]
-name = "compat_mail_am_basic"
-path = "tests/compat/mail_am_basic_test.rs"
-
-[[test]]
-name = "compat_mailinfo_basic"
-path = "tests/compat/mailinfo_basic_test.rs"
-
-[[test]]
-name = "compat_switch_orphan_root"
-path = "tests/compat/switch_orphan_root_test.rs"
-
-[[test]]
-name = "compat_broken_pipe_output"
-path = "tests/compat/broken_pipe_output_test.rs"
-
-[[test]]
-name = "compat_commit_amend_no_edit"
-path = "tests/compat/commit_amend_no_edit_test.rs"
-
-[[test]]
-name = "compat_commit_identity_date"
-path = "tests/compat/commit_identity_date_test.rs"
-
-[[test]]
-name = "compat_commit_delete_last_tracked_file"
-path = "tests/compat/commit_delete_last_tracked_file_test.rs"
-
-[[test]]
-name = "compat_sequencer_message_author"
-path = "tests/compat/sequencer_message_author_test.rs"
-
-[[test]]
-name = "compat_write_tree_missing_object"
-path = "tests/compat/write_tree_missing_object_test.rs"
-
-[[test]]
-name = "compat_init_shared_mode"
-path = "tests/compat/init_shared_mode_test.rs"
-
-[[test]]
-name = "compat_symlink_basic"
-path = "tests/compat/symlink_basic_test.rs"
-
-[[test]]
-name = "compat_global_config_schema_future"
-path = "tests/compat/global_config_schema_future_test.rs"
-
-[[test]]
-name = "compat_pathspec_magic"
-path = "tests/compat/pathspec_magic_test.rs"
-
-[[test]]
-name = "compat_ignore_attributes_sources"
-path = "tests/compat/ignore_attributes_sources_test.rs"
-
-[[test]]
-name = "compat_machine_porcelain_contract"
-path = "tests/compat/machine_porcelain_contract_test.rs"
-
-[[test]]
-name = "compat_pretty_format_placeholders"
-path = "tests/compat/pretty_format_placeholders_test.rs"
-
-[[test]]
-name = "compat_config_defaults_semantics"
-path = "tests/compat/config_defaults_semantics_test.rs"
-
-[[test]]
-name = "compat_config_defaults_edge_cases"
-path = "tests/compat/config_defaults_edge_cases_test.rs"
-
-[[test]]
-name = "compat_config_history_defaults"
-path = "tests/compat/config_history_defaults_test.rs"
-
-[[test]]
-name = "compat_fetch_remote_refspec"
-path = "tests/compat/fetch_remote_refspec_test.rs"
-
-[[test]]
-name = "compat_noninteractive_history_controls"
-path = "tests/compat/noninteractive_history_controls_test.rs"
-
-[[test]]
-name = "compat_declined_interactive_flags"
-path = "tests/compat/compat_declined_interactive_flags.rs"
-
-[[test]]
-name = "compat_diff_review_options"
-path = "tests/compat/diff_review_options_test.rs"
-
-[[test]]
-name = "compat_rev_parse_peel_selectors"
-path = "tests/compat/rev_parse_peel_selectors_test.rs"
-
-[[test]]
-name = "compat_libra_hooks_lifecycle"
-path = "tests/compat/libra_hooks_lifecycle_test.rs"
-
-[[test]]
-name = "compat_import_export_roundtrip"
-path = "tests/compat/import_export_roundtrip_test.rs"
-
-[[test]]
-name = "compat_status_args_parser_compile"
-path = "tests/compat/status_args_parser_compile.rs"
-
-[[test]]
-name = "compat_legacy_short_api_pre_r0_equivalence"
-path = "tests/compat/legacy_short_api_pre_r0_equivalence.rs"
-
-[[test]]
-name = "compat_status_wave0_register"
-path = "tests/compat/compat_status_wave0_register.rs"
-
-# OTLP integration tests need the feature (excluded from `cargo test --all`
-# under default features via required-features).
 [[test]]
 name = "otlp_telemetry"
 path = "tests/otlp_telemetry.rs"
@@ -616,46 +394,14 @@ required-features = ["test-live-agent"]
 # plan-20260920 RC-13: `libra code` is no longer a public command; this guard
 # pins the unknown-command surface (allowlisted by RC-30).
 [[test]]
-name = "code_cli_dispatch_test"
-path = "tests/code_cli_dispatch_test.rs"
+name = "operation_suite"
+path = "tests/operation_suite_test.rs"
 
-# plan-20260920 RC-16: `libra code` provider/boot flags are unknown commands.
+# plan-20260822 OL-05..09: operation-log v2 snapshot and mutation-boundary targets.
 [[test]]
-name = "code_provider_resolution_test"
-path = "tests/code_provider_resolution_test.rs"
+name = "diff_bounded_alloc_test"
+path = "tests/diff_bounded_alloc_test.rs"
 
-[[test]]
-name = "compat_serial_registry"
-path = "tests/compat/serial_registry.rs"
-
-# issue #483 / ADR-CO-05: every clap `dry_run` field under src/command must be
-# a registered ReadOnly preview or an accepted exception.
-[[test]]
-name = "compat_preview_no_operation"
-path = "tests/compat/preview_no_operation.rs"
-
-# plan-20260822 OL-00: Change ID header vs sidecar compatibility spike.
-[[test]]
-name = "commit_change_id_header_spike"
-path = "tests/commit_change_id_header_spike.rs"
-
-# plan-20260825 TA-05 (ADR-TA-03): dependencies only at O2 — the dev-profile
-# RSA keygen in `libra init --vault` costs 5-17s at opt-0 (num-bigint-dig is
-# 20-30x slower unoptimized). Workspace crates stay at opt-0 for incremental
-# builds; proc-macros/build scripts are unaffected (no build-override) and
-# debug_assertions are independent of opt-level, so behavior is unchanged.
-#
-# Hybrid debuginfo (`dev` & `test` aligned so `cargo build` and `cargo test`
-# reuse dependency artifacts): full DWARF on all dependencies inflates a single
-# heavy test binary to ~2.0 GiB (95% `.debug_*`) and pushes `rust-lld` to ~8.9 GiB
-# RSS. Keeping `debug = "line-tables-only"` for workspace/test crates while
-# setting `debug = 0` for external dependencies cuts linker RSS by ~80% (~1.8 GiB)
-# and test ELF size by ~90% (~195 MiB) while preserving `file:line` resolution
-# (verified via `addr2line`) for `libra` and test code. Override with
-# `CARGO_PROFILE_DEV_DEBUG=2` / `CARGO_PROFILE_TEST_DEBUG=2` for full workspace
-# DWARF (dependencies remain at `debug = 0` unless also overridden with
-# `--config 'profile.test.package."*".debug=2'`), or `CARGO_PROFILE_TEST_DEBUG=0`
-# for minimal test footprint.
 [profile.dev]
 debug = "line-tables-only"
 
@@ -674,56 +420,3 @@ debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = 0
-# plan-20261122 WSM-05: aggregated operation-log integration suite (6 modules:
-# schema_v2, dag, command_coverage, restore_faults, op_undo_redo,
-# restore_multi_worktree).
-[[test]]
-name = "operation_suite"
-path = "tests/operation_suite_test.rs"
-
-# plan-20260822 OL-05..09: operation-log v2 snapshot and mutation-boundary targets.
-[[test]]
-name = "workspace_snapshot_roundtrip"
-path = "tests/workspace_snapshot_roundtrip.rs"
-
-[[test]]
-name = "index_snapshot_roundtrip"
-path = "tests/index_snapshot_roundtrip.rs"
-
-[[test]]
-name = "sequencer_snapshot_roundtrip"
-path = "tests/sequencer_snapshot_roundtrip.rs"
-
-[[test]]
-name = "agent_shell_operation"
-path = "tests/agent_shell_operation.rs"
-
-# plan-20261019 MC-18 / MC-24 / MC-28: fenced commit atomic HEAD CAS race gates.
-[[test]]
-name = "commit_fenced_race_test"
-path = "tests/commit_fenced_race_test.rs"
-
-# plan-20261019 MC-23: task-local repository hook refuse policy & CLI/Harness regressions.
-[[test]]
-name = "repo_hook_policy_test"
-path = "tests/repo_hook_policy_test.rs"
-
-# plan-20260822 CH-02: change projection and prefix-resolution contracts.
-[[test]]
-name = "change_id_resolution"
-path = "tests/change_id_resolution.rs"
-
-# plan-20260822 CH-03: rewrite builder and predecessor genealogy.
-[[test]]
-name = "change_genealogy_rebase"
-path = "tests/change_genealogy_rebase.rs"
-
-# plan-20260822 CH-04: multi-edge genealogy and stable AI causal links.
-[[test]]
-name = "change_genealogy_squash_split"
-path = "tests/change_genealogy_squash_split.rs"
-
-# plan-20261019 MC-37: bounded MCP diff peak heap allocation tests with counting global allocator.
-[[test]]
-name = "diff_bounded_alloc_test"
-path = "tests/diff_bounded_alloc_test.rs"

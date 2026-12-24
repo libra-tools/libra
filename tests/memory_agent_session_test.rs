@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! plan-20260926 DM-05: terminal `agent_session` adapter, horizon window,
 //! checkpoint fingerprint, and stop/resume revocation reconciliation.
 //!

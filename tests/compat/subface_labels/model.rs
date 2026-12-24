@@ -1,4 +1,4 @@
-use crate::support::doc::{
+use super::doc::{
     COMPATIBILITY_MD, SUBFACE_HEADING, is_empty_cell, read_repo_file, section, table_rows,
 };
 

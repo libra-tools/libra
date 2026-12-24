@@ -2778,24 +2778,24 @@ Entireio/cli 对齐轨道检查：
 
 ```bash
 # capability / CLI / RPC contract
-cargo test --test compat_agent_capability_matrix_pin
-cargo test --test compat_agent_architecture_guard
+cargo test --test compat_suite compat_agent_capability_matrix_pin::
+cargo test --test compat_suite compat_agent_architecture_guard::
 cargo test --lib observed_agents
 cargo test --test command_test agent
-cargo test --test agent_rpc_external_test
+cargo test --test agent_ai_suite agent_rpc_external_test::
 rg -n "enum AgentKind|trait ObservedAgent|DeclaredAgentCaps|ObservedAgentCapability|TranscriptAnalyzer|TokenCalculator|SubagentAwareExtractor" src/internal/ai/observed_agents
 rg -n "AgentSubcommand|List|Add|Remove|Rpc" src/command/agent
 
 # lifecycle / checkpoint export / large transcript safety
-cargo test --test agent_lifecycle_event_test
-cargo test --test agent_checkpoint_export_test
-cargo test --test agent_checkpoint_redaction_test
-cargo test --test agent_transcript_intelligence_test
+cargo test --test agent_ai_suite agent_lifecycle_event_test::
+cargo test --test agent_ai_suite agent_checkpoint_export_test::
+cargo test --test agent_ai_suite agent_checkpoint_redaction_test::
+cargo test --test agent_ai_suite agent_transcript_intelligence_test::
 rg -n "LifecycleEvent|LifecycleEventKind|refs/libra/traces|content_hash|full.jsonl|full.jsonl.zst" src/internal/ai src/command/agent docs/development/tracing/agent.md
 
 # review / investigate workflow parity
-cargo test --test agent_review_workflow_test
-cargo test --test agent_investigate_workflow_test
+cargo test --test agent_ai_suite agent_review_workflow_test::
+cargo test --test agent_ai_suite agent_investigate_workflow_test::
 rg -n "AgentReviewWorkflow|AgentInvestigateWorkflow|findings_doc|pending_turn|quorum|round-robin" src/internal/ai src/command docs/development/tracing/agent.md
 
 # docs/source-of-truth drift

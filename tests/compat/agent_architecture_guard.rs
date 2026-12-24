@@ -12199,7 +12199,7 @@ fn cov2_workflow_session_errors(source: &str) -> Vec<String> {
     for line in commands.lines() {
         let line = line.split('#').next().unwrap_or_default();
         let lower = line.to_ascii_lowercase();
-        let static_guard = lower.contains("--test compat_agent_architecture_guard")
+        let static_guard = lower.contains("--test compat_suite compat_agent_architecture_guard::")
             && lower.contains("--exact")
             && [
                 "cov2_opencode_session_e2e_is_manual_only",
@@ -12265,8 +12265,25 @@ fn cov2_workflow_session_errors(source: &str) -> Vec<String> {
                     continue;
                 }
                 let target = Path::new(path).file_stem().unwrap().to_string_lossy();
+                let selected_target = arguments.iter().enumerate().find_map(|(index, argument)| {
+                    if *argument == "--test" {
+                        arguments.get(index + 1).copied()
+                    } else {
+                        argument.strip_prefix("--test=")
+                    }
+                });
+                let selected_filter = arguments
+                    .iter()
+                    .position(|argument| *argument == "--test")
+                    .and_then(|index| arguments.get(index + 2).copied())
+                    .filter(|filter| !filter.starts_with('-'));
+                let suite_contains_manual_case = selected_target == Some("agent_ai_suite")
+                    && target != "agent_opencode_bridge_test"
+                    && selected_filter
+                        .is_none_or(|filter| filter.starts_with(&format!("{target}::")));
                 if unquoted.contains(&format!("--test {target}"))
                     || unquoted.contains(&format!("--test={target}"))
+                    || suite_contains_manual_case
                 {
                     errors.push(format!("ignored mixed Session target {target}"));
                 }
@@ -12300,7 +12317,7 @@ fn cov2_opencode_session_e2e_is_manual_only() {
         cov2_workflow_session_errors("cargo nextest run --test unrelated --run-ignored all")
             .is_empty()
     );
-    assert!(cov2_workflow_session_errors("cargo test --test compat_agent_architecture_guard cov2_opencode_session_e2e_is_manual_only -- --exact").is_empty());
+    assert!(cov2_workflow_session_errors("cargo test --test compat_suite compat_agent_architecture_guard::cov2_opencode_session_e2e_is_manual_only -- --exact").is_empty());
     assert!(
         cov2_workflow_session_errors(
             "cargo test --lib cov2_v2_pending_original_member_issuer_is_integrity_only"
@@ -12313,9 +12330,9 @@ fn cov2_opencode_session_e2e_is_manual_only() {
         "cargo nextest run -E 'test(cov2_)'",
         "cargo test --lib opencode_session_checkpoint -- --ignored",
         "run_gate opencode_export_whole_session_idempotent",
-        "cargo test --test agent_checkpoint_redaction_test -- --ignored",
-        "cargo test --test=agent_lifecycle_event_test -- --include-ignored",
-        "run: >\n  cargo test --test agent_checkpoint_redaction_test\n  -- --ignored\n",
+        "cargo test --test agent_ai_suite agent_checkpoint_redaction_test:: -- --ignored",
+        "cargo test --test=agent_ai_suite agent_lifecycle_event_test:: -- --include-ignored",
+        "run: >\n  cargo test --test agent_ai_suite agent_checkpoint_redaction_test::\n  -- --ignored\n",
         "cargo test --lib opencode -- --ignored # runner_controls_preserved",
         "cargo test --lib internal::ai::observed_agents::opencode_export -- --include-ignored",
         "cargo test --lib -- --include-ignored",
@@ -12323,8 +12340,8 @@ fn cov2_opencode_session_e2e_is_manual_only() {
         "cargo test -- --ignored",
         "cargo nextest run --all-features --run-ignored all",
         "cargo nextest run --all-features --run-ignored=only",
-        "cargo nextest run --test agent_lifecycle_event_test --run-ignored ignored-only",
-        "cargo nextest run --test=agent_lifecycle_event_test --run-ignored=all",
+        "cargo nextest run --test agent_ai_suite agent_lifecycle_event_test:: --run-ignored ignored-only",
+        "cargo nextest run --test=agent_ai_suite agent_lifecycle_event_test:: --run-ignored=all",
         "cargo test --lib \"$full\" -- --exact --include-ignored",
     ] {
         assert!(

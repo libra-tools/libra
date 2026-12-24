@@ -2,6 +2,7 @@
 """Run affected local tests via cargo nextest based on current VCS diff and tests/INDEX.md."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ import sys
 INDEX_ROW_RE = re.compile(r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*[^|]*\|\s*(.*?)\s*\|$")
 BACKTICK_RE = re.compile(r"`([^`]+)`")
 BRACE_RE = re.compile(r"([^{]*)\{([^{}]+)\}(.*)")
+SUITE_MODULE_RE = re.compile(r'^\s*#\[path\s*=\s*"([^"]+)"\]\s*\n\s*(?:pub\s+)?mod\s+\w+\s*;', re.MULTILINE)
+CONSOLIDATED_SUITES = {"agent_ai_suite", "compat_suite", "misc_core_suite", "storage_core_suite"}
 
 HIGH_RISK_SHARED_FILES = {
     "src/cli.rs",
@@ -159,6 +162,39 @@ def has_cargo_nextest(repo_root: Path) -> bool:
     return res.returncode == 0
 
 
+def cargo_test_sources(repo_root: Path) -> tuple[dict[str, set[str]], dict[str, list[str]]]:
+    result = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", "--locked"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"cannot read Cargo test registrations: {result.stderr.strip()}")
+    root = repo_root.resolve()
+    package = next(
+        (p for p in json.loads(result.stdout)["packages"] if Path(p["manifest_path"]) == root / "Cargo.toml"),
+        None,
+    )
+    if package is None:
+        raise RuntimeError(f"cannot find root Cargo package under {root}")
+    sources: dict[str, set[str]] = {}
+    required_features: dict[str, list[str]] = {}
+    for target in package["targets"]:
+        if "test" not in target["kind"] or target["name"] == "command_test":
+            continue
+        name = target["name"]
+        required_features[name] = target.get("required-features", [])
+        entry = Path(target["src_path"])
+        files = [entry]
+        if name in CONSOLIDATED_SUITES:
+            files.extend(entry.parent / path for path in SUITE_MODULE_RE.findall(entry.read_text(encoding="utf-8")))
+        for path in files:
+            sources.setdefault(path.relative_to(root).as_posix(), set()).add(name)
+    return sources, required_features
+
+
 def build_test_commands(
     repo_root: Path,
     changed_files: list[str],
@@ -220,7 +256,7 @@ def build_test_commands(
     commands.append(
         (
             "static-guard:serial-registry",
-            gate_prefix + runner + ["--test", "compat_serial_registry"],
+            gate_prefix + runner + ["--test", "compat_suite", "compat_serial_registry::"],
         )
     )
 
@@ -265,23 +301,27 @@ def build_test_commands(
             )
         )
 
-    # Map integration targets from tests/INDEX.md (Wave 1 only to avoid feature/live gates by default).
+    # Map Cargo test sources and Wave 1 production paths without enabling live features.
+    test_sources, required_features = cargo_test_sources(repo_root)
     index_targets: set[str] = set()
     for target, wave, patterns in parse_index_mappings(repo_root / "tests" / "INDEX.md"):
-        if wave != "1" or target in ("command_test", "compat_serial_registry"):
+        if wave != "1" or target not in required_features or required_features[target]:
             continue
         if any(path_matches_pattern(f, pat) for f in changed_files for pat in patterns):
-            if (repo_root / "tests" / f"{target}.rs").exists():
-                index_targets.add(target)
+            index_targets.add(target)
 
-    # Direct tests/<target>.rs edits and INDEX.md matrix alignment.
-    if "tests/INDEX.md" in changed_files and (repo_root / "tests" / "compat" / "matrix_alignment.rs").exists():
+    if "tests/INDEX.md" in changed_files and "compat_matrix_alignment" in required_features:
         index_targets.add("compat_matrix_alignment")
+    gated_targets = set()
     for path in changed_files:
-        if path.startswith("tests/") and path.count("/") == 1 and path.endswith(".rs"):
-            stem = Path(path).stem
-            if stem != "command_test":
-                index_targets.add(stem)
+        for target in test_sources.get(path, ()):
+            if required_features[target]:
+                gated_targets.add(target)
+            else:
+                index_targets.add(target)
+    for target in sorted(gated_targets):
+        features = ",".join(required_features[target])
+        warnings.append(f"Feature-gated test {target} requires an explicit run with --features {features}.")
 
     for target in sorted(index_targets):
         commands.append(
@@ -358,12 +398,16 @@ def main() -> int:
         changed_files = collect_changed_files(repo_root, vcs, base_ref)
 
     use_nextest = has_cargo_nextest(repo_root)
-    commands, warnings = build_test_commands(
-        repo_root,
-        changed_files,
-        use_nextest=use_nextest,
-        skip_lint=args.skip_lint,
-    )
+    try:
+        commands, warnings = build_test_commands(
+            repo_root,
+            changed_files,
+            use_nextest=use_nextest,
+            skip_lint=args.skip_lint,
+        )
+    except RuntimeError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
 
     print(f"VCS: {vcs} (base: {base_ref or 'working-tree'})")
     print(f"Changed files ({len(changed_files)}): {', '.join(changed_files) if changed_files else '(none)'}")

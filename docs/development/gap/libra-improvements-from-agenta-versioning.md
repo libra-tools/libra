@@ -744,7 +744,7 @@ Agenta 有两套完全不同的版本管理，必须分开看。
 **测试命令**（v6 重写：`command_test` 下的 `gc_*` target 名基于已删除的 `gc.rs`，不再适用）：
 ```bash
 # GC roots 侧（已实现，现由 schema/账本守卫覆盖）
-LIBRA_SKIP_WEB_BUILD=1 cargo test --test db_migration_test
+LIBRA_SKIP_WEB_BUILD=1 cargo test --test storage_core_suite db_migration_test::
 # op restore 缺对象 fail-closed（待实现；OL-10 落地时用其 operation_restore_faults target）
 LIBRA_SKIP_WEB_BUILD=1 cargo test --test command_test op_restore_missing_target
 ```
@@ -831,7 +831,7 @@ manifest 使用 NDJSON，第一版只需要支持以下字段：
 **测试命令**：
 ```bash
 LIBRA_SKIP_WEB_BUILD=1 cargo test --test command_test commit_assert_staged
-LIBRA_SKIP_WEB_BUILD=1 cargo test --test compat_error_codes_doc_sync
+LIBRA_SKIP_WEB_BUILD=1 cargo test --test compat_suite compat_error_codes_doc_sync::
 ```
 
 ### B2. P1：ref 级 CAS：`--expect-head` / `--expect-branch`

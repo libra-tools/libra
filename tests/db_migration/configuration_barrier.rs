@@ -198,7 +198,7 @@ pub fn sole_writer() {
     }
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut calls = Calls::default();
-    for path in crate::workspace_sources::collect_workspace_rust_files(repo_root) {
+    for path in super::workspace_sources::collect_workspace_rust_files(repo_root) {
         calls.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
     }
     calls.writer_calls.sort();

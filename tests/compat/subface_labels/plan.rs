@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::support::doc::{GOVERNANCE_MD, backtick_tokens, read_repo_file};
+use super::doc::{GOVERNANCE_MD, backtick_tokens, read_repo_file};
 
 fn pascal_to_kebab(name: &str) -> String {
     let mut out = String::new();

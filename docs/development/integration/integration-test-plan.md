@@ -11,9 +11,8 @@
 
 **测试引用规范**（跨 agent 沟通统一使用）：
 
-- 文件级：`code_cli_dispatch_test`（即 `cargo test --test` 后跟的名字）
-- 测试级：`code_cli_dispatch_test::libra_code_is_unknown`（三段式）
-- 不要用文件相对路径或行号——rename / refactor 会失效；三段式稳定
+- 目标级使用 Cargo 注册名，例如 `misc_core_suite`。
+- 用例级使用 `<target>::<libtest 完整测试名>`，例如 `misc_core_suite::code_cli_dispatch_test::libra_code_is_unknown`。运行时用 `cargo test --test misc_core_suite code_cli_dispatch_test::libra_code_is_unknown -- --exact`。
 
 **4 条最常用命令**：
 
@@ -28,7 +27,7 @@ cargo +nightly fmt --all --check && \
 cargo test --test command_test -- --test-threads=1
 
 # Wave 2：拆除后残留针（`libra code` 未知命令 + KEEP session/hardening）
-cargo test --test code_cli_dispatch_test -- --test-threads=1
+cargo test --test misc_core_suite code_cli_dispatch_test:: -- --test-threads=1
 
 # Wave 4：Live agent capture gate（需 LIBRA_RUN_LIVE_AGENT_GATE=1）
 cargo test --features test-live-agent --test agent_live_gate_test -- --test-threads=1
@@ -51,7 +50,7 @@ cargo test --features test-live-agent --test agent_live_gate_test -- --test-thre
 | 资产 | 现状 | 证据 |
 |---|---|---|
 | 命令层集成测试汇总入口 | 已存在 | `tests/command_test.rs` + `tests/command/*.rs` |
-| 兼容性专项测试 | 已存在 | `tests/compat/*.rs` + `Cargo.toml` `[[test]]` 注册 |
+| 兼容性专项测试 | 已存在 | `tests/compat_suite.rs` 聚合 `tests/compat/*.rs`，单列目标见 `tests/INDEX.md` |
 | Code UI Web / 矩阵 / scenarios | 已删除（plan-20260920 RC-23） | 公开 `libra code` 针留在 `tests/code_cli_dispatch_test.rs` |
 | 本地 agent 采集 smoke | 已存在 | `tests/agent_local_capture_smoke_test.rs` + `tests/harness/agent_local_capture.rs` |
 | KEEP session / hardening | 已存在 | `tests/ai_session_jsonl_test.rs`、`tests/ai_hardening_contract_test.rs`、`tests/ai_command_safety_test.rs`、`tests/ai_file_undo_test.rs` |
@@ -84,25 +83,25 @@ cargo test --features test-live-agent --test agent_live_gate_test -- --test-thre
 | 覆盖域 | 主要命令/能力 | Wave | 当前状态 | Owner scenarios |
 |---|---|---:|---|---|
 | Config 基础读写 | `config set/get/list/unset`、默认 local scope、JSON envelope、global DB 隔离 | 1 | 已实现 | `cli.config-basic-kv`, `cli.config-scopes`, `cli.config-unset-compat-flags` |
-| Config 角色诊断与确认式恢复 | `config doctor --global-schema` 默认只读；`--repair --confirm` 的格式 attestation、私有 Unix 路径、SQLite 一致性备份、WAL/并发拒绝、事务回滚和旧 reader 拒写 | 1 / 1F | 已实现（Cargo-only，隔离 fixture；非 runner scenario） | Cargo: `compat_global_config_schema_future`（完整具名 target 包含 doctor 与 `global_schema_repair_`）；`db_migration_test`（`global_schema_repair_`）；故障门加 `--features test-upgrade` ， `old_reader_oracle_test` 另需 hash-pinned binary + `LIBRA_ENABLE_OLD_READER_ORACLE=1` + `--ignored`；具名命令与固定 hash 见 `plan-20260910.md` MIG-05 / MIG-06 |
+| Config 角色诊断与确认式恢复 | `config doctor --global-schema` 默认只读；`--repair --confirm` 的格式 attestation、私有 Unix 路径、SQLite 一致性备份、WAL/并发拒绝、事务回滚和旧 reader 拒写 | 1 / 1F | 已实现（Cargo-only，隔离 fixture；非 runner scenario） | Cargo: `compat_suite::compat_global_config_schema_future`（该模块 包含 doctor 与 `global_schema_repair_`）；`storage_core_suite::db_migration_test`（`global_schema_repair_`）；故障门加 `--features test-upgrade` ， `old_reader_oracle_test` 另需 hash-pinned binary + `LIBRA_ENABLE_OLD_READER_ORACLE=1` + `--ignored`；具名命令与固定 hash 见 `plan-20260910.md` MIG-05 / MIG-06 |
 | Config 输入、密钥与兼容入口 | `--stdin`、`--encrypt`、`--plaintext`、`--import`、`path`、`edit`、Git 兼容隐藏 flag、SSH/GPG key 生成 | 1 | 已实现 | `cli.config-set-input-and-encryption`, `cli.config-get-default-and-patterns`, `cli.config-list-variants`, `cli.config-import-path-edit`, `cli.config-key-generation`, `cli.config-git-compat-mode` |
 | Init 参数矩阵 | 普通仓库、目标目录、quiet、初始分支、object/ref format、bare/shared、template、from-git、vault | 1 | 已实现 | `cli.init-basic`, `cli.init-directory-and-quiet`, `cli.init-branch-and-format-options`, `cli.init-bare-and-shared`, `cli.init-template`, `cli.init-from-git-repository`, `cli.init-vault` |
 | Version 仓库无关探测 | `version` 身份行、`version --build-options` 的 `default-hash` / `default-ref-storage-format` 稳定键、仓库内外、根 `-V` / `--version` 保持与无效参数 | 1 | Cargo-only，不新增 runner 场景；本地已编辑，验证待执行 | Cargo: `command_test::command::cli_error_test::version_output_is_not_treated_as_an_error`、`version_subcommand_matches_short_version_outside_repository`、`version_build_options_exposes_upstream_test_lib_keys_outside_repository`、`version_subcommand_works_inside_repository`、`version_subcommand_rejects_invalid_options` |
-| Core 写入闭环 | `status`、`add`、`commit`、`log`、message source、amend、dry-run、porcelain v2、rename/typechange；commit hook 顺序/消息修改/caller-env 隔离/逃逸阀/沙箱边界 | 1 | 已实现 | Runner: `cli.commit-status-log`; Cargo: `compat_libra_hooks_lifecycle` |
+| Core 写入闭环 | `status`、`add`、`commit`、`log`、message source、amend、dry-run、porcelain v2、rename/typechange；commit hook 顺序/消息修改/caller-env 隔离/逃逸阀/沙箱边界 | 1 | 已实现 | Runner: `cli.commit-status-log`; Cargo: `compat_suite::compat_libra_hooks_lifecycle` |
 | log 消息筛选 | `log --grep` 仅查询subject/body/trailer，排除committer后首个gpgsig/gpgsig-sha256的PGP/SSH签名头且保留真实消息前导空白；大小写/invert与human/JSON/machine一致 | 1 | Cargo-only，隔离真实CLI fixture；非runner场景新增覆盖 | Cargo: `command_test::command::log_test::log_grep_signed_commit_uses_message_only`；lib: `command::log::tests::log_grep_ignores_embedded_signature_headers` |
 | log 日期优先遍历 | 默认与 `--date-order` 按 committer 时间优先队列输出；合格 `-n` 是无限额前缀并提前停止；`--author-date-order` 保持全量作者日期排序；偏斜/同秒、first-parent、shallow、多 tip 与排除范围由具名门覆盖 | 1 | Cargo-only，不新增 runner 场景 | Cargo: `command_test::command::log_test::log_limit_loads_bounded_commits`、`log_prefix_human_is_unlimited_prefix`、`log_skew_uses_date_priority_order`、`log_ineligible_exclusion_range_walk_full_history`；lib: `command::log::tests::date_priority_walker_orders_by_committer_time` |
 | rev-list max-count 下推 | 合格单一 tip（选项 ⊆ `-n`/`--max-count`、`--skip`、`--first-parent`、`--date-order`）走共享日期优先 walker；有限额是无限额前缀；过滤/`--objects-edge`/`--count`/`--reverse`/`--all`/`--boundary`/`--left-right`/pathspec 维持全量路径 | 1 | Cargo-only，不新增 runner 场景 | Cargo: `command_test::command::rev_list_test::rev_list_max_count_loads_bounded_commits`、`rev_list_limited_output_is_prefix_of_unlimited`、`rev_list_clock_skew_uses_date_priority_order`、`rev_list_merges_filter_with_max_count_is_ineligible`、`rev_list_objects_edge_flags_stay_on_full_path`、`rev_list_full_path_options_unchanged` |
-| 分支与工作区切换 | `branch`、`switch`、`checkout`、detach、path checkout、远端分支可见性、`switch --guess`/`--no-guess` DWIM、worktree-scoped `switch -`/`checkout -` 分支与 detached previous-target 切换及 fail-closed 缺失/删除来源、未支持 switch flag 的负向路径、符号引用行为；`post-checkout` argv/show-current/already-on/逃逸阀 | 1 | 已实现 | Runner: `cli.branch-switch-checkout`; Cargo: `compat_previous_branch_shortcut`, `compat_libra_hooks_lifecycle` |
-| 工作区恢复与差异 | `diff`（含 P1-08a raw/compact/filter/full-index/prefix review metadata、P1-08b `-S`/`-G` pickaxe，以及 P1-08c bare/regex-valued `--color-words`、`--word-diff-regex`、Myers/MyersMinimal/Patience/Histogram/Anchored 与算法简写）、`restore`（含真实 `--overlay`/`--no-overlay` 切换）、`reset` 的五种模式（P1-07c `--merge`/`--keep` 的精确保留/拒绝/回滚矩阵在 Cargo compat），以及 restore/reset `--pathspec-from-file` 缺失文件、无效 algorithm/`-G` regex 和无效 word regex 的负向路径 | 1 | 已实现 | Runner: `cli.restore-reset-diff`; Cargo: `command_test::test_diff_algorithms`, `command_test::test_diff_word_diff_modes`, `compat_diff_review_options`, `ai_libra_vcs_safety_test`, `compat_noninteractive_history_controls` |
+| 分支与工作区切换 | `branch`、`switch`、`checkout`、detach、path checkout、远端分支可见性、`switch --guess`/`--no-guess` DWIM、worktree-scoped `switch -`/`checkout -` 分支与 detached previous-target 切换及 fail-closed 缺失/删除来源、未支持 switch flag 的负向路径、符号引用行为；`post-checkout` argv/show-current/already-on/逃逸阀 | 1 | 已实现 | Runner: `cli.branch-switch-checkout`; Cargo: `compat_suite::compat_previous_branch_shortcut`, `compat_suite::compat_libra_hooks_lifecycle` |
+| 工作区恢复与差异 | `diff`（含 P1-08a raw/compact/filter/full-index/prefix review metadata、P1-08b `-S`/`-G` pickaxe，以及 P1-08c bare/regex-valued `--color-words`、`--word-diff-regex`、Myers/MyersMinimal/Patience/Histogram/Anchored 与算法简写）、`restore`（含真实 `--overlay`/`--no-overlay` 切换）、`reset` 的五种模式（P1-07c `--merge`/`--keep` 的精确保留/拒绝/回滚矩阵在 Cargo compat），以及 restore/reset `--pathspec-from-file` 缺失文件、无效 algorithm/`-G` regex 和无效 word regex 的负向路径 | 1 | 已实现 | Runner: `cli.restore-reset-diff`; Cargo: `command_test::test_diff_algorithms`, `command_test::test_diff_word_diff_modes`, `compat_suite::compat_diff_review_options`, `compat_suite::compat_noninteractive_history_controls` |
 | 显式 text/eol diff | clean 等价/真实编辑、属性失效、历史对象、读取失败、rename、LFS、symlink、外部驱动及 no-index；plumbing 逐模式 Git 对照与多文件零 OID 缓存隔离 | 1 | Cargo-only，不新增 runner 场景 | Cargo: `command_test::command::diff_test::i1062_`、`command_test::command::diff_plumbing_test::i1062_plumbing_explicit_conversion_matches_git_modes`；SHA-1/SHA-256，Git raw 对照加 `--abbrev=7` 保留既有显示宽度 |
 | 工作流命令 | `stash`、`bisect`、`worktree` 当前参数面及未支持 Git 参数的负向路径 | 1 | 已实现 | `cli.stash-bisect-worktree` |
 | 历史与引用检查 | `tag`、`notes`、`reflog`、`symbolic-ref`、`grep`、`blame`、`describe`、`shortlog` | 1 | 已实现 | `cli.tag-basic`, `cli.notes-smoke`, `cli.reflog-symbolic-ref`, `cli.grep-blame-describe-shortlog` |
-| 离线迁移与备份 | `fast-export` multi-ref/range/tag/notes/quoting、`fast-import` inline/C/R/N/tag 与原子 ref/note 发布、`bundle create --all/--branches/--tags`/checksum/`unbundle`；Libra↔Libra、真实 Git 双向与 SHA-256 | 1 | 已实现（P1-11 独立 Cargo 黑盒 target；真实 Git 缺失时仅 interop 子段 gate skip） | Cargo: `compat_import_export_roundtrip` |
-| 历史编辑 | `merge`（含 P1-07b `-s ours`、`-X ours/theirs`、unrelated histories、CLI shortlog）、`rebase`（含 P1-07a autostash/exec/update-refs/fork-point）、cherry-pick/revert（含 P1-07c last-wins hunk-level `-X`、revert cleanup conflict round-trip）、P2-01 plain-mail `am` replay/continue/skip/abort/interruption rollback，以及 conflict/continue/abort 状态；merge message/post 与 rebase blocking/advisory hook lifecycle、pull-rebase pre hook、JSON 隔离及原子性 | 1 | 已实现 | Runner: `cli.merge-rebase-cherry-revert-smoke`, `cli.merge-conflict-continue`, `cli.rebase-conflict-continue`; Cargo: `compat_noninteractive_history_controls`, `compat_libra_hooks_lifecycle`, `compat_mail_am_basic`, `command_test::test_pull_rebase_runs_pre_rebase_before_moving_local_history` |
-| 邮件 plumbing | P2-02 `mailinfo <msg> <patch> < mail` 的 bounded decode/body+patch split/output safety；P2-03 `format-patch` 的 `-1`/root/config/thread/MIME/diff/upstream suppression 与 Libra↔Git `am` 双向互操作；P2-04 明确 `send-email` 不暴露、不读凭据、不执行 SMTP，产物交给外部 mailer | 1 | 已实现（Cargo 黑盒/文档 contract targets） | Cargo: `compat_mailinfo_basic`, `compat_mail_am_basic`, `compat_format_patch_mail_roundtrip`, `compat_matrix_alignment::send_email_policy_is_explicit_and_non_sending` |
+| 离线迁移与备份 | `fast-export` multi-ref/range/tag/notes/quoting、`fast-import` inline/C/R/N/tag 与原子 ref/note 发布、`bundle create --all/--branches/--tags`/checksum/`unbundle`；Libra↔Libra、真实 Git 双向与 SHA-256 | 1 | 已实现（P1-11 Cargo 黑盒测试；真实 Git 缺失时仅 interop 子段 gate skip） | Cargo: `compat_suite::compat_import_export_roundtrip` |
+| 历史编辑 | `merge`（含 P1-07b `-s ours`、`-X ours/theirs`、unrelated histories、CLI shortlog）、`rebase`（含 P1-07a autostash/exec/update-refs/fork-point）、cherry-pick/revert（含 P1-07c last-wins hunk-level `-X`、revert cleanup conflict round-trip）、P2-01 plain-mail `am` replay/continue/skip/abort/interruption rollback，以及 conflict/continue/abort 状态；merge message/post 与 rebase blocking/advisory hook lifecycle、pull-rebase pre hook、JSON 隔离及原子性 | 1 | 已实现 | Runner: `cli.merge-rebase-cherry-revert-smoke`, `cli.merge-conflict-continue`, `cli.rebase-conflict-continue`; Cargo: `compat_suite::compat_noninteractive_history_controls`, `compat_suite::compat_libra_hooks_lifecycle`, `compat_suite::compat_mail_am_basic`, `command_test::test_pull_rebase_runs_pre_rebase_before_moving_local_history` |
+| 邮件 plumbing | P2-02 `mailinfo <msg> <patch> < mail` 的 bounded decode/body+patch split/output safety；P2-03 `format-patch` 的 `-1`/root/config/thread/MIME/diff/upstream suppression 与 Libra↔Git `am` 双向互操作；P2-04 明确 `send-email` 不暴露、不读凭据、不执行 SMTP，产物交给外部 mailer | 1 | 已实现（Cargo 黑盒和文档契约测试） | Cargo: `compat_suite::compat_mailinfo_basic`, `compat_suite::compat_mail_am_basic`, `compat_suite::compat_format_patch_mail_roundtrip`, `compat_matrix_alignment::send_email_policy_is_explicit_and_non_sending` |
 | 文件级命令与 LFS 本地能力 | `clean`、`rm`、`mv`、`lfs track/untrack/ls-files`、本地 lock 负向路径 | 1 | 已实现 | `cli.clean-rm-mv-lfs-basic` |
 | 其他 CLI 外壳能力 | `open`、root `--json/-J`、`--machine`、`--quiet`、颜色/progress/exit-code-on-warning | 1 | 已实现 | `cli.open-smoke`, `cli.cross-cutting-flags` |
-| 安装器短别名 | IX-01 默认相对 `lba -> libra`、same-version 缺失修复/幂等、`--no-alias`/`LIBRA_NO_ALIAS=1`、既有 regular/foreign symlink 保护、无 symlink 能力回退 | 1 | 已实现（Cargo 驱动 POSIX 完整 installer smoke） | Cargo: `compat_install_alias` |
+| 安装器短别名 | IX-01 默认相对 `lba -> libra`、same-version 缺失修复/幂等、`--no-alias`/`LIBRA_NO_ALIAS=1`、既有 regular/foreign symlink 保护、无 symlink 能力回退 | 1 | 已实现（Cargo 驱动 POSIX 完整 installer smoke） | Cargo: `compat_suite::compat_install_alias` |
 | pkt-line 命令错误边界 | fetch/clone/ls-remote/pull 的 marker 协议错误与普通 IO/网络错误归类；真实空 HTTP advertisement 四命令路径和 clone discovery→fetch POST | 1 | Cargo library 场景已实现；执行证据见 plan-20260901.md PKT-10 | Cargo library: `command::ls_remote::pkt_line_boundary_tests`（25 项；非 cli.* runner scenario） |
 | push receive-pack 状态报告 | 未识别状态行、畸形/截断帧、状态报告缺flush（含空响应及unpack/ng拒绝）、固定诊断及本地tracking引用保持 | 1 | Cargo library场景；实际验收见plan-20260901.md PKT-09 | Cargo library: `command::push::test` 中4个PKT-09具名门（非cli.* runner scenario） |
 | Git/SSH advertisement 读取边界 | 双客户端长度下界/flush/空payload/上限/标头与payload EOF及普通IO/超时分类；真实TCP Git取对象广告与fetch/clone/pull错误转换 | 1 | Cargo library场景；完整命令与SSH清理仍未验证 | Cargo library: `pkt_line_client_` 十个PKT-08具名门（非cli.* runner scenario） |
@@ -252,12 +251,8 @@ git diff --name-only origin/main...HEAD | \
 ```bash
 cargo test --test command_test -- --test-threads=1
 
-cargo test --test compat_stash_subcommand_surface -- --test-threads=1
-cargo test --test compat_bisect_subcommand_surface -- --test-threads=1
-cargo test --test compat_worktree_delete_dir -- --test-threads=1
-cargo test --test compat_checkout_alias_help -- --test-threads=1
+cargo test --test compat_suite -- --test-threads=1
 cargo test --test compat_matrix_alignment -- --test-threads=1
-cargo test --test compat_branch_lossy_wrapper_guard -- --test-threads=1
 ```
 
 通过标准：全部 green，无 skip/fail。
@@ -267,12 +262,12 @@ cargo test --test compat_branch_lossy_wrapper_guard -- --test-threads=1
 Code UI / `test-provider` 矩阵已随 plan-20260920 RC-23 删除。留下未知命令针与 KEEP session/hardening。
 
 ```bash
-cargo test --test code_cli_dispatch_test -- --test-threads=1
-cargo test --test code_provider_resolution_test -- --test-threads=1
-cargo test --test ai_session_jsonl_test -- --test-threads=1
-cargo test --test ai_hardening_contract_test -- --test-threads=1
-cargo test --test ai_command_safety_test -- --test-threads=1
-cargo test --test ai_file_undo_test -- --test-threads=1
+cargo test --test misc_core_suite code_cli_dispatch_test:: -- --test-threads=1
+cargo test --test misc_core_suite code_provider_resolution_test:: -- --test-threads=1
+cargo test --test agent_ai_suite ai_session_jsonl_test:: -- --test-threads=1
+cargo test --test agent_ai_suite ai_hardening_contract_test:: -- --test-threads=1
+cargo test --test agent_ai_suite ai_command_safety_test:: -- --test-threads=1
+cargo test --test agent_ai_suite ai_file_undo_test:: -- --test-threads=1
 ```
 
 通过标准：全部 green。
@@ -308,11 +303,12 @@ OpenCode CLI → Session/Checkpoint 的采集验收只在操作者本机手工�
 LIBRA_RUN_LOCAL_AGENTS=1 \
 LIBRA_LOCAL_AGENT_SET=opencode \
 LIBRA_OPENCODE_NATIVE_BINARY=/absolute/path/to/reviewed/opencode \
-cargo test --test agent_local_capture_smoke_test \
-  local_capture_smoke_opencode_macos -- --ignored --exact --test-threads=1
+cargo test --test agent_ai_suite \
+  agent_local_capture_smoke_test::local_capture_smoke_opencode_macos \
+  -- --ignored --exact --test-threads=1
 ```
 
-受控 OpenCode hook 采集（含拒绝写入负例）与混合重放契约可在本机另以 `cargo test --test agent_lifecycle_event_test opencode_ -- --ignored --test-threads=1`、`cargo test --test agent_lifecycle_event_test hook_public_contract_byte_compat_matrix -- --ignored --exact --test-threads=1`、`cargo test --test agent_hook_crash_test capture_coordinator_native_replay_matrix -- --ignored --exact --test-threads=1` 验证。OpenCode import CLI 的前置拒绝门本机运行：`cargo test --test agent_import_test agent_import_confirmation_precedes_opencode_export -- --ignored --exact`。lib 内经合成 exporter 验证 Session/Checkpoint 契约的 `opencode_extraction_no_consumer_keeps_pending_without_checkpoint`（无 ready consumer 时 zero completed checkpoint、receipt 保持 pending）、`export_stage_releases_runner_lease_on_every_exit` 和三 provider `live_checkpoint_metadata_shape_is_stable` 也须本机显式 `--ignored` 运行；其独立入口要求先 `cargo build --bin libra`，避免把缺辅助二进制的失败误记为功能失败。Linux bridge 内容链由用户后验：`cargo test --features test-live-agent --test agent_opencode_bridge_test -- --ignored --nocapture --test-threads=1`；若缺可信可用 bwrap 而打印 `skipped`，只能记 UNRUN，不能记 PASS。CI 仍运行不建立 OpenCode Session 的解析、密码学、沙箱单元及静态契约守卫；只写 frame log 的插件模板测试不作 Session/Checkpoint 验收。
+受控 OpenCode hook 采集（含拒绝写入负例）与混合重放契约可在本机另以 `cargo test --test agent_ai_suite agent_lifecycle_event_test::opencode_ -- --ignored --test-threads=1`、`cargo test --test agent_ai_suite agent_lifecycle_event_test::hook_public_contract_byte_compat_matrix -- --ignored --exact --test-threads=1`、`cargo test --test agent_ai_suite agent_hook_crash_test::capture_coordinator_native_replay_matrix -- --ignored --exact --test-threads=1` 验证。OpenCode import CLI 的前置拒绝门本机运行：`cargo test --test agent_ai_suite agent_import_test::agent_import_confirmation_precedes_opencode_export -- --ignored --exact`。lib 内经合成 exporter 验证 Session/Checkpoint 契约的 `opencode_extraction_no_consumer_keeps_pending_without_checkpoint`（无 ready consumer 时 zero completed checkpoint、receipt 保持 pending）、`export_stage_releases_runner_lease_on_every_exit` 和三 provider `live_checkpoint_metadata_shape_is_stable` 也须本机显式 `--ignored` 运行；其独立入口要求先 `cargo build --bin libra`，避免把缺辅助二进制的失败误记为功能失败。Linux bridge 内容链由用户后验：`cargo test --features test-live-agent --test agent_opencode_bridge_test -- --ignored --nocapture --test-threads=1`；若缺可信可用 bwrap 而打印 `skipped`，只能记 UNRUN，不能记 PASS。CI 仍运行不建立 OpenCode Session 的解析、密码学、沙箱单元及静态契约守卫；只写 frame log 的插件模板测试不作 Session/Checkpoint 验收。
 
 2026-10-13 在 `5cafe322` 基线上，显式本机运行 `opencode_extraction_failure_continues_checkpoint` 仍为 **FAIL**：报 `reasoning source preparation has no ready capture consumer; keep the receipt pending and retry after the consumer is available`；该用例待后续卡复核，不计 OpenCode 本机全套验收通过。默认 CI 中保留的 `opencode_rejected_runner_sources_release_export_leases` 仅验证 `agent_export_job` 租约拒绝，不调用 OpenCode CLI/exporter，也不写 Session/Checkpoint。
 
@@ -577,16 +573,15 @@ runtime:
 
 ```
 ## Test Plan
-- New:      <target>::<fn>  // e.g. code_cli_dispatch_test::libra_code_is_unknown
-- Modified: <target>::<fn>
-- Deleted:  <target>::<fn>
+- New:      <target>::<test-path>  // e.g. misc_core_suite::code_cli_dispatch_test::libra_code_is_unknown
+- Modified: <target>::<test-path>
+- Deleted:  <target>::<test-path>
 - Waves run locally: 0, 1, 2 (+ 4 if applicable)
 - jsonl summary: <inline ≤ 50 KB, or GitHub artifact URL>
 - Commit SHA at run time: <sha>
 ```
 
-**测试引用统一用三段式** `<cargo --test 名>::<test_fn 名>`。
-文件路径仅作辅助；rename/refactor 不影响三段式 ID。
+**测试引用使用** `<cargo --test 名>::<libtest 完整测试名>`。完整测试名包括模块前缀（如有）。文件路径仅作辅助。
 
 ### 9.2 Reviewer 行为约束
 
@@ -633,7 +628,7 @@ quarantined_at   = "<YYYY-MM-DD>"
 
 `cargo test --test compat_matrix_alignment integration_test_plan_references_existing_targets_and_features -- --exact` 执行以下校验：
 
-1. 计划里所有 `--test <name>` 必须对应 `tests/<name>.rs` 或 `Cargo.toml [[test]]` 条目。
+1. 计划里的 `--test <name>` 必须对应 `Cargo.toml` 注册的 `[[test]]` 名称；按模块筛选时使用聚合入口中的模块路径。
 2. 计划里所有 `--features <flag>` 必须出现在 `Cargo.toml [features]`。
 3. 计划里所有 `LIBRA_*` / `*_API_KEY` / `*_BASE_URL` env 名必须出现在 `.env.test.example`（`LIBRA_TEST_*` 由本计划自身引入，豁免）。
 4. `flaky_quarantine.toml` 里每条 `test` 三段式必须可解析为现有测试。

@@ -2136,7 +2136,7 @@ codex_capture_local_test -- --ignored --test-threads=1` and the companion
 provide no acceptance evidence.
 
 The revised legacy Codex boundary case is also operator-local:
-`cargo test --features test-live-agent --test agent_checkpoint_redaction_test capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
+`cargo test --features test-live-agent --test agent_ai_suite agent_checkpoint_redaction_test::capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
 
 Empty semantic turns omitted by the frozen V1 projection do not shift another turn's retained thinking. Surviving source slices follow their original turns when ordinals are renumbered. Thinking from an omitted turn is preserved once with the first ordinary checkpoint, with `turn_attribution_unproven=true` and `partial=true`; this does not claim that the text belongs to that checkpoint's semantic turn.
 
@@ -2218,7 +2218,7 @@ export creates no raw-access audit. Run the synthetic reader cases locally with
 `cargo test --features test-live-agent --test codex_capture_local_test codex_legacy_ -- --ignored --test-threads=1`.
 They do not prove live model capture, and are excluded from CI.
 Run the separate local legacy revision and cursor repair case with
-`cargo test --locked --features test-live-agent --test agent_doctor_repair_test codex_legacy_ -- --ignored --test-threads=1`.
+`cargo test --locked --features test-live-agent --test agent_ai_suite agent_doctor_repair_test::codex_legacy_ -- --ignored --test-threads=1`.
 
 
 ## Codex terminal budget (CX-02 development)

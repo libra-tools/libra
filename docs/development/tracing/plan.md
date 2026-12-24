@@ -372,7 +372,7 @@ A6.5 的 `agent_local_capture_smoke_test` 必须把上面的 shell 流程固化�
 LIBRA_RUN_LOCAL_AGENTS=1 \
 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode \
 LIBRA_KEEP_LOCAL_AGENT_SMOKE=1 \
-cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1
+cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1
 ```
 
 环境变量语义：
@@ -509,7 +509,7 @@ harness 硬性要求：
 **验证**：
 
 - [x] `cargo test --test compat_matrix_alignment`（Task 0.3 完成前预期失败，不得据此标记本卡完成）
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 
 **依赖**：Task 0.1、0.3、0.4（0.3 未完成时本卡验证命令必失败；0.4 未完成时跨文档事实源仍不干净）。
 
@@ -538,7 +538,7 @@ harness 硬性要求：
 
 **验证**：
 
-- [x] `cargo test --test compat_agent_docs_contract`
+- [x] `cargo test --test compat_suite compat_agent_docs_contract::`
 - [x] `cargo test --test compat_matrix_alignment`（须 agent.md 与 integration-test-plan.md 两类断链都重指后才可跑绿）
 - [x] `LIBRA_SKIP_WEB_BUILD=1 cargo check --all-targets`（确认无 `include_str!` 断链）
 - [x] `! rg -n "docs/development/commands/(agent|code)\.md" src tests Cargo.toml COMPATIBILITY.md AGENTS.md docs/commands docs/development/commands template`（否定断言，期望零命中；本卡完成前预期失败——2026-07-04 实测该范围 29 处命中/约 25 个文件。豁免的 plan.md、memory.md、internal 文档与 sql 迁移不在扫描范围，分别由本卡豁免声明、A9、Task 0.4 承接；原 `docs` 全域扫描因命中上述豁免文件永不可跑绿，已废弃）
@@ -645,8 +645,8 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test compat_agent_capability_matrix_pin`
-- [x] `cargo test --test compat_agent_architecture_guard`
+- [x] `cargo test --test compat_suite compat_agent_capability_matrix_pin::`
+- [x] `cargo test --test compat_suite compat_agent_architecture_guard::`
 - [x] `cargo test --lib observed_agents`
 
 **依赖**：Task 0.1、0.2、0.3、0.4（0.3 未完成时 `cargo test --all` 编译失败，任何任务的验收命令均不可执行；0.4 未完成时 source-of-truth 文档仍可能指向旧路径）。
@@ -724,8 +724,8 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_rpc_external_test`
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test agent_ai_suite agent_rpc_external_test::`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 - [x] fake binary fixture 覆盖 protocol mismatch、timeout、oversize、stderr flood、env echo、PATH conflict。
 
 **依赖**：Task A1；可与 A2 并行，但合并前需 rebase 到同一 registry。
@@ -769,9 +769,9 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_lifecycle_event_test`（5 用例）
-- [x] crash 回归落点为独立 target：`cargo test --test agent_hook_crash_test`（3 用例，fn 名 `hook_handler_killed_mid_ingest_leaves_no_partial_write` 等）
-- [x] `cargo test --test agent_checkpoint_redaction_test`（2 用例）
+- [x] `cargo test --test agent_ai_suite agent_lifecycle_event_test::`（5 用例）
+- [x] crash 回归落点为独立 target：`cargo test --test agent_ai_suite agent_hook_crash_test::`（3 用例，fn 名 `hook_handler_killed_mid_ingest_leaves_no_partial_write` 等）
+- [x] `cargo test --test agent_ai_suite agent_checkpoint_redaction_test::`（2 用例）
 - [x] `cargo test --test command_test agent`
 - [x] `rg -n "provider_name_for|find_provider\\(|ObservedAgentHooks" src/internal/ai src/command/agent` 不再出现独立字符串事实源（零命中）。
 - [x] 追加 target：`agent_hook_span_test`（3）、`agent_enable_install_path_test`（2），均入 `tests/INDEX.md`。
@@ -821,11 +821,11 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_checkpoint_export_test`（10 用例）
+- [x] `cargo test --test agent_ai_suite agent_checkpoint_export_test::`（10 用例）
 - [x] `cargo test --test command_test agent_checkpoint_rewind`
 - [x] `cargo test --test command_test agent_checkpoint_rewind -- --list` 列出行为用例（接线证据见上）。
 - [x] `EXPLAIN QUERY PLAN` 断言命中分页索引（unit 层 SQL 构造器 + E2E 真库双层，均断言无 TEMP B-TREE/SCAN）。
-- [x] `cargo test --test db_migration_test`（21→22 pin + round-trip）
+- [x] `cargo test --test storage_core_suite db_migration_test::`（21→22 pin + round-trip）
 - [x] 追加 target：`agent_checkpoint_reader_test`（8）、`agent_doctor_repair_test`（8）、`agent_checkpoint_span_test`（1）、`agent_clean_span_test`（1），均入 `tests/INDEX.md`。
 
 **依赖**：Task A1、A4。
@@ -864,8 +864,8 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_transcript_intelligence_test`
-- [x] `cargo test --test agent_checkpoint_redaction_test extractor_warning_does_not_include_secret_owner_or_prompt`
+- [x] `cargo test --test agent_ai_suite agent_transcript_intelligence_test::`
+- [x] `cargo test --test agent_ai_suite agent_checkpoint_redaction_test::extractor_warning_does_not_include_secret_owner_or_prompt`
 
 **依赖**：Task A1、A3、A5（A4 经 A5 传递依赖，与 §2 依赖图一致）。
 
@@ -906,7 +906,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1`
+- [x] `LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1`
 - [x] 排障时可加 `LIBRA_KEEP_LOCAL_AGENT_SMOKE=1 LIBRA_LOCAL_AGENT_TIMEOUT_SECS=180` 保留 evidence；保留目录视为敏感，不提交。
 - [x] `libra agent list --json`
 - [x] `libra agent session list --json`
@@ -953,11 +953,11 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_review_workflow_test`
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test agent_ai_suite agent_review_workflow_test::`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 - [x] `cargo test --test compat_matrix_alignment`
-- [x] `cargo test --test compat_help_examples_banner`
-- [x] `cargo test --test compat_command_docs_examples_section`
+- [x] `cargo test --test compat_suite compat_help_examples_banner::`
+- [x] `cargo test --test compat_suite compat_command_docs_examples_section::`
 - [x] `cargo test --lib cli::tests::root_after_help_lists_every_visible_command`
 - [x] stress test 覆盖 slow reviewer、stderr flood、cancel during pending output。
 
@@ -1005,11 +1005,11 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_investigate_workflow_test`
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test agent_ai_suite agent_investigate_workflow_test::`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 - [x] `cargo test --test compat_matrix_alignment`
-- [x] `cargo test --test compat_help_examples_banner`
-- [x] `cargo test --test compat_command_docs_examples_section`
+- [x] `cargo test --test compat_suite compat_help_examples_banner::`
+- [x] `cargo test --test compat_suite compat_command_docs_examples_section::`
 - [x] `cargo test --lib cli::tests::root_after_help_lists_every_visible_command`
 - [x] 测试覆盖 max-turns、quorum reached、no-new-findings stalled、agent failure pause、continue resume、cancel cleanup。
 
@@ -1049,10 +1049,10 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test agent_audit_log_test`（新增 target，注册 `Cargo.toml` + `tests/INDEX.md`）
-- [x] `cargo test --test agent_checkpoint_export_test allow_raw_gate`
-- [x] `cargo test --test db_migration_test`
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test agent_ai_suite agent_audit_log_test::`（新增 target，注册 `Cargo.toml` + `tests/INDEX.md`）
+- [x] `cargo test --test command_test command::agent_checkpoint_export_test::allow_raw_gate -- --exact`
+- [x] `cargo test --test storage_core_suite db_migration_test::`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 
 **依赖**：Task A5、A6。findings GC 子项另前置 A7/A8（run-state/findings 结构由其创建）；A7/A8 未动工时该子项按验收条款显式 deferred（由 A9 release notes 说明），不阻塞本卡其余项。
 
@@ -1090,10 +1090,10 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test compat_agent_docs_contract`
-- [x] `cargo test --test compat_agent_run_non_exhaustive_guard`
+- [x] `cargo test --test compat_suite compat_agent_docs_contract::`
+- [x] `cargo test --test compat_suite compat_agent_run_non_exhaustive_guard::`
 - [x] `cargo test --test compat_matrix_alignment`
-- [x] `cargo test --test compat_error_codes_doc_sync`
+- [x] `cargo test --test compat_suite compat_error_codes_doc_sync::`
 - [x] `! rg -n "\]\(\.\./agent\.md\)|\]\(\.\./web-only\.md\)|\]\(\.\./code-agent-runtime\.md\)" docs/development/tracing/agent.md docs/development/tracing/code.md docs/development/internal/code-agent-runtime.md`（否定断言，期望零命中；与 `agent.md` 验收命令同式）
 - [x] `test ! -d src/internal/ai/claudecode && ! rg -n "src/internal/ai/claudecode" src`（代码树否定断言，期望零命中。docs/tests 不纳入扫描：2026-07-04 实测 docs/tests 中全部 8 处命中均为计划要求保留的移除性表述——含 `tests/compat/agent_docs_contract.rs:33` 反而断言 agent.md 必须包含该路径字符串——原全范围扫描永不可跑绿）
 - [x] `cargo +nightly fmt --all --check`
@@ -1179,7 +1179,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 **验证**：
 
 - [x] `rg -n "validate_mode_args|reject_non_tui_flags|CodeUi|HeadlessCodeRuntime|LibraMcpServer|TracingAuditSink|SessionStore" src/command/code.rs src/internal/ai`
-- [x] `cargo test --test code_cli_dispatch_test -- --list`
+- [x] `cargo test --test misc_core_suite code_cli_dispatch_test:: -- --list`
 - [x] `cargo test --test compat_matrix_alignment -- --list`
 
 **依赖**：Agent A-F5（只读核对可在 A-F4 通过后并行启动；但因 A9 会改动 docs/commands、tests/INDEX.md、COMPATIBILITY.md 等审计面，差距清单必须在 C2 开工前按 Agent 阶段最终 HEAD 复核一次）。
@@ -1207,7 +1207,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 
 **验证**：
 
-- [x] `cargo test --test code_cli_dispatch_test`
+- [x] `cargo test --test misc_core_suite code_cli_dispatch_test::`
 - [x] `cargo test --lib code::tests::rejects_web_flags_in_stdio_mode`（fn 已存在于 `src/command/code.rs:4342`；完整路径为 `command::code::tests::…`，子串过滤即可命中）
 - [x] `cargo test --lib code::tests::rejects_explicit_plan_mode_true_for_non_codex_provider`（fn 已存在于 `src/command/code.rs:4712`）
 
@@ -1315,7 +1315,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 **验证**：
 
 - [x] `cargo test --features test-provider --test code_resume_test -- --test-threads=1`（真实用例逐项 feature 门控，裸跑只过 1 个跳过占位测试）
-- [x] `cargo test --test ai_session_jsonl_test`
+- [x] `cargo test --test agent_ai_suite ai_session_jsonl_test::`
 - [x] `cargo test --test ai_code_ui_projection_test`
 - [x] `cargo test --test ai_goal_resume_test`
 
@@ -1383,7 +1383,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 - [x] `cargo test --test code_tool_acl_test`
 - [x] `cargo test --features test-provider --test code_ui_remote_approval_matrix -- --test-threads=1`（真实用例逐项 feature 门控，裸跑只过 1 个跳过占位测试）
 - [x] `cargo test --test ai_subagent_worktree_readonly_test`
-- [x] `cargo test --test compat_all_production_unwrap_guard`
+- [x] `cargo test --test compat_suite compat_all_production_unwrap_guard::`
 
 **依赖**：C1；若解锁 Agent fix path，还依赖 A7/A8。
 
@@ -1415,7 +1415,7 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 **验证**：
 
 - [x] `cargo test --test compat_matrix_alignment`
-- [x] `cargo test --test code_cli_dispatch_test`
+- [x] `cargo test --test misc_core_suite code_cli_dispatch_test::`
 - [x] `cargo test --test code_provider_boot_test`
 - [x] `cargo test --features test-provider --test code_mcp_dual_entry_test -- --test-threads=1`
 - [x] `cargo test --features test-provider --test code_resume_test -- --test-threads=1`
@@ -1495,26 +1495,26 @@ AG-16..AG-23 + A6.5 + A8.5/AG-24a -> AG-24 docs/tests/compat/release closeout ->
 Agent 阶段完成后至少运行：
 
 ```bash
-cargo test --test compat_agent_docs_contract
-cargo test --test compat_agent_run_non_exhaustive_guard
-cargo test --test compat_agent_capability_matrix_pin
-cargo test --test compat_agent_architecture_guard
-cargo test --test agent_rpc_external_test
-cargo test --test agent_lifecycle_event_test
-cargo test --test agent_checkpoint_redaction_test
-cargo test --test agent_checkpoint_export_test
-cargo test --test agent_transcript_intelligence_test
-LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1
-cargo test --test agent_review_workflow_test
-cargo test --test agent_investigate_workflow_test
-cargo test --test agent_audit_log_test
+cargo test --test compat_suite compat_agent_docs_contract::
+cargo test --test compat_suite compat_agent_run_non_exhaustive_guard::
+cargo test --test compat_suite compat_agent_capability_matrix_pin::
+cargo test --test compat_suite compat_agent_architecture_guard::
+cargo test --test agent_ai_suite agent_rpc_external_test::
+cargo test --test agent_ai_suite agent_lifecycle_event_test::
+cargo test --test agent_ai_suite agent_checkpoint_redaction_test::
+cargo test --test agent_ai_suite agent_checkpoint_export_test::
+cargo test --test agent_ai_suite agent_transcript_intelligence_test::
+LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1
+cargo test --test agent_ai_suite agent_review_workflow_test::
+cargo test --test agent_ai_suite agent_investigate_workflow_test::
+cargo test --test agent_ai_suite agent_audit_log_test::
 cargo test --test command_test agent
 ```
 
 声明 Agent 第一期完成前，还必须在本机运行真实 agent 采集 smoke：
 
 ```bash
-LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1
+LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1
 libra agent list --json
 libra agent session list --json
 libra agent checkpoint list --json
@@ -1524,13 +1524,13 @@ libra agent doctor --json
 排障时可临时保留本地 evidence：
 
 ```bash
-LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode LIBRA_KEEP_LOCAL_AGENT_SMOKE=1 LIBRA_LOCAL_AGENT_TIMEOUT_SECS=180 cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1
+LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode LIBRA_KEEP_LOCAL_AGENT_SMOKE=1 LIBRA_LOCAL_AGENT_TIMEOUT_SECS=180 cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1
 ```
 
 Code 阶段完成后至少运行：
 
 ```bash
-cargo test --test code_cli_dispatch_test
+cargo test --test misc_core_suite code_cli_dispatch_test::
 cargo test --test code_provider_boot_test
 cargo test --features test-provider --test code_mcp_dual_entry_test -- --test-threads=1
 cargo test --features test-provider --test code_resume_test -- --test-threads=1
@@ -1565,10 +1565,10 @@ cargo +nightly fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all
 cargo test --test compat_matrix_alignment
-cargo test --test compat_error_codes_doc_sync
-cargo test --test compat_all_production_unwrap_guard
-cargo test --test compat_help_examples_banner
-cargo test --test compat_command_docs_examples_section
+cargo test --test compat_suite compat_error_codes_doc_sync::
+cargo test --test compat_suite compat_all_production_unwrap_guard::
+cargo test --test compat_suite compat_help_examples_banner::
+cargo test --test compat_suite compat_command_docs_examples_section::
 cargo test --lib cli::tests::root_after_help_lists_every_visible_command
 ```
 
@@ -1592,7 +1592,7 @@ cargo test --lib cli::tests::root_after_help_lists_every_visible_command
 | 2026-07-05 | Task A4（AG-19 lifecycle dispatcher + hook providers） | 完成 | 0.18.6 | 本行所在提交 | **lifecycle**：`SubagentStart`/`SubagentEnd` 末尾追加（`event_id()` 序数稳定 + 序数 pin 测试）+ `#[non_exhaustive]`；`subagent_events` metadata 投影（capped）；phase 机保活。**字符串桥删除**：`find_provider`/`provider_name_for`/`SUPPORTED_PROVIDER_NAMES` 全删，dispatch 一律 `AgentKind`→registry→`as_hooks()`（`StablePromotedSpec` 增 `hooks` 字段）；gemini 仅卸载通道改类型化单例直引 + 双 hook 入口（`hooks gemini`/`agent hooks gemini`）ingest-reject-with-hint；§775 rg 零命中。**dispatcher**：`agent.hook.ingest`/`agent.redaction.apply` spans（必带/禁止字段 fake-sink 3 用例，独立二进制）；unknown event name skip-and-log（`recognizes_event`，四 provider 名表）；owner filtering first-writer-wins（pre-upsert 快路径 + checkpoint 前 post-upsert 复确认，`ORDER BY rowid ASC` 保单调——race 回归测试实测抓到秒级时间戳 + 字典序 tiebreak 的非单调双写并修复，15 轮压测绿）；redaction 扩至 prompt/assistant_message/tool_input/tool_response。**providers**：codex（上游 codex-cli 0.142.4 实测 + rust-v0.142.4 源码逐字节核对：用户级 hooks.json + `[hooks.state]` trusted_hash 自算安装、位置键重算、config.toml 字节保持段编辑器（CRLF byte-for-byte pin）、trust-gap 计数 + SessionStart banner（双入口）、稳定调用面 `libra hooks codex <verb>` 路由 AgentTraces、SubagentStart/Stop 原生转发，单测 21）+ opencode（1.17.13 实测：`.opencode/plugin/libra-hooks.js` 标记托管插件、双目录去重、事件映射含 session.idle→TurnEnd Libra 侧推断标注，单测 11）；registry 行翻转 + `compat_agent_capability_matrix_pin` 同 PR 更新。**测试**：新增 5 个 target 共 18 用例（lifecycle 7 / redaction 3 / span 3 / crash 3 / install-path 2，全入 INDEX）+ `LIBRA_TEST_HOOK_PANIC_AFTER_READ` 测试旋钮（读取+校验后、DB 写入前）；`ingest_agent_traces_payload` 升 pub（注明非稳定 API）供 span 测试。**文档**：agent.md「OpenCode 安装流程契约」「Codex 捕获目标契约」同 PR 以实测证据重写（含 trusted_hash 算法、静默跳过、`--pure` 盲区、stdin 挂起注记），settings 表 gate 行、docs/commands/{agent,hooks}.md + zh-CN 同步。codex review 两轮（rescue 线程）：R1 FAIL——owner 非原子（真缺陷，两层修复）、CRLF 损坏（**实测反驳**：split('\n') 保 \r，pin 测试作证）、`agent hooks gemini` 仍可摄入（修复 + 双入口 pin）、三处边界测试缺口（补齐，其中 race 测试当场再抓到我第一版修复的非单调洞）→ **R2 VERDICT: PASS**（rowid 单调性论证经 sql/迁移与 clean 路径核验）。已知遗留（A5/A9 归置）：claude 安装 hook 仍走 AiIntent 面（`hooks claude`）而非 AgentTraces——两 ref 双入口漂移已在卡内记录 |
 | 2026-07-05 | Task A5（AG-20 checkpoint export / lazy transcript IO / doctor / prune） | 完成 | 0.18.7 | c073fcc（step-0 v1 fixture，改 writer 前先行提交）+ 本行所在提交（实现） | **writer**：E4-libra 六 entry tree（metadata v2 +model / manifest 自描述 / events/lifecycle.jsonl E3 canonical / transcript/<agent_kind>.jsonl / redaction_report.json / content_hash.txt=sha256 前缀、覆盖域 metadata,lifecycle_events,transcript,redaction_report 按序拼接、分块不变量、reader 容裸 hex）；E5 chunker（50MiB+测试旋钮、.001 后缀、line-safe、单行超限硬错）；catalog 幂等（CAS→traces_commit 探测→INSERT ON CONFLICT 兜底）；metadata_kv in-flight marker（TTL 10min，stage a→d）；`agent.checkpoint.write` span。**migration** 2026070802（分页索引 + 非唯一 traces_commit 索引——唯一索引会 brick 历史重复行；编号须超既存 max 2026070801 非按日历）。**readers**：keyset 分页（默认 50/cap500/base64 v1:<ts>:<id>/next_cursor；排序 (ts DESC,id ASC) 配索引，EXPLAIN 双层断言无 SCAN/TEMP B-TREE）；show 布局分类 e4-libra/legacy-v1/unknown、manifest-first、transcript 仅 stat。**doctor**：三类检测+--repair（class-1 含 E4 sidecar 全图扫描 sweep_e4_checkpoint_objects；class-2 ref 走链+v1/v2 metadata 双解析+marker 豁免+幂等插入；class-3 ref-side 目标+manifest byte_len 尺寸（transcript payload 永不读取，无 byte_len 即跳过并提示修 manifest）+行漂移（错误 o_type/o_size）原地 UPDATE 修复；stale_catalog_row 不再抑制 class-3——单次 --repair 双修）；legacy-v1 计数豁免；gemini remnant 提示；`agent.doctor.repair` span。**prune+push**：live marker 全局 fail-closed + ref-vs-catalog fail-closed（提示 doctor --repair）逐 CAS 重试复查；prune 事务内保守独占 OID object_index 清理；`agent.clean.prune` span；`agent push` 记录已推 tip、`--force-rewrite`=force-with-lease Exact（无 tip fail-closed；跨机改写被 lease 拦截，E2E 证明）——方案 (a) 无新错误码。**测试**：13 个新/扩 target 用例群（export 10/reader 8/doctor 13/span 1+1/clean+push+checkpoint 命令组）全绿；孤儿 agent_checkpoint_test 接线（--list 行为用例证据）；migration pin 21→22（含 migration.rs:869 内嵌 pin）。**修复途中发现**：RpcAgent spawn ETXTBSY 竞态加有界重试；3 个 opencode settings chdir 单测补 #[serial]（未串行 chdir 是 lib 套件既有 flake 源——审计发现 rebase/push/publish/sparse/sequencer/layer/obliteration/util 约 21 处存量未串行 chdir 测试，遗留 A9 收编）。codex review 六轮（runtime 中途损坏：PATH libra 旧 schema + bwrap loopback EPERM → 改直连 codex exec + 预转储 diff 文件接地）：R1/R2 blocked→FAIL 1P1（doctor 漏 E4 sidecar 图）→修→R3 FAIL 2P1（class-3 被 stale 抑制致双跑修复；read_raw 读 transcript 尺寸违 metadata-first）→修→R4 residual（无 byte_len 的 transcript 仍会读）→修→R5 escalate（存量行 o_type/o_size 漂移不检不修）→修+回归→**R6 VERDICT: PASS 零发现**。质量门禁：fmt/clippy -D warnings/`cargo test --all` 154 target 全绿（TEST-EXIT 0） |
 | 2026-07-05 | Task A6（AG-21 transcript intelligence / skill events） | 完成 | 0.18.8 | 本行所在提交 | **extract.rs（新）**：三 adapter 纯解析器（claude session JSONL / codex rollout JSONL / opencode JSON export）投影 prompts/model/token/modified-files/subagent/skill；`map_e6_token_usage_full` 返回 `E6TokenUsage{summary,api_call_count,subagent_tokens}` 消费全部 6 个 E6 冻结 wire key（cached=creation+read、total=input+output 计算、count/subagent 显式承载不丢弃）；E7 curated registry（claude `/review`,`/security-review`,`/simplify`；codex/opencode `/review`）。**adapter 接线**：`ClaudeCodeObservedAgent` 全能力面（analyzer/prompt/token/model/subagent/skill 六 `as_*` override + trait impl）；`StablePromotedAgent` 按 kind 门控只对 codex/opencode 暴露 prompt/token/model/skill（非首批 kind 保持 None，E9）；registry 行 `CLAUDE_CODE_CAPS`/`HOOKS_AND_TOKENS`，capability pin 一致性断言（row.capabilities==declared_capabilities()）守恒。**writer 集成（runtime.rs `build_extraction_metadata`）**：fail-open（无 adapter/无 transcript→present:false partial:true+warning；单 extractor 失败→warning+partial，其余仍记录）；**全部 transcript-derived 字符串落 metadata 前经 Redactor 脱敏**（model/modified_files/skill_events 递归 JSON 脱敏 + warnings 脱敏）；prompt 正文不落盘（只落 prompt_count）；raw transcript 仅在栈内、永不持久化；additive 于 metadata schema v2；api_call_count + 通用路径 subagent_token_usage 持久化（`!contains_key` 防对 claude 双写）。**测试**：`agent_transcript_intelligence_test` 6 用例（四规格名 + 通用 E6 count/subagent + 非首批零能力）；`extract.rs` lib 6 单测（E6 全键 pin + 各格式 + 空/垃圾 fail-open）；`agent_checkpoint_redaction_test` 新增 2 E2E（extractor warning 无 secret/owner/prompt + derived model/file_path 脱敏——真 hook ingest→checkpoint show --json 断言 token/prompt 缺席、partial:true、count-only warning、prompt_count only、字段脱敏后仍在证明过脱敏而非丢弃）；`runtime.rs` 新增 metadata-level 单测（build_extraction_metadata 通用路径 subagent_token_usage/api_call_count 持久化 + claude accessor 不双写）；fixtures 带溯源 MANIFEST（agent slug/CLI 版本/日期/构造法）。codex review 四轮：R1 FAIL 2 P1（derived 字符串 model/file_path 未脱敏落 metadata 泄密路径；E6 mapper 丢 api_call_count/subagent_tokens）→ 修（全 derived 字符串脱敏 + E6TokenUsage 全键 + E2E secret-in-derived 回归）→ R2 FAIL（通用路径 subagent_tokens 折入 summary 但 metadata 未持久化——codex/opencode 无 as_subagent_aware_extractor）→ 修（format_summary 块 !contains_key 守卫持久化 subagent_usage）→ R3 FAIL（要 metadata-level 回归而非仅 extract_codex 单测）→ 补 runtime 私有 fn 测试驱动 build_extraction_metadata → **R4 VERDICT: PASS 零缺陷**。质量门禁：fmt/clippy 全绿；`cargo test --all` 4 失败为 PR #423 上游 status/checkout/rebase 回归（clean init 现 list .libraignore untracked→exit-code 1，与 A6 触达文件完全不相交，§0.4 豁免）。并发注意：`orchestrator/workspace.rs` 的 in-flight 改动为并发 session 产物，本卡用显式 `libra add` 仅提交 A6 文件、不带入 |
-| 2026-07-05 | Task A6.5（Agent 第一期本地三 Agent 采集 smoke） | 完成 | 0.18.9 | a66c4aa + c7f7635 | **实施**：`tests/agent_local_capture_smoke_test.rs`（3 个 per-agent `#[ignore]`+`#[serial]` test）+ driver `tests/harness/agent_local_capture.rs`（注册进 harness mod；顶层 tests/ 自动发现，无需 `[[test]]`——Cargo.toml 零改动）。§0.3 全流程固化：preflight（which + `--version` + 只读登录检查，evidence 只留 redacted boolean/exit code——`claude auth status` 输出含 email/org 从不落盘）、pinned `$LIBRA_BIN` 副本+sha256、per-agent 隔离（codex=隔离 CODEX_HOME，复制 auth.json + config.toml 剥离 `[hooks.state]`，真实 `~/.codex` 零写入；claude/opencode=真实 HOME + 项目本地 capture 配置）、user-config 预置+preinstall 快照、hook command pinned 绝对路径断言、真实会话（进程组 SIGKILL 超时；agent 非零退出仅 advisory——claude `--max-budget-usd` 撞帽后置非零为实测行为，门禁在 Libra 侧捕获断言）、session/checkpoint list、`checkpoint show` metadata-first（断言输出不含 prompt/回复正文）、`session show`、traces ref rev-list 可达、doctor findings 空、§0.3.5 卸载 smoke（语义恢复 vs preinstall 快照 + installed=false + 二次幂等 + 数据留存）、evidence 0700/0600 + redacted summary（默认全删，KEEP=1 留存并打敏感警告）。**真实验收（本机，最终二进制单次全量跑绿 193s）**：`LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1` → 3 passed（claude 2.1.201：state=stopped、2 checkpoints、transcript 14969B、extraction ✓；codex 0.142.4：transcript 33166B、extraction ✓；opencode 1.17.13：lifecycle-only——plugin envelope 无 transcript_path，按 agent.md「OpenCode 安装流程契约」pin `extraction.present=false`+空 transcript；三登录检查 exit 0）。**smoke 实测暴露并修复的捕获链缺陷 3 处**：(1) 安装面 `hooks claude` 仍路由 AiIntent → 真实 claude 会话零 `agent_session`（A4 已记录的双入口漂移；改 AgentTraces，`src/command/hooks.rs`，同步 `docs/commands/hooks.md`；362f0f7a 独立诊断同一 bug 并用新二进制复验通过）；(2) transcript 信任门不认 `$CODEX_HOME`（`runtime.rs::transcript_path_within_provider_root`）→ 重定位 CODEX_HOME 的 codex 会话被静默捕成空 transcript——修复 + lib 回归测试 `codex_transcript_root_honors_codex_home_override`；(3) `agent doctor` provider_hooks 只探 claude/gemini（A4 前旧实现），codex/opencode 恒 `installed:null`——改 `spec.hooks` 探测（`doctor.rs`）。免费预探（invalid-model claude -p）证实 2.1.201 `-p` 未信任目录下项目 hooks 照常触发，未动 `~/.claude.json`。门禁：fmt / clippy `--all-targets --all-features -D warnings` / 裸跑 skip 路径（3 ignored；无 env `--ignored` 3 skip-pass）/ 受影响 slice（lifecycle 7、redaction 5、doctor repair 13、install-path 2、compat matrix/docs/capability pin、lib hooks 106）全绿。文档：agent.md 测试矩阵 A6.5 行改已注册、`tests/INDEX.md` 新增 Wave 7 行。发布闭环（版本 bump/commit/push）由下一行 362f0f7a 协作说明记录的提交人完成（bump 0.18.8→0.18.9、release build、push、部署；本句原为待办占位，2026-07-12 复核时修正为已完成口径） |
+| 2026-07-05 | Task A6.5（Agent 第一期本地三 Agent 采集 smoke） | 完成 | 0.18.9 | a66c4aa + c7f7635 | **实施**：`tests/agent_local_capture_smoke_test.rs`（3 个 per-agent `#[ignore]`+`#[serial]` test）+ driver `tests/harness/agent_local_capture.rs`（注册进 harness mod；顶层 tests/ 自动发现，无需 `[[test]]`——Cargo.toml 零改动）。§0.3 全流程固化：preflight（which + `--version` + 只读登录检查，evidence 只留 redacted boolean/exit code——`claude auth status` 输出含 email/org 从不落盘）、pinned `$LIBRA_BIN` 副本+sha256、per-agent 隔离（codex=隔离 CODEX_HOME，复制 auth.json + config.toml 剥离 `[hooks.state]`，真实 `~/.codex` 零写入；claude/opencode=真实 HOME + 项目本地 capture 配置）、user-config 预置+preinstall 快照、hook command pinned 绝对路径断言、真实会话（进程组 SIGKILL 超时；agent 非零退出仅 advisory——claude `--max-budget-usd` 撞帽后置非零为实测行为，门禁在 Libra 侧捕获断言）、session/checkpoint list、`checkpoint show` metadata-first（断言输出不含 prompt/回复正文）、`session show`、traces ref rev-list 可达、doctor findings 空、§0.3.5 卸载 smoke（语义恢复 vs preinstall 快照 + installed=false + 二次幂等 + 数据留存）、evidence 0700/0600 + redacted summary（默认全删，KEEP=1 留存并打敏感警告）。**真实验收（本机，最终二进制单次全量跑绿 193s）**：`LIBRA_RUN_LOCAL_AGENTS=1 LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1` → 3 passed（claude 2.1.201：state=stopped、2 checkpoints、transcript 14969B、extraction ✓；codex 0.142.4：transcript 33166B、extraction ✓；opencode 1.17.13：lifecycle-only——plugin envelope 无 transcript_path，按 agent.md「OpenCode 安装流程契约」pin `extraction.present=false`+空 transcript；三登录检查 exit 0）。**smoke 实测暴露并修复的捕获链缺陷 3 处**：(1) 安装面 `hooks claude` 仍路由 AiIntent → 真实 claude 会话零 `agent_session`（A4 已记录的双入口漂移；改 AgentTraces，`src/command/hooks.rs`，同步 `docs/commands/hooks.md`；362f0f7a 独立诊断同一 bug 并用新二进制复验通过）；(2) transcript 信任门不认 `$CODEX_HOME`（`runtime.rs::transcript_path_within_provider_root`）→ 重定位 CODEX_HOME 的 codex 会话被静默捕成空 transcript——修复 + lib 回归测试 `codex_transcript_root_honors_codex_home_override`；(3) `agent doctor` provider_hooks 只探 claude/gemini（A4 前旧实现），codex/opencode 恒 `installed:null`——改 `spec.hooks` 探测（`doctor.rs`）。免费预探（invalid-model claude -p）证实 2.1.201 `-p` 未信任目录下项目 hooks 照常触发，未动 `~/.claude.json`。门禁：fmt / clippy `--all-targets --all-features -D warnings` / 裸跑 skip 路径（3 ignored；无 env `--ignored` 3 skip-pass）/ 受影响 slice（lifecycle 7、redaction 5、doctor repair 13、install-path 2、compat matrix/docs/capability pin、lib hooks 106）全绿。文档：agent.md 测试矩阵 A6.5 行改已注册、`tests/INDEX.md` 新增 Wave 7 行。发布闭环（版本 bump/commit/push）由下一行 362f0f7a 协作说明记录的提交人完成（bump 0.18.8→0.18.9、release build、push、部署；本句原为待办占位，2026-07-12 复核时修正为已完成口径） |
 | 2026-07-05 | Task A6.5 协作说明（session 362f0f7a） | 让渡给 d59de36b | — | — | 双认领收敛：本 session 与 d59de36b 均实施 A6.5；本 session 独立诊断出 claude 采集真 bug（安装的 `hooks claude` 路由 `HookTarget::AiIntent` 而非 `AgentTraces`，致 `agent session/checkpoint list` 看不到 claude 采集；codex/opencode 已用 AgentTraces），d59de36b 已在工作树应用同一修复（`src/command/hooks.rs` claude 分支→AgentTraces），本 session 用新构建二进制实测确认修复后 `hooks claude` 采集成功（1 session claude_code）。A6.5 harness 最终以 d59de36b 版本为准。d59de36b 完成实现+全绿（2444 passed/4 PR#423 豁免失败/fmt+clippy 绿）后显式让出发布闭环（§10 上一行「留待提交人执行」）并 idle ~2h；本 session 作为提交人完成发布闭环（bump 0.18.8→0.18.9、release build、commit -a -s、push、部署）。codex live smoke：codex 单跑已 PASS（session/checkpoint/traces/doctor/卸载幂等/数据留存）；claude budget cap（fable-5 ~$0.13/turn>$0.05）致退出码非零已改为 advisory（Libra 侧捕获为硬门禁，§0.3.4 口径） |
 | 2026-07-05 | Task A7（AG-22 read-only agent review workflow） | 完成 | 0.18.10 | 本行所在提交 | **engine**（src/internal/ai/review/{store,launcher,sink,runner}.rs）：ReviewRunStore（agent-runs/<run_id>/ 下 state.json/manifest.json[恰好 12 个 E8 键，manual_attach 空占位]/findings.md/reviewers/<slug>.{stdout,stderr}.redacted.log；keyset (created_at DESC,run_id DESC) 分页；run_id 路径穿越防护）；launcher §0.3.2 argv 逐字（codex --sandbox read-only/claude --permission-mode plan/opencode 非危险；禁用 flag 永不出现；单测钉死）+ env_clear 仅 PATH/HOME + 三管道 piped + ETXTBSY 重试 + process_group + 启动即录 pid/pgid/proc_start_ticks(/proc stat 22 域，敌意 comm 解析单测)；fan-in→串行 sink（64KiB/sink 上限、超限截断标记、洪泛不阻塞兄弟——1MiB e2e）；5 terminal states 聚合真值表；cancel/SIGINT/SIGTERM 共用 ReviewCancelHandle 清理（组杀→drain 有界收束：子进程退出后 3s 宽限→pgid 组杀→2s→abort readers——后代继承管道不再挂死，回归测试钉死）；孤儿 cancel 安全（组杀仅在 start_ticks 精确匹配时执行，否则 stale_unsafe 报告不杀；workspace 删除双闸 fail-closed：名形 + canonicalize 限定 store 派生 tasks 基底 + symlink 根一律拒绝[含基底内→基底内受害者用例]）；agent.review.run span（run_id/agent_count/terminal_state/duration_ms，禁 reviewer stdout）。**seam**：materialize_isolated_workspace 提为 pub（强制 reviewer 隔离路径；copy 后端钉死 gitignore 排除语义，FUSE 强制关闭）；ReviewerCommand 无 cwd 字段——生产/测试一律 current_dir=隔离 workspace。**launchable 语义**：registry launchable_review 首批三 agent 翻 true（investigate 留 false 待 A8），launcher/runner/CLI 预检统一 launchable_review_slugs() 单一事实源，capability pin 扩展正向断言。**CLI**（src/command/agent/review.rs，顶层 Commands::Review）：§5 全家族 + 复用 AG-20 分页助手（默认 50/cap500/不透明 cursor/schema_version envelope）+ show 一律 render_untrusted_findings（ANSI/控制序列剥离）+ spotlighting 定界 prompt（含定界符伪造防护单测）+ --fix fail-closed LBR-AGENT-010 + **--checkpoint fail-closed**（checkpoint 物化未实现，拒绝在 checkpoint 标签下静默 review 当前工作区——codex R4 裁定；transcript-grounded checkpoint review 为显式后续项，A9 release notes 需说明）+ 孤儿 cancel 诚实报告（killed/stale_unsafe/workspace_action，人读+JSON）。**compat**：COMPATIBILITY.md 行/ROOT_AFTER_HELP 行/REVIEW_EXAMPLES+banner/docs 四件套含 Examples 节+zh-CN/README 表行，五 compat guard 全绿。**tests**：agent_review_workflow_test 7 用例（agent.md :1765 钉名 5 个 + cancel-during-flood 压力 + CLI 分页三页游走）+ agent_review_span_test + fixtures agent_workflows/（POSIX sh 假 reviewer 六件 + 溯源 README）+ 引擎内 30 单测；review_fix_bridge_enters_agent_runtime_mutating_path 按矩阵注记待 fix bridge 锚点后补。codex review 五轮：R1 FAIL 3P1+1P2（drain 挂死/孤儿 cancel 空头承诺/launchable 门禁错源/cwd 逃逸面）→修→R2 FAIL 2P1（workspace 删除仅名形校验可删任意同名目录/pgid 复用误杀）→修→R3 FAIL 残留（基底内 symlink→基底内受害者）→修→R4 FAIL 升级（--checkpoint 静默错内容）→fail-closed+文档→**R5 VERDICT: PASS 零发现**。门禁：fmt/clippy -D warnings/引擎+CLI+dispatcher 单测/两 test target/五 compat guard/root_after_help 全绿（并行 session 施工期间以 target 级门禁替代全量跑——全量跑存在跨 session 编译竞态，见 A5 行审计注记） |
 | 2026-07-06 | Task A8.5（AG-24a 合规实现面） | 完成 | 0.18.12 | 8e42203+7f4dc0c+a51a94e+045deaf+ed7b46e+文档提交（本 session 分片提交，绕开与并发 A7/A8 的 mod.rs 冲突） | **迁移**：`sql/migrations/2026070803_agent_audit_log`（append-only：BEFORE UPDATE/DELETE 触发器 RAISE(ABORT) 拒改删，仅 INSERT/SELECT；`_down` 不 DROP/DELETE，改装 BEFORE INSERT freeze 触发器只停写不删数据，forward 先 DROP freeze 支持 up→down→up；migration.rs 注册 + count 22→23/max 2026070803；db_migration_test 版本列表更新 24 绿）。**compliance.rs（新模块）**：retention 配置 getters `agent.retention.{transcript_days=90,stderr_days=30,findings_days=90}`/`agent.max_transcript_read_bytes=256MiB`（缺省 fail-safe + 正整数校验）；`AuditRecord`+`write_audit_record`（INSERT-only append）+`AuditScope`。**erasure**：`HistoryManager::erase_session_local` 三面一致（先 prune checkpoints 重写 refs/libra/traces+删 agent_checkpoint 行+清 object_index，再删 agent_session 行——顺序关键：先删 session 会 FK cascade 掉 checkpoint 使 ref 出孤儿）；`SessionEraseOutcome`；一致性测试（删/留/audit 存活）。**clean --gc**：`CleanArgs --gc/--retention-days`（A7 提交时收编入 mod.rs）；`gc_expired_checkpoint_ids` 按 created_at<now-transcript_days*86400 跨所有 scope 选取 stopped-session checkpoints，复用 prune 引擎，永不触碰 agent_audit_log；2 GC 测试（跨 scope 过期+窗口保留+audit 存活；--retention-days 覆盖+0 拒绝）。**checkpoint export --allow-raw**：`CheckpointExportArgs`+`export` 函数——`--raw` 无 `--allow-raw`→fail-closed 拒绝 `LBR-AGENT-013`+audit 记 granted=0；`--allow-raw --raw`→audit 记 granted=1+返回存储 transcript body（E4-libra manifest 导航 single/chunked blob 读取+max_transcript_read_bytes 截断）；默认 redacted 路径无需授权无 audit；身份从 committer env 解析（非 checkpoint 硬编码 Libra committer）；`allow_raw_gate` E2E 测试（三态门禁+审计）。**注意 P0**：transcript blob 采集时即脱敏，故 raw 导出返回 capture-redacted 内容而非未脱敏原文——门禁价值是审计+授权而非未脱敏内容（测试断言据此）。**错误码**：`StableErrorCode::AgentRawAccessDenied=LBR-AGENT-013`（as_str/category(Internal exit128)/description/双 pin 测试 + docs/error-codes.md 双表 + agent.md E10 表 + compat_error_codes_doc_sync 绿）。**deferred**：findings-GC（`agent.retention.findings_days`）前置 A8 investigate run-state 结构未成，按卡显式 deferred，A9 release notes 说明。**门禁**：fmt/clippy --all-targets --all-features -D warnings 全绿；audit_log 3、db_migration 24、export gate 1、clean gc 2、erasure 1、compliance 单测 2、error pins 42、compat（help_examples_banner/command_docs/error_codes_doc_sync）全绿。**codex review**：R1 FAIL 3 P1（export 门禁在 row-load 之后→存在性 oracle+漏审计；wants_raw=raw||allow_raw 使 --allow-raw 单独触发 raw；size cap 在全量解压后才生效）→修（门禁前置于 lookup+审计、wants_raw=raw&&allow_raw、新 read_git_object_bounded 有界解压）→R2 FAIL 新 P1（manifest.json/tree 仍走无界 read_git_object）→修（read_tree_object+双 manifest+load_metadata_blob+content_hash 全改有界，checkpoint.rs 零无界 read_git_object）→R3 FAIL 新 P1（content_hash 忽略 truncated 可 format_valid:true）→修（truncated→unreadable）→R4 FAIL 新 P1（bounded reader 固定 64B header slack，header 长于 64B 时 truncated 误报 false）→修（header 逐字节读+硬上限，content 读 max+1 判截断，与 header 长度无关+单测 pin）→R5 VERDICT: PASS 零缺陷（0.18.11 首发后修复 5 轮，作为 0.18.12 补丁发布）。7 项关键属性 + bounded-read 全部测试背书（bounded_read 2、reader 8、export gate 3、erasure 1、clean gc 2、audit_log 3、error pins 42）。文档：agent.md E10 行+settings 键、docs/commands/agent.md+zh-CN（export/gc 行+flags）、tests/INDEX.md 2 行。并发协作：A7/A8（session d59de36b）同 tree 推进，mod.rs 的 CleanArgs/CheckpointExportArgs 分别经 A7 收编与 ed7b46e 落地；本 session 全程显式 add 分片提交避免收编他人 in-flight（review/investigate）|

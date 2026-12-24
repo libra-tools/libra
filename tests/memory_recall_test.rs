@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! plan-20260926 DM-04: path fanout, `recall --path`, read-time drift, and
 //! frozen `selector_version=1` ordering.
 //!

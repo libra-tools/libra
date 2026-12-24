@@ -2331,8 +2331,7 @@ fn assert_pi_role_oracle_refuses(repo: &PiRoleRepo, oracle: &std::path::Path) {
 /// a repository whose ledger carries the `2026103101` receipt written by the
 /// fixture rather than by the migration, and writes nothing. It needs the
 /// released binary, so it runs only on request:
-/// `LIBRA_TEST_PI_ORACLE_BINARY=<path> cargo test --test agent_capture_migration_test
-/// pi_role_oracle_refuses_a_fixture_receipt_without_writes -- --ignored --exact`.
+/// `LIBRA_TEST_PI_ORACLE_BINARY=<path> cargo test --test agent_ai_suite agent_capture_migration_test::pi_role_oracle_refuses_a_fixture_receipt_without_writes -- --ignored --exact`.
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[ignore = "needs the signed v0.30.118 release binary in LIBRA_TEST_PI_ORACLE_BINARY"]

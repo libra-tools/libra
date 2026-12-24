@@ -1498,7 +1498,7 @@ Codex CX 新增测试（包括合成用例）只在本机手动运行，不加�
 默认 ignored 或未执行不是通过证据。
 
 The revised legacy Codex boundary case is also operator-local:
-`cargo test --features test-live-agent --test agent_checkpoint_redaction_test capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
+`cargo test --features test-live-agent --test agent_ai_suite agent_checkpoint_redaction_test::capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
 
 冻结 V1 投影删除空语义 turn 后，存活 turn 的 thinking 来源随原 turn 同步重编号。被删除 turn 的 thinking 仅在首个普通 checkpoint 保存一次，并标记 `turn_attribution_unproven=true`、`partial=true`；不声称这些正文属于该 checkpoint 的语义 turn。
 

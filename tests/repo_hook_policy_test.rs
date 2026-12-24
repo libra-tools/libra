@@ -1,4 +1,3 @@
-#![recursion_limit = "256"]
 //! Task-local repository hook refuse policy and CLI/Harness regression gates
 //! (plan-20261019 MC-23 AC-1..8).
 //!

@@ -19,7 +19,7 @@
 //! ```bash
 //! LIBRA_RUN_LOCAL_AGENTS=1 \
 //! LIBRA_LOCAL_AGENT_SET=codex,claude-code,opencode \
-//! cargo test --test agent_local_capture_smoke_test -- --ignored --test-threads=1
+//! cargo test --test agent_ai_suite agent_local_capture_smoke_test:: -- --ignored --test-threads=1
 //! ```
 //!
 //! Knobs (plan.md §0.3.6): `LIBRA_LOCAL_AGENT_SET` (default all three),
@@ -42,10 +42,10 @@
 
 #![cfg(unix)]
 
-mod harness;
-
 use harness::agent_local_capture as smoke;
 use serial_test::serial;
+
+use crate::harness;
 
 /// Guard against `LIBRA_LOCAL_AGENT_SET` typos silently skipping an agent
 /// (checked in the gated path only — unknown slugs are a hard error).
