@@ -45,7 +45,7 @@ jobs:
         env:
           RUSTUP_DIST_SERVER: https://static.rust-lang.org
           RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
-        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update --no-update
 
       - name: Run rustfmt
         run: rustup run nightly cargo fmt --all --check
