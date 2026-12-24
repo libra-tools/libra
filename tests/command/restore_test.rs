@@ -2638,20 +2638,41 @@ fn restore_patch_controls() {
     // AC4: `e` opens GIT_EDITOR and applies edited hunk.
     {
         let ed_dir = tempdir().expect("editor tempdir");
-        let ed_script = ed_dir.path().join("ed.sh");
-        std::fs::write(
+        #[cfg(not(windows))]
+        let editor = {
+            let ed_script = ed_dir.path().join("ed.sh");
+            std::fs::write(
             &ed_script,
             "#!/bin/sh\nawk '{ if ($0==\"+X3\") print \" X3\"; else print }' \"$1\" > \"$1.t\" && mv \"$1.t\" \"$1\"\n",
         )
         .expect("write ed.sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&ed_script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&ed_script, perms).unwrap();
-        }
-        let ed_str = ed_script.to_str().expect("utf8 ed path");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&ed_script).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&ed_script, perms).unwrap();
+            }
+            ed_script.to_str().expect("utf8 ed path").to_owned()
+        };
+        #[cfg(windows)]
+        let editor = {
+            let script = ed_dir.path().join("edit.ps1");
+            std::fs::write(
+                &script,
+                r#"$path = $args[0]
+$patch = [IO.File]::ReadAllText($path)
+$edited = $patch -creplace '(?m)^\+X3(?=\r?$)', ' X3'
+if ($patch -ceq $edited) { exit 1 }
+[IO.File]::WriteAllText($path, $edited)"#,
+            )
+            .expect("write patch editor");
+            format!(
+                r#"pwsh -NoProfile -NonInteractive -File "{}""#,
+                script.to_string_lossy().replace('\\', "/")
+            )
+        };
+        let ed_str = editor.as_str();
 
         let libra_repo = setup_restore_patch_f23_controls(false);
         let git_repo = setup_restore_patch_f23_controls(true);
@@ -4199,7 +4220,7 @@ fn restore_issue1041_journal_unlink_failure_warns() {
 
 #[test]
 fn lf08_icase_restore_regression() {
-    let repo = tempdir().expect("create lf08 restore tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);

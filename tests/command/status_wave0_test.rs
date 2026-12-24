@@ -2078,12 +2078,24 @@ fn quote_path_always_escapes_tab() {
     let repo = tempdir().expect("temp repo");
     init_repo_via_cli(repo.path());
     configure_identity_via_cli(repo.path());
-    fs::write(repo.path().join("tab\there.txt"), "tabbed\n").unwrap();
+    // Win32 rejects TAB in a filename. DEL exercises the same unconditional
+    // quoting rule through the CLI on NTFS.
+    #[cfg(windows)]
+    let (name, quoted) = ("tab\x7fhere.txt", r#""tab\177here.txt""#);
+    #[cfg(not(windows))]
+    let (name, quoted) = ("tab\there.txt", r#""tab\there.txt""#);
+    for quote_path in [false, true] {
+        assert_eq!(
+            libra::command::status::quote_pathname(Path::new("tab\there.txt"), quote_path),
+            r#""tab\there.txt""#
+        );
+    }
+    fs::write(repo.path().join(name), "tabbed\n").unwrap();
 
     let out = status_stdout(repo.path(), &["status", "--porcelain"]);
     assert!(
-        out.contains("?? \"tab\\there.txt\""),
-        "TAB must be escaped and the path quoted: {out:?}"
+        out.contains(&format!("?? {quoted}")),
+        "control byte must be escaped and the path quoted: {out:?}"
     );
 
     // Still escaped with core.quotePath=false.
@@ -2091,7 +2103,7 @@ fn quote_path_always_escapes_tab() {
     assert_cli_success(&cfg, "set core.quotePath=false");
     let out = status_stdout(repo.path(), &["status", "--porcelain"]);
     assert!(
-        out.contains("?? \"tab\\there.txt\""),
+        out.contains(&format!("?? {quoted}")),
         "control characters stay escaped under quotePath=false: {out:?}"
     );
 }
@@ -2245,18 +2257,22 @@ fn human_rename_long_format() {
 #[test]
 fn human_rename_quotes_control_characters() {
     let repo = create_repo_with_committed_file("old.txt", "body\n");
-    let mv = run_libra_command(&["mv", "old.txt", "new\tname.txt"], repo.path());
-    assert_cli_success(&mv, "libra mv to a tabbed name");
+    #[cfg(windows)]
+    let (name, quoted) = ("new\x7fname.txt", r#""new\177name.txt""#);
+    #[cfg(not(windows))]
+    let (name, quoted) = ("new\tname.txt", r#""new\tname.txt""#);
+    let mv = run_libra_command(&["mv", "old.txt", name], repo.path());
+    assert_cli_success(&mv, "rename to a path with a control character");
 
     let out = status_stdout(repo.path(), &["status"]);
     assert!(
         out.lines().any(|l| l.trim_start().starts_with("renamed:")
-            && l.contains("old.txt -> \"new\\tname.txt\"")),
-        "the tab is escaped through quote_pathname: {out}"
+            && l.contains(&format!("old.txt -> {quoted}"))),
+        "the control character is escaped: {out}"
     );
     assert!(
-        !out.contains("new\tname.txt"),
-        "and never emitted as a literal tab: {out:?}"
+        !out.contains(name),
+        "the raw control character must be absent: {out:?}"
     );
 }
 
@@ -7693,8 +7709,20 @@ fn short_z_rename_record_is_raw_new_then_old() {
     let repo = tempdir().expect("temp repo");
     init_repo_via_cli(repo.path());
     configure_identity_via_cli(repo.path());
-    let old_name = "old\tname.txt";
-    let new_name = "new\"quoted.txt";
+    #[cfg(windows)]
+    let (old_name, new_name, old_quoted, new_quoted) = (
+        "old\x7fname.txt",
+        "new\x7fquoted.txt",
+        r#""old\177name.txt""#,
+        r#""new\177quoted.txt""#,
+    );
+    #[cfg(not(windows))]
+    let (old_name, new_name, old_quoted, new_quoted) = (
+        "old\tname.txt",
+        "new\"quoted.txt",
+        r#""old\tname.txt""#,
+        r#""new\"quoted.txt""#,
+    );
     fs::write(repo.path().join(old_name), "rename wire payload\n").unwrap();
     let add = run_libra_command(&["add", old_name], repo.path());
     assert_cli_success(&add, "stage odd-named file");
@@ -7736,8 +7764,8 @@ fn short_z_rename_record_is_raw_new_then_old() {
     let quoted = run_libra_command(&["status", "--short"], repo.path());
     assert_cli_success(&quoted, "short rename");
     let text = String::from_utf8_lossy(&quoted.stdout).into_owned();
-    assert!(text.contains(r#""old\tname.txt""#), "{text}");
-    assert!(text.contains(r#""new\"quoted.txt""#), "{text}");
+    assert!(text.contains(old_quoted), "{text}");
+    assert!(text.contains(new_quoted), "{text}");
 }
 
 /// §B.6.6: TAB, LF, CR, backslash and double quote are ALWAYS escaped
@@ -7749,9 +7777,15 @@ fn quote_path_escape_matrix_and_cascade() {
     let repo = tempdir().expect("temp repo");
     init_repo_via_cli(repo.path());
     configure_identity_via_cli(repo.path());
-    // One file per always-escaped byte (LF/CR are legal in a filename on
-    // Unix but not creatable on every FS — use TAB, `"` and `\`).
-    for name in ["tab\there.txt", "quote\"here.txt", "back\\slash.txt"] {
+    #[cfg(windows)]
+    let samples = [("del\x7fhere.txt", r#""del\177here.txt""#)];
+    #[cfg(not(windows))]
+    let samples = [
+        ("tab\there.txt", r#""tab\there.txt""#),
+        ("quote\"here.txt", r#""quote\"here.txt""#),
+        ("back\\slash.txt", r#""back\\slash.txt""#),
+    ];
+    for (name, _) in samples {
         fs::write(repo.path().join(name), "x\n").unwrap();
     }
     // core.quotePath=false must NOT disable the mandatory escapes.
@@ -7760,15 +7794,20 @@ fn quote_path_escape_matrix_and_cascade() {
     let out = run_libra_command(&["status", "--short"], repo.path());
     assert_cli_success(&out, "short with quotePath=false");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(text.contains(r#""tab\there.txt""#), "TAB escaped: {text}");
-    assert!(
-        text.contains(r#""quote\"here.txt""#),
-        "double quote escaped: {text}"
-    );
-    assert!(
-        text.contains(r#""back\\slash.txt""#),
-        "backslash escaped: {text}"
-    );
+    for (_, quoted) in samples {
+        assert!(text.contains(quoted), "{text}");
+    }
+    for (name, quoted) in [
+        ("tab\there.txt", r#""tab\there.txt""#),
+        ("quote\"here.txt", r#""quote\"here.txt""#),
+        ("lf\nhere.txt", r#""lf\nhere.txt""#),
+        ("cr\rhere.txt", r#""cr\rhere.txt""#),
+    ] {
+        assert_eq!(
+            libra::command::status::quote_pathname(Path::new(name), false),
+            quoted
+        );
+    }
 
     // Cascade: a GLOBAL value applies when local is unset; local wins
     // over global; an invalid value in the WINNING scope fails closed.
@@ -8289,13 +8328,25 @@ fn porcelain_v2_z_rename_raw_bytes_with_tab_paths() {
     let repo = tempdir().expect("temp repo");
     init_repo_via_cli(repo.path());
     configure_identity_via_cli(repo.path());
-    let old_name = "old\tv2.txt";
-    let new_name = "new\tv2.txt";
+    #[cfg(windows)]
+    let (old_name, new_name, old_quoted, new_quoted) = (
+        "old\x7fv2.txt",
+        "new\x7fv2.txt",
+        r#""old\177v2.txt""#,
+        r#""new\177v2.txt""#,
+    );
+    #[cfg(not(windows))]
+    let (old_name, new_name, old_quoted, new_quoted) = (
+        "old\tv2.txt",
+        "new\tv2.txt",
+        r#""old\tv2.txt""#,
+        r#""new\tv2.txt""#,
+    );
     fs::write(repo.path().join(old_name), "v2 rename payload\n").unwrap();
     let add = run_libra_command(&["add", old_name], repo.path());
-    assert_cli_success(&add, "stage tabbed file");
+    assert_cli_success(&add, "stage file with a control character");
     let commit = run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path());
-    assert_cli_success(&commit, "commit tabbed file");
+    assert_cli_success(&commit, "commit file with a control character");
     fs::rename(repo.path().join(old_name), repo.path().join(new_name)).unwrap();
     let add = run_libra_command(&["add", "."], repo.path());
     assert_cli_success(&add, "stage rename");
@@ -8328,8 +8379,8 @@ fn porcelain_v2_z_rename_raw_bytes_with_tab_paths() {
     let tabbed = run_libra_command(&["status", "--porcelain=v2"], repo.path());
     assert_cli_success(&tabbed, "porcelain v2 rename");
     let text = String::from_utf8_lossy(&tabbed.stdout).into_owned();
-    assert!(text.contains(r#""new\tv2.txt""#), "{text}");
-    assert!(text.contains(r#""old\tv2.txt""#), "{text}");
+    assert!(text.contains(new_quoted), "{text}");
+    assert!(text.contains(old_quoted), "{text}");
 }
 
 // ── R0-3 review follow-ups: probe relevance filtering and per-root
