@@ -836,11 +836,27 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
         Index::load(crate::utils::path::index()).map_err(|source| CloneError::SetupFailed {
             message: format!("failed to read the sparse index: {source}"),
         })?;
-    for entry in index.tracked_entries(0) {
+    let entries = index.tracked_entries(0);
+    let all_paths: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let workdir =
+        crate::utils::util::try_working_dir().map_err(|source| CloneError::SetupFailed {
+            message: format!("failed to resolve the clone worktree: {source}"),
+        })?;
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &all_paths)
+        .await
+        .map_err(|source| CloneError::SetupFailed {
+            message: source.to_string(),
+        })?;
+    for entry in &entries {
         if entry.name.contains('/') {
             continue;
         }
-        let path = std::path::Path::new(&entry.name);
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&entry.name).map_err(
+            |violation| CloneError::SetupFailed {
+                message: format!("unsafe sparse cone entry {:?}: {violation}", entry.name),
+            },
+        )?;
+        let path = workdir.join(&entry.name);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -856,7 +872,7 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
         // 0o120000 is a symlink, 0o100755 the executable bit.
         if entry.mode == 0o120000 {
             crate::utils::worktree_blob::materialize_worktree_link(
-                path,
+                &path,
                 &blob.data,
                 symlinks_enabled,
             )
@@ -868,7 +884,7 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
             })?;
         } else {
             crate::utils::worktree_blob::write_worktree_blob(
-                path,
+                &path,
                 &blob.data,
                 entry.mode == 0o100755,
             )
@@ -907,6 +923,14 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                     }
                 })?;
                 for item in &tree.tree_items {
+                    libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name).map_err(
+                        |violation| CloneError::SetupFailed {
+                            message: format!(
+                                "unsafe tree entry name {:?} in sparse clone: {violation}",
+                                item.name
+                            ),
+                        },
+                    )?;
                     let path = format!("{prefix}{}", item.name);
                     if matches!(item.mode, TreeItemMode::Tree) {
                         walk(item.id, &format!("{path}/"), index)?;
@@ -954,11 +978,23 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
             index
         }
     };
-    let deeper = index
+    let all_paths: Vec<String> = index
         .tracked_entries(0)
         .into_iter()
-        .filter(|entry| entry.name.contains('/'))
         .map(|entry| entry.name.clone())
+        .collect();
+    let workdir =
+        crate::utils::util::try_working_dir().map_err(|source| CloneError::SetupFailed {
+            message: format!("failed to resolve the clone worktree for --sparse: {source}"),
+        })?;
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &all_paths)
+        .await
+        .map_err(|source| CloneError::SetupFailed {
+            message: source.to_string(),
+        })?;
+    let deeper = all_paths
+        .into_iter()
+        .filter(|name| name.contains('/'))
         .collect::<Vec<_>>();
     for path in &deeper {
         if !crate::utils::index_ext::set_skip_worktree(&mut index, path, true) {

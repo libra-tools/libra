@@ -1905,9 +1905,46 @@ async fn apply_stash_commit_inner(
         .map_err(|e| StashError::ReadObject(e.to_string()))?;
     let merged_files = tree::get_tree_files_recursive(&merged_tree, &git_dir, &PathBuf::new())
         .map_err(|e| StashError::ReadObject(e.to_string()))?;
+    let mut touched_keys = crate::command::reset::preflight_tree_worktree_entries(
+        &worktree_tree,
+        workdir,
+        "",
+        std::iter::empty(),
+    )
+    .await
+    .map_err(|e| StashError::WriteObject(e.to_string()))?;
+    touched_keys.extend(
+        crate::command::reset::preflight_tree_worktree_entries(
+            &merged_tree,
+            workdir,
+            "",
+            std::iter::empty(),
+        )
+        .await
+        .map_err(|e| StashError::WriteObject(e.to_string()))?,
+    );
     if let Some(untracked_tree) = untracked_tree.as_ref() {
         ensure_untracked_restore_paths_clear(untracked_tree, workdir, &git_dir)?;
+        touched_keys.extend(
+            crate::command::reset::preflight_tree_worktree_entries(
+                untracked_tree,
+                workdir,
+                "",
+                std::iter::empty(),
+            )
+            .await
+            .map_err(|e| StashError::WriteObject(e.to_string()))?,
+        );
     }
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(
+        workdir,
+        touched_keys.iter().map(PathBuf::from),
+    )
+    .map_err(|error| {
+        StashError::WriteObject(format!(
+            "failed to snapshot worktree before stash apply: {error}"
+        ))
+    })?;
 
     // A pure ADDITION in the merge result (absent from the current worktree
     // tree) must not silently overwrite an untracked file the user created at
@@ -1929,40 +1966,58 @@ async fn apply_stash_commit_inner(
         }
     }
 
-    // Remove any currently-tracked file the merge result drops (e.g. a deletion
-    // recorded in the stash), based on the actual working tree rather than HEAD.
-    for path in worktree_files.keys() {
-        if !merged_files.contains_key(path) {
-            let full_path = workdir.join(path);
-            match fs::symlink_metadata(&full_path) {
-                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path)
-                    .map_err(|e| StashError::WriteObject(e.to_string()))?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(StashError::WriteObject(error.to_string())),
+    let apply_result: Result<(), StashError> = async {
+        // Remove any currently-tracked file the merge result drops (e.g. a
+        // deletion recorded in the stash), based on the actual working tree
+        // rather than HEAD.
+        for path in worktree_files.keys() {
+            if !merged_files.contains_key(path) {
+                let full_path = workdir.join(path);
+                match fs::symlink_metadata(&full_path) {
+                    Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path)
+                        .map_err(|e| StashError::WriteObject(e.to_string()))?,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(StashError::WriteObject(error.to_string())),
+                }
             }
         }
-    }
 
-    restore_working_directory_from_tree(&merged_tree, workdir, "")
-        .await
-        .map_err(StashError::WriteObject)?;
-    if let Some(untracked_tree) = untracked_tree.as_ref() {
-        restore_working_directory_from_tree(untracked_tree, workdir, "")
+        restore_working_directory_from_tree(&merged_tree, workdir, "")
             .await
             .map_err(StashError::WriteObject)?;
-    }
+        if let Some(untracked_tree) = untracked_tree.as_ref() {
+            restore_working_directory_from_tree(untracked_tree, workdir, "")
+                .await
+                .map_err(StashError::WriteObject)?;
+        }
 
-    if let Some(restored_index) = restored_index {
-        crate::utils::index_tx::publish(&restored_index, &index_path)
-            .map_err(|error| StashError::IndexSave(error.to_string()))?;
-    } else if let Some(stash_index_tree) = stash_index_tree.as_ref() {
-        // ADR-WT-09: default apply/pop keep already-tracked index entries at
-        // their current state, but re-stage paths the stash index added
-        // relative to the base commit (Git: new staged files come back as `A `).
-        let mut index = current_index;
-        stage_new_index_paths(&base_tree, stash_index_tree, &mut index, &git_dir, workdir)?;
-        crate::utils::index_tx::publish(&index, &index_path)
-            .map_err(|error| StashError::IndexSave(error.to_string()))?;
+        if let Some(restored_index) = restored_index {
+            crate::utils::index_tx::publish(&restored_index, &index_path)
+                .map_err(|error| StashError::IndexSave(error.to_string()))?;
+        } else if let Some(stash_index_tree) = stash_index_tree.as_ref() {
+            // ADR-WT-09: default apply/pop keep already-tracked index entries at
+            // their current state, but re-stage paths the stash index added
+            // relative to the base commit (Git: new staged files come back as `A `).
+            let mut index = current_index;
+            stage_new_index_paths(&base_tree, stash_index_tree, &mut index, &git_dir, workdir)?;
+            crate::utils::index_tx::publish(&index, &index_path)
+                .map_err(|error| StashError::IndexSave(error.to_string()))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = apply_result {
+        return match rollback.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(StashError::WriteObject(format!(
+                "{error}; worktree rollback after failed stash apply also failed: {rollback_error}"
+            ))),
+        };
     }
 
     Ok(())
@@ -2807,6 +2862,17 @@ async fn perform_hard_reset(target_commit_id: &ObjectHash) -> Result<(), String>
         .into_iter()
         .map(|(p, _)| p)
         .collect();
+    let old_guard_keys = all_tracked_paths
+        .iter()
+        .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path));
+    crate::command::reset::preflight_tree_worktree_entries(
+        &target_tree,
+        workdir,
+        "",
+        old_guard_keys,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
 
     reset_index_to_commit(target_commit_id)?;
 

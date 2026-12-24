@@ -6171,7 +6171,6 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         .filter(|(_, entry)| entry.mode == TreeItemMode::Commit)
         .map(|(path, _)| path.clone())
         .collect();
-    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
     let conflict_set: HashSet<PathBuf> = conflict_paths.iter().cloned().collect();
     // What this merge REMOVES: tracked now (and materialized, i.e., not
     // `skip-worktree`), absent from the result or moved out of the sparse cone.
@@ -6196,7 +6195,31 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         .flat_map(|(path, _, original)| std::iter::once(path.clone()).chain(original.clone()))
         .collect();
     let strategy_name = Some(input.strategy.unwrap_or(MergeStrategy::Ort).name());
-    refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
+    let workdir = util::working_dir();
+    let mut guard_paths: Vec<String> = Vec::new();
+    for stage in 0u8..=3 {
+        guard_paths.extend(
+            current_index
+                .tracked_entries(stage)
+                .into_iter()
+                .map(|entry| entry.name.clone()),
+        );
+    }
+    guard_paths.extend(
+        paths_to_write
+            .iter()
+            .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path)),
+    );
+    guard_paths.extend(
+        conflict_check_paths
+            .iter()
+            .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path)),
+    );
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths)
+        .await
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
+    refuse_symlink_traversal(&workdir, &paths_to_write, &removals)?;
     ensure_no_overlapping_unstaged(
         &current_index,
         &input.merged_items,
@@ -6204,8 +6227,6 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         &conflict_check_paths,
         strategy_name,
     )?;
-
-    let workdir = util::working_dir();
     // Create the automatic conflict-result tree before publishing the state
     // that roots it. This tree deliberately contains the same marker content
     // written below, rather than reading the worktree after a write.
@@ -6342,14 +6363,141 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         external_strategy: None,
         auto_merge: auto_merge.map(|tree| tree.to_string()),
     };
-    // Git builtin/merge.c writes merge state only for a non-squash result.
-    // A squash's staged resolution must be committed with one parent.
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(
+        &workdir,
+        paths_to_write.iter().chain(removals.iter()),
+    )
+    .map_err(|error| {
+        PullMergeError::WorktreeCheck(format!(
+            "failed to snapshot worktree before conflicted merge: {error}"
+        ))
+    })?;
+
+    // Remove what the result no longer has BEFORE writing what it has: a D/F
+    // collision turns our file `foo` into the directory `foo/` (MG-04), and
+    // `foo/bar.txt` cannot be created while the file is still there. (The
+    // same order `reset_workdir_tracked_only` uses.)
+    let worktree_result: Result<(), PullMergeError> = async {
+        for path in &removals {
+            let full_path = workdir.join(path);
+            // `symlink_metadata` so a DANGLING tracked link and a directory
+            // reparse point are removed through the reparse-aware helper.
+            if fs::symlink_metadata(&full_path).is_ok_and(|meta| {
+                !meta.is_dir() || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+            }) {
+                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                    |error| {
+                        PullMergeError::WorkdirReset(format!(
+                            "failed to remove {}: {error}",
+                            path.display()
+                        ))
+                    },
+                )?;
+                prune_empty_parents(&workdir, path);
+            }
+        }
+
+        for (path, entry) in &input.merged_items {
+            // Submodule working trees are not materialized by Libra: a pass-through
+            // gitlink is an index/tree fact only (ADR-MG-01).
+            if entry.mode == TreeItemMode::Commit {
+                continue;
+            }
+            // Out-of-cone clean entries keep `skip-worktree` and are not written to
+            // the working tree.
+            if !is_in_cone(path) {
+                continue;
+            }
+            // Unchanged relative to HEAD/index stage 0 (and already materialized):
+            // skip rewriting so unrelated local worktree edits and file mtimes
+            // survive conflicted merges.
+            if let Some(current) =
+                current_index.get(normalized_path_to_index_key(path)?.as_ref(), 0)
+                && !current.flags.skip_worktree
+                && current.hash == entry.hash
+                && current.mode == tree_item_mode_to_index_mode(entry.mode)?
+            {
+                continue;
+            }
+            let blob: Blob = load_object(&entry.hash).map_err(|error| {
+                PullMergeError::WorkdirReset(format!(
+                    "failed to load merged blob {} for '{}': {error}",
+                    entry.hash,
+                    path.display()
+                ))
+            })?;
+            write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+                .await
+                .map_err(PullMergeError::WorkdirReset)?;
+        }
+
+        for (path, kind, original) in &placements {
+            if matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
+                continue;
+            }
+            // A moved file is left in the tree verbatim — Git's "Version HEAD of
+            // foo~HEAD left in tree" — whether it is a one-sided add or the
+            // surviving side of a modify/delete conflict.
+            if original.is_some()
+                && let Some(entry) = moved_file_content(kind)
+            {
+                let blob: Blob = load_object(&entry.hash).map_err(|error| {
+                    PullMergeError::WorkdirReset(format!(
+                        "failed to load moved blob {} for '{}': {error}",
+                        entry.hash,
+                        path.display()
+                    ))
+                })?;
+                write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+                    .await
+                    .map_err(PullMergeError::WorkdirReset)?;
+                continue;
+            }
+            let labels = input
+                .rename_labels
+                .get(path)
+                .unwrap_or(&input.marker_labels);
+            write_conflict_markers(&workdir, path, labels, *kind, input.conflict_style)
+                .await
+                .map_err(PullMergeError::WorkdirReset)?;
+        }
+        if let Some((ours, theirs)) = squash_pair {
+            record_squash_message_for_targets(
+                ours,
+                &[theirs],
+                &conflict_display_paths,
+                input.comment_char,
+                input.use_scissors,
+            )?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = worktree_result {
+        return match rollback.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(PullMergeError::WorkdirReset(format!(
+                "{error}; worktree rollback after conflicted merge failure also failed: {rollback_error}"
+            ))),
+        };
+    }
+
+    // Publish MERGE_HEAD/index only after every worktree removal and write has
+    // succeeded. If publication fails, restore the snapshotted worktree too.
     if !input.squash {
-        state.save()?;
+        if let Err(error) = state.save() {
+            let _ = rollback.rollback();
+            return Err(error);
+        }
         if let Some(msg) = state.message.as_deref()
             && let Ok(msg_path) = merge_message_path()
+            && let Err(error) = write_merge_message(&msg_path, msg)
         {
-            write_merge_message(&msg_path, msg)?;
+            let _ = MergeState::cleanup();
+            remove_merge_message_file();
+            let _ = rollback.rollback();
+            return Err(error);
         }
     }
 
@@ -6358,100 +6506,12 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
             let _ = MergeState::cleanup();
             remove_merge_message_file();
         }
-        return Err(PullMergeError::IndexSave(error.to_string()));
-    }
-
-    // Remove what the result no longer has BEFORE writing what it has: a D/F
-    // collision turns our file `foo` into the directory `foo/` (MG-04), and
-    // `foo/bar.txt` cannot be created while the file is still there. (The
-    // same order `reset_workdir_tracked_only` uses.)
-    for path in &removals {
-        let full_path = workdir.join(path);
-        // `symlink_metadata` so a DANGLING tracked link is removed too.
-        if fs::symlink_metadata(&full_path).is_ok_and(|meta| !meta.is_dir()) {
-            crate::utils::atomic_write::remove_file_allow_readonly(&full_path).map_err(
-                |error| {
-                    PullMergeError::WorkdirReset(format!(
-                        "failed to remove {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?;
-            prune_empty_parents(&workdir, path);
-        }
-    }
-
-    for (path, entry) in &input.merged_items {
-        // Submodule working trees are not materialized by Libra: a pass-through
-        // gitlink is an index/tree fact only (ADR-MG-01).
-        if entry.mode == TreeItemMode::Commit {
-            continue;
-        }
-        // Out-of-cone clean entries keep `skip-worktree` and are not written to
-        // the working tree.
-        if !is_in_cone(path) {
-            continue;
-        }
-        // Unchanged relative to HEAD/index stage 0 (and already materialized):
-        // skip rewriting so unrelated local worktree edits and file mtimes
-        // survive conflicted merges.
-        if let Some(current) = current_index.get(normalized_path_to_index_key(path)?.as_ref(), 0)
-            && !current.flags.skip_worktree
-            && current.hash == entry.hash
-            && current.mode == tree_item_mode_to_index_mode(entry.mode)?
-        {
-            continue;
-        }
-        let blob: Blob = load_object(&entry.hash).map_err(|error| {
-            PullMergeError::WorkdirReset(format!(
-                "failed to load merged blob {} for '{}': {error}",
-                entry.hash,
-                path.display()
-            ))
-        })?;
-        write_workdir_entry(&workdir, path, entry.mode, &blob.data)
-            .await
-            .map_err(PullMergeError::WorkdirReset)?;
-    }
-
-    for (path, kind, original) in &placements {
-        if matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
-            continue;
-        }
-        // A moved file is left in the tree verbatim — Git's "Version HEAD of
-        // foo~HEAD left in tree" — whether it is a one-sided add or the
-        // surviving side of a modify/delete conflict.
-        if original.is_some()
-            && let Some(entry) = moved_file_content(kind)
-        {
-            let blob: Blob = load_object(&entry.hash).map_err(|error| {
-                PullMergeError::WorkdirReset(format!(
-                    "failed to load moved blob {} for '{}': {error}",
-                    entry.hash,
-                    path.display()
-                ))
-            })?;
-            write_workdir_entry(&workdir, path, entry.mode, &blob.data)
-                .await
-                .map_err(PullMergeError::WorkdirReset)?;
-            continue;
-        }
-        let labels = input
-            .rename_labels
-            .get(path)
-            .unwrap_or(&input.marker_labels);
-        write_conflict_markers(&workdir, path, labels, *kind, input.conflict_style)
-            .await
-            .map_err(PullMergeError::WorkdirReset)?;
-    }
-    if let Some((ours, theirs)) = squash_pair {
-        record_squash_message_for_targets(
-            ours,
-            &[theirs],
-            &conflict_display_paths,
-            input.comment_char,
-            input.use_scissors,
-        )?;
+        return match rollback.rollback() {
+            Ok(()) => Err(PullMergeError::IndexSave(error.to_string())),
+            Err(rollback_error) => Err(PullMergeError::IndexSave(format!(
+                "{error}; worktree rollback after conflicted merge index save failure also failed: {rollback_error}"
+            ))),
+        };
     }
 
     Ok(())
@@ -6769,8 +6829,10 @@ async fn restore_pre_merge_state(
         // `is_file()` FOLLOWS symlinks: a moved DANGLING link (or one pointing
         // at a directory) would be left behind, and the restored index does
         // not track it, so nothing else would ever remove it.
-        if fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir()) {
-            crate::utils::atomic_write::remove_file_allow_readonly(&full).map_err(|error| {
+        if fs::symlink_metadata(&full).is_ok_and(|meta| {
+            !meta.is_dir() || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+        }) {
+            crate::utils::worktree_blob::remove_worktree_entry(&full).map_err(|error| {
                 MergeError::WorkdirReset(format!(
                     "failed to remove the moved conflict file {}: {error}",
                     relative.display()
@@ -7801,9 +7863,14 @@ fn flat_merge_blob_map(
             detail: error.to_string(),
         })?;
         for item in &tree.tree_items {
-            let path = format!("{prefix}{}", item.name);
+            validate_merge_tree_entry_name(&item.name, tree.id)?;
+            let path = if prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{prefix}/{}", item.name)
+            };
             if matches!(item.mode, TreeItemMode::Tree) {
-                walk(item.id, &format!("{path}/"), out)?;
+                walk(item.id, &path, out)?;
             } else if matches!(
                 item.mode,
                 TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link
@@ -8189,10 +8256,19 @@ fn commit_tree_split_for_merge(
 fn flat_items_with_empty_dirs(
     tree: &Tree,
 ) -> Result<Vec<(PathBuf, ObjectHash, TreeItemMode)>, PullMergeError> {
+    flat_items_with_empty_dirs_at(tree, Path::new(""))
+}
+
+fn flat_items_with_empty_dirs_at(
+    tree: &Tree,
+    prefix: &Path,
+) -> Result<Vec<(PathBuf, ObjectHash, TreeItemMode)>, PullMergeError> {
     let mut items = Vec::new();
     for item in &tree.tree_items {
+        validate_merge_tree_entry_name(&item.name, tree.id)?;
+        let path = merge_join_tree_path(prefix, &item.name);
         if item.mode != TreeItemMode::Tree {
-            items.push((PathBuf::from(&item.name), item.id, item.mode));
+            items.push((path, item.id, item.mode));
             continue;
         }
         let sub_tree = Tree::try_load(&item.id).ok_or_else(|| PullMergeError::TreeLoad {
@@ -8200,14 +8276,10 @@ fn flat_items_with_empty_dirs(
             detail: format!("failed to read the tree for '{}'", item.name),
         })?;
         if sub_tree.tree_items.is_empty() {
-            items.push((PathBuf::from(&item.name), item.id, TreeItemMode::Tree));
+            items.push((path, item.id, TreeItemMode::Tree));
             continue;
         }
-        items.extend(
-            flat_items_with_empty_dirs(&sub_tree)?
-                .into_iter()
-                .map(|(path, hash, mode)| (PathBuf::from(&item.name).join(path), hash, mode)),
-        );
+        items.extend(flat_items_with_empty_dirs_at(&sub_tree, &path)?);
     }
     Ok(items)
 }
@@ -9703,6 +9775,28 @@ struct IncrementalMergeResult {
     collect_renames: bool,
 }
 
+fn validate_merge_tree_entry_name(name: &str, tree_id: ObjectHash) -> Result<(), PullMergeError> {
+    libra_core::utils::path_ntfs::validate_tree_entry_name(name).map_err(|violation| {
+        PullMergeError::TreeLoad {
+            tree_id: tree_id.to_string(),
+            detail: format!("unsafe tree entry name {name:?}: {violation}"),
+        }
+    })
+}
+
+fn merge_join_tree_path(prefix: &Path, name: &str) -> PathBuf {
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        let prefix = prefix.to_string_lossy();
+        if prefix.ends_with('/') {
+            PathBuf::from(format!("{prefix}{name}"))
+        } else {
+            PathBuf::from(format!("{prefix}/{name}"))
+        }
+    }
+}
+
 /// Read one directory of each side (where present) into name-keyed maps.
 fn read_walk_level(
     source: &mut dyn TreeSource,
@@ -9720,19 +9814,17 @@ fn read_walk_level(
             continue;
         }
         let tree = source.tree(&entry.id)?;
-        let level: BTreeMap<String, WalkEntry> = tree
-            .tree_items
-            .iter()
-            .map(|item| {
-                (
-                    item.name.clone(),
-                    WalkEntry {
-                        id: item.id,
-                        mode: item.mode,
-                    },
-                )
-            })
-            .collect();
+        let mut level: BTreeMap<String, WalkEntry> = BTreeMap::new();
+        for item in &tree.tree_items {
+            validate_merge_tree_entry_name(&item.name, entry.id)?;
+            level.insert(
+                item.name.clone(),
+                WalkEntry {
+                    id: item.id,
+                    mode: item.mode,
+                },
+            );
+        }
         loaded.insert(entry.id, level.clone());
         levels[index] = level;
     }
@@ -9755,7 +9847,7 @@ fn incremental_merge_walk(
         names.extend(level.keys());
     }
     for name in names {
-        let path = dir.join(name);
+        let path = merge_join_tree_path(dir, name);
         let entry = |index: usize| levels[index].get(name).copied();
         let (base, ours, theirs) = (entry(0), entry(1), entry(2));
         let all_trees = |entries: &[Option<WalkEntry>]| {
@@ -10135,9 +10227,10 @@ fn pruned_subtree_diff(
     names.extend(levels[0].keys());
     names.extend(levels[1].keys());
     for name in names {
+        let child = merge_join_tree_path(path, name);
         pruned_subtree_diff(
             source,
-            &path.join(name),
+            &child,
             levels[0].get(name).copied(),
             levels[1].get(name).copied(),
             out,
@@ -10167,7 +10260,8 @@ fn expand_adopted_subtrees(
         while let Some((prefix, tree_id)) = stack.pop() {
             let tree = source.tree(&tree_id)?;
             for item in &tree.tree_items {
-                let path = prefix.join(&item.name);
+                validate_merge_tree_entry_name(&item.name, tree_id)?;
+                let path = merge_join_tree_path(&prefix, &item.name);
                 if item.mode == TreeItemMode::Tree {
                     stack.push((path, item.id));
                 } else {
@@ -11865,7 +11959,8 @@ fn expand_subtrees_covering(
         let mut stack = vec![(directory, entry.hash)];
         while let Some((prefix, id)) = stack.pop() {
             for item in &source.tree(&id)?.tree_items {
-                let path = prefix.join(&item.name);
+                validate_merge_tree_entry_name(&item.name, id)?;
+                let path = merge_join_tree_path(&prefix, &item.name);
                 // On the route means "an ancestor of, or equal to, a path we
                 // must place". Everything else is recorded as it stands.
                 if item.mode == TreeItemMode::Tree && on_route.contains(path.as_path()) {
@@ -12025,7 +12120,8 @@ fn incremental_df_occupancy(
         while let Some((prefix, id)) = stack.pop() {
             let tree = source.tree(&id)?;
             for item in &tree.tree_items {
-                let path = prefix.join(&item.name);
+                validate_merge_tree_entry_name(&item.name, id)?;
+                let path = merge_join_tree_path(&prefix, &item.name);
                 if item.mode == TreeItemMode::Tree {
                     stack.push((path.clone(), item.id));
                 }
@@ -12533,7 +12629,7 @@ fn gitlink_gate_walk(
         names.extend(level.keys());
     }
     for name in names {
-        let path = dir.join(name);
+        let path = merge_join_tree_path(dir, name);
         let entries = [
             levels[0].get(name).copied(),
             levels[1].get(name).copied(),
@@ -13306,7 +13402,8 @@ fn tree_leaves(
     while let Some((prefix, id)) = stack.pop() {
         let tree = source.tree(&id)?;
         for item in &tree.tree_items {
-            let path = prefix.join(&item.name);
+            validate_merge_tree_entry_name(&item.name, id)?;
+            let path = merge_join_tree_path(&prefix, &item.name);
             if item.mode == TreeItemMode::Tree {
                 stack.push((path, item.id));
             } else {
