@@ -1869,6 +1869,10 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ## 三、实施中的计划、待退役的历史方案与当前卡
 
+### [plan-20261223-test-binary-consolidation.md](plan-20261223-test-binary-consolidation.md)（R7 根测试二进制合并）
+
+- `2026-12-24 03:25:21 UTC`，`feat/track2-bin-consolidation`，R7 实现与专项验证已取得证据。`TBC-07..10` 待计划验收，`TBC-11` 因缺少 `.env.test` 和 `.env.live-test` 阻塞。Pi + Kimi K3.1 Pro 定向复审通过；16 项 focused 失败均在 `0de426a` 基线复现，登记 `DEFER-TBC-01..04`。R6 的 `TBC-06` 保持开放，等待 ER-13 全量门。
+
 按执行窗口排序；当前执行与并行工作树见「四、当前执行指针」。
 
 ### [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md)（Transcript 快照分片复用）

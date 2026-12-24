@@ -92,7 +92,7 @@ branch-policy 层（1.13），本项刻意零执行——避免 lore.md §3.6 �
 - 测试：`tests/command/metadata_test.rs`（roundtrip/双面 repo 作用域/错误矩阵/
   生命周期）、`src/internal/metadata.rs` 单测（校验器、fail-closed 解析）、
   `tests/db_migration_test.rs`（注册表 14 项、up/down/re-up 往返）。
-- 验证序列：`cargo test --test db_migration_test`；`cargo test metadata_test`；
+- 验证序列：`cargo test --test storage_core_suite db_migration_test::`；`cargo test metadata_test`；
   `sqlite3 .libra/libra.db "SELECT name FROM sqlite_master WHERE name='metadata_kv'"`；
   `SELECT MAX(version) FROM schema_versions`（期望 2026070201）。
 - 用户文档：`docs/commands/metadata.md`。

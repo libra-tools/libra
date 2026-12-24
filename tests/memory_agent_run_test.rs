@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! plan-20260926 DM-07: terminal `agent_run` (`review` / `investigate`) adapter,
 //! bounded deterministic enumeration, findings sanitization, unresolved-edge
 //! downgrade/recovery, and revoked/aged-out reconciliation.

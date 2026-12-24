@@ -4,7 +4,7 @@
 //! probes, pre-allocation scoping) and runs its unit tests in the default L1
 //! suite (no real D1/R2 needed). The live-cloud tests consume the same module.
 
-mod helpers;
+pub mod helpers;
 
 #[cfg(test)]
 mod tests {

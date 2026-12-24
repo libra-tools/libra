@@ -648,7 +648,7 @@ codex_capture_local_test -- --ignored --test-threads=1` and the companion
 provide no acceptance evidence.
 
 The revised legacy Codex boundary case is also operator-local:
-`cargo test --features test-live-agent --test agent_checkpoint_redaction_test capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
+`cargo test --features test-live-agent --test agent_ai_suite agent_checkpoint_redaction_test::capture_foundation_codex_reasoning_boundaries_live_and_import -- --ignored --exact --test-threads=1`.
 
 Empty semantic turns omitted by the frozen V1 projection do not shift another turn's retained thinking. Surviving source slices follow their original turns when ordinals are renumbered. Thinking from an omitted turn is preserved once with the first ordinary checkpoint, with `turn_attribution_unproven=true` and `partial=true`; this does not claim that the text belongs to that checkpoint's semantic turn.
 
@@ -763,7 +763,7 @@ JSON string, not a claim of lexical ciphertext or native provenance; the
 credential-scanned ordinary JSONL remains the durable carrier. Duplicate-key,
 wrong-type and unsupported-version rows add no index entry and cannot erase
 previously retained bytes. Operator-local synthetic cases use
-`--features test-live-agent --test agent_reasoning_artifact_test codex_source_ -- --ignored`.
+`--features test-live-agent --test agent_ai_suite agent_reasoning_artifact_test::codex_source_ -- --ignored`.
 
 In this development source, `libra agent checkpoint show <id> --json` returns
 credential-scanned ordinary Codex thinking in `data.reasoning.readable`, and
@@ -809,7 +809,7 @@ re-read eligible bodies under a separate 128 MiB page budget. The note
 provides `--codex-legacy-after <checkpoint-id>` for the next page; no schema
 change is required. Its
 operator-local end-to-end case is
-`cargo test --locked --features test-live-agent --test agent_doctor_repair_test codex_legacy_ -- --ignored --test-threads=1`.
+`cargo test --locked --features test-live-agent --test agent_ai_suite agent_doctor_repair_test::codex_legacy_ -- --ignored --test-threads=1`.
 
 Human show, checkpoint/session lists, graph and doctor do not expand these
 bodies. Reads do not rewrite objects, traces or coverage claims. Raw export

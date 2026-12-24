@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! Aggregated integration test entry point for the `agent_bridge` family.
 //!
 //! Each bridge topic lives in its own submodule under `tests/agent_bridge_suite/`

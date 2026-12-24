@@ -65,18 +65,19 @@ use openssl::{
 use sea_orm::{ConnectionTrait, Database, Statement};
 use tempfile::tempdir;
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn managed_restore_bin() -> &'static str {
     env!("CARGO_BIN_EXE_libra")
 }
 
 async fn seed_managed_restore_session(home: &Path, origin: &str, token: &str, user_id: &str) {
-    static SEED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = SEED_LOCK.lock().await;
+    let _guard = ENV_LOCK.lock().await;
     let global_db = home.join("global-config.db");
     let prev_home = std::env::var_os("HOME");
     let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
     let prev_gdb = std::env::var_os("LIBRA_CONFIG_GLOBAL_DB");
-    // SAFETY: serialized by `SEED_LOCK` within this isolated integration test binary.
+    // SAFETY: environment overrides in this isolated test binary share ENV_LOCK.
     unsafe {
         std::env::set_var("HOME", home);
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
@@ -91,9 +92,7 @@ async fn seed_managed_restore_session(home: &Path, origin: &str, token: &str, us
         issued_at: "2026-11-28T00:00:00Z".to_string(),
         expires_at: "2026-12-28T00:00:00Z".to_string(),
     };
-    Box::pin(libra::internal::account::store_session(&session))
-        .await
-        .expect("store isolated CLI session");
+    let result = Box::pin(libra::internal::account::store_session(&session)).await;
     unsafe {
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
@@ -108,6 +107,7 @@ async fn seed_managed_restore_session(home: &Path, origin: &str, token: &str, us
             None => std::env::remove_var("LIBRA_CONFIG_GLOBAL_DB"),
         }
     }
+    result.expect("store isolated CLI session");
 }
 
 fn run_managed_restore_bin(
@@ -5550,15 +5550,14 @@ async fn connect_restore_client_with_timeouts(
     control_timeout: std::time::Duration,
     stream_idle_timeout: std::time::Duration,
 ) -> ManagedStorageClient {
-    static CONNECT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = CONNECT_LOCK.lock().await;
+    let _guard = ENV_LOCK.lock().await;
     let global_db = home.join("global-config.db");
     let prev_home = std::env::var_os("HOME");
     let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
     let prev_gdb = std::env::var_os("LIBRA_CONFIG_GLOBAL_DB");
     let prev_ca = std::env::var_os(MANAGED_CA_CERT_ENV);
     let prev_test = std::env::var_os("LIBRA_TEST");
-    // SAFETY: serialized by `CONNECT_LOCK` within this isolated integration test binary.
+    // SAFETY: environment overrides in this isolated test binary share ENV_LOCK.
     unsafe {
         std::env::set_var("HOME", home);
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
@@ -5572,8 +5571,7 @@ async fn connect_restore_client_with_timeouts(
         control_timeout,
         stream_idle_timeout,
     )
-    .await
-    .expect("connect_with_timeouts");
+    .await;
     unsafe {
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
@@ -5596,7 +5594,7 @@ async fn connect_restore_client_with_timeouts(
             None => std::env::remove_var("LIBRA_TEST"),
         }
     }
-    client
+    client.expect("connect_with_timeouts")
 }
 
 #[cfg(feature = "storage-sqlite")]

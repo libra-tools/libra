@@ -16,9 +16,6 @@ use libra::internal::ai::hooks::{
 };
 use serde_json::Value;
 
-#[cfg(unix)]
-mod harness;
-
 const FIXTURE: &str = include_str!("fixtures/agent_transcripts/opencode/hook_events.json");
 const MANIFEST: &str = include_str!("fixtures/agent_transcripts/opencode/MANIFEST.md");
 const PLAN: &str = include_str!("../docs/development/plan/plan-20260902.md");
@@ -422,7 +419,7 @@ fn npr_18_drift() {
     let good = current["binary_sha256"].as_str().unwrap();
     #[cfg(target_os = "macos")]
     {
-        use harness::agent_local_capture::opencode_acceptance_identity;
+        use crate::harness::agent_local_capture::opencode_acceptance_identity;
         let version = format!("opencode v{OPENCODE_PIN}");
         let size = current["binary_bytes"].as_u64().unwrap();
         opencode_acceptance_identity(&version, good, size).unwrap();
@@ -448,7 +445,7 @@ fn npr_18_opt_in() {
     {
         use std::{os::unix::fs::PermissionsExt, path::Path};
 
-        use harness::agent_local_capture::{
+        use crate::harness::agent_local_capture::{
             OPENCODE_NATIVE_BINARY_ENV, opencode_acceptance_binary,
         };
         assert_eq!(OPENCODE_NATIVE_BINARY_ENV, current["opt_in_env"]);
@@ -467,7 +464,7 @@ fn npr_18_opt_in() {
             let selected = opencode_acceptance_binary(Some(Path::new(&actual))).unwrap();
             assert_eq!(selected, std::fs::canonicalize(actual).unwrap());
             let raw = tempfile::tempdir().unwrap();
-            let version = harness::agent_local_capture::opencode_version_probe(
+            let version = crate::harness::agent_local_capture::opencode_version_probe(
                 &selected,
                 raw.path(),
                 std::time::Duration::from_secs(30),

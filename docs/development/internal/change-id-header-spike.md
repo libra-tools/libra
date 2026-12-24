@@ -29,7 +29,7 @@
 
 ```text
 cargo +nightly fmt --all --check
-RUSTUP_TOOLCHAIN=stable LIBRA_SKIP_WEB_BUILD=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=1 RUST_MIN_STACK=16777216 cargo test --test commit_change_id_header_spike
+RUSTUP_TOOLCHAIN=stable LIBRA_SKIP_WEB_BUILD=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=1 RUST_MIN_STACK=16777216 cargo test --test misc_core_suite commit_change_id_header_spike::
 ```
 
 结果：格式检查通过；stable 1.98.0 focused test 通过，`2 passed; 0 failed`。本任务没有修改 `src/`、`web/src/`、`worker/src/` 或其他生产运行时表面。

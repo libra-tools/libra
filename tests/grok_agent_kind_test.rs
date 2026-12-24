@@ -1,6 +1,10 @@
 //! GK-01/GK-05: Repository `agent_kind=grok` round-trips with the supported Grok wave.
 
-use std::path::Path;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use libra::{
     command::agent::{AgentArgs, AgentSubcommand, DisableArgs, EnableArgs, execute_safe},
@@ -28,10 +32,29 @@ const GROK_TIP: i64 = 2026101901;
 
 #[tokio::test]
 async fn grok_agent_kind_round_trip_and_check() {
-    let root = tempfile::tempdir().expect("temp root");
-    let global = root.path().join("global.db");
-    let system = root.path().join("system.db");
-    let derived = root.path().join("derived.db");
+    const CHILD_ROOT: &str = "LIBRA_TEST_GROK_KIND_CHILD_ROOT";
+    let Some(root) = env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+        let root = tempfile::tempdir().expect("temp root");
+        let case = "grok_agent_kind_test::grok_agent_kind_round_trip_and_check";
+        let output = Command::new(env::current_exe().expect("locate test binary"))
+            .args(["--exact", case])
+            .env(CHILD_ROOT, root.path())
+            .env("GROK_HOME", root.path().join("grok-home"))
+            .output()
+            .expect("run Grok fixture in an isolated process");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "Grok child did not pass exactly one test: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
+    let global = root.join("global.db");
+    let system = root.join("system.db");
+    let derived = root.join("derived.db");
     seed_untouched_db(&global, "global_marker").await;
     seed_untouched_db(&system, "system_marker").await;
     seed_untouched_db(&derived, "derived_marker").await;
@@ -39,7 +62,7 @@ async fn grok_agent_kind_round_trip_and_check() {
     let system_bytes = std::fs::read(&system).expect("read system");
     let derived_bytes = std::fs::read(&derived).expect("read derived");
 
-    let repo = root.path().join("repo.db");
+    let repo = root.join("repo.db");
     std::fs::File::create(&repo).expect("create repo db");
     let conn = connect(&repo).await;
     let runner = builtin_runner().expect("builtin runner");
@@ -205,11 +228,7 @@ async fn grok_agent_kind_round_trip_and_check() {
         progress: ProgressMode::None,
         progress_preference: ProgressPreference::None,
     };
-    let home = root.path().join("grok-home");
-    let previous_home = std::env::var_os("GROK_HOME");
-    // SAFETY: this test owns the process-local GROK_HOME override and restores it
-    // before returning. The enable path must not touch a real Grok home.
-    unsafe { std::env::set_var("GROK_HOME", &home) };
+    let home = root.join("grok-home");
     let enable = execute_safe(
         AgentArgs {
             command: AgentSubcommand::Enable(EnableArgs {
@@ -273,13 +292,7 @@ async fn grok_agent_kind_round_trip_and_check() {
     .await;
     assert!(disable.is_ok(), "{disable:?}");
     assert!(!installed.exists(), "disable removes the marked hook file");
-    unsafe {
-        match previous_home {
-            Some(value) => std::env::set_var("GROK_HOME", value),
-            None => std::env::remove_var("GROK_HOME"),
-        }
-    }
-    assert!(!root.path().join(".libra").exists());
+    assert!(!root.join(".libra").exists());
     assert_eq!(
         count(&conn, "SELECT COUNT(*) FROM agent_session").await,
         8,

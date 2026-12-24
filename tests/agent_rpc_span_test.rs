@@ -9,7 +9,7 @@
 
 #![cfg(unix)]
 
-use std::sync::Mutex;
+use std::{env, process::Command, sync::Mutex};
 
 use libra::internal::ai::observed_agents::{RpcAgent, RpcAgentBinary};
 
@@ -91,6 +91,28 @@ fn invoke_span_carries_required_fields_without_secrets() {
 /// paths, and never raw env or stderr.
 #[test]
 fn discover_events_carry_required_fields() {
+    const CHILD_ENV: &str = "LIBRA_TEST_RPC_SPAN_DISCOVERY_CHILD";
+    if env::var_os(CHILD_ENV).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_script(dir.path(), "probe", "#!/bin/sh\nexit 0\n");
+        plant_script(dir.path(), "claude-code", "#!/bin/sh\nexit 0\n");
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "discover_events_carry_required_fields"])
+            .env(CHILD_ENV, "1")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "discovery child did not pass exactly one test: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
     #[derive(Clone, Default)]
     struct Sink(std::sync::Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -116,24 +138,9 @@ fn discover_events_carry_required_fields() {
         .with_writer(sink.clone())
         .finish();
 
-    let dir = tempfile::tempdir().unwrap();
-    plant_script(dir.path(), "probe", "#!/bin/sh\nexit 0\n");
-    plant_script(dir.path(), "claude-code", "#!/bin/sh\nexit 0\n");
-
-    let original = std::env::var_os("PATH");
-    // SAFETY: single-test binary — no sibling test races this env var.
-    unsafe {
-        std::env::set_var("PATH", dir.path());
-    }
     tracing::subscriber::with_default(subscriber, || {
         let _ = libra::internal::ai::observed_agents::discover_rpc_agents();
     });
-    unsafe {
-        match original {
-            Some(prev) => std::env::set_var("PATH", prev),
-            None => std::env::remove_var("PATH"),
-        }
-    }
 
     let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).to_string();
     for field in [

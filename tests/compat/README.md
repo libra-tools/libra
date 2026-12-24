@@ -13,15 +13,15 @@ intentionally absent.
 ## How these tests run
 
 `tests/compat/*` is selected by the `compat-offline-core` job in
-`.github/workflows/base.yml`. The Cargo `[[test]]` integration model means each
-top-level file under `tests/` becomes its own test binary. Files placed
-directly under `tests/compat/` are reachable only when added as `[[test]]`
-entries in `Cargo.toml` (`path = "tests/compat/<name>.rs"`); see Cargo
-docs.
+`.github/workflows/base.yml`. The Cargo `[[test]]` integration model makes each
+registered top-level file a test binary. The 78 compatibility files listed below are modules of the
+`compat_suite` binary (`tests/compat_suite.rs`). Keep `compat_matrix_alignment`,
+`compat_ledger_schema`, and `compat_version_surface_sync` as separate targets
+because CI or repository scripts invoke those names directly.
 
-`tests/compat/` is now an active集结点: C2 / C4 / C5 have populated the first
-surface-contract tests, and future compatibility batches should add their own
-top-level `[[test]]` entries in `Cargo.toml`.
+Add new compatibility tests to `tests/compat_suite.rs` and the inventory below.
+Register a standalone target when CI, a repository script, or process isolation
+requires a separate binary.
 
 ## Files
 

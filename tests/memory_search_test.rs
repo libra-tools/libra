@@ -1,5 +1,3 @@
-#![recursion_limit = "256"]
-
 //! plan-20260926 DM-08: on-demand SQLite FTS5 external-content virtual table,
 //! frozen BM25(8.0, 4.0, 2.0) ranking, transactional posting updates, literal
 //! query escaping (`LBR-MEMORY-003`), graceful FTS unavailability degradation

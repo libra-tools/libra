@@ -1,4 +1,3 @@
-#![recursion_limit = "256"]
 //! Race gates for `vcs::commit_create_fenced` atomic HEAD CAS preconditions
 //! (plan-20261019 MC-18 AC-6..8, MC-24 AC-1..4, MC-28 AC-4..6).
 //!
