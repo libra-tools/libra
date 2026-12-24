@@ -1,4 +1,4 @@
-//! Deterministic enumeration order; all non-listing requests use the real handler.
+//! Deterministic enumeration and controlled interruptions of a single worker request.
 
 use std::{cell::Cell, io, path::Path, time::Instant};
 
@@ -13,6 +13,11 @@ use crate::internal::worktree_io::{
 
 thread_local! {
     static CONSUME_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static INTERRUPT_HASH: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+}
+
+pub(super) fn interrupt_next_hash(deadline: Option<Instant>) {
+    INTERRUPT_HASH.with(|slot| slot.set(Some(deadline)));
 }
 
 pub(super) fn consume_deadline_in_next_listing(deadline: Instant) {
@@ -68,6 +73,15 @@ pub(super) fn ordered_listing(request: IoRequest, output: &mut Vec<u8>) -> io::R
         return Ok(true);
     }
     if let IoRequest::FileBlobHash { root, .. } = &request {
+        if let Some(deadline) = INTERRUPT_HASH.with(|slot| slot.take()) {
+            write_frame(output, &IoEvent::Begin)?;
+            if let Some(deadline) = deadline {
+                while Instant::now() < deadline {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+            return Ok(true);
+        }
         std::fs::write(bytes_to_path(root).join(".libra/hash-requested"), b"yes")?;
     }
     handle_request_to_buffer(request, output)

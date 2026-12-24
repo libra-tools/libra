@@ -249,6 +249,16 @@ fn invalid_utf8_core_excludes_file_stays_partial_until_repaired() {
 }
 
 #[test]
+fn hash_deadline_leaves_partial_scan() {
+    run_case("hash_deadline_leaves_partial_scan");
+}
+
+#[test]
+fn unfinished_hash_before_deadline_is_a_worker_error() {
+    run_case("unfinished_hash_before_deadline_is_a_worker_error");
+}
+
+#[test]
 #[serial_test::serial(cwd, env)]
 fn listing_consumes_original_deadline_before_ignore_lookup() {
     run_case("listing_consumes_original_deadline_before_ignore_lookup");

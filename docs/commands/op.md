@@ -342,6 +342,9 @@ The operation-v2 behavior below is the sole runtime capture contract. A v2
   UTF-8), or expiry of that deadline makes capture `Partial` and discards the
   visible-file listing; files from that rejected listing are not hashed or
   persisted. An unreadable rule set is not treated as an empty, permissive one.
+- If the scan deadline expires while hashing a file, capture stops with
+  completeness `Partial`. The unfinished file is omitted. A worker that stops
+  without a hash before the deadline still reports an error.
 - When identity drift is detected, the listing is likewise discarded and capture
   marked `Partial`. Snapshotting does not freeze the external filesystem or
   guarantee an atomic view under arbitrary continuous concurrent changes,

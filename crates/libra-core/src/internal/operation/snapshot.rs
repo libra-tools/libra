@@ -45,7 +45,7 @@ use crate::{
         config::{ConfigKv, parse_git_bool},
         worktree_io::{
             default_worktree_io,
-            executor::WorktreeIo,
+            executor::{ExecutorError, WorktreeIo},
             protocol::{
                 IoEvent, IoRequest, bytes_to_path, path_to_bytes, relative_worktree_path,
                 unwrap_wire,
@@ -424,6 +424,10 @@ impl WorkspaceSnapshotter {
                     self.scan_hash_submissions.fetch_add(1, Ordering::Relaxed);
                     let oid = match self.hash_file(&relative, deadline) {
                         Ok(oid) => oid,
+                        Err(ScanError::Budget(_)) => {
+                            complete = false;
+                            break;
+                        }
                         Err(ScanError::Unstable(_)) => {
                             complete = false;
                             continue;
@@ -974,8 +978,18 @@ impl WorkspaceSnapshotter {
         } else {
             self.io
                 .submit_absolute(request(), path_key, timeout)
-                .map_err(|error| ScanError::Worker(error.to_string()))?
+                .map_err(|error| match error {
+                    ExecutorError::DeadlineExpired => {
+                        ScanError::Budget("snapshot scan timeout".to_string())
+                    }
+                    other => ScanError::Worker(other.to_string()),
+                })?
         };
+        // A worker can acknowledge the request just before the shared scan
+        // deadline. Without DoneHash the current file cannot enter the snapshot.
+        if matches!(events.as_slice(), [IoEvent::Begin]) && Instant::now() >= deadline {
+            return Err(ScanError::Budget("snapshot scan timeout".to_string()));
+        }
         let hex_result = events
             .into_iter()
             .find_map(|event| match event {
