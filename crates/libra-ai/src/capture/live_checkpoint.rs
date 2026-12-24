@@ -8258,7 +8258,7 @@ pub(crate) mod tests {
                 .expect("pending candidates");
         assert_eq!(candidates.headers.len(), 1);
         assert!(
-            gc_parent_roots_with_store(meta.as_ref())
+            gc_parent_roots_with_store(meta.as_ref(), Some(&scope.repo_id))
                 .await
                 .expect("gc parent roots")
                 .is_empty()
