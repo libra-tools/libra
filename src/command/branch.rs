@@ -41,6 +41,7 @@ use crate::{
         workspace::RepoIdentity,
         worktree_scope::WorktreeScope,
     },
+    storage::git_store::{BranchPolicy, BranchWriteOutcome},
     utils::{
         error::{CliError, CliResult, StableErrorCode, emit_warning},
         output::{OutputConfig, emit_json_data},
@@ -2638,22 +2639,29 @@ pub(crate) fn branch_create_race_competing_oid() -> Option<String> {
     None
 }
 
+fn destination_policy_error(name: &str, policy: BranchPolicy) -> BranchError {
+    match policy {
+        BranchPolicy::Protected => BranchError::Protected(name.to_owned()),
+        BranchPolicy::Archived => BranchError::Archived(name.to_owned()),
+    }
+}
+
 async fn destination_policy_with_store(
     store: &dyn crate::storage::MetadataStore,
     name: &str,
-) -> Result<Option<BranchError>, BranchError> {
+) -> Result<Option<BranchPolicy>, BranchError> {
     use crate::internal::metadata::MetadataKv;
     if MetadataKv::is_protected_with_store(store, name)
         .await
         .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
     {
-        return Ok(Some(BranchError::Protected(name.to_owned())));
+        return Ok(Some(BranchPolicy::Protected));
     }
     if MetadataKv::is_archived_with_store(store, name)
         .await
         .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
     {
-        return Ok(Some(BranchError::Archived(name.to_owned())));
+        return Ok(Some(BranchPolicy::Archived));
     }
     Ok(None)
 }
@@ -2674,6 +2682,23 @@ async fn check_destination_policy_with_conn<C: ConnectionTrait>(
         .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
     {
         return Err(BranchError::Archived(name.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn inject_late_branch_policy(name: &str) -> Result<(), BranchError> {
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).as_deref() == Ok("1")
+        && let Ok(key) = std::env::var("LIBRA_TEST_BRANCH_LATE_POLICY")
+        && matches!(key.as_str(), "protect" | "archive")
+    {
+        let store = crate::storage::runtime::open_current_repo_metadata_store_read_write()
+            .await
+            .map_err(|e| branch_config_write_error("branch metadata", e))?;
+        store
+            .set_metadata("branch", name, &key, "true", "text")
+            .await
+            .map_err(|e| branch_config_write_error("branch metadata", e))?;
     }
     Ok(())
 }
@@ -3150,7 +3175,7 @@ async fn create_branch_impl(
             .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
         {
             crate::storage::StorageBackendKind::Redb => {
-                use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+                use crate::storage::git_store::{RefKey, RefTarget};
 
                 let _attach_lock =
                     crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
@@ -3182,8 +3207,9 @@ async fn create_branch_impl(
                         crate::storage::runtime::open_current_repo_metadata_store_read_only()
                             .await
                             .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-                    if let Some(error) = destination_policy_with_store(&*meta, &new_branch).await? {
-                        return Err(error);
+                    if let Some(policy) = destination_policy_with_store(&*meta, &new_branch).await?
+                    {
+                        return Err(destination_policy_error(&new_branch, policy));
                     }
                 }
                 if let Some(other) =
@@ -3203,9 +3229,16 @@ async fn create_branch_impl(
                         .update_ref_cas(&key, expected_target.as_ref(), Some(&race_target), &[])
                         .await;
                 }
+                #[cfg(debug_assertions)]
+                inject_late_branch_policy(&new_branch).await?;
                 let new_target = RefTarget::Direct(commit_id_display.clone());
                 match git_store
-                    .update_ref_cas(&key, expected_target.as_ref(), Some(&new_target), &[])
+                    .write_local_branch_checked(
+                        &new_branch,
+                        expected_target.as_ref(),
+                        &new_target,
+                        &[],
+                    )
                     .await
                     .map_err(|error| match error {
                         crate::storage::error::StorageBackendError::RefNamespaceConflict {
@@ -3220,8 +3253,11 @@ async fn create_branch_impl(
                             detail: other.to_string(),
                         },
                     })? {
-                    RefCasOutcome::Applied { .. } => {}
-                    RefCasOutcome::CasConflict { .. } => {
+                    BranchWriteOutcome::Applied { .. } => {}
+                    BranchWriteOutcome::Blocked(policy) => {
+                        return Err(destination_policy_error(&new_branch, policy));
+                    }
+                    BranchWriteOutcome::CasConflict => {
                         if !force {
                             return Err(BranchError::AlreadyExists(new_branch.clone()));
                         }
@@ -4408,60 +4444,6 @@ async fn delete_remote_branch_impl(spec: String, force: bool) -> Result<BranchOu
     })
 }
 
-async fn restore_branch_metadata(
-    meta: &dyn crate::storage::MetadataStore,
-    old_name: &str,
-    new_name: &str,
-    old_rows: &[crate::internal::metadata::MetadataEntry],
-    new_rows: &[crate::internal::metadata::MetadataEntry],
-) -> Result<(), String> {
-    let mut errs = Vec::new();
-    if let Err(err) = crate::internal::metadata::MetadataKv::delete_all_for_target_with_store(
-        meta,
-        crate::internal::metadata::MetadataScope::Branch,
-        old_name,
-    )
-    .await
-    {
-        errs.push(format!("clear metadata '{old_name}': {err}"));
-    }
-    if let Err(err) = crate::internal::metadata::MetadataKv::delete_all_for_target_with_store(
-        meta,
-        crate::internal::metadata::MetadataScope::Branch,
-        new_name,
-    )
-    .await
-    {
-        errs.push(format!("clear metadata '{new_name}': {err}"));
-    }
-    for (target, rows) in [(old_name, old_rows), (new_name, new_rows)] {
-        for entry in rows {
-            let vtype = match entry.value_type.as_str() {
-                "numeric" => crate::internal::metadata::MetadataValueType::Numeric,
-                "binary" => crate::internal::metadata::MetadataValueType::Binary,
-                _ => crate::internal::metadata::MetadataValueType::Text,
-            };
-            if let Err(err) = crate::internal::metadata::MetadataKv::set_with_store(
-                meta,
-                crate::internal::metadata::MetadataScope::Branch,
-                target,
-                &entry.key,
-                &entry.value,
-                vtype,
-            )
-            .await
-            {
-                errs.push(format!("restore metadata '{target}.{}': {err}", entry.key));
-            }
-        }
-    }
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(errs.join("; "))
-    }
-}
-
 async fn restore_branch_config(
     config_store: &dyn crate::storage::ConfigStore,
     old_cfg_prefix: &str,
@@ -4944,8 +4926,8 @@ async fn rename_branch_impl(
             } else {
                 None
             };
-            if destination_exists && let Some(error) = destination_policy {
-                return Err(error);
+            if destination_exists && let Some(policy) = destination_policy {
+                return Err(destination_policy_error(&new_name, policy));
             }
             let append_write = crate::internal::reflog::Reflog::build_reflog_write_with_store(
                 &*config_store,
@@ -4958,25 +4940,8 @@ async fn rename_branch_impl(
                 detail: e.to_string(),
             })?;
 
-            // Snapshot metadata and branch config before mutating companion
-            // Redb stores so any failure (or atomic git.redb rejection) rolls
-            // back cleanly without leaving partial state.
-            let old_meta_snapshot = crate::internal::metadata::MetadataKv::list_with_store(
-                &*meta,
-                crate::internal::metadata::MetadataScope::Branch,
-                &old_name,
-                None,
-            )
-            .await
-            .map_err(|e| branch_config_read_error("branch metadata", e))?;
-            let new_meta_snapshot = crate::internal::metadata::MetadataKv::list_with_store(
-                &*meta,
-                crate::internal::metadata::MetadataScope::Branch,
-                &new_name,
-                None,
-            )
-            .await
-            .map_err(|e| branch_config_read_error("branch metadata", e))?;
+            // Configuration is migrated separately. The Redb transaction moves
+            // branch metadata together with refs, HEAD and reflogs.
             let all_cfg_snapshot = config_store
                 .list_all()
                 .await
@@ -5003,33 +4968,6 @@ async fn rename_branch_impl(
                 })
                 .map(|entry| (entry.key.clone(), entry.value.clone()))
                 .collect();
-
-            if let Err(err) = crate::internal::metadata::MetadataKv::rename_target_with_store(
-                &*meta,
-                crate::internal::metadata::MetadataScope::Branch,
-                &old_name,
-                &new_name,
-            )
-            .await
-            {
-                let mut rb_errs = Vec::new();
-                if let Err(rb_err) = restore_branch_metadata(
-                    &*meta,
-                    &old_name,
-                    &new_name,
-                    &old_meta_snapshot,
-                    &new_meta_snapshot,
-                )
-                .await
-                {
-                    rb_errs.push(rb_err);
-                }
-                return Err(attach_rollback_errors(
-                    branch_config_write_error("branch metadata", err),
-                    &new_name,
-                    rb_errs,
-                ));
-            }
 
             // Migrate all non-encrypted `branch.<old>.*` config entries to
             // `branch.<new>.*`, preserving insertion order and multi-value duplicates.
@@ -5081,17 +5019,6 @@ async fn rename_branch_impl(
                 {
                     rb_errs.push(rb_err);
                 }
-                if let Err(rb_err) = restore_branch_metadata(
-                    &*meta,
-                    &old_name,
-                    &new_name,
-                    &old_meta_snapshot,
-                    &new_meta_snapshot,
-                )
-                .await
-                {
-                    rb_errs.push(rb_err);
-                }
                 return Err(attach_rollback_errors(err, &new_name, rb_errs));
             }
 
@@ -5103,17 +5030,6 @@ async fn rename_branch_impl(
                     &new_cfg_prefix,
                     &old_cfg_snapshot,
                     &new_cfg_snapshot,
-                )
-                .await
-                {
-                    rb_errs.push(rb_err);
-                }
-                if let Err(rb_err) = restore_branch_metadata(
-                    &*meta,
-                    &old_name,
-                    &new_name,
-                    &old_meta_snapshot,
-                    &new_meta_snapshot,
                 )
                 .await
                 {
@@ -5145,6 +5061,8 @@ async fn rename_branch_impl(
                     })?;
             }
 
+            #[cfg(debug_assertions)]
+            inject_late_branch_policy(&new_name).await?;
             let rename_req = RenameBranchRequest {
                 old_name: old_name.clone(),
                 new_name: new_name.clone(),
@@ -5152,7 +5070,7 @@ async fn rename_branch_impl(
                 current_worktree_id: WorktreeScope::for_request()
                     .worktree_id()
                     .map(str::to_owned),
-                destination_locked: destination_policy.is_some(),
+                destination_policy,
                 append_reflog: append_write,
             };
             let outcome = git_store.rename_local_branch_atomic(&rename_req).await;
@@ -5171,17 +5089,6 @@ async fn rename_branch_impl(
                     {
                         rb_errs.push(rb_err);
                     }
-                    if let Err(rb_err) = restore_branch_metadata(
-                        &*meta,
-                        &old_name,
-                        &new_name,
-                        &old_meta_snapshot,
-                        &new_meta_snapshot,
-                    )
-                    .await
-                    {
-                        rb_errs.push(rb_err);
-                    }
                     let primary = match other {
                         Ok(RenameBranchOutcome::SourceNotFound) => BranchError::NotFound {
                             name: old_name,
@@ -5190,8 +5097,12 @@ async fn rename_branch_impl(
                         Ok(RenameBranchOutcome::DestinationExists) => {
                             BranchError::AlreadyExists(new_name.clone())
                         }
-                        Ok(RenameBranchOutcome::DestinationLocked) => destination_policy
-                            .unwrap_or_else(|| BranchError::Locked(new_name.clone())),
+                        Ok(RenameBranchOutcome::DestinationLocked) => {
+                            BranchError::Locked(new_name.clone())
+                        }
+                        Ok(RenameBranchOutcome::DestinationPolicy(policy)) => {
+                            destination_policy_error(&new_name, policy)
+                        }
                         Ok(RenameBranchOutcome::NamespaceConflict { conflicting }) => {
                             BranchError::RefNamespaceConflict {
                                 target: new_name.clone(),
@@ -5900,9 +5811,9 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
                 return Err(BranchError::AlreadyExists(new_name.clone()));
             }
             if expected_dst.is_some()
-                && let Some(error) = destination_policy_with_store(&*meta, &new_name).await?
+                && let Some(policy) = destination_policy_with_store(&*meta, &new_name).await?
             {
-                return Err(error);
+                return Err(destination_policy_error(&new_name, policy));
             }
             if force
                 && let Head::Branch(current) = Head::current_result_with_store(&*git_store)
@@ -6044,27 +5955,26 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
                     .await;
             }
 
+            #[cfg(debug_assertions)]
+            inject_late_branch_policy(&new_name).await?;
             let new_target = RefTarget::Direct(live_commit_hash.clone());
             let (written_reflog_ids, written_ref_gen) = match git_store
-                .update_ref_cas_with_reflog_ops(
-                    &dst_key,
+                .write_local_branch_checked(
+                    &new_name,
                     expected_dst.as_ref(),
-                    None,
-                    Some(&new_target),
-                    None,
+                    &new_target,
                     &reflog_writes,
                 )
                 .await
             {
-                Ok((RefCasOutcome::Applied { .. }, ids, Some(ref_gen))) => (ids, ref_gen),
-                Ok((RefCasOutcome::Applied { .. }, _, None)) => {
-                    return Err(BranchError::RefUpdateFailed {
-                        branch: new_name.clone(),
-                        detail: "storage backend did not return a per-ref generation for Redb copy"
-                            .to_string(),
-                    });
+                Ok(BranchWriteOutcome::Applied {
+                    reflog_ids,
+                    generation,
+                }) => (reflog_ids, generation),
+                Ok(BranchWriteOutcome::Blocked(policy)) => {
+                    return Err(destination_policy_error(&new_name, policy));
                 }
-                Ok((RefCasOutcome::CasConflict { .. }, _, _)) => {
+                Ok(BranchWriteOutcome::CasConflict) => {
                     if !force {
                         return Err(BranchError::AlreadyExists(new_name.clone()));
                     }
@@ -10292,13 +10202,12 @@ mod tests {
 
     #[tokio::test]
     async fn redb_rename_rollback_helpers_collect_and_surface_errors() {
-        use super::{attach_rollback_errors, restore_branch_config, restore_branch_metadata};
+        use super::{attach_rollback_errors, restore_branch_config};
         use crate::{
             internal::db::schema::DatabaseRole,
             storage::{
-                ConfigEntry, ConfigStore, LegacyConfigEntry, MetadataCasOutcome,
-                MetadataEntryRecord, MetadataStore, SchemaVersionReceipt, StorageBackendError,
-                StorageBackendKind, StorageResult,
+                ConfigEntry, ConfigStore, LegacyConfigEntry, SchemaVersionReceipt,
+                StorageBackendError, StorageBackendKind, StorageResult,
             },
         };
 
@@ -10307,96 +10216,6 @@ mod tests {
                 context,
                 kind: std::io::ErrorKind::Other,
                 raw_os_error: None,
-            }
-        }
-
-        #[derive(Debug)]
-        struct FailingMetadataStore;
-
-        #[async_trait::async_trait]
-        impl MetadataStore for FailingMetadataStore {
-            async fn get_metadata(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key: &str,
-            ) -> StorageResult<Option<MetadataEntryRecord>> {
-                Ok(None)
-            }
-            async fn set_metadata(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key: &str,
-                _value: &str,
-                _value_type: &str,
-            ) -> StorageResult<Option<String>> {
-                Err(io_err("injected set_metadata failure"))
-            }
-            async fn cas_metadata(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key: &str,
-                _expected: Option<&str>,
-                _new_value: Option<(&str, &str)>,
-            ) -> StorageResult<MetadataCasOutcome> {
-                Err(io_err("injected cas_metadata failure"))
-            }
-            async fn cas_metadata_typed(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key: &str,
-                _expected: Option<(&str, &str)>,
-                _new_value: Option<(&str, &str)>,
-            ) -> StorageResult<MetadataCasOutcome> {
-                Err(io_err("injected cas_metadata_typed failure"))
-            }
-            async fn unset_metadata(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key: &str,
-            ) -> StorageResult<bool> {
-                Ok(false)
-            }
-            async fn list_metadata(
-                &self,
-                _scope: &str,
-                _target: &str,
-                _key_prefix: Option<&str>,
-            ) -> StorageResult<Vec<MetadataEntryRecord>> {
-                Ok(Vec::new())
-            }
-            async fn list_metadata_scope(
-                &self,
-                _scope: &str,
-            ) -> StorageResult<Vec<MetadataEntryRecord>> {
-                Ok(Vec::new())
-            }
-            async fn delete_metadata_target(
-                &self,
-                _scope: &str,
-                _target: &str,
-            ) -> StorageResult<u64> {
-                Err(io_err("injected delete_metadata_target failure"))
-            }
-            async fn rename_metadata_target(
-                &self,
-                _scope: &str,
-                _old_target: &str,
-                _new_target: &str,
-            ) -> StorageResult<()> {
-                Ok(())
-            }
-            async fn copy_metadata_target(
-                &self,
-                _scope: &str,
-                _from_target: &str,
-                _to_target: &str,
-            ) -> StorageResult<()> {
-                Ok(())
             }
         }
 
@@ -10485,23 +10304,6 @@ mod tests {
             }
         }
 
-        let old_meta = vec![crate::internal::metadata::MetadataEntry {
-            scope: "branch".into(),
-            target: "old".into(),
-            key: "protect".into(),
-            value: "true".into(),
-            value_type: "text".into(),
-        }];
-        let meta_err = restore_branch_metadata(&FailingMetadataStore, "old", "new", &old_meta, &[])
-            .await
-            .expect_err("metadata rollback failure must not be swallowed");
-        assert!(meta_err.contains("clear metadata 'old'"), "{meta_err}");
-        assert!(meta_err.contains("clear metadata 'new'"), "{meta_err}");
-        assert!(
-            meta_err.contains("restore metadata 'old.protect'"),
-            "{meta_err}"
-        );
-
         let cfg_list_err = restore_branch_config(
             &FailingConfigStore { fail_list: true },
             "branch.old.",
@@ -10544,7 +10346,7 @@ mod tests {
                 detail: "disk full".into(),
             },
             "new",
-            vec![cfg_write_err.clone(), meta_err.clone()],
+            vec![cfg_write_err.clone(), cfg_list_err.clone()],
         );
         assert!(
             matches!(wrapped_cfg, BranchError::ConfigWriteFailed { .. }),
@@ -10554,7 +10356,7 @@ mod tests {
         assert!(msg.contains("disk full"), "{msg}");
         assert!(msg.contains("; rollback failed: "), "{msg}");
         assert!(msg.contains("clear config 'branch.old.remote'"), "{msg}");
-        assert!(msg.contains("restore metadata 'old.protect'"), "{msg}");
+        assert!(msg.contains("list config for rollback"), "{msg}");
 
         let wrapped_ref = attach_rollback_errors(
             BranchError::RefUpdateFailed {
@@ -10562,7 +10364,7 @@ mod tests {
                 detail: "atomic rename I/O failure".into(),
             },
             "ignored-branch",
-            vec![cfg_write_err.clone(), meta_err.clone()],
+            vec![cfg_write_err.clone(), cfg_list_err.clone()],
         );
         match &wrapped_ref {
             BranchError::RefUpdateFailed { branch, detail } => {
@@ -10573,10 +10375,7 @@ mod tests {
                     detail.contains("clear config 'branch.old.remote'"),
                     "{detail}"
                 );
-                assert!(
-                    detail.contains("restore metadata 'old.protect'"),
-                    "{detail}"
-                );
+                assert!(detail.contains("list config for rollback"), "{detail}");
             }
             other => panic!("expected RefUpdateFailed, got {other:?}"),
         }
@@ -10584,7 +10383,7 @@ mod tests {
         let wrapped_outcome = attach_rollback_errors(
             BranchError::AlreadyExists("new".into()),
             "new",
-            vec![meta_err],
+            vec![cfg_list_err],
         );
         let outcome_msg = wrapped_outcome.to_string();
         assert!(outcome_msg.contains("already exists"), "{outcome_msg}");

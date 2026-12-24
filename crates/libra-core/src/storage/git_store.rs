@@ -491,13 +491,31 @@ pub struct RenameBranchRequest {
     pub force: bool,
     /// Current worktree identifier (`None` for the main worktree, `Some(id)` for linked).
     pub current_worktree_id: Option<String>,
-    /// Destination policy observed before moving the companion metadata.
+    /// Destination policy observed during preflight.
     /// Apply it only if the destination is live in the write transaction.
-    pub destination_locked: bool,
+    pub destination_policy: Option<BranchPolicy>,
     /// Rename reflog entry appended to `refs/heads/<new_name>` after migrating
     /// `refs/heads/<old_name>` entries. Its `old_oid` and `new_oid` are bound
     /// to the live commit OID observed inside the write transaction.
     pub append_reflog: ReflogWrite,
+}
+
+/// A metadata flag preventing replacement of a live local branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPolicy {
+    Protected,
+    Archived,
+}
+
+/// Result of checking a local branch and writing its ref and reflogs atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchWriteOutcome {
+    Applied {
+        reflog_ids: Vec<i64>,
+        generation: u64,
+    },
+    CasConflict,
+    Blocked(BranchPolicy),
 }
 
 /// Atomic outcome of [`GitStore::rename_local_branch_atomic`].
@@ -514,6 +532,8 @@ pub enum RenameBranchOutcome {
     DestinationExists,
     /// Destination branch is locked and cannot be overwritten.
     DestinationLocked,
+    /// A live destination is protected or archived.
+    DestinationPolicy(BranchPolicy),
     /// Directory/file namespace conflict (`topic` vs `topic/sub`).
     NamespaceConflict { conflicting: String },
     /// Source or overwritten destination is checked out in another worktree.
@@ -1920,6 +1940,21 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
         append_reflogs: &[ReflogWrite],
     ) -> StorageResult<(RefCasOutcome, Vec<i64>, Option<u64>)>;
+
+    /// Write a local branch and its reflogs after checking the expected target
+    /// and any policy on an existing destination in the same transaction.
+    async fn write_local_branch_checked(
+        &self,
+        _name: &str,
+        _expected: Option<&RefTarget>,
+        _new_target: &RefTarget,
+        _reflogs: &[ReflogWrite],
+    ) -> StorageResult<BranchWriteOutcome> {
+        Err(StorageBackendError::UnsupportedBackend {
+            requested: "write_local_branch_checked".into(),
+            detail: "this store does not support a policy-checked branch write".into(),
+        })
+    }
 
     /// Atomically execute [`Self::update_ref_cas`] together with binding
     /// `publication` in `agent_bridge_publication` inside the SAME database

@@ -15243,3 +15243,130 @@ async fn forced_rename_checks_linked_head_symref_destination_1257() {
     assert_cli_success(&target, "read preserved symbolic destination");
     assert_eq!(target.stdout, b"HEAD\n");
 }
+
+#[cfg(all(
+    debug_assertions,
+    feature = "storage-redb",
+    not(feature = "storage-sqlite")
+))]
+mod late_policy {
+    use super::*;
+
+    fn run(p: &std::path::Path, args: &[&str]) -> Vec<u8> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &args.join(" "));
+        out.stdout
+    }
+
+    fn check_replacement(args: &[&str]) {
+        for (policy, description) in [("protect", "protected"), ("archive", "archived")] {
+            let repo = create_committed_repo_via_cli();
+            let root = repo.path();
+            run(root, &["branch", "--create-reflog", "target"]);
+            fs::write(root.join("tracked.txt"), "advanced\n").unwrap();
+            run(root, &["add", "tracked.txt"]);
+            run(root, &["commit", "-m", "advanced", "--no-verify"]);
+            assert_ne!(branch_tip(root, "main"), branch_tip(root, "target"));
+            for branch in ["main", "target"] {
+                run(
+                    root,
+                    &["metadata", "set", "owner", branch, "--branch", branch],
+                );
+                run(
+                    root,
+                    &["config", &format!("branch.{branch}.marker"), branch],
+                );
+            }
+            let state = || {
+                let mut rows = vec![
+                    run(root, &["symbolic-ref", "HEAD"]),
+                    fs::read(root.join(".libra/index")).unwrap(),
+                    fs::read(root.join("tracked.txt")).unwrap(),
+                ];
+                for name in ["main", "target"] {
+                    rows.push(run(root, &["rev-parse", &format!("refs/heads/{name}")]));
+                    rows.push(run(root, &["reflog", "show", name]));
+                    rows.push(run(root, &["metadata", "get", "owner", "--branch", name]));
+                    rows.push(run(
+                        root,
+                        &["config", "get", &format!("branch.{name}.marker")],
+                    ));
+                }
+                rows
+            };
+            let before = state();
+            let result = run_libra_command_with_env(
+                args,
+                root,
+                &[("LIBRA_TEST_BRANCH_LATE_POLICY", policy)],
+            );
+            assert!(
+                !result.status.success(),
+                "{args:?} replaced a {description} target"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(description),
+                "{result:?}"
+            );
+            assert_eq!(state(), before);
+            assert_eq!(
+                run(root, &["metadata", "get", policy, "--branch", "target"]),
+                b"true\n"
+            );
+        }
+    }
+
+    #[test]
+    fn redb_forced_copy_rechecks_late_policy_1257() {
+        check_replacement(&["branch", "-C", "main", "target"]);
+    }
+
+    #[test]
+    fn redb_forced_rename_rechecks_late_policy_1257() {
+        check_replacement(&["branch", "-M", "main", "target"]);
+    }
+
+    #[test]
+    fn redb_switch_reset_rechecks_late_policy_1257() {
+        check_replacement(&["switch", "-C", "target", "main"]);
+    }
+
+    #[test]
+    fn redb_rename_moves_source_policy_1257() {
+        let repo = create_committed_repo_via_cli();
+        let root = repo.path();
+        let tip = branch_tip(root, "main");
+        run(
+            root,
+            &["metadata", "set", "protect", "true", "--branch", "main"],
+        );
+        run(
+            root,
+            &["metadata", "set", "owner", "source", "--branch", "main"],
+        );
+        run(root, &["config", "branch.main.marker", "value"]);
+        run(root, &["branch", "-M", "main", "renamed"]);
+        assert_eq!(
+            run(root, &["symbolic-ref", "HEAD"]),
+            b"refs/heads/renamed\n"
+        );
+        assert_eq!(branch_tip(root, "renamed"), tip);
+        assert_eq!(
+            run(root, &["metadata", "get", "protect", "--branch", "renamed"]),
+            b"true\n"
+        );
+        assert_eq!(
+            run(root, &["metadata", "get", "owner", "--branch", "renamed"]),
+            b"source\n"
+        );
+        assert_eq!(
+            run(root, &["config", "get", "branch.renamed.marker"]),
+            b"value\n"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "--verify", "refs/heads/main"], root)
+                .status
+                .success()
+        );
+    }
+}
