@@ -34,9 +34,18 @@ jobs:
         run: bash .github/scripts/ensure-rust-toolchain.sh
 
       - name: Install nightly toolchain
+        id: install_nightly
+        continue-on-error: true
         run: |
           rustup toolchain install nightly --profile minimal
           rustup component add rustfmt --toolchain nightly
+
+      - name: Retry nightly installation from the official Rust distribution
+        if: steps.install_nightly.outcome == 'failure'
+        env:
+          RUSTUP_DIST_SERVER: https://static.rust-lang.org
+          RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
 
       - name: Run rustfmt
         run: rustup run nightly cargo fmt --all --check
