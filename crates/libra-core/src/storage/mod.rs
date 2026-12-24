@@ -510,7 +510,7 @@ mod windows_private {
                     "private Windows directory contains a non-normal component",
                 ));
             };
-            windows_fs::validate_component(name)?;
+            windows_fs::validate_ancestor_component(name)?;
             current.push(name);
             final_directory = Some(open_directory_component_shared(&current)?);
         }

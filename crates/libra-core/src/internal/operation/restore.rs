@@ -3163,14 +3163,11 @@ fn write_restore_leaf(
         #[cfg(not(any(unix, windows)))]
         fs::write(destination, bytes)?;
     } else {
-        fs::write(destination, bytes)?;
-        #[cfg(unix)]
-        if mode == TreeItemMode::BlobExecutable {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(destination)?.permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(destination, permissions)?;
-        }
+        crate::utils::worktree_blob::write_worktree_blob(
+            destination,
+            bytes,
+            mode == TreeItemMode::BlobExecutable,
+        )?;
     }
     Ok(())
 }
@@ -3278,6 +3275,20 @@ mod tests {
                 "simulated probe outage",
             )))
         }
+    }
+
+    #[test]
+    fn write_restore_leaf_overwrites_readonly_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("readonly.txt");
+        fs::write(&path, b"old").expect("write initial");
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).expect("set readonly");
+
+        write_restore_leaf(&path, TreeItemMode::Blob, b"restored").expect("overwrite readonly");
+
+        assert_eq!(fs::read(&path).expect("read restored"), b"restored");
     }
 
     #[tokio::test]

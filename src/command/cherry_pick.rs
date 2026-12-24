@@ -2518,6 +2518,7 @@ async fn cherry_pick_single_commit(
         } else if index_differs_from_tree(&current_index, &head_index) {
             return Err(CherryPickSingleError::LocalChangesWouldBeOverwritten);
         }
+        guard_cherry_pick_indexes(&[&current_index, &target_index, &head_index]).await?;
         let workdir = util::working_dir();
         let root = open_pinned_worktree_root(&workdir, &util::storage_path(), symlinks_enabled)?;
         let delta = CherryPickWorktreeDelta::compute(&current_index, &target_index, &[])?;
@@ -2933,6 +2934,7 @@ async fn cherry_pick_single_commit(
                     })?,
             };
         validate_index_paths(&index)?;
+        guard_cherry_pick_indexes(&[&current_index, &index]).await?;
         let conflict_paths: Vec<PathBuf> = conflicts
             .iter()
             .map(|(path, _, _, _, _)| {
@@ -3008,6 +3010,7 @@ async fn cherry_pick_single_commit(
 
     // Validate every path in the candidate index before building tree or touching worktree.
     validate_index_paths(&index)?;
+    guard_cherry_pick_indexes(&[&current_index, &index]).await?;
 
     // Build the candidate tree first (saves tree objects, but does NOT touch the
     // on-disk index or worktree yet) so the "redundant after replay" check can
@@ -3641,8 +3644,32 @@ async fn create_cherry_pick_commit_prepared(
     Ok(commit.id)
 }
 
+async fn guard_cherry_pick_indexes(indexes: &[&Index]) -> Result<(), CherryPickSingleError> {
+    let workdir = util::working_dir();
+    let mut names: Vec<String> = Vec::new();
+    for index in indexes {
+        for stage in 0u8..=3 {
+            names.extend(
+                index
+                    .tracked_entries(stage)
+                    .into_iter()
+                    .map(|entry| entry.name.clone()),
+            );
+        }
+    }
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &names)
+        .await
+        .map_err(|error| CherryPickSingleError::UnsafePath(error.to_string()))
+}
+
+fn is_literal_metadata_component(component: &str) -> bool {
+    component.eq_ignore_ascii_case(".libra") || component.eq_ignore_ascii_case(".git")
+}
+
 /// Validate that `path` is a strictly relative, safe worktree path that cannot
 /// escape the worktree root or target repository metadata (`.libra` / `.git`).
+/// Full NTFS portability is enforced separately by `guard_cherry_pick_indexes`
+/// through `guard_worktree_paths`.
 fn validate_safe_worktree_path(path: &Path) -> Result<(), CherryPickSingleError> {
     #[cfg(unix)]
     let raw_bytes = {
@@ -3694,7 +3721,7 @@ fn validate_safe_worktree_path(path: &Path) -> Result<(), CherryPickSingleError>
                 path.display()
             )));
         }
-        if seg.eq_ignore_ascii_case(b".libra") || seg.eq_ignore_ascii_case(b".git") {
+        if std::str::from_utf8(seg).is_ok_and(is_literal_metadata_component) {
             return Err(CherryPickSingleError::UnsafePath(format!(
                 "'{}' targets repository metadata",
                 path.display()
@@ -3725,8 +3752,7 @@ fn validate_safe_worktree_path(path: &Path) -> Result<(), CherryPickSingleError>
                     || bytes == b"."
                     || bytes == b".."
                     || bytes.contains(&0)
-                    || bytes.eq_ignore_ascii_case(b".libra")
-                    || bytes.eq_ignore_ascii_case(b".git")
+                    || std::str::from_utf8(bytes).is_ok_and(is_literal_metadata_component)
                 {
                     return Err(CherryPickSingleError::UnsafePath(format!(
                         "'{}' contains a forbidden component",
@@ -12533,6 +12559,15 @@ mod tests {
             assert!(
                 validate_safe_worktree_path(Path::new(good)).is_ok(),
                 "expected '{good}' to be accepted"
+            );
+        }
+        #[cfg(not(windows))]
+        for good in [
+            "LIBRA~1", "CON", "aux.txt", "con.rs", "foo.", "a:b", "a*b", "a?b", r"a\b",
+        ] {
+            assert!(
+                validate_safe_worktree_path(Path::new(good)).is_ok(),
+                "expected NTFS-portability-only name '{good}' to be accepted"
             );
         }
     }

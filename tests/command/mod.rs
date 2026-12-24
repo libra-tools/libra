@@ -1276,6 +1276,8 @@ mod worktree_isolation_test;
 mod worktree_test;
 mod write_tree_test;
 
+mod windows_ntfs_rce_test;
+
 mod util_regression_test;
 
 #[cfg(feature = "storage-sqlite")]

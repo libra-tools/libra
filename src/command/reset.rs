@@ -946,7 +946,7 @@ fn abbrev7(hash: &ObjectHash) -> String {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ResetError {
+pub(crate) enum ResetError {
     #[error("not a libra repository")]
     NotInRepo,
 
@@ -2385,6 +2385,66 @@ fn validate_guarded_relative_path(path: &Path) -> Result<(), ResetError> {
         )));
     }
     Ok(())
+}
+
+fn reset_guard_error(error: crate::utils::error::CliError) -> ResetError {
+    let mut message = error.message().to_string();
+    if let Some(hint) = error.hints().first()
+        && !hint.as_str().trim().is_empty()
+    {
+        message.push_str("\nHint: ");
+        message.push_str(hint.as_str().trim());
+    }
+    ResetError::RevisionCorrupt(message)
+}
+
+/// Collect every tree entry path (including directories and gitlinks) as a
+/// canonical `/`-separated key after validating each single entry name.
+fn collect_tree_worktree_keys(
+    tree: &Tree,
+    prefix: &str,
+    keys: &mut Vec<String>,
+) -> Result<(), ResetError> {
+    for item in &tree.tree_items {
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name).map_err(
+            |violation| {
+                ResetError::RevisionCorrupt(format!(
+                    "unsafe tree entry name {:?} in reset target: {violation}",
+                    item.name
+                ))
+            },
+        )?;
+        let key = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}/{}", item.name)
+        };
+        keys.push(key.clone());
+        if item.mode == TreeItemMode::Tree {
+            let subtree: Tree = load_object(&item.id)
+                .map_err(|e| object_load_error("tree", item.id.to_string(), e.to_string()))?;
+            collect_tree_worktree_keys(&subtree, &key, keys)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn preflight_tree_worktree_entries<I>(
+    tree: &Tree,
+    workdir: &Path,
+    prefix: &str,
+    extra_paths: I,
+) -> Result<Vec<String>, ResetError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut keys = Vec::new();
+    collect_tree_worktree_keys(tree, prefix, &mut keys)?;
+    keys.extend(extra_paths);
+    libra_core::utils::path_ntfs::guard_worktree_paths(workdir, &keys)
+        .await
+        .map_err(reset_guard_error)?;
+    Ok(keys)
 }
 
 /// Return the worktree-relative path of the first existing non-directory or
@@ -7839,14 +7899,20 @@ async fn perform_hard_reset_durable(
     })?;
     let workspace_id = util::current_worktree_id().unwrap_or_else(|| "main".to_string());
 
-    // Fail-closed before any mutation if atomic no-replace rename is unsupported.
-    recovery::check_atomic_noreplace_supported(&recovery::recovery_dir(&gitdir))
-        .map_err(map_recovery_err)?;
-
     let target_commit: Commit = load_object(&target_commit_id)
         .map_err(|e| object_load_error("commit", target_commit_id.to_string(), e.to_string()))?;
     let target_tree: Tree = load_object(&target_commit.tree_id)
         .map_err(|e| object_load_error("tree", target_commit.tree_id.to_string(), e.to_string()))?;
+    let previously_tracked = tracked_paths_for_hard_reset(&old_oid)?;
+    let old_guard_keys = previously_tracked
+        .iter()
+        .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path));
+    preflight_tree_worktree_entries(&target_tree, &workdir, "", old_guard_keys).await?;
+
+    // Fail-closed before any mutation if atomic no-replace rename is unsupported.
+    recovery::check_atomic_noreplace_supported(&recovery::recovery_dir(&gitdir))
+        .map_err(map_recovery_err)?;
+
     let target_items = target_tree.get_plain_items_with_mode()?;
     let target_set_with_gitlinks: HashSet<PathBuf> =
         target_items.iter().map(|(p, _, _)| p.clone()).collect();
@@ -7860,7 +7926,6 @@ async fn perform_hard_reset_durable(
         .await
         .map_err(ResetError::Config)?;
 
-    let previously_tracked = tracked_paths_for_hard_reset(&old_oid)?;
     let unmerged_set = unmerged_paths(&load_existing_index_or_empty(&path::index())?);
 
     // Determine exact set of worktree paths that need removal or re-materialization.
@@ -8960,6 +9025,10 @@ async fn reset_working_directory_to_commit(
         .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
 
     let workdir = util::request_working_dir();
+    let old_guard_keys = previously_tracked_paths
+        .iter()
+        .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path));
+    preflight_tree_worktree_entries(&tree, &workdir, "", old_guard_keys).await?;
     let symlinks_enabled = crate::internal::config::core_symlinks()
         .await
         .map_err(ResetError::Config)?;
@@ -9537,6 +9606,9 @@ async fn restore_working_directory_from_tree_counted_typed_with_sparse(
     sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
     symlinks_enabled: bool,
 ) -> Result<usize, ResetError> {
+    if prefix.is_empty() {
+        preflight_tree_worktree_entries(tree, workdir, "", std::iter::empty()).await?;
+    }
     let mut files_restored = 0;
     for item in &tree.tree_items {
         let full_path = if prefix.is_empty() {

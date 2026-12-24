@@ -80,12 +80,10 @@ pub(crate) async fn write_workdir_entry(
     mode: TreeItemMode,
     content: &[u8],
 ) -> Result<(), String> {
-    libra_core::utils::path_ntfs::guard_single_worktree_path(
-        workdir,
-        &util::path_to_string(relative),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
+    let guard_key = libra_core::utils::path_ntfs::relative_path_to_slash_key(relative);
+    libra_core::utils::path_ntfs::guard_single_worktree_path(workdir, &guard_key)
+        .await
+        .map_err(|err| err.to_string())?;
     if mode == TreeItemMode::Link {
         return write_workdir_symlink(workdir, relative, content);
     }
@@ -208,11 +206,16 @@ pub(crate) fn write_workdir_file_with_mode(
 fn prepare_workdir_file_target(workdir: &Path, relative: &Path) -> Result<PathBuf, String> {
     let file_path = workdir.join(relative);
     if let Some(parent) = file_path.parent() {
+        // Check before clearing or creating anything: `create_dir_all` follows
+        // an existing directory symlink/junction and would create `parent`
+        // outside the worktree before the post-check below can refuse it.
+        refuse_symlink_components(workdir, relative)?;
         clear_ancestor_files(workdir, relative)?;
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+        // Re-check after creation to close any race with a newly planted link.
+        refuse_symlink_components(workdir, relative)?;
     }
-    refuse_symlink_components(workdir, relative)?;
     clear_write_target(&file_path)?;
     Ok(file_path)
 }
@@ -472,11 +475,22 @@ pub(crate) async fn reset_workdir_tracked_only(
         .filter(|path| !is_gitlink_index_path(new_index, path).unwrap_or(false))
         .cloned()
         .collect();
-    let write_strs: Vec<String> = writes
-        .iter()
-        .map(|path| util::path_to_string(path))
-        .collect();
-    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &write_strs)
+    let mut guard_paths: Vec<String> = Vec::new();
+    guard_paths.extend(
+        new_index
+            .tracked_entries(0)
+            .into_iter()
+            .map(|entry| entry.name.clone()),
+    );
+    for stage in 0u8..=3 {
+        guard_paths.extend(
+            current_index
+                .tracked_entries(stage)
+                .into_iter()
+                .map(|entry| entry.name.clone()),
+        );
+    }
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths)
         .await
         .map_err(|err| PullMergeError::WorktreeCheck(err.to_string()))?;
     let mut removals: Vec<PathBuf> = current_index
@@ -494,50 +508,129 @@ pub(crate) async fn reset_workdir_tracked_only(
             .then_with(|| a.cmp(b))
     });
     refuse_symlink_traversal(&workdir, &writes, &removals)?;
-    for path_buf in &removals {
-        let full_path = workdir.join(path_buf);
-        // `exists()` FOLLOWS symlinks, so a dangling tracked link would
-        // survive and then block the write of a path beneath it (MG-04: a
-        // tracked symlink `foo` giving way to the directory `foo/`).
-        if fs::symlink_metadata(&full_path).is_ok() {
-            crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
-                PullMergeError::WorkdirReset(format!("failed to remove entry: {error}"))
-            })?;
-            prune_empty_parents(&workdir, path_buf);
+    // Only paths whose index `(hash, mode)` actually changes are rewritten by
+    // the apply loop below, so skip snapshotting byte-identical files.
+    let changed_writes: Vec<&PathBuf> = writes
+        .iter()
+        .filter(|path| {
+            let Ok(key) = normalized_path_to_index_key(path) else {
+                return true;
+            };
+            let Some(entry) = new_index.get(key.as_ref(), 0) else {
+                return true;
+            };
+            let Some(current) = current_index.get(key.as_ref(), 0) else {
+                return true;
+            };
+            current.hash != entry.hash || current.mode != entry.mode
+        })
+        .collect();
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(
+        &workdir,
+        changed_writes.iter().copied().chain(removals.iter()),
+    )
+    .map_err(|error| {
+        PullMergeError::WorktreeCheck(format!("failed to snapshot worktree before merge: {error}"))
+    })?;
+    let apply_result: Result<(), PullMergeError> = async {
+        for path_buf in &removals {
+            let full_path = workdir.join(path_buf);
+            // `exists()` FOLLOWS symlinks, so a dangling tracked link would
+            // survive and then block the write of a path beneath it (MG-04: a
+            // tracked symlink `foo` giving way to the directory `foo/`).
+            if fs::symlink_metadata(&full_path).is_ok() {
+                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                    |error| {
+                        PullMergeError::WorkdirReset(format!("failed to remove entry: {error}"))
+                    },
+                )?;
+                prune_empty_parents(&workdir, path_buf);
+            }
         }
-    }
 
-    for path_buf in new_index.tracked_files() {
-        let path_key = index_path::normalize(path_to_index_key(&path_buf)?);
-        if let Some(entry) = new_index.get(path_key.as_ref(), 0) {
-            // Pass-through gitlink: nothing to materialize in the working tree.
-            if entry.mode & 0o170000 == 0o160000 {
-                continue;
+        for path_buf in new_index.tracked_files() {
+            let path_key = index_path::normalize(path_to_index_key(&path_buf)?);
+            if let Some(entry) = new_index.get(path_key.as_ref(), 0) {
+                // Pass-through gitlink: nothing to materialize in the working tree.
+                if entry.mode & 0o170000 == 0o160000 {
+                    continue;
+                }
+                // A path whose result already matches HEAD need not be rewritten;
+                // preserving its mtime also preserves unrelated working-tree edits.
+                if let Some(current) = current_index.get(path_key.as_ref(), 0)
+                    && current.hash == entry.hash
+                    && current.mode == entry.mode
+                {
+                    continue;
+                }
+                let blob: Blob = load_object(&entry.hash).map_err(|error| {
+                    PullMergeError::WorkdirReset(format!(
+                        "failed to load blob {} for '{}': {error}",
+                        entry.hash,
+                        path_buf.display()
+                    ))
+                })?;
+                write_workdir_entry(
+                    &workdir,
+                    &path_buf,
+                    index_mode_to_tree_item_mode(entry.mode)?,
+                    &blob.data,
+                )
+                .await
+                .map_err(PullMergeError::WorkdirReset)?;
             }
-            // A path whose result already matches HEAD need not be rewritten;
-            // preserving its mtime also preserves unrelated working-tree edits.
-            if let Some(current) = current_index.get(path_key.as_ref(), 0)
-                && current.hash == entry.hash
-                && current.mode == entry.mode
-            {
-                continue;
-            }
-            let blob: Blob = load_object(&entry.hash).map_err(|error| {
-                PullMergeError::WorkdirReset(format!(
-                    "failed to load blob {} for '{}': {error}",
-                    entry.hash,
-                    path_buf.display()
-                ))
-            })?;
-            write_workdir_entry(
-                &workdir,
-                &path_buf,
-                index_mode_to_tree_item_mode(entry.mode)?,
-                &blob.data,
-            )
-            .await
-            .map_err(PullMergeError::WorkdirReset)?;
         }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = apply_result {
+        return match rollback.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(PullMergeError::WorkdirReset(format!(
+                "{error}; rollback after failed merge write also failed: {rollback_error}"
+            ))),
+        };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::prepare_workdir_file_target;
+
+    #[cfg(unix)]
+    fn make_dir_symlink(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+
+    #[cfg(windows)]
+    fn make_dir_symlink(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link.as_os_str())
+            .arg(target.as_os_str())
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "create junction fixture");
+    }
+
+    #[test]
+    fn symlink_ancestor_is_refused_before_create_dir_all() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let link = root.path().join("link");
+        make_dir_symlink(outside.path(), &link);
+
+        let error = prepare_workdir_file_target(root.path(), Path::new("link/child/file.txt"))
+            .expect_err("symlink ancestor must be refused");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(
+            !outside.path().join("child").exists(),
+            "create_dir_all ran through the symlink before the guard"
+        );
+    }
 }

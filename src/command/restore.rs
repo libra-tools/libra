@@ -257,6 +257,28 @@ fn ntfs_guard_error(err: CliError) -> RestoreError {
     RestoreError::InvalidPathspec(message)
 }
 
+async fn guard_restore_worktree_paths(
+    workdir: &Path,
+    paths: &[PathBuf],
+) -> Result<(), RestoreError> {
+    // `file_paths`, unmerged entries, and resolve-undo keys are all built from
+    // canonical `/`-separated index/tree names. Keep the raw string instead of
+    // calling `relative_path_to_slash_key`: on Windows that helper would also
+    // fold a literal `\` embedded in a single tree entry name into a separator,
+    // hiding it from `validate_ntfs_path`.
+    let keys: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            path.to_str()
+                .map(ToOwned::to_owned)
+                .ok_or(RestoreError::InvalidPathEncoding)
+        })
+        .collect::<Result<_, _>>()?;
+    libra_core::utils::path_ntfs::guard_worktree_paths(workdir, &keys)
+        .await
+        .map_err(ntfs_guard_error)
+}
+
 // ── Structured output ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -987,6 +1009,13 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
     if pending.is_empty() {
         return Ok(());
     }
+    // `FileDiff::path` is parsed from the canonical `a/<path> b/<path>` headers
+    // built above, so nested paths stay `/`-separated on Windows while a literal
+    // backslash in a single entry name remains visible to the guard.
+    let pending_guard_keys: Vec<String> = pending.iter().map(|(path, _)| path.clone()).collect();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &pending_guard_keys)
+        .await
+        .map_err(|err| CliError::from(ntfs_guard_error(err)))?;
 
     for (rel_path, applied) in pending {
         let rel_key = crate::utils::index_path::key_from_path(Path::new(&rel_path))
@@ -1015,8 +1044,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             let abs = workdir.join(&rel_path);
             match &applied.bytes {
                 None => {
-                    if abs.exists() {
-                        crate::utils::atomic_write::remove_file_allow_readonly(&abs)
+                    if fs::symlink_metadata(&abs).is_ok() {
+                        crate::utils::worktree_blob::remove_worktree_entry(&abs)
                             .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
                     }
                 }
@@ -1025,7 +1054,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
                         fs::create_dir_all(parent)
                             .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
                     }
-                    fs::write(&abs, bytes)
+                    let executable = applied.mode.is_some_and(|mode| mode & 0o111 != 0);
+                    crate::utils::worktree_blob::write_worktree_blob(&abs, bytes, executable)
                         .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
                 }
             }
@@ -1905,6 +1935,23 @@ async fn restore_worktree_tracked(
         }
         file_paths.sort();
     }
+    let workdir = match destination_root {
+        Some(root) => root.to_path_buf(),
+        None => util::try_working_dir().map_err(|_| RestoreError::ReadWorktree)?,
+    };
+    let mut guard_paths = file_paths.clone();
+    for stage in 0u8..=3 {
+        for entry in index.tracked_entries(stage) {
+            let candidate = PathBuf::from(&entry.name);
+            let normalized = crate::utils::index_path::normalize(&entry.name);
+            if file_paths.contains(&candidate)
+                || pathspecs.matches_path(Path::new(normalized.as_ref()))
+            {
+                guard_paths.push(candidate);
+            }
+        }
+    }
+    guard_restore_worktree_paths(&workdir, &guard_paths).await?;
     if let Some(root) = destination_root {
         for path in &file_paths {
             validate_explicit_destination_path(root, path)?;
@@ -1919,15 +1966,23 @@ async fn restore_worktree_tracked(
         force,
         preserve_paths,
     )?;
-    let mut restored = Vec::new();
-    let mut deleted = Vec::new();
-    let mut stat_snapshots = HashMap::new();
-    let workdir = match destination_root {
-        Some(root) => root.to_path_buf(),
-        None => util::try_working_dir().map_err(|_| RestoreError::ReadWorktree)?,
-    };
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(
+        &workdir,
+        file_paths
+            .iter()
+            .filter(|path| !preserve_paths.contains(*path)),
+    )
+    .map_err(|error| {
+        RestoreError::Storage(format!(
+            "failed to snapshot worktree before restore: {error}"
+        ))
+    })?;
+    let result = async {
+            let mut restored = Vec::new();
+            let mut deleted = Vec::new();
+            let mut stat_snapshots = HashMap::new();
 
-    // Phase 1: execute deletions first (deepest paths first) so tracked
+            // Phase 1: execute deletions first (deepest paths first) so tracked
     // directories that become files in the target tree (`CSR-20`) empty cleanly
     // before Phase 2 materializes the replacement file. Deletions strictly
     // refuse to traverse leading symbolic links (`CSR-11`).
@@ -2332,7 +2387,17 @@ async fn restore_worktree_tracked(
         )));
     }
 
-    Ok((restored, deleted, stat_snapshots))
+            Ok((restored, deleted, stat_snapshots))
+        }
+        .await;
+    if let Err(error) = &result
+        && let Err(rollback_error) = rollback.rollback()
+    {
+        return Err(RestoreError::Storage(format!(
+            "{error}; worktree rollback after failed restore also failed: {rollback_error}"
+        )));
+    }
+    result
 }
 
 // ── Index restore (unified typed path) ───────────────────────────────
@@ -3366,38 +3431,52 @@ async fn restore_conflict_stage(
         }
         return Err(RestoreError::PathspecNotMatched(String::new()));
     }
-    preflight_conflict_stage_worktree(&matched, &index, stage, overlay)?;
-
     let workdir = util::try_working_dir().map_err(|_| RestoreError::ReadWorktree)?;
-    let mut restored = Vec::new();
-    let mut deleted = Vec::new();
-    for path in &matched {
-        let path_str = path_to_utf8_typed(path)?;
-        match stage_target(&index, path_str, stage) {
-            Some(target) => {
-                restore_target_to_file_typed(target, path, None, false).await?;
-                restored.push(path.display().to_string());
-            }
-            None if overlay => {
-                // Overlay mode never removes paths — Git errors here.
-                return Err(RestoreError::MissingStageVersion {
-                    path: path_str.to_string(),
-                    stage,
-                });
-            }
-            None => {
-                // Default (no-overlay): the requested side deleted this file, so
-                // restore it by removing it from the worktree. Idempotent — an
-                // already-absent file is fine (Git exits 0 either way).
-                let path_abs = util::workdir_to_absolute(path);
-                if remove_worktree_path_nofollow(&workdir, path)? {
-                    util::clear_empty_dir(&path_abs);
+    guard_restore_worktree_paths(&workdir, &matched).await?;
+    preflight_conflict_stage_worktree(&matched, &index, stage, overlay)?;
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(&workdir, &matched)
+        .map_err(|error| {
+            RestoreError::Storage(format!(
+                "failed to snapshot worktree before conflict-stage restore: {error}"
+            ))
+        })?;
+
+    let result: Result<(Vec<String>, Vec<String>), RestoreError> = async {
+        let mut restored = Vec::new();
+        let mut deleted = Vec::new();
+        for path in &matched {
+            let path_str = path_to_utf8_typed(path)?;
+            match stage_target(&index, path_str, stage) {
+                Some(target) => {
+                    restore_target_to_file_typed(target, path, None, false).await?;
+                    restored.push(path.display().to_string());
                 }
-                deleted.push(path.display().to_string());
+                None if overlay => {
+                    return Err(RestoreError::MissingStageVersion {
+                        path: path_str.to_string(),
+                        stage,
+                    });
+                }
+                None => {
+                    let path_abs = util::workdir_to_absolute(path);
+                    if remove_worktree_path_nofollow(&workdir, path)? {
+                        util::clear_empty_dir(&path_abs);
+                    }
+                    deleted.push(path.display().to_string());
+                }
             }
         }
+        Ok((restored, deleted))
     }
-    Ok((restored, deleted))
+    .await;
+    if let Err(error) = &result
+        && let Err(rollback_error) = rollback.rollback()
+    {
+        return Err(RestoreError::Storage(format!(
+            "{error}; conflict-stage worktree rollback also failed: {rollback_error}"
+        )));
+    }
+    result
 }
 
 /// `restore --merge` / `--conflict=<style>`: for each matched unmerged path,
@@ -3503,6 +3582,7 @@ async fn restore_conflict_merge(
     }
 
     let workdir = util::working_dir();
+    guard_restore_worktree_paths(&workdir, &all_matched).await?;
     let workdir_root =
         crate::utils::beneath::open_root(&workdir).map_err(|_| RestoreError::ReadWorktree)?;
 
@@ -3689,21 +3769,37 @@ fn parse_worktree_rel_components(
 ) -> Result<(Vec<std::ffi::OsString>, std::ffi::OsString), RestoreError> {
     use std::path::Component;
 
+    if path.as_os_str().is_empty() {
+        return Err(RestoreError::WriteWorktree);
+    }
+    #[cfg(windows)]
+    if path.to_string_lossy().contains('\\') {
+        return Err(RestoreError::WriteWorktree);
+    }
     let mut components = Vec::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(part) => components.push(part.to_os_string()),
+            Component::Normal(part) => {
+                let text = part.to_str().ok_or(RestoreError::WriteWorktree)?;
+                let literal_metadata =
+                    text.eq_ignore_ascii_case(".libra") || text.eq_ignore_ascii_case(".git");
+                #[cfg(windows)]
+                let is_protected_metadata =
+                    literal_metadata || libra_core::utils::path_ntfs::is_ntfs_dotmeta_alias(text);
+                #[cfg(not(windows))]
+                let is_protected_metadata = literal_metadata;
+                if text.is_empty() || text == "." || text == ".." || is_protected_metadata {
+                    return Err(RestoreError::WriteWorktree);
+                }
+                components.push(part.to_os_string());
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(RestoreError::WriteWorktree);
             }
         }
     }
-    if components.is_empty()
-        || components[0]
-            .to_string_lossy()
-            .eq_ignore_ascii_case(util::ROOT_DIR)
-    {
+    if components.is_empty() {
         return Err(RestoreError::WriteWorktree);
     }
     let leaf = components.pop().ok_or(RestoreError::WriteWorktree)?;

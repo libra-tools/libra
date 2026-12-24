@@ -3,9 +3,13 @@
 #[cfg(windows)]
 use std::{
     ffi::OsString,
-    path::{Component, PathBuf, Prefix},
+    path::{PathBuf, Prefix},
 };
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Component, Path},
+    sync::OnceLock,
+};
 
 /// Win32 `MAX_PATH`, including the terminating NUL. Paths of 260 or more UTF-16
 /// code units are rejected unless `core.longpaths` is enabled.
@@ -95,14 +99,21 @@ pub fn is_windows_reserved_device_name(component: &str) -> bool {
     )
 }
 
-const NTFS_DOTMETA_TARGETS: [&str; 5] =
-    ["libra", "git", "gitmodules", "gitattributes", "gitignore"];
+const NTFS_DOTMETA_TARGETS: [&str; 6] = [
+    "libra",
+    "git",
+    "gitmodules",
+    "gitattributes",
+    "gitignore",
+    "libraignore",
+];
 
 /// Whether a component is `.libra`/`.git` or an NTFS 8.3 short-name alias for
 /// one of the protected dot-prefixed metadata files.
 ///
-/// Literal `.gitignore`, `.gitattributes`, and `.gitmodules` are legitimate
-/// tracked worktree files and are allowed; only their 8.3 aliases are rejected.
+/// Literal `.gitignore`, `.gitattributes`, `.gitmodules`, and `.libraignore`
+/// are legitimate tracked worktree files and are allowed; only their 8.3
+/// aliases are rejected.
 pub fn is_ntfs_dotmeta_alias(component: &str) -> bool {
     let before_ads = component
         .split_once(':')
@@ -135,6 +146,49 @@ fn ntfs_83_hash_4hex(full_name: &str) -> [u8; 4] {
         HEX[((reduced >> 8) & 0x0f) as usize],
         HEX[((reduced >> 12) & 0x0f) as usize],
     ]
+}
+
+fn all_case_hash_variants(dot_name: &str) -> Vec<[u8; 4]> {
+    let suffix = dot_name.strip_prefix('.').unwrap_or(dot_name);
+    let mut hashes = Vec::with_capacity(1usize << suffix.len());
+    let mut candidate = String::with_capacity(dot_name.len());
+    for mask in 0..(1usize << suffix.len()) {
+        candidate.clear();
+        candidate.push('.');
+        for (index, byte) in suffix.bytes().enumerate() {
+            let byte = if mask & (1usize << index) != 0 {
+                byte.to_ascii_uppercase()
+            } else {
+                byte
+            };
+            candidate.push(char::from(byte));
+        }
+        hashes.push(ntfs_83_hash_4hex(&candidate));
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+fn ntfs_dotmeta_hash_variants(target: &str) -> &'static [[u8; 4]] {
+    static LIBRA: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    static GIT: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    static GITMODULES: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    static GITATTRIBUTES: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    static GITIGNORE: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    static LIBRAIGNORE: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+
+    let (dot_name, slot) = match target {
+        "libra" => (".libra", &LIBRA),
+        "git" => (".git", &GIT),
+        "gitmodules" => (".gitmodules", &GITMODULES),
+        "gitattributes" => (".gitattributes", &GITATTRIBUTES),
+        "gitignore" => (".gitignore", &GITIGNORE),
+        "libraignore" => (".libraignore", &LIBRAIGNORE),
+        _ => return &[],
+    };
+    slot.get_or_init(|| all_case_hash_variants(dot_name))
+        .as_slice()
 }
 
 fn is_ntfs_short_name_for(candidate: &str, target: &str, dot_prefixed: bool) -> bool {
@@ -182,87 +236,187 @@ fn is_ntfs_short_name_for(candidate: &str, target: &str, dot_prefixed: bool) -> 
         return true;
     }
     // Hashed NTFS 8.3 form (Windows `RtlGenerate8dot3Name` checksum + Git's
-    // truncation rule as `~N` grows).
-    if target_clean.len() < 2 || digits_len > 4 {
+    // truncation rule as `~N` grows). The checksum is case-sensitive on the
+    // original filename, so every mixed-case spelling of the protected target
+    // can produce a distinct 8.3 prefix.
+    if !dot_prefixed || target_clean.len() < 2 || digits_len > 4 {
         return false;
     }
     let expected_hashed_len = 7 - digits_len;
     if base_clean.len() != expected_hashed_len {
         return false;
     }
-    let lower_full = if dot_prefixed {
-        format!(".{target}")
-    } else {
-        target.to_string()
-    };
-    let upper_full = lower_full.to_ascii_uppercase();
-    let head = &target_clean.as_bytes()[..2];
-    for hash4 in [
-        ntfs_83_hash_4hex(&lower_full),
-        ntfs_83_hash_4hex(&upper_full),
-    ] {
-        let hashed_base = [head[0], head[1], hash4[0], hash4[1], hash4[2], hash4[3]];
-        if base_clean.as_bytes() == &hashed_base[..expected_hashed_len] {
-            return true;
-        }
+    let target_head = &target_clean.as_bytes()[..2];
+    let base_bytes = base_clean.as_bytes();
+    if &base_bytes[..2] != target_head {
+        return false;
     }
-    false
+    let hex_prefix_len = expected_hashed_len - 2;
+    let hex_prefix = &base_bytes[2..];
+    ntfs_dotmeta_hash_variants(target)
+        .iter()
+        .any(|hash| &hash[..hex_prefix_len] == hex_prefix)
+}
+
+fn ntfs_violation(path: &str, reason: impl Into<String>) -> NtfsPathViolation {
+    NtfsPathViolation {
+        path: path.to_string(),
+        reason: reason.into(),
+        is_long_path: false,
+    }
+}
+
+fn validate_ntfs_component(component: &str, path: &str) -> Result<(), NtfsPathViolation> {
+    if component.is_empty() {
+        return Err(ntfs_violation(path, "path contains an empty component"));
+    }
+    if component == "." || component == ".." {
+        return Err(ntfs_violation(
+            path,
+            format!("path contains the non-canonical component {component:?}"),
+        ));
+    }
+    if component.contains('\\') {
+        return Err(ntfs_violation(
+            path,
+            format!("component {component:?} contains a backslash"),
+        ));
+    }
+    if component.contains(':') {
+        return Err(ntfs_violation(
+            path,
+            format!(
+                "component {component:?} contains ':' (NTFS alternate data stream or drive prefix)"
+            ),
+        ));
+    }
+    if let Some(ch) = component
+        .chars()
+        .find(|&ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(ntfs_violation(
+            path,
+            format!("component {component:?} contains the Windows-forbidden character {ch:?}"),
+        ));
+    }
+    if let Some(ch) = component.chars().find(|&ch| ch.is_control()) {
+        return Err(ntfs_violation(
+            path,
+            format!(
+                "component {component:?} contains the control character U+{:04X}",
+                u32::from(ch)
+            ),
+        ));
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return Err(ntfs_violation(
+            path,
+            format!("component {component:?} has a trailing dot or space"),
+        ));
+    }
+    if is_windows_reserved_device_name(component) {
+        return Err(ntfs_violation(
+            path,
+            format!("component {component:?} is a Windows reserved device name"),
+        ));
+    }
+    if is_ntfs_dotmeta_alias(component) {
+        return Err(ntfs_violation(
+            path,
+            format!("component {component:?} is an NTFS alias for protected metadata"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one tree entry name as a structurally safe path component.
+///
+/// Tree entries are stored as single names, never repository-relative paths,
+/// so empty names, `.`/`..`, `/`, NUL, and (on Windows) `\` are always
+/// malformed. Full NTFS portability (including literal backslashes on Unix,
+/// reserved device names, and 8.3 metadata aliases) is enforced separately by
+/// [`validate_ntfs_path`] under the configured `core.protectNTFS` policy.
+pub fn validate_tree_entry_name(name: &str) -> Result<(), NtfsPathViolation> {
+    if name.is_empty() {
+        return Err(ntfs_violation(name, "tree entry name is empty"));
+    }
+    if name == "." || name == ".." {
+        return Err(ntfs_violation(
+            name,
+            format!("tree entry name {name:?} is not a normal component"),
+        ));
+    }
+    if name.contains('/') {
+        return Err(ntfs_violation(
+            name,
+            format!("tree entry name {name:?} contains '/'"),
+        ));
+    }
+    #[cfg(windows)]
+    if name.contains('\\') {
+        return Err(ntfs_violation(
+            name,
+            format!("tree entry name {name:?} contains a backslash"),
+        ));
+    }
+    if name.contains('\0') {
+        return Err(ntfs_violation(
+            name,
+            format!("tree entry name {name:?} contains NUL"),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a repository-relative path against NTFS portability rules.
+///
+/// The input must already be in canonical `/`-separated form; raw backslashes
+/// are rejected rather than normalized so malformed index, tree, and patch
+/// names can never silently become valid paths.
 pub fn validate_ntfs_path(rel_path: &str) -> Result<(), NtfsPathViolation> {
-    let normalized = crate::utils::index_path::normalize(rel_path);
-    let violation = |reason: String| NtfsPathViolation {
-        path: normalized.as_ref().to_string(),
-        reason,
-        is_long_path: false,
-    };
-
-    for component in normalized.as_ref().split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            continue;
-        }
-        if component.contains('\\') {
-            return Err(violation(format!(
-                "component {component:?} contains a backslash"
-            )));
-        }
-        if component.contains(':') {
-            return Err(violation(format!(
-                "component {component:?} contains ':' (NTFS alternate data stream or drive prefix)"
-            )));
-        }
-        if let Some(ch) = component
-            .chars()
-            .find(|&ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
-        {
-            return Err(violation(format!(
-                "component {component:?} contains the Windows-forbidden character {ch:?}"
-            )));
-        }
-        if let Some(ch) = component.chars().find(|&ch| ch.is_control()) {
-            return Err(violation(format!(
-                "component {component:?} contains the control character U+{:04X}",
-                u32::from(ch)
-            )));
-        }
-        if component.ends_with('.') || component.ends_with(' ') {
-            return Err(violation(format!(
-                "component {component:?} has a trailing dot or space"
-            )));
-        }
-        if is_windows_reserved_device_name(component) {
-            return Err(violation(format!(
-                "component {component:?} is a Windows reserved device name"
-            )));
-        }
-        if is_ntfs_dotmeta_alias(component) {
-            return Err(violation(format!(
-                "component {component:?} is an NTFS alias for protected metadata"
-            )));
-        }
+    if rel_path.is_empty() {
+        return Err(ntfs_violation(rel_path, "path is empty"));
+    }
+    if rel_path.starts_with('/') {
+        return Err(ntfs_violation(rel_path, "path has a leading '/'"));
+    }
+    if rel_path.ends_with('/') {
+        return Err(ntfs_violation(rel_path, "path has a trailing '/'"));
+    }
+    for component in rel_path.split('/') {
+        validate_ntfs_component(component, rel_path)?;
     }
     Ok(())
+}
+
+/// Convert a validated relative path's OS components into a canonical
+/// `/`-separated worktree key.
+///
+/// Callers must validate every individual tree entry name before joining it
+/// with `PathBuf::join`; this helper then turns the native Windows separator
+/// back into the canonical index-key spelling.
+pub fn relative_path_to_slash_key(path: &Path) -> String {
+    let mut key = String::new();
+    for component in path.components() {
+        let text = match component {
+            Component::Normal(name) => name.to_string_lossy(),
+            Component::CurDir => continue,
+            Component::ParentDir => std::borrow::Cow::Borrowed(".."),
+            Component::RootDir => {
+                if !key.is_empty() && !key.ends_with('/') {
+                    key.push('/');
+                }
+                key.push('/');
+                continue;
+            }
+            Component::Prefix(prefix) => prefix.as_os_str().to_string_lossy(),
+        };
+        if !key.is_empty() && !key.ends_with('/') {
+            key.push('/');
+        }
+        key.push_str(&text);
+    }
+    key
 }
 
 /// Apply the configured NTFS and Windows path-length policy to one worktree path.
@@ -278,8 +432,7 @@ pub fn validate_worktree_path(
         let stripped = crate::utils::util::strip_verbatim_prefix(workdir);
         let base = stripped.to_string_lossy();
         let base = base.as_ref();
-        let normalized = crate::utils::index_path::normalize(rel_path);
-        let norm_rel = normalized.as_ref().trim_start_matches('/');
+        let norm_rel = rel_path.trim_start_matches('/');
         let sep = usize::from(
             !base.is_empty()
                 && !base.ends_with('/')
@@ -541,6 +694,11 @@ mod tests {
         assert_eq!(&ntfs_83_hash_4hex(".gitmodules"), b"7eba");
         assert_eq!(&ntfs_83_hash_4hex(".gitattributes"), b"7d29");
         assert_eq!(&ntfs_83_hash_4hex(".libra"), b"cee5");
+        assert_eq!(&ntfs_83_hash_4hex(".Gitmodules"), b"0cae");
+        assert_eq!(&ntfs_83_hash_4hex(".Libra"), b"58ff");
+        assert_eq!(&ntfs_83_hash_4hex(".Gitignore"), b"be63");
+        assert_eq!(&ntfs_83_hash_4hex(".Gitattributes"), b"28ca");
+        assert_eq!(&ntfs_83_hash_4hex(".Libraignore"), b"4d11");
 
         for bad in [
             ".libra",
@@ -565,6 +723,7 @@ mod tests {
             "LICE~123",
             "LIC~1234",
             "LI5094~1",
+            "LI58FF~1",
             "GIT~1",
             "G~999999",
             ".GIT~1",
@@ -578,23 +737,27 @@ mod tests {
             "gitmo~12",
             "gitm~123",
             "GI7EBA~1",
-            "gi7eb~12",
-            "gi7e~123",
-            "gi7~1234",
+            "GI0CAE~1",
+            "gi0ca~12",
+            "gi0c~123",
+            "gi0~1234",
             "GITATT~1",
             "gitat~12",
             "gita~123",
             "GI7D29~1",
-            "gi7d2~12",
-            "gi7d~123",
-            "GI7~1234",
+            "GI28CA~1",
             "GITIGN~1",
-            "gitig~12",
-            "giti~123",
+            "GIBE63~1",
             "GI250A~1",
-            "GI250~12",
-            "GI25~123",
-            "GI2~1234",
+            "LIBRAI~1",
+            "LIBRAI~2",
+            "LIBRA~12",
+            "LIBR~123",
+            "LIC863~1",
+            "LIC86~12",
+            "LIC8~123",
+            "LIC~1234",
+            "LI4D11~1",
         ] {
             assert!(
                 is_ntfs_dotmeta_alias(bad),
@@ -634,12 +797,71 @@ mod tests {
     }
 
     #[test]
+    fn validate_tree_entry_name_enforces_single_component_rules() {
+        for rejected in ["", ".", "..", "a/b", "/", "a/b/", "a\u{0000}b"] {
+            assert!(
+                validate_tree_entry_name(rejected).is_err(),
+                "expected invalid tree entry name: {rejected:?}"
+            );
+        }
+        #[cfg(windows)]
+        for rejected in [r"a\b", r"\"] {
+            assert!(
+                validate_tree_entry_name(rejected).is_err(),
+                "expected invalid Windows tree entry name: {rejected:?}"
+            );
+        }
+        for allowed in [
+            "README.md",
+            ".gitignore",
+            ".gitmodules",
+            ".libraignore",
+            "dir",
+            "a:b",
+            "C:drive",
+            "CON",
+            "LIBRA~1",
+            "LIBRAI~1",
+            ".libra",
+            ".git",
+            ".libra.",
+            "a.",
+            "a ",
+        ] {
+            assert!(
+                validate_tree_entry_name(allowed).is_ok(),
+                "false positive on structurally safe tree entry name: {allowed:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        for allowed in [r"a\b", r"\", r"dir\file"] {
+            assert!(
+                validate_tree_entry_name(allowed).is_ok(),
+                "false positive on Unix literal backslash name: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_ntfs_path_enforces_component_rules() {
         for rejected in [
+            "",
+            "/",
+            "/abs",
+            "dir/",
+            "a//b",
+            "./a",
+            "a/./b",
+            "../outside.txt",
+            "a/../b",
+            r"dir\file.txt",
+            r"a\..\..\outside.txt",
+            r"\\server\share\x",
             "foo.",
             "foo ",
             "a:b",
             "C:/foo",
+            "C:foo",
             "a<b>c",
             "a>b",
             "a\"b",
@@ -657,6 +879,7 @@ mod tests {
             "dir/.libra",
             "dir/.git",
             "dir/LIBRA~1",
+            "dir/LIBRAI~1",
             "dir/GIT~1",
             "dir/GI7EBA~1",
             "dir/GITMOD~1",
@@ -668,7 +891,6 @@ mod tests {
         }
 
         for allowed in [
-            "",
             "config.rs",
             "console",
             "library.rs",
@@ -681,9 +903,7 @@ mod tests {
             ".gitmodules",
             ".libraignore",
             "dir/foo.txt",
-            "a/./b",
-            "a/../b",
-            "/dir/foo.txt",
+            "a/b/c",
         ] {
             assert!(
                 validate_ntfs_path(allowed).is_ok(),
@@ -698,11 +918,6 @@ mod tests {
             violation.to_string(),
             format!("{}: {}", violation.path, violation.reason)
         );
-
-        #[cfg(windows)]
-        assert!(validate_ntfs_path(r"dir\file.txt").is_ok());
-        #[cfg(not(windows))]
-        assert!(validate_ntfs_path(r"dir\file.txt").is_err());
     }
 
     #[test]

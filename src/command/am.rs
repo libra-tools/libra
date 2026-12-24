@@ -1768,6 +1768,14 @@ async fn apply_remaining(
         let conflicted = prepared.conflicted().to_vec();
         let conflict_side_map = prepared.conflict_sides().clone();
         let whitespace_warnings = prepared.whitespace_warnings().to_vec();
+        let target_paths = prepared.targets();
+        libra_core::utils::path_ntfs::guard_worktree_paths(&util::working_dir(), &target_paths)
+            .await
+            .map_err(|error| {
+                am_state_error(format!("cannot apply '{}': {error}", mail.source))
+                    .with_hint("fix and stage the affected paths, then run 'libra am --continue'")
+                    .with_hint("or run 'libra am --abort' to restore the original branch")
+            })?;
         prepared.write().map_err(|detail| {
             am_state_error(format!("cannot apply '{}': {detail}", mail.source))
                 .with_hint("fix and stage the affected paths, then run 'libra am --continue'")

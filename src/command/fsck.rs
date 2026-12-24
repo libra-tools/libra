@@ -3331,20 +3331,26 @@ async fn verify_object(
                 Ok(tree) => {
                     // Check tree entries
                     for item in &tree.tree_items {
-                        // Check for problematic pathnames
+                        // Check for problematic pathnames. Protected metadata is
+                        // recognized case-insensitively and through NTFS 8.3/ADS
+                        // aliases, because Windows resolves those spellings to the
+                        // same `.libra`/`.git` entry.
                         if item.name == "." && report_errors {
                             has_error |= report(FsckMsgId::HasDot, "tree", &hash.to_string());
                         } else if item.name == ".." && report_errors {
                             has_error |= report(FsckMsgId::HasDotdot, "tree", &hash.to_string());
-                        } else if item.name == ".libra" && report_errors {
+                        } else if libra_core::utils::path_ntfs::is_ntfs_dotmeta_alias(&item.name)
+                            && report_errors
+                        {
                             has_error |= report(FsckMsgId::HasDotlibra, "tree", &hash.to_string());
                         }
                         // Check for empty name component
                         if item.name.is_empty() && report_errors {
                             has_error |= report(FsckMsgId::EmptyName, "tree", &hash.to_string());
                         }
-                        // Check for full pathname
-                        if item.name.starts_with('/') && report_errors {
+                        // Tree entry names are single components, so any `/` or
+                        // Windows `\` separator is a full-pathname/escape defect.
+                        if (item.name.contains('/') || item.name.contains('\\')) && report_errors {
                             has_error |= report(FsckMsgId::FullPathname, "tree", &hash.to_string());
                         }
                         // Check for null sha1

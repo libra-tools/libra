@@ -1310,6 +1310,10 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
         Err(PatchPreparationError::Invalid(message)) => return Err(usage_error(message)),
     };
     let files = prepared.targets();
+    if should_apply {
+        let guard_paths: Vec<&str> = files.iter().map(String::as_str).collect();
+        libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths).await?;
+    }
 
     if !ws_issues.is_empty()
         && matches!(
@@ -7808,10 +7812,19 @@ fn strip_path(path: &str, n: u32) -> Option<String> {
 }
 
 /// Resolve a stripped patch path against the worktree and reject anything that
-/// escapes it, contains a NUL, or points inside `.libra/`.
+/// escapes it, contains a NUL, a raw Windows separator, or a repository
+/// metadata directory (`.libra` / `.git`). Full NTFS portability is enforced
+/// later by `guard_worktree_paths` under the configured `core.protectNTFS`
+/// policy.
 fn resolve_safe(target: &str, workdir: &Path) -> Result<PathBuf, String> {
     if target.is_empty() || target.contains('\0') {
         return Err(format!("invalid target path '{target}'"));
+    }
+    #[cfg(windows)]
+    if target.contains('\\') {
+        return Err(format!(
+            "refusing patch path with raw backslash separator: '{target}'"
+        ));
     }
     let target_path = Path::new(target);
     if target_path.is_absolute()
@@ -7832,20 +7845,15 @@ fn resolve_safe(target: &str, workdir: &Path) -> Result<PathBuf, String> {
             "refusing non-canonical or outside-worktree patch path: '{target}'"
         ));
     }
-    let targets_internal_storage = target_path.components().next().is_some_and(|component| {
-        matches!(
-            component,
-            Component::Normal(name)
-                if name
-                    .to_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(util::ROOT_DIR))
-        )
-    });
-    if targets_internal_storage {
-        return Err(format!(
-            "refusing to patch inside {}: '{target}'",
-            util::ROOT_DIR
-        ));
+    for metadata_dir in [util::ROOT_DIR, ".git"] {
+        if target
+            .split('/')
+            .any(|component| component.eq_ignore_ascii_case(metadata_dir))
+        {
+            return Err(format!(
+                "refusing to patch inside {metadata_dir}: '{target}'"
+            ));
+        }
     }
     let absolute = workdir.join(target_path);
     if !util::is_sub_path(&absolute, workdir) {

@@ -882,6 +882,12 @@ pub(crate) async fn apply_sparse_rules_to_index_and_worktree(
     if entries.is_empty() {
         return Ok(SparseApplySummary::default());
     }
+    let mut entry_names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    entry_names.extend(unmerged_paths.iter().cloned());
+    for name in &entry_names {
+        validate_rel_path_safe(Path::new(name))?;
+    }
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &entry_names).await?;
 
     let workdir_root = beneath::open_root(&workdir).map_err(|e| {
         CliError::fatal(format!(
@@ -1051,10 +1057,57 @@ pub(crate) async fn apply_sparse_rules_to_index_and_worktree(
 }
 
 fn validate_rel_path_safe(rel: &Path) -> CliResult<()> {
+    let raw = rel.to_str().ok_or_else(|| {
+        CliError::fatal(format!(
+            "non-UTF-8 index path '{}' in sparse-checkout",
+            rel.display()
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    if raw.is_empty() {
+        return Err(CliError::fatal(format!(
+            "unsafe index path '{}' in sparse-checkout",
+            rel.display()
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    #[cfg(windows)]
+    if raw.contains('\\') {
+        return Err(CliError::fatal(format!(
+            "unsafe index path '{}' in sparse-checkout",
+            rel.display()
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
     let mut has_component = false;
     for comp in rel.components() {
         match comp {
-            Component::Normal(_) => has_component = true,
+            Component::Normal(name) => {
+                has_component = true;
+                let text = name.to_str().ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "non-UTF-8 index path '{}' in sparse-checkout",
+                        rel.display()
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                libra_core::utils::path_ntfs::validate_tree_entry_name(text).map_err(
+                    |violation| {
+                        CliError::fatal(format!(
+                            "unsafe index path '{}' in sparse-checkout: {violation}",
+                            rel.display()
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    },
+                )?;
+                if text.eq_ignore_ascii_case(".libra") || text.eq_ignore_ascii_case(".git") {
+                    return Err(CliError::fatal(format!(
+                        "refusing protected repository metadata path '{}' in sparse-checkout",
+                        rel.display()
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+            }
             _ => {
                 return Err(CliError::fatal(format!(
                     "unsafe index path '{}' in sparse-checkout",
@@ -1322,5 +1375,18 @@ mod tests {
         assert!(SPARSE_CHECKOUT_EXAMPLES.starts_with("EXAMPLES:\n"));
         assert!(SPARSE_CHECKOUT_EXAMPLES.contains("libra sparse-checkout init --cone"));
         assert!(SPARSE_CHECKOUT_EXAMPLES.contains("libra sparse-checkout disable"));
+    }
+
+    #[test]
+    fn validate_rel_path_safe_keeps_structural_and_platform_boundaries() {
+        assert!(validate_rel_path_safe(Path::new("sub/nested.txt")).is_ok());
+        assert!(validate_rel_path_safe(Path::new("aux.txt")).is_ok());
+        assert!(validate_rel_path_safe(Path::new("CON")).is_ok());
+        assert!(validate_rel_path_safe(Path::new(".libra")).is_err());
+        assert!(validate_rel_path_safe(Path::new("sub/.GIT/config")).is_err());
+        #[cfg(windows)]
+        assert!(validate_rel_path_safe(Path::new(r"sub\nested.txt")).is_err());
+        #[cfg(not(windows))]
+        assert!(validate_rel_path_safe(Path::new(r"sub\nested.txt")).is_ok());
     }
 }

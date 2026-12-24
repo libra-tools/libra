@@ -4,7 +4,7 @@
 //! Plumbing command supporting `#1052` (`TC-2586`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     fs,
     io::{self, BufRead, BufReader, Write},
@@ -422,6 +422,36 @@ pub async fn execute_safe(args: CheckoutIndexArgs, output: &OutputConfig) -> Cli
             .with_stable_code(StableErrorCode::RepoCorrupt)
             .with_exit_code(128)
     })?;
+
+    let guard_prefix = if opts.temp {
+        None
+    } else {
+        Some(resolve_prefix_target(opts.prefix.as_deref(), &workdir)?)
+    };
+    let candidate_keys: HashSet<String> = candidates
+        .iter()
+        .filter_map(|candidate| candidate.index_name.as_deref())
+        .map(|name| index_path::normalize(name).into_owned())
+        .collect();
+    let mut guard_paths = Vec::new();
+    for stage in 0u8..=3 {
+        for entry in index.tracked_entries(stage) {
+            let key = index_path::normalize(&entry.name);
+            if !candidate_keys.contains(key.as_ref()) {
+                continue;
+            }
+            validate_safe_entry_name(&entry.name)?;
+            let path = if let Some(prefix) = &guard_prefix {
+                format!("{}{}", prefix.rel_prefix, entry.name)
+            } else {
+                entry.name.clone()
+            };
+            guard_paths.push(path);
+        }
+    }
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths)
+        .await
+        .map_err(|error| error.with_exit_code(128))?;
 
     let suppress_stderr = opts.quiet || output.quiet || output.is_json();
     let mut stderr = io::stderr();
@@ -1382,9 +1412,16 @@ fn ensure_pinned_root<'a>(
 }
 
 fn is_protected_metadata_component(name: &OsStr) -> bool {
-    let lower = name.to_string_lossy().to_ascii_lowercase();
-    let trimmed = lower.trim_end_matches(['.', ' ']);
-    matches!(trimmed, ".git" | ".libra")
+    let name = name.to_string_lossy();
+    let is_vcs_metadata = name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".libra");
+    #[cfg(windows)]
+    {
+        is_vcs_metadata || libra_core::utils::path_ntfs::is_ntfs_dotmeta_alias(&name)
+    }
+    #[cfg(not(windows))]
+    {
+        is_vcs_metadata
+    }
 }
 
 fn validate_safe_entry_name(entry_name: &str) -> CliResult<()> {
@@ -1392,6 +1429,14 @@ fn validate_safe_entry_name(entry_name: &str) -> CliResult<()> {
         return Err(CliError::fatal("index contains an empty or NUL path")
             .with_stable_code(StableErrorCode::RepoCorrupt)
             .with_exit_code(128));
+    }
+    #[cfg(windows)]
+    if entry_name.contains('\\') {
+        return Err(CliError::fatal(format!(
+            "refusing raw backslash separator in index path '{entry_name}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)
+        .with_exit_code(128));
     }
     let rel = Path::new(entry_name);
     if rel.is_absolute() {
@@ -2058,6 +2103,11 @@ mod tests {
         assert!(validate_safe_entry_name(".Libra/libra.db").is_err());
         assert!(validate_safe_entry_name("nested/.git/hooks/post-checkout").is_err());
         assert!(validate_safe_entry_name("nested/.LIBRA/HEAD").is_err());
+        assert!(validate_safe_entry_name("CON").is_ok());
+        assert!(validate_safe_entry_name("aux.txt").is_ok());
+        assert!(validate_safe_entry_name("con.rs").is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_safe_entry_name(r"a\b").is_ok());
     }
 
     #[test]

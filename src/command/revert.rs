@@ -1012,12 +1012,17 @@ async fn restore_to_orig_head(orig_head_str: &str) -> Result<(), RevertError> {
         load_object(&orig_head).map_err(|e| RevertError::LoadObject(e.to_string()))?;
     let tree: Tree =
         load_object(&commit.tree_id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
+    let mut guard_keys = Vec::new();
+    collect_revert_tree_guard_keys(&tree, "", &mut guard_keys)?;
+    libra_core::utils::path_ntfs::guard_worktree_paths(&util::working_dir(), &guard_keys)
+        .await
+        .map_err(|error| RevertError::WriteWorktree(error.to_string()))?;
     let mut new_index = Index::new();
     rebuild_index_from_tree(&tree, &mut new_index, "")?;
     let current_index =
         Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
-    reset_workdir_safely(&current_index, &new_index)?;
+    reset_workdir_safely(&current_index, &new_index).await?;
     crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
     update_head(orig_head_str).await
@@ -1691,6 +1696,14 @@ async fn revert_single_commit(
     let parent_tree: Tree =
         load_object(&parent_commit.tree_id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
 
+    let mut guard_keys = Vec::new();
+    collect_revert_tree_guard_keys(&current_tree, "", &mut guard_keys)?;
+    collect_revert_tree_guard_keys(&reverted_tree, "", &mut guard_keys)?;
+    collect_revert_tree_guard_keys(&parent_tree, "", &mut guard_keys)?;
+    libra_core::utils::path_ntfs::guard_worktree_paths(&util::working_dir(), &guard_keys)
+        .await
+        .map_err(|error| RevertError::WriteWorktree(error.to_string()))?;
+
     let mut current_files: std::collections::HashMap<_, _> =
         current_tree.get_plain_items()?.into_iter().collect();
     let reverted_files: std::collections::HashMap<_, _> =
@@ -1983,7 +1996,8 @@ async fn revert_single_commit(
             }
         }
         crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
-        reset_workdir_safely_with_conflicts(&current_index, &new_index, &conflicted_entries)?;
+        reset_workdir_safely_with_conflicts(&current_index, &new_index, &conflicted_entries)
+            .await?;
         crate::utils::index_tx::publish(&new_index, &path::index())
             .map_err(|e| RevertError::IndexSave(e.to_string()))?;
         return Ok(SingleRevertOutcome::Conflicted { conflicted_paths });
@@ -2011,10 +2025,11 @@ async fn revert_single_commit(
         None
     };
 
+    validate_revert_tree_entries(&final_tree)?;
     let mut new_index = Index::new();
     rebuild_index_from_tree(&final_tree, &mut new_index, "")?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
-    reset_workdir_safely(&current_index, &new_index)?;
+    reset_workdir_safely(&current_index, &new_index).await?;
     crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
 
@@ -2116,7 +2131,7 @@ async fn revert_root_commit(
         Some((current_head, message))
     };
 
-    reset_workdir_safely(&current_index, &new_index)?;
+    reset_workdir_safely(&current_index, &new_index).await?;
     crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
 
@@ -2259,17 +2274,66 @@ fn write_worktree_blob_entry(
     Ok(())
 }
 
-fn reset_workdir_safely(current_index: &Index, new_index: &Index) -> Result<(), RevertError> {
-    reset_workdir_safely_with_conflicts(current_index, new_index, &[])
+fn collect_revert_tree_guard_keys(
+    tree: &Tree,
+    prefix: &str,
+    keys: &mut Vec<String>,
+) -> Result<(), RevertError> {
+    for item in &tree.tree_items {
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name).map_err(
+            |violation| {
+                RevertError::LoadObject(format!(
+                    "unsafe tree entry name {:?}: {violation}",
+                    item.name
+                ))
+            },
+        )?;
+        let key = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}/{}", item.name)
+        };
+        keys.push(key.clone());
+        if item.mode == TreeItemMode::Tree {
+            let subtree: Tree =
+                load_object(&item.id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
+            collect_revert_tree_guard_keys(&subtree, &key, keys)?;
+        }
+    }
+    Ok(())
 }
 
-fn reset_workdir_safely_with_conflicts(
+fn validate_revert_tree_entries(tree: &Tree) -> Result<(), RevertError> {
+    for item in &tree.tree_items {
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name).map_err(
+            |violation| {
+                RevertError::LoadObject(format!(
+                    "unsafe tree entry name {:?}: {violation}",
+                    item.name
+                ))
+            },
+        )?;
+        if item.mode == TreeItemMode::Tree {
+            let subtree: Tree =
+                load_object(&item.id).map_err(|e| RevertError::LoadObject(e.to_string()))?;
+            validate_revert_tree_entries(&subtree)?;
+        }
+    }
+    Ok(())
+}
+
+async fn reset_workdir_safely(current_index: &Index, new_index: &Index) -> Result<(), RevertError> {
+    reset_workdir_safely_with_conflicts(current_index, new_index, &[]).await
+}
+
+async fn reset_workdir_safely_with_conflicts(
     current_index: &Index,
     new_index: &Index,
     conflicts: &[RevertConflictEntry],
 ) -> Result<(), RevertError> {
     let workdir = util::working_dir();
-    let mut new_tracked_paths: HashSet<PathBuf> = new_index.tracked_files().into_iter().collect();
+    let new_files = new_index.tracked_files();
+    let mut new_tracked_paths: HashSet<PathBuf> = new_files.iter().cloned().collect();
     for conflict in conflicts {
         new_tracked_paths.insert(conflict.path.clone());
     }
@@ -2281,44 +2345,93 @@ fn reset_workdir_safely_with_conflicts(
         }
     }
 
-    for path_buf in current_paths {
-        if !new_tracked_paths.contains(&path_buf) {
-            let full_path = workdir.join(&path_buf);
-            if let Ok(meta) = fs::symlink_metadata(&full_path)
-                && (!meta.is_dir()
-                    || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta))
-            {
-                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|e| {
-                    RevertError::WriteWorktree(format!(
-                        "failed to remove '{}': {e}",
-                        full_path.display()
-                    ))
-                })?;
+    let mut guard_paths: Vec<String> = Vec::new();
+    for stage in 0..=3 {
+        guard_paths.extend(
+            current_index
+                .tracked_entries(stage)
+                .into_iter()
+                .map(|entry| entry.name.clone()),
+        );
+    }
+    guard_paths.extend(
+        new_files
+            .iter()
+            .map(|path| libra_core::utils::path_ntfs::relative_path_to_slash_key(path)),
+    );
+    guard_paths.extend(
+        conflicts.iter().map(|conflict| {
+            libra_core::utils::path_ntfs::relative_path_to_slash_key(&conflict.path)
+        }),
+    );
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths)
+        .await
+        .map_err(|error| RevertError::WriteWorktree(error.to_string()))?;
+
+    let rolled_back_paths: Vec<PathBuf> = current_paths
+        .iter()
+        .chain(new_tracked_paths.iter())
+        .cloned()
+        .collect();
+    let rollback =
+        crate::command::worktree_rollback::WorktreeRollback::capture(&workdir, rolled_back_paths)
+            .map_err(|error| {
+            RevertError::WriteWorktree(format!(
+                "failed to snapshot worktree before revert: {error}"
+            ))
+        })?;
+
+    let apply_result: Result<(), RevertError> = (|| {
+        for path_buf in &current_paths {
+            if !new_tracked_paths.contains(path_buf) {
+                let full_path = workdir.join(path_buf);
+                if let Ok(meta) = fs::symlink_metadata(&full_path)
+                    && (!meta.is_dir()
+                        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta))
+                {
+                    crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                        |e| {
+                            RevertError::WriteWorktree(format!(
+                                "failed to remove '{}': {e}",
+                                full_path.display()
+                            ))
+                        },
+                    )?;
+                }
             }
         }
-    }
 
-    for path_buf in new_index.tracked_files() {
-        let path_str = path_to_utf8(&path_buf)?;
-        if let Some(entry) = new_index.get(path_str, 0) {
-            if entry.mode & 0o170000 == 0o160000 {
-                continue;
+        for path_buf in &new_files {
+            let path_str = path_to_utf8(path_buf)?;
+            if let Some(entry) = new_index.get(path_str, 0) {
+                if entry.mode & 0o170000 == 0o160000 {
+                    continue;
+                }
+                let target_path = workdir.join(path_str);
+                write_worktree_blob_entry(&target_path, &entry.hash, entry.mode)?;
             }
+        }
+
+        for conflict in conflicts {
+            let path_str = path_to_utf8(&conflict.path)?;
             let target_path = workdir.join(path_str);
-            write_worktree_blob_entry(&target_path, &entry.hash, entry.mode)?;
+            write_worktree_blob_entry(
+                &target_path,
+                &conflict.rendered_hash,
+                tree_mode_to_index_mode(conflict.rendered_mode),
+            )?;
         }
-    }
+        Ok(())
+    })();
 
-    for conflict in conflicts {
-        let path_str = path_to_utf8(&conflict.path)?;
-        let target_path = workdir.join(path_str);
-        write_worktree_blob_entry(
-            &target_path,
-            &conflict.rendered_hash,
-            tree_mode_to_index_mode(conflict.rendered_mode),
-        )?;
+    if let Err(error) = apply_result {
+        return match rollback.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(RevertError::WriteWorktree(format!(
+                "{error}; rollback after failed revert write also failed: {rollback_error}"
+            ))),
+        };
     }
-
     Ok(())
 }
 

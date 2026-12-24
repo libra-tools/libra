@@ -79,6 +79,14 @@ pub fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 pub fn validate_component(name: &OsStr) -> io::Result<()> {
+    validate_component_impl(name, true)
+}
+
+pub(crate) fn validate_ancestor_component(name: &OsStr) -> io::Result<()> {
+    validate_component_impl(name, false)
+}
+
+fn validate_component_impl(name: &OsStr, reject_dotmeta: bool) -> io::Result<()> {
     let units: Vec<_> = name.encode_wide().collect();
     let normal = matches!(
         Path::new(name).components().next(),
@@ -88,27 +96,25 @@ pub fn validate_component(name: &OsStr) -> io::Result<()> {
         || units.is_empty()
         || units
             .iter()
-            .any(|c| *c < 32 || b"\\/:*?\"<>|".contains(&(*c as u8)) && *c < 128)
+            .any(|c| *c < 32 || (*c < 128 && b"\\/:*?\"<>|".contains(&(*c as u8))))
         || matches!(units.last(), Some(32 | 46))
     {
         return Err(invalid(
             "Windows child name must be one normal component without streams or aliases",
         ));
     }
-    let stem = name
-        .to_string_lossy()
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.as_bytes()[3].is_ascii_digit())
+    let text = name.to_string_lossy();
+    let uppercase = text.to_ascii_uppercase();
+    let stem = uppercase.split('.').next().unwrap_or_default();
+    if crate::utils::path_ntfs::is_windows_reserved_device_name(&text)
+        || matches!(stem, "CONIN$" | "CONOUT$")
     {
         return Err(invalid("Windows device names cannot be capture sources"));
+    }
+    if reject_dotmeta && crate::utils::path_ntfs::is_ntfs_dotmeta_alias(&text) {
+        return Err(invalid(
+            "Windows protected metadata aliases cannot be capture sources",
+        ));
     }
     Ok(())
 }
@@ -418,7 +424,7 @@ pub fn pin_tree(path: &Path) -> io::Result<Vec<File>> {
             Component::Normal(name) => name,
             _ => return Err(invalid("capture path contains a non-normal component")),
         };
-        validate_component(name)?;
+        validate_ancestor_component(name)?;
         current.push(name);
         handles.push(open(&current, true, GENERIC_READ, OPEN_EXISTING, null())?);
     }
@@ -1898,6 +1904,15 @@ mod tests {
             "NUL",
             "con.txt",
             "COM1",
+            "CON .txt",
+            "COM\u{00b9}",
+            "LPT\u{00b3}",
+            "LIBRA~1",
+            "LIBRAI~1",
+            "GITMOD~1",
+            ".git",
+            ".libra",
+            ".libra.",
             "key.",
             "key ",
         ] {
@@ -1906,7 +1921,29 @@ mod tests {
                 "accepted {name}"
             );
         }
+        for name in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".libraignore",
+        ] {
+            assert!(
+                validate_component(OsStr::new(name)).is_ok(),
+                "rejected literal metadata file {name}"
+            );
+        }
         assert!(validate_component(OsStr::new("捕获-key.json")).is_ok());
+    }
+
+    #[test]
+    fn pin_tree_allows_metadata_directories_in_ancestry() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let nested = root.path().join(".libra").join("private");
+        std::fs::create_dir_all(&nested).expect("create nested metadata directory");
+        assert!(open_tree(&nested).is_ok());
+        let git_nested = root.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&git_nested).expect("create git metadata directory");
+        assert!(open_tree(&git_nested).is_ok());
     }
 
     #[test]

@@ -21,7 +21,7 @@ use git_internal::{
     },
 };
 
-use crate::utils::{client_storage::ClientStorage, lfs, util};
+use crate::utils::{client_storage::ClientStorage, lfs, path_ntfs, util};
 
 /// Maximum nested tree depth allowed during iterative tree expansion.
 const MAX_TREE_DEPTH: usize = 4096;
@@ -113,6 +113,28 @@ struct TreeFrame<'a> {
     next_index: usize,
 }
 
+fn join_relative_tree_path(prefix: &Path, name: &str) -> PathBuf {
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        let prefix = prefix.to_string_lossy();
+        if prefix.ends_with('/') {
+            PathBuf::from(format!("{prefix}{name}"))
+        } else {
+            PathBuf::from(format!("{prefix}/{name}"))
+        }
+    }
+}
+
+fn validate_tree_item_name(item: &TreeItem) -> io::Result<()> {
+    path_ntfs::validate_tree_entry_name(&item.name).map_err(|violation| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe tree entry name {:?}: {violation}", item.name),
+        )
+    })
+}
+
 fn try_get_plain_items_with_limits(
     tree: &Tree,
     storage: &mut Option<ClientStorage>,
@@ -145,11 +167,19 @@ fn try_get_plain_items_with_limits(
         let frame_depth = frame.depth;
         let item_mode = item.mode;
         let item_id = item.id;
-        let item_path = if frame.prefix.as_os_str().is_empty() {
-            PathBuf::from(&item.name)
-        } else {
-            frame.prefix.join(&item.name)
-        };
+        if let Err(violation) = path_ntfs::validate_tree_entry_name(&item.name) {
+            return Err(TreeExpansionError {
+                oid: frame_tree_id,
+                source: GitError::IOError(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "tree '{frame_tree_id}' contains unsafe entry name {:?}: {violation}",
+                        item.name
+                    ),
+                )),
+            });
+        }
+        let item_path = join_relative_tree_path(&frame.prefix, &item.name);
 
         if item_mode != TreeItemMode::Tree {
             if items.len() >= max_entries {
@@ -340,6 +370,7 @@ impl TreeExt for Tree {
     fn get_plain_items(&self) -> io::Result<Vec<(PathBuf, ObjectHash)>> {
         let mut items = Vec::new();
         for item in self.tree_items.iter() {
+            validate_tree_item_name(item)?;
             if item.mode != TreeItemMode::Tree {
                 // `160000` gitlink entries (submodules) reference commits that are
                 // not guaranteed to exist in this repository's object database.
@@ -357,18 +388,17 @@ impl TreeExt for Tree {
                     continue;
                 }
                 // Not Tree, maybe Blob, link, etc.
-                items.push((PathBuf::from(item.name.clone()), item.id));
+                items.push((PathBuf::from(&item.name), item.id));
             } else {
                 let sub_tree = Tree::load(&item.id)?;
                 let sub_entries = sub_tree.get_plain_items()?;
-
-                items.append(
-                    sub_entries
-                        .iter()
-                        .map(|(path, hash)| (PathBuf::from(item.name.clone()).join(path), *hash))
-                        .collect::<Vec<(PathBuf, ObjectHash)>>()
-                        .as_mut(),
-                );
+                let prefix = PathBuf::from(&item.name);
+                items.extend(sub_entries.into_iter().map(|(path, hash)| {
+                    (
+                        join_relative_tree_path(&prefix, path.to_string_lossy().as_ref()),
+                        hash,
+                    )
+                }));
             }
         }
         Ok(items)
@@ -378,16 +408,22 @@ impl TreeExt for Tree {
     fn get_plain_items_with_mode(&self) -> io::Result<Vec<(PathBuf, ObjectHash, TreeItemMode)>> {
         let mut items = Vec::new();
         for item in self.tree_items.iter() {
+            validate_tree_item_name(item)?;
             if item.mode != TreeItemMode::Tree {
                 // Not Tree, maybe Blob, link, etc.
-                items.push((PathBuf::from(item.name.clone()), item.id, item.mode));
+                items.push((PathBuf::from(&item.name), item.id, item.mode));
             } else {
                 let sub_tree = Tree::load(&item.id)?;
                 let sub_entries = sub_tree.get_plain_items_with_mode()?;
+                let prefix = PathBuf::from(&item.name);
 
                 // Use extend() instead of append() to avoid intermediate allocation
                 items.extend(sub_entries.into_iter().map(|(path, hash, mode)| {
-                    (PathBuf::from(item.name.clone()).join(path), hash, mode)
+                    (
+                        join_relative_tree_path(&prefix, path.to_string_lossy().as_ref()),
+                        hash,
+                        mode,
+                    )
                 }));
             }
         }
@@ -399,16 +435,22 @@ impl TreeExt for Tree {
         let mut items = Vec::new();
         items.push((PathBuf::from("/"), self.id, TreeItemMode::Tree));
         for item in self.tree_items.iter() {
+            validate_tree_item_name(item)?;
             if item.mode != TreeItemMode::Tree {
                 // Not Tree, maybe Blob, link, etc.
-                items.push((PathBuf::from(item.name.clone()), item.id, item.mode));
+                items.push((PathBuf::from(&item.name), item.id, item.mode));
             } else {
                 let sub_tree = Tree::load(&item.id)?;
                 let sub_entries = sub_tree.get_items_with_mode()?;
+                let prefix = PathBuf::from(&item.name);
 
                 // Use extend() instead of append() to avoid intermediate allocation
                 items.extend(sub_entries.into_iter().map(|(path, hash, mode)| {
-                    (PathBuf::from(item.name.clone()).join(path), hash, mode)
+                    (
+                        join_relative_tree_path(&prefix, path.to_string_lossy().as_ref()),
+                        hash,
+                        mode,
+                    )
                 }));
             }
         }
@@ -891,6 +933,68 @@ mod tests {
             cycle_err.to_string().contains("cycle detected"),
             "unexpected mutual cycle error: {cycle_err}"
         );
+    }
+
+    #[test]
+    fn try_get_plain_items_rejects_non_component_tree_entry_names() {
+        let blob_id = ObjectHash::from_type_and_data(ObjectType::Blob, b"bad-tree-name");
+        let assert_rejected = |bad: &str| {
+            let tree = Tree::from_tree_items(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_id,
+                bad.to_string(),
+            )])
+            .expect("build tree with malformed name");
+            let mut storage = None;
+            let error = try_get_plain_items_with_limits(&tree, &mut storage, 16, 16)
+                .expect_err("malformed tree entry name must fail closed");
+            assert!(
+                error.to_string().contains("unsafe entry name")
+                    || error.to_string().contains("unsafe tree entry name"),
+                "unexpected error for {bad:?}: {error}"
+            );
+        };
+        for bad in ["", ".", "..", "dir/file"] {
+            assert_rejected(bad);
+        }
+        #[cfg(windows)]
+        for bad in [r"dir\file", r"\"] {
+            assert_rejected(bad);
+        }
+
+        let assert_allowed = |good: &str| {
+            let tree = Tree::from_tree_items(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_id,
+                good.to_string(),
+            )])
+            .expect("build tree with NTFS-only name");
+            let mut storage = None;
+            let items = try_get_plain_items_with_limits(&tree, &mut storage, 16, 16)
+                .expect("non-structural tree entry name must be accepted");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].0.to_string_lossy(), good);
+        };
+        for good in [
+            "README.md",
+            ".gitignore",
+            "a:b",
+            "C:drive",
+            "CON",
+            "aux.txt",
+            "LIBRA~1",
+            "LIBRAI~1",
+            ".libra",
+            ".git",
+            "foo.",
+            "foo ",
+        ] {
+            assert_allowed(good);
+        }
+        #[cfg(not(windows))]
+        for good in [r"dir\file", r"\"] {
+            assert_allowed(good);
+        }
     }
 
     #[test]
