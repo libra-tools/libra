@@ -1019,20 +1019,22 @@ pub fn validate_submodule_path_in_worktree(
     Ok(workdir.join(&normalized))
 }
 
-/// Resolve a relative submodule URL (`./foo`, `../bar`) against the
+/// Resolve a relative submodule URL (`./foo`, `../bar`, `..\bar`) against the
 /// superproject's remote URL, matching Git's `relative_url` rules.
 pub fn resolve_relative_url(superproject_url: Option<&str>, submodule_url: &str) -> String {
-    if !(submodule_url.starts_with("./")
+    let is_relative = matches!(submodule_url, "." | "..")
+        || submodule_url.starts_with("./")
         || submodule_url.starts_with("../")
-        || submodule_url == "."
-        || submodule_url == "..")
-    {
+        || submodule_url.starts_with(".\\")
+        || submodule_url.starts_with("..\\");
+    if !is_relative {
         return submodule_url.to_string();
     }
     let Some(base) = superproject_url.filter(|s| !s.trim().is_empty()) else {
         return submodule_url.to_string();
     };
-    let trimmed_base = base.trim_end_matches('/');
+    let trimmed_base = base.trim_end_matches(['/', '\\']);
+    let relative = submodule_url.replace('\\', "/");
 
     // Scheme-based URL (file://, https://, http://, ssh://).
     if let Some(scheme_pos) = trimmed_base.find("://") {
@@ -1040,48 +1042,82 @@ pub fn resolve_relative_url(superproject_url: Option<&str>, submodule_url: &str)
         let scheme_prefix = &trimmed_base[..prefix_end];
         let rest = &trimmed_base[prefix_end..];
         if scheme_prefix.eq_ignore_ascii_case("file://") {
-            let resolved = resolve_posix_segments(rest, submodule_url);
-            return format!("{scheme_prefix}{resolved}");
+            let Some(slash_idx) = rest.find('/') else {
+                let resolved = resolve_posix_segments("", &relative);
+                return format!("{scheme_prefix}{rest}/{resolved}");
+            };
+            if slash_idx == 0 {
+                let resolved = resolve_posix_segments(rest, &relative);
+                return format!("{scheme_prefix}{resolved}");
+            }
+            // A file URL host is an authority, not a removable path segment:
+            // `file://server/share/repo` must clamp at the share root.
+            let authority = &rest[..slash_idx];
+            let path_part = &rest[slash_idx..];
+            let resolved = resolve_posix_segments_clamped(path_part, &relative, 1);
+            return format!("{scheme_prefix}{authority}{resolved}");
         }
         if let Some(slash_idx) = rest.find('/') {
             let authority = &rest[..slash_idx];
             let path_part = &rest[slash_idx..];
-            let resolved = resolve_posix_segments(path_part, submodule_url);
+            let resolved = resolve_posix_segments(path_part, &relative);
             return format!("{scheme_prefix}{authority}{resolved}");
         }
-        let resolved = resolve_posix_segments("", submodule_url);
+        let resolved = resolve_posix_segments("", &relative);
         return format!("{scheme_prefix}{rest}{resolved}");
     }
 
-    // SCP-like SSH syntax: `[user@]host:path` (only when ':' precedes any '/').
+    // SCP-like SSH syntax: `[user@]host:path` (only when ':' precedes any '/'
+    // and the prefix is not a Windows drive letter such as `C:\`).
     if let Some(colon_idx) = trimmed_base.find(':') {
         let before_colon = &trimmed_base[..colon_idx];
         let is_windows_drive =
             before_colon.len() == 1 && before_colon.as_bytes()[0].is_ascii_alphabetic();
-        if !is_windows_drive && !before_colon.contains('/') {
+        if !is_windows_drive && !before_colon.contains(['/', '\\']) {
             let host_prefix = &trimmed_base[..=colon_idx];
             let path_part = &trimmed_base[colon_idx + 1..];
-            let resolved = resolve_posix_segments(path_part, submodule_url);
+            let resolved = resolve_posix_segments(path_part, &relative);
             let resolved = resolved.strip_prefix('/').unwrap_or(&resolved);
             return format!("{host_prefix}{resolved}");
         }
     }
 
-    // Plain local filesystem path.
-    resolve_posix_segments(trimmed_base, submodule_url)
+    // Plain local filesystem path, including Windows drive and UNC spellings.
+    resolve_local_path_segments(trimmed_base, &relative)
 }
 
 fn resolve_posix_segments(base_path: &str, relative: &str) -> String {
+    resolve_posix_segments_clamped(base_path, relative, 0)
+}
+
+fn resolve_posix_segments_clamped(
+    base_path: &str,
+    relative: &str,
+    minimum_root_parts: usize,
+) -> String {
+    let base_path = base_path.replace('\\', "/");
+    let relative = relative.replace('\\', "/");
     let leading_slash = base_path.starts_with('/');
     let mut parts: Vec<&str> = base_path
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
+    // A Windows drive segment inside file:///C:/... is a root component and
+    // must never be popped by `..`.
+    let drive_root = leading_slash
+        && parts
+            .first()
+            .is_some_and(|part| is_windows_drive_segment(part));
+    let floor = parts
+        .len()
+        .min(minimum_root_parts.max(usize::from(drive_root)));
     for segment in relative.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                let _ = parts.pop();
+                if parts.len() > floor {
+                    parts.pop();
+                }
             }
             other => parts.push(other),
         }
@@ -1094,11 +1130,59 @@ fn resolve_posix_segments(base_path: &str, relative: &str) -> String {
     }
 }
 
+fn resolve_local_path_segments(base_path: &str, relative: &str) -> String {
+    let base_path = base_path.replace('\\', "/");
+    let relative = relative.replace('\\', "/");
+
+    let (prefix, rest, minimum_root_parts): (String, &str, usize) =
+        if let Some(rest) = base_path.strip_prefix("//") {
+            let root_parts = rest
+                .split('/')
+                .filter(|part| !part.is_empty() && *part != ".")
+                .count();
+            ("//".to_string(), rest, root_parts.min(2))
+        } else if base_path.len() >= 2
+            && base_path.as_bytes()[0].is_ascii_alphabetic()
+            && base_path.as_bytes()[1] == b':'
+        {
+            let rest = base_path[2..].trim_start_matches('/');
+            (format!("{}/", &base_path[..2]), rest, 0)
+        } else if let Some(rest) = base_path.strip_prefix('/') {
+            ("/".to_string(), rest, 0)
+        } else {
+            (String::new(), base_path.as_str(), 0)
+        };
+
+    let mut parts: Vec<&str> = rest
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let floor = parts.len().min(minimum_root_parts);
+    for segment in relative.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > floor {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
+fn is_windows_drive_segment(segment: &str) -> bool {
+    segment.len() == 2
+        && segment.as_bytes()[0].is_ascii_alphabetic()
+        && segment.as_bytes()[1] == b':'
+}
+
 /// Infer a default submodule path from its URL (matching `git submodule add <url>`).
 pub fn infer_submodule_path_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let last = trimmed.rsplit(['/', ':']).next()?.trim();
+    let last = trimmed.rsplit(['/', '\\', ':']).next()?.trim();
     if last.is_empty() || last == "." || last == ".." {
         return None;
     }
@@ -1194,6 +1278,54 @@ mod tests {
                 "https://other.example/sub.git"
             ),
             "https://other.example/sub.git"
+        );
+        assert_eq!(
+            resolve_relative_url(Some(r"C:\work\super"), "../sub"),
+            "C:/work/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some(r"C:\work\super"), r"..\sub"),
+            "C:/work/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some(r"\\srv\share\org\super"), "../sub"),
+            "//srv/share/org/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some("//srv/share/org/super"), "../sub"),
+            "//srv/share/org/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some(r"\\srv\share\org\super"), "../../../sub"),
+            "//srv/share/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some("C:/work/super"), "../../../sub"),
+            "C:/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some("file://server/share/org/super"), "../sub"),
+            "file://server/share/org/sub"
+        );
+        assert_eq!(
+            resolve_relative_url(Some("file://server/share"), "../sub"),
+            "file://server/share/sub"
+        );
+    }
+
+    #[test]
+    fn infers_submodule_path_from_windows_and_scp_urls() {
+        assert_eq!(
+            infer_submodule_path_from_url(r"C:\work\sub.git"),
+            Some("sub".to_string())
+        );
+        assert_eq!(
+            infer_submodule_path_from_url(r"\\srv\share\sub.git"),
+            Some("sub".to_string())
+        );
+        assert_eq!(
+            infer_submodule_path_from_url("git@example.com:org/sub.git"),
+            Some("sub".to_string())
         );
     }
 

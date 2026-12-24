@@ -804,6 +804,21 @@ fn normalize_pattern_separators(pattern: &str) -> String {
     pattern.replace('\\', "/")
 }
 
+fn normalize_lfs_input_path(raw_path: &str) -> String {
+    let normalized = normalize_pattern_separators(raw_path);
+    #[cfg(windows)]
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            return format!("//{}", &rest[4..]);
+        }
+        return rest.to_string();
+    }
+    normalized
+}
+
 fn component_path_to_forward_slash(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -825,20 +840,51 @@ fn lfs_path_not_found(raw_path: &str) -> CliError {
         .with_stable_code(StableErrorCode::CliInvalidTarget)
 }
 
+fn strip_workdir_prefix(path: &Path, workdir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let path = util::strip_verbatim_prefix(path);
+        let workdir = util::strip_verbatim_prefix(workdir);
+        let mut path_components = path.components();
+        for workdir_component in workdir.components() {
+            let path_component = path_components.next()?;
+            let path_key = crate::utils::path_case::fold_path_key(
+                path_component.as_os_str().to_string_lossy().as_ref(),
+            );
+            let workdir_key = crate::utils::path_case::fold_path_key(
+                workdir_component.as_os_str().to_string_lossy().as_ref(),
+            );
+            if path_key != workdir_key {
+                return None;
+            }
+        }
+        let mut relative = PathBuf::new();
+        for component in path_components {
+            relative.push(component.as_os_str());
+        }
+        Some(relative)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(workdir).ok().map(Path::to_path_buf)
+    }
+}
+
 fn normalize_existing_lfs_path(raw_path: &str) -> CliResult<String> {
+    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
+    normalize_existing_lfs_path_in(&workdir, &util::cur_dir(), raw_path)
+}
+
+fn normalize_existing_lfs_path_in(workdir: &Path, cwd: &Path, raw_path: &str) -> CliResult<String> {
     if raw_path.is_empty() {
         return Err(lfs_path_not_found(raw_path));
     }
-    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
-    let workdir_norm = util::normalize_abs_path(&workdir);
-    let normalized = normalize_pattern_separators(raw_path);
+    let workdir_norm = util::normalize_abs_path(workdir);
+    let normalized = normalize_lfs_input_path(raw_path);
     let input = PathBuf::from(&normalized);
     let found = if input.is_absolute() {
         input.exists().then(|| util::normalize_abs_path(&input))
     } else {
-        let cwd = std::env::current_dir().map_err(|error| {
-            CliError::io(format!("failed to determine current directory: {error}"))
-        })?;
         let from_cwd = util::normalize_abs_path(&cwd.join(&input));
         let from_repo = util::normalize_abs_path(&workdir_norm.join(&input));
         if from_cwd.exists() {
@@ -850,51 +896,52 @@ fn normalize_existing_lfs_path(raw_path: &str) -> CliResult<String> {
         }
     };
     let found = found.ok_or_else(|| lfs_path_not_found(raw_path))?;
-    let relative = found
-        .strip_prefix(&workdir_norm)
-        .map_err(|_| lfs_path_not_found(raw_path))?;
-    component_path_to_forward_slash(relative).ok_or_else(|| lfs_path_not_found(raw_path))
+    let relative =
+        strip_workdir_prefix(&found, &workdir_norm).ok_or_else(|| lfs_path_not_found(raw_path))?;
+    component_path_to_forward_slash(&relative).ok_or_else(|| lfs_path_not_found(raw_path))
 }
 
 fn normalize_lfs_query_path(raw_path: &str) -> CliResult<String> {
+    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
+    normalize_lfs_query_path_in(&workdir, &util::cur_dir(), raw_path)
+}
+
+fn normalize_lfs_query_path_in(workdir: &Path, cwd: &Path, raw_path: &str) -> CliResult<String> {
     if raw_path.is_empty() {
         return Ok(String::new());
     }
-    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
-    let workdir_norm = util::normalize_abs_path(&workdir);
-    let normalized = normalize_pattern_separators(raw_path);
+    let workdir_norm = util::normalize_abs_path(workdir);
+    let normalized = normalize_lfs_input_path(raw_path);
     let input = PathBuf::from(&normalized);
 
     if input.is_absolute() {
         let absolute = util::normalize_abs_path(&input);
-        if let Ok(relative) = absolute.strip_prefix(&workdir_norm)
-            && let Some(relative) = component_path_to_forward_slash(relative)
+        if let Some(relative) = strip_workdir_prefix(&absolute, &workdir_norm)
+            && let Some(relative) = component_path_to_forward_slash(&relative)
         {
             return Ok(relative);
         }
         return Ok(normalized);
     }
 
-    let cwd = std::env::current_dir()
-        .map_err(|error| CliError::io(format!("failed to determine current directory: {error}")))?;
-    let cwd_norm = util::normalize_abs_path(&cwd);
+    let cwd_norm = util::normalize_abs_path(cwd);
     let from_cwd = util::normalize_abs_path(&cwd_norm.join(&input));
     let from_repo = util::normalize_abs_path(&workdir_norm.join(&input));
     if from_cwd.exists()
-        && let Ok(relative) = from_cwd.strip_prefix(&workdir_norm)
-        && let Some(relative) = component_path_to_forward_slash(relative)
+        && let Some(relative) = strip_workdir_prefix(&from_cwd, &workdir_norm)
+        && let Some(relative) = component_path_to_forward_slash(&relative)
     {
         return Ok(relative);
     }
     if from_repo.exists()
-        && let Ok(relative) = from_repo.strip_prefix(&workdir_norm)
-        && let Some(relative) = component_path_to_forward_slash(relative)
+        && let Some(relative) = strip_workdir_prefix(&from_repo, &workdir_norm)
+        && let Some(relative) = component_path_to_forward_slash(&relative)
     {
         return Ok(relative);
     }
 
-    if let Ok(cwd_relative) = cwd_norm.strip_prefix(&workdir_norm)
-        && let Some(cwd_relative) = component_path_to_forward_slash(cwd_relative)
+    if let Some(cwd_relative) = strip_workdir_prefix(&cwd_norm, &workdir_norm)
+        && let Some(cwd_relative) = component_path_to_forward_slash(&cwd_relative)
     {
         let candidate = if cwd_relative == "."
             || normalized == cwd_relative
@@ -1023,6 +1070,50 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn lfs_path_normalizers_strip_workdir_case_insensitively() {
+        let workdir = Path::new(r"C:\Repo");
+        for input in [
+            r"c:\repo\assets\a.bin",
+            r"C:\REPO\assets\a.bin",
+            r"\\?\C:\Repo\assets\a.bin",
+        ] {
+            let relative = strip_workdir_prefix(Path::new(input), workdir)
+                .expect("case/verbatim variant must strip against workdir");
+            assert_eq!(
+                component_path_to_forward_slash(&relative).as_deref(),
+                Some("assets/a.bin"),
+                "unexpected relative path for {input}"
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("create lfs path test repo");
+        let repo = temp.path().join("Repo");
+        std::fs::create_dir_all(repo.join("assets")).expect("create assets");
+        std::fs::write(repo.join("assets").join("a.bin"), b"payload").expect("write test file");
+
+        let repo_text = repo.to_string_lossy();
+        let mut lowercase_drive = repo_text.into_owned();
+        lowercase_drive.replace_range(0..1, &lowercase_drive[..1].to_ascii_lowercase());
+        let uppercase_parent = lowercase_drive.replace("\\Repo", "\\REPO");
+        let verbatim = format!(r"\\?\{}", repo.to_string_lossy());
+
+        for prefix in [lowercase_drive, uppercase_parent, verbatim] {
+            let existing = format!("{prefix}\\assets\\a.bin");
+            let query = format!("{prefix}\\assets\\a.bin");
+            assert_eq!(
+                normalize_existing_lfs_path_in(&repo, &repo, &existing)
+                    .expect("normalize existing path"),
+                "assets/a.bin"
+            );
+            assert_eq!(
+                normalize_lfs_query_path_in(&repo, &repo, &query).expect("normalize query path"),
+                "assets/a.bin"
+            );
+        }
+    }
 
     #[test]
     fn map_lock_list_error_forbidden_maps_to_auth_permission_denied() {

@@ -2334,43 +2334,31 @@ pub(crate) mod bundle_uri {
         out
     }
 
-    /// Strip the extra root slash or `localhost/` before a Windows drive in
-    /// `file://` URIs (RFC 8089).
-    #[cfg(windows)]
-    fn strip_windows_file_uri_root(rest: &str) -> &str {
-        const LOCALHOST_PREFIX: &str = "localhost/";
-
-        if let Some(prefix) = rest.get(..LOCALHOST_PREFIX.len())
-            && prefix.eq_ignore_ascii_case(LOCALHOST_PREFIX)
-        {
-            let remainder = &rest[LOCALHOST_PREFIX.len()..];
-            let bytes = remainder.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                return remainder;
-            }
-        }
-
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-            && matches!(bytes.get(3).copied(), None | Some(b'/' | b'\\'))
-        {
-            return &rest[1..];
-        }
-
-        rest
-    }
-
     fn parse_bundle_uri(raw_uri: &str, base_dir: &Path) -> ParsedBundleUri {
-        if let Some(rest) = raw_uri.strip_prefix("file://") {
+        if let Some((scheme, rest)) = raw_uri.split_once("://")
+            && scheme.eq_ignore_ascii_case("file")
+        {
             if rest.is_empty() {
                 return ParsedBundleUri::Invalid;
             }
+            let Ok(parsed) = url::Url::parse(raw_uri) else {
+                return ParsedBundleUri::Invalid;
+            };
+            if let Ok(path) = parsed.to_file_path() {
+                return ParsedBundleUri::LocalPath(normalize_lexical_path(&path));
+            }
+            // On Windows, url::Url::to_file_path rejects root-relative
+            // `file:///virtual/...` paths without a drive or host. Preserve
+            // the previous local-path interpretation for those portable bundle
+            // list fixtures; drive and UNC URLs were handled above.
             #[cfg(windows)]
-            let rest = strip_windows_file_uri_root(rest);
-            return ParsedBundleUri::LocalPath(normalize_lexical_path(Path::new(rest)));
+            {
+                let decoded = percent_decode_url_path(parsed.path());
+                if !decoded.is_empty() {
+                    return ParsedBundleUri::LocalPath(normalize_lexical_path(Path::new(&decoded)));
+                }
+            }
+            return ParsedBundleUri::Invalid;
         }
         if let Some((scheme, _)) = raw_uri.split_once("://")
             && !scheme.is_empty()
@@ -2396,6 +2384,36 @@ pub(crate) mod bundle_uri {
         } else {
             ParsedBundleUri::LocalPath(normalize_lexical_path(&base_dir.join(path)))
         }
+    }
+
+    #[cfg(windows)]
+    fn percent_decode_url_path(path: &str) -> String {
+        fn hex_value(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+
+        let bytes = path.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%'
+                && index + 2 < bytes.len()
+                && let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8(decoded).unwrap_or_else(|_| path.to_string())
     }
 
     fn parse_bundle_uri_relative_to_base(raw_uri: &str, base: &BundleListBase) -> ParsedBundleUri {
@@ -5290,6 +5308,7 @@ pub(crate) mod bundle_uri {
                 "file:///C:/repo/a.bundle",
                 "file://C:/repo/a.bundle",
                 "file://localhost/C:/repo/a.bundle",
+                "FILE:///C:/repo/a.bundle",
             ] {
                 assert_eq!(
                     parse_bundle_uri(uri, Path::new(r"C:\base")),
@@ -5297,6 +5316,19 @@ pub(crate) mod bundle_uri {
                     "unexpected parse result for {uri}"
                 );
             }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn parse_bundle_uri_preserves_unc_host_and_decodes_percent_escapes() {
+            assert_eq!(
+                parse_bundle_uri("file://server/share/a.bundle", Path::new(r"C:\base")),
+                ParsedBundleUri::LocalPath(PathBuf::from(r"\\server\share\a.bundle"))
+            );
+            assert_eq!(
+                parse_bundle_uri("file:///C:/my%20repo/a.bundle", Path::new(r"C:\base")),
+                ParsedBundleUri::LocalPath(PathBuf::from(r"C:\my repo\a.bundle"))
+            );
         }
 
         #[derive(Default)]

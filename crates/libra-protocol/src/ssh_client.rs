@@ -897,40 +897,175 @@ fn split_ssh_command_line(input: &str) -> Result<Vec<String>, String> {
     shlex::split(input).ok_or_else(|| "unterminated quote or escape".to_string())
 }
 
+fn parse_ssh_command_value(raw: &str, source: &str) -> io::Result<SshCommandInvocation> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{source} is empty"),
+        ));
+    }
+    let parts = split_ssh_command_line(raw).map_err(|error| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid {source}: {error}"),
+        )
+    })?;
+    let mut parts = parts.into_iter();
+    let Some(program) = parts.next() else {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{source} is empty"),
+        ));
+    };
+    if program.is_empty() {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("{source} has an empty executable"),
+        ));
+    }
+    Ok(SshCommandInvocation {
+        program: std::ffi::OsString::from(program),
+        args: parts.map(std::ffi::OsString::from).collect(),
+    })
+}
+
+fn configured_git_ssh_command_env() -> io::Result<Option<SshCommandInvocation>> {
+    let Some(raw) = env_non_empty_os("GIT_SSH_COMMAND") else {
+        return Ok(None);
+    };
+    let raw = raw.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_ssh_command_value(&raw, "GIT_SSH_COMMAND").map(Some)
+}
+
+fn configured_git_ssh_program_env() -> Option<std::ffi::OsString> {
+    env_non_empty_os("GIT_SSH").filter(|program| !program.to_string_lossy().trim().is_empty())
+}
+
 /// Resolve `GIT_SSH_COMMAND` (shell-style command plus args) or `GIT_SSH`
 /// (executable path only) using Git's precedence. Missing/blank variables
 /// return `Ok(None)` so callers can fall back to `ssh`.
 #[doc(hidden)]
 pub fn configured_git_ssh_invocation() -> io::Result<Option<SshCommandInvocation>> {
-    if let Some(raw) = env_non_empty_os("GIT_SSH_COMMAND") {
-        let raw = raw.to_string_lossy();
-        if !raw.trim().is_empty() {
-            let parts = split_ssh_command_line(&raw).map_err(|error| {
-                IoError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid GIT_SSH_COMMAND: {error}"),
-                )
-            })?;
-            let mut parts = parts.into_iter();
-            let Some(program) = parts.next() else {
-                return Ok(None);
-            };
-            let args = parts.map(std::ffi::OsString::from).collect();
-            return Ok(Some(SshCommandInvocation {
-                program: std::ffi::OsString::from(program),
-                args,
-            }));
-        }
+    if let Some(invocation) = configured_git_ssh_command_env()? {
+        return Ok(Some(invocation));
     }
-    if let Some(program) = env_non_empty_os("GIT_SSH")
-        && !program.to_string_lossy().trim().is_empty()
-    {
-        return Ok(Some(SshCommandInvocation {
+    Ok(
+        configured_git_ssh_program_env().map(|program| SshCommandInvocation {
             program,
             args: Vec::new(),
-        }));
+        }),
+    )
+}
+
+fn select_ssh_invocation(
+    libra_command: Option<std::ffi::OsString>,
+    git_ssh_command: Option<&str>,
+    core_ssh_command: Option<&str>,
+    git_ssh: Option<std::ffi::OsString>,
+) -> io::Result<SshCommandInvocation> {
+    if let Some(program) =
+        libra_command.filter(|program| !program.to_string_lossy().trim().is_empty())
+    {
+        return Ok(SshCommandInvocation {
+            program,
+            args: Vec::new(),
+        });
     }
-    Ok(None)
+    if let Some(raw) = git_ssh_command.filter(|raw| !raw.trim().is_empty()) {
+        return parse_ssh_command_value(raw, "GIT_SSH_COMMAND");
+    }
+    if let Some(raw) = core_ssh_command.filter(|raw| !raw.trim().is_empty()) {
+        return parse_ssh_command_value(raw, "core.sshCommand");
+    }
+    if let Some(program) = git_ssh.filter(|program| !program.to_string_lossy().trim().is_empty()) {
+        return Ok(SshCommandInvocation {
+            program,
+            args: Vec::new(),
+        });
+    }
+    Ok(SshCommandInvocation {
+        program: std::ffi::OsString::from("ssh"),
+        args: Vec::new(),
+    })
+}
+
+async fn configured_core_ssh_command_for_target(
+    local_target: libra_core::internal::config::LocalIdentityTarget<'_>,
+) -> io::Result<Option<String>> {
+    let raw = libra_core::internal::config::read_cascaded_config_value_tolerant_outer(
+        local_target,
+        "core.sshCommand",
+    )
+    .await
+    .map_err(|error| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("failed to read core.sshCommand: {error:#}"),
+        )
+    })?;
+    Ok(raw.filter(|value| !value.trim().is_empty()))
+}
+
+async fn configured_core_ssh_command() -> io::Result<Option<String>> {
+    configured_core_ssh_command_for_target(
+        libra_core::internal::config::LocalIdentityTarget::CurrentRepo,
+    )
+    .await
+}
+
+#[cfg(windows)]
+fn build_ssh_command(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+) -> io::Result<tokio::process::Command> {
+    use libra_core::utils::{
+        command_line::resolve_windows_executable,
+        shell_cmd::{escape_windows_cmd_arg, format_windows_shell_command},
+        windows_process::CREATE_NO_WINDOW,
+    };
+
+    let program_text = program.to_string_lossy();
+    let resolved = resolve_windows_executable(&program_text)
+        .unwrap_or_else(|| std::path::PathBuf::from(program));
+    let is_batch = resolved
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    let mut cmd = if is_batch {
+        let program_text = resolved.to_string_lossy();
+        let escaped_program = escape_windows_cmd_arg(&program_text)
+            .map_err(|error| IoError::new(ErrorKind::InvalidInput, error.to_string()))?;
+        let full = format_windows_shell_command(&escaped_program, args)
+            .map_err(|error| IoError::new(ErrorKind::InvalidInput, error.to_string()))?;
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{full}\""));
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new(&resolved);
+        cmd.args(args);
+        cmd
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok(cmd)
+}
+
+#[cfg(not(windows))]
+fn build_ssh_command(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+) -> io::Result<tokio::process::Command> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    Ok(cmd)
 }
 
 /// Pure truth-table check for interactive host-key confirmation eligibility
@@ -1658,26 +1793,35 @@ impl SshClient {
         self
     }
 
-    fn ssh_invocation(&self) -> io::Result<SshCommandInvocation> {
+    async fn ssh_invocation(&self) -> io::Result<SshCommandInvocation> {
         if let Some(ref path) = self.ssh_command_override {
             return Ok(SshCommandInvocation {
                 program: path.as_os_str().to_os_string(),
                 args: Vec::new(),
             });
         }
-        if let Some(program) = env_non_empty_os("LIBRA_SSH_COMMAND") {
-            return Ok(SshCommandInvocation {
-                program,
-                args: Vec::new(),
-            });
-        }
-        if let Some(invocation) = configured_git_ssh_invocation()? {
-            return Ok(invocation);
-        }
-        Ok(SshCommandInvocation {
-            program: std::ffi::OsString::from("ssh"),
-            args: Vec::new(),
-        })
+        let libra_command = env_non_empty_os("LIBRA_SSH_COMMAND")
+            .filter(|program| !program.to_string_lossy().trim().is_empty());
+        let git_ssh_command = env_non_empty_os("GIT_SSH_COMMAND")
+            .map(|raw| raw.to_string_lossy().into_owned())
+            .filter(|raw| !raw.trim().is_empty());
+        let core_ssh_command = if libra_command.is_none() && git_ssh_command.is_none() {
+            configured_core_ssh_command().await?
+        } else {
+            None
+        };
+        let git_ssh =
+            if libra_command.is_none() && git_ssh_command.is_none() && core_ssh_command.is_none() {
+                configured_git_ssh_program_env()
+            } else {
+                None
+            };
+        select_ssh_invocation(
+            libra_command,
+            git_ssh_command.as_deref(),
+            core_ssh_command.as_deref(),
+            git_ssh,
+        )
     }
 
     /// Build the SSH options shared identically by real transport invocations
@@ -1806,8 +1950,13 @@ impl SshClient {
                 ServiceType::UploadPack => ("upload-pack", "git-upload-pack"),
                 ServiceType::ReceivePack => ("receive-pack", "git-receive-pack"),
             };
-            let mut cmd = tokio::process::Command::new(&parsed.program);
-            cmd.args(&parsed.args);
+            let ext_args: Vec<std::ffi::OsString> = parsed
+                .args
+                .iter()
+                .cloned()
+                .map(std::ffi::OsString::from)
+                .collect();
+            let mut cmd = build_ssh_command(std::ffi::OsStr::new(&parsed.program), &ext_args)?;
             // Inherit environment (including GIT_NAMESPACE) and working directory,
             // and export git-remote-ext service variables (ADR-I1048-03).
             cmd.env("GIT_EXT_SERVICE", full_service);
@@ -1825,12 +1974,12 @@ impl SshClient {
         let remote_command =
             format_ssh_remote_command(service, custom_service_cmd, &self.repo_path)?;
         // Build: ssh [configured args] [opts] user@host "git-upload-pack '/repo/path'"
-        let invocation = self.ssh_invocation()?;
-        let mut cmd = tokio::process::Command::new(&invocation.program);
-        cmd.args(&invocation.args);
-        cmd.args(self.build_transport_ssh_options());
-        cmd.arg(format!("{}@{}", self.user, self.host));
-        cmd.arg(remote_command);
+        let invocation = self.ssh_invocation().await?;
+        let mut args = invocation.args.clone();
+        args.extend(self.build_transport_ssh_options());
+        args.push(format!("{}@{}", self.user, self.host).into());
+        args.push(remote_command.into());
+        let mut cmd = build_ssh_command(&invocation.program, &args)?;
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -2540,10 +2689,10 @@ impl SshClient {
     /// failure, non-zero exit, timeout, stream overflow, or unparsable output
     /// returns `None` (fail-closed, ADR-SHK-01, GC-SHK-07).
     async fn run_ssh_g(&self) -> Option<ResolvedSshTarget> {
-        let invocation = self.ssh_invocation().ok()?;
-        let mut cmd = tokio::process::Command::new(&invocation.program);
-        cmd.args(&invocation.args);
-        cmd.args(self.build_ssh_g_args());
+        let invocation = self.ssh_invocation().await.ok()?;
+        let mut args = invocation.args.clone();
+        args.extend(self.build_ssh_g_args());
+        let cmd = build_ssh_command(&invocation.program, &args).ok()?;
         let stdout_bytes = run_bounded_command(cmd, self.idle_timeout, SSH_STDERR_LIMIT).await?;
         let text = String::from_utf8_lossy(&stdout_bytes);
         parse_ssh_g_output(&text, self.port)
@@ -5222,9 +5371,9 @@ identityfile ~/.ssh/id_ed25519
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial(env)]
-    fn git_ssh_command_env_splits_program_and_quoted_arguments() {
+    async fn git_ssh_command_env_splits_program_and_quoted_arguments() {
         use libra_core::utils::test::ScopedEnvVar;
 
         let _libra_ssh = ScopedEnvVar::unset("LIBRA_SSH_COMMAND");
@@ -5241,6 +5390,7 @@ identityfile ~/.ssh/id_ed25519
         assert_eq!(
             client
                 .ssh_invocation()
+                .await
                 .expect("SshClient must parse GIT_SSH_COMMAND"),
             invocation
         );
@@ -5282,6 +5432,200 @@ identityfile ~/.ssh/id_ed25519
             std::ffi::OsString::from(r"C:\OpenSSH\ssh.exe")
         );
         assert!(invocation.args.is_empty());
+    }
+
+    #[test]
+    fn ssh_command_precedence_matches_git_and_libra_order() {
+        let libra = std::ffi::OsString::from("libra-ssh.cmd");
+        let git_ssh = std::ffi::OsString::from("git-ssh.cmd");
+        let selected = select_ssh_invocation(
+            Some(libra.clone()),
+            Some("git-ssh-command.cmd -v"),
+            Some("core-ssh.cmd -x"),
+            Some(git_ssh.clone()),
+        )
+        .expect("select SSH invocation");
+        assert_eq!(selected.program, libra);
+        assert!(selected.args.is_empty());
+
+        let selected = select_ssh_invocation(
+            None,
+            Some("git-ssh-command.cmd -v"),
+            Some("core-ssh.cmd -x"),
+            Some(git_ssh.clone()),
+        )
+        .expect("select SSH invocation");
+        assert_eq!(
+            selected.program,
+            std::ffi::OsString::from("git-ssh-command.cmd")
+        );
+        assert_eq!(selected.args, vec![std::ffi::OsString::from("-v")]);
+
+        let selected =
+            select_ssh_invocation(None, None, Some("core-ssh.cmd -x"), Some(git_ssh.clone()))
+                .expect("select SSH invocation");
+        assert_eq!(selected.program, std::ffi::OsString::from("core-ssh.cmd"));
+        assert_eq!(selected.args, vec![std::ffi::OsString::from("-x")]);
+
+        let selected =
+            select_ssh_invocation(None, None, None, Some(git_ssh.clone())).expect("select SSH");
+        assert_eq!(selected.program, git_ssh);
+        assert!(selected.args.is_empty());
+
+        let selected = select_ssh_invocation(None, None, None, None).expect("select SSH");
+        assert_eq!(selected.program, std::ffi::OsString::from("ssh"));
+        assert!(selected.args.is_empty());
+    }
+
+    #[tokio::test]
+    async fn core_ssh_command_is_read_from_cascaded_repository_config() {
+        use libra_core::internal::{
+            config::{ConfigKv, LocalIdentityTarget},
+            db::create_database,
+        };
+
+        let dir = tempfile::tempdir().expect("create core.sshCommand test dir");
+        let db_path = dir.path().join("config.db");
+        let conn = create_database(db_path.to_str().expect("UTF-8 config db path"))
+            .await
+            .expect("create repository config database");
+        #[cfg(windows)]
+        let configured = r#""C:\Tools\ssh wrapper.cmd" -o Test=yes"#;
+        #[cfg(windows)]
+        let expected_program = r"C:\Tools\ssh wrapper.cmd";
+        #[cfg(not(windows))]
+        let configured = r#""/opt/ssh tools/wrapper.sh" -o Test=yes"#;
+        #[cfg(not(windows))]
+        let expected_program = "/opt/ssh tools/wrapper.sh";
+
+        ConfigKv::set_with_conn(&conn, "core.sshCommand", configured, false)
+            .await
+            .expect("seed core.sshCommand");
+
+        let raw = configured_core_ssh_command_for_target(LocalIdentityTarget::ExplicitDb(&db_path))
+            .await
+            .expect("read core.sshCommand");
+        assert_eq!(raw.as_deref(), Some(configured));
+
+        let selected = select_ssh_invocation(
+            None,
+            None,
+            raw.as_deref(),
+            Some(std::ffi::OsString::from("fallback-ssh.cmd")),
+        )
+        .expect("select core.sshCommand invocation");
+        assert_eq!(selected.program, std::ffi::OsString::from(expected_program));
+        assert_eq!(
+            selected.args,
+            vec![
+                std::ffi::OsString::from("-o"),
+                std::ffi::OsString::from("Test=yes")
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ssh_cmd_wrappers_execute_from_env_and_core_sources_without_error_193() {
+        let dir = tempfile::tempdir().expect("create ssh cmd wrapper dir");
+        let wrapper = dir.path().join("ssh wrapper.cmd");
+        let marker = dir.path().join("args.txt");
+        std::fs::write(
+            &wrapper,
+            format!("@echo off\r\necho %* > \"{}\"\r\n", marker.display()),
+        )
+        .expect("write ssh cmd wrapper");
+        let wrapper_text = wrapper.to_string_lossy();
+        let git_ssh_command = format!("\"{wrapper_text}\" -from-git-command");
+        let core_ssh_command = format!("\"{wrapper_text}\" -from-core");
+
+        let cases = [
+            (
+                "GIT_SSH",
+                select_ssh_invocation(
+                    None,
+                    None,
+                    None,
+                    Some(std::ffi::OsString::from(wrapper.as_os_str())),
+                )
+                .expect("GIT_SSH invocation"),
+                "-from-exec",
+            ),
+            (
+                "GIT_SSH_COMMAND",
+                select_ssh_invocation(None, Some(&git_ssh_command), None, None)
+                    .expect("GIT_SSH_COMMAND invocation"),
+                "-from-git-command -from-exec",
+            ),
+            (
+                "core.sshCommand",
+                select_ssh_invocation(None, None, Some(&core_ssh_command), None)
+                    .expect("core.sshCommand invocation"),
+                "-from-core -from-exec",
+            ),
+        ];
+
+        for (source, invocation, expected_args) in cases {
+            let mut args = invocation.args.clone();
+            args.push(std::ffi::OsString::from("-from-exec"));
+            let mut cmd = build_ssh_command(&invocation.program, &args)
+                .unwrap_or_else(|error| panic!("build {source} command: {error}"));
+            let output = cmd
+                .output()
+                .await
+                .unwrap_or_else(|error| panic!("execute {source} wrapper: {error}"));
+            assert!(
+                output.status.success(),
+                "{source} wrapper failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let recorded = std::fs::read_to_string(&marker)
+                .unwrap_or_else(|error| panic!("read {source} marker: {error}"));
+            assert_eq!(recorded.trim(), expected_args);
+            std::fs::remove_file(&marker).expect("clear ssh wrapper marker");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ext_service_executes_windows_cmd_wrapper() {
+        let dir = tempfile::tempdir().expect("create ext cmd wrapper dir");
+        let marker = dir.path().join("service.txt");
+        let wrapper = dir.path().join("ext wrapper.cmd");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "@echo off\r\necho %GIT_EXT_SERVICE%> \"{}\"\r\n",
+                marker.display()
+            ),
+        )
+        .expect("write ext cmd wrapper");
+        let escaped = wrapper
+            .to_string_lossy()
+            .replace('%', "%%")
+            .replace(' ', "% ");
+        let client =
+            SshClient::from_ext_spec(&format!("ext::{escaped}")).expect("valid ext cmd spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn ext cmd wrapper");
+        let output = child
+            .child
+            .wait_with_output()
+            .await
+            .expect("wait ext cmd wrapper");
+        assert!(
+            output.status.success(),
+            "ext cmd wrapper failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .expect("read ext service marker")
+                .trim(),
+            "git-upload-pack"
+        );
     }
 
     #[test]
