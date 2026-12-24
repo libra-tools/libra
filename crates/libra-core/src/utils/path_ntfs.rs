@@ -383,8 +383,16 @@ pub async fn guard_single_worktree_path(
 
 /// Convert a long absolute Windows path to its extended-length spelling so
 /// filesystem calls work even when Win32 long paths are not enabled globally.
+///
+/// `extra_units` reserves UTF-16 code units for a suffix that the caller will
+/// append before handing the path to Win32. This matters for operations such
+/// as temporary-file creation that add a fixed-length filename after selecting
+/// the directory.
 #[cfg(windows)]
-pub fn to_extended_length_path_if_needed(path: &Path) -> PathBuf {
+pub(crate) fn to_extended_length_path_if_needed_with_margin(
+    path: &Path,
+    extra_units: usize,
+) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const BACKSLASH: u16 = b'\\' as u16;
@@ -403,11 +411,21 @@ pub fn to_extended_length_path_if_needed(path: &Path) -> PathBuf {
     ];
     const STANDARD_PATH_BUDGET: usize = 248;
 
-    if !path.is_absolute() || path.as_os_str().encode_wide().count() < STANDARD_PATH_BUDGET {
+    if !path.is_absolute() {
         return path.to_path_buf();
     }
 
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.starts_with(&EXTENDED_PREFIX) || units.starts_with(&DEVICE_PREFIX) {
+        let normalized: Vec<u16> = units
+            .iter()
+            .map(|&unit| if unit == SLASH { BACKSLASH } else { unit })
+            .collect();
+        return PathBuf::from(OsString::from_wide(&normalized));
+    }
+    if units.len().saturating_add(extra_units) < STANDARD_PATH_BUDGET {
+        return path.to_path_buf();
+    }
     // `Path::components` normalizes interior `.` away, but verbatim paths
     // disable that normalization, so inspect raw segments too.
     let has_dot_component = path
@@ -417,8 +435,7 @@ pub fn to_extended_length_path_if_needed(path: &Path) -> PathBuf {
             .split(|&unit| unit == BACKSLASH || unit == SLASH)
             .any(|segment| matches!(segment, [0x2e] | [0x2e, 0x2e]));
 
-    if units.starts_with(&EXTENDED_PREFIX) || units.starts_with(&DEVICE_PREFIX) || has_dot_component
-    {
+    if has_dot_component {
         return path.to_path_buf();
     }
 
@@ -449,6 +466,13 @@ pub fn to_extended_length_path_if_needed(path: &Path) -> PathBuf {
         _ => return path.to_path_buf(),
     };
     PathBuf::from(OsString::from_wide(&extended))
+}
+
+/// Convert a long absolute Windows path to its extended-length spelling so
+/// filesystem calls work even when Win32 long paths are not enabled globally.
+#[cfg(windows)]
+pub fn to_extended_length_path_if_needed(path: &Path) -> PathBuf {
+    to_extended_length_path_if_needed_with_margin(path, 0)
 }
 
 #[cfg(test)]

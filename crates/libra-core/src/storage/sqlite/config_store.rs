@@ -19,7 +19,7 @@ use crate::{
         db::{
             DatabaseRole, begin_write_transaction,
             schema::{create_database_for_role, establish_connection_for_role, ledger_for_role},
-            sqlite_pool_options,
+            sqlite_filename_for_path, sqlite_pool_options,
         },
         model::{config, config_kv, metadata_kv},
     },
@@ -110,8 +110,9 @@ impl SqliteConfigStore {
         validate_config_role(role)?;
         crate::utils::util::check_protected_repository_path(path.as_ref())
             .map_err(|err| StorageBackendError::io("open sqlite config store read-only", err))?;
-        let filename = std::path::absolute(path.as_ref())
+        let absolute = std::path::absolute(path.as_ref())
             .map_err(|err| StorageBackendError::io("resolve sqlite read-only path", err))?;
+        let filename = sqlite_filename_for_path(&absolute);
         if filename.to_str().is_none() {
             return Err(StorageBackendError::BackendInternal {
                 detail: "sqlite config database path must be valid UTF-8".to_string(),

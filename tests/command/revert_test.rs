@@ -2910,3 +2910,135 @@ fn gic04_revert_conflict_records_unmerged_stages_and_status_tc2804() {
     );
     assert!(!p.join(".libra/revert-state.json").exists());
 }
+
+fn setup_nested_revert_history(diverged: bool) -> (tempfile::TempDir, String) {
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init nested revert repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Nested Revert Tester"], p),
+        "configure user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "nested-revert@example.test"], p),
+        "configure user.email",
+    );
+
+    fs::create_dir_all(p.join("sub")).unwrap();
+    fs::write(p.join("sub/a.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/a.txt"], p),
+        "add nested base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], p),
+        "commit nested base",
+    );
+
+    fs::write(p.join("sub/a.txt"), "changed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/a.txt"], p),
+        "add nested change",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "changed"], p),
+        "commit nested change",
+    );
+    let reverted = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    if diverged {
+        fs::write(p.join("sub/a.txt"), "diverged\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "sub/a.txt"], p),
+            "add diverged nested change",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "diverged"], p),
+            "commit diverged nested change",
+        );
+    }
+    (repo, reverted)
+}
+
+fn load_revert_index_asserting_forward_slashes(
+    p: &std::path::Path,
+) -> git_internal::internal::index::Index {
+    let index = git_internal::internal::index::Index::load_with_hash_kind(
+        git_internal::hash::HashKind::Sha1,
+        p.join(".libra/index"),
+    )
+    .expect("load index");
+    let mut inspected = 0usize;
+    for stage in 0..=3 {
+        for entry in index.tracked_entries(stage) {
+            inspected += 1;
+            assert!(
+                !entry.name.contains('\\'),
+                "stage {stage} index key must use '/' separators: {:?}",
+                entry.name
+            );
+        }
+    }
+    assert!(inspected > 0, "expected at least one index entry");
+    index
+}
+
+#[test]
+fn clean_revert_no_commit_writes_canonical_nested_index_keys() {
+    let (repo, reverted) = setup_nested_revert_history(false);
+    let p = repo.path();
+    let output = run_libra_command(&["revert", "-n", reverted.as_str()], p);
+    assert_cli_success(&output, "clean revert -n on nested path");
+
+    let index = load_revert_index_asserting_forward_slashes(p);
+    assert!(
+        index.get("sub/a.txt", 0).is_some(),
+        "clean revert must keep stage-0 key sub/a.txt"
+    );
+    assert_eq!(fs::read_to_string(p.join("sub/a.txt")).unwrap(), "base\n");
+
+    let status = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&status, "status after clean revert -n");
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.lines().any(|line| line == "M  sub/a.txt"),
+        "expected staged nested modification, got:\n{status_text}"
+    );
+    assert!(
+        !status_text.contains("DM sub/a.txt") && !status_text.contains('\\'),
+        "clean revert status must not contain Windows-separated keys:\n{status_text}"
+    );
+}
+
+#[test]
+fn conflicted_revert_writes_canonical_nested_index_keys() {
+    let (repo, reverted) = setup_nested_revert_history(true);
+    let p = repo.path();
+    let output = run_libra_command(&["revert", reverted.as_str()], p);
+    assert!(
+        !output.status.success(),
+        "diverged nested revert must conflict: {output:?}"
+    );
+
+    let index = load_revert_index_asserting_forward_slashes(p);
+    for stage in 1..=3 {
+        assert!(
+            index.get("sub/a.txt", stage).is_some(),
+            "conflicted revert must record stage {stage} as sub/a.txt"
+        );
+    }
+
+    let status = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&status, "status after conflicted nested revert");
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.lines().any(|line| line == "UU sub/a.txt"),
+        "expected unmerged nested row, got:\n{status_text}"
+    );
+    assert!(
+        !status_text.contains("DM sub/a.txt") && !status_text.contains('\\'),
+        "conflicted revert status must not contain Windows-separated keys:\n{status_text}"
+    );
+}

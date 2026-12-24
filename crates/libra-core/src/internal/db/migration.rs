@@ -782,12 +782,13 @@ async fn apply_agent_kind_check_dedicated(
 async fn open_dedicated_check_connection(
     path: &std::path::Path,
 ) -> Result<DatabaseConnection, MigrationError> {
-    let filename = std::path::absolute(path).map_err(|error| {
+    let absolute = std::path::absolute(path).map_err(|error| {
         MigrationError::Other(anyhow::anyhow!(
             "cannot resolve repository database '{}': {error}",
             path.display()
         ))
     })?;
+    let filename = super::sqlite_filename_for_path(&absolute);
     if filename.to_str().is_none() {
         return Err(MigrationError::Other(anyhow::anyhow!(
             "repository database '{}' is not valid UTF-8",
