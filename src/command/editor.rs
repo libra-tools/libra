@@ -5,8 +5,8 @@
 //! editors (`resolve_sequence_editor`) insert `$GIT_SEQUENCE_EDITOR` and
 //! `sequence.editor` ahead of that chain (ADR-HF-19). An *explicitly
 //! configured* editor runs even without a TTY (so scripted editors work in
-//! tests and automation); the implicit `vi` fallback is the caller's
-//! responsibility and should only be used on an interactive terminal.
+//! tests and automation); the implicit platform default fallback is the
+//! caller's responsibility and should only be used on an interactive terminal.
 
 use std::path::Path;
 
@@ -27,8 +27,38 @@ pub(crate) enum EditorError {
 
 /// Resolve an *explicitly configured* editor command, mirroring Git precedence:
 /// `$GIT_EDITOR` → `core.editor` → `$VISUAL` → `$EDITOR`. Returns `None` when
-/// none is configured (the caller decides whether to fall back to `vi`, which
-/// only makes sense on an interactive terminal).
+/// none is configured (the caller decides whether to fall back to
+/// [`default_interactive_editor`], which only makes sense on an interactive
+/// terminal).
+/// Default interactive editor used only when no explicit editor is configured.
+///
+/// On Windows, `vi` is often absent from a native PowerShell `PATH`. Probe
+/// `vi` then `vim` through `PATH`/`PATHEXT` and fall back to the built-in
+/// `notepad.exe`; Unix keeps Git's traditional `vi` fallback.
+pub(crate) fn default_interactive_editor() -> String {
+    #[cfg(windows)]
+    {
+        windows_default_interactive_editor(|name| {
+            crate::utils::command_line::resolve_windows_executable(name).is_some()
+        })
+        .to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "vi".to_string()
+    }
+}
+
+#[cfg(windows)]
+fn windows_default_interactive_editor(probe: impl Fn(&str) -> bool) -> &'static str {
+    for candidate in ["vi", "vim"] {
+        if probe(candidate) {
+            return candidate;
+        }
+    }
+    "notepad.exe"
+}
+
 pub(crate) async fn resolve_editor() -> Option<String> {
     if let Ok(value) = std::env::var("GIT_EDITOR")
         && !value.trim().is_empty()
@@ -189,6 +219,30 @@ pub(crate) async fn edit_message_with_options(
 #[cfg(test)]
 mod tests {
     use super::pick_sequence_editor;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_editor_prefers_vi_then_vim_then_notepad() {
+        assert_eq!(
+            super::windows_default_interactive_editor(|name| name == "vi"),
+            "vi"
+        );
+        assert_eq!(
+            super::windows_default_interactive_editor(|name| name == "vim"),
+            "vim"
+        );
+        assert_eq!(
+            super::windows_default_interactive_editor(|_| false),
+            "notepad.exe"
+        );
+        assert!(!super::default_interactive_editor().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_default_editor_is_vi() {
+        assert_eq!(super::default_interactive_editor(), "vi");
+    }
 
     #[test]
     fn sequence_editor_precedence() {

@@ -1483,6 +1483,8 @@ async fn run_bounded_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(libra_core::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
     let mut child = {
         let mut attempts = 0u8;
         loop {
@@ -1494,6 +1496,19 @@ async fn run_bounded_command(
                 }
                 Err(_) => return None,
             }
+        }
+    };
+    #[cfg(windows)]
+    let job = match child
+        .id()
+        .ok_or_else(|| io::Error::other("ssh helper has no process id"))
+        .and_then(libra_core::utils::windows_process::CaptureJob::attach_and_resume)
+    {
+        Ok(job) => job,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(SSH_READ_ERROR_REAP_TIMEOUT, child.wait()).await;
+            return None;
         }
     };
     let stdout = child.stdout.take()?;
@@ -1510,6 +1525,8 @@ async fn run_bounded_command(
     let (stdout_bytes, _) = match read_result {
         Ok(Ok(pair)) => pair,
         Ok(Err(())) | Err(_) => {
+            #[cfg(windows)]
+            drop(job);
             let _ = child.start_kill();
             let _ = tokio::time::timeout(SSH_READ_ERROR_REAP_TIMEOUT, child.wait()).await;
             return None;
@@ -1519,6 +1536,8 @@ async fn run_bounded_command(
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(_)) | Err(_) => {
+            #[cfg(windows)]
+            drop(job);
             let _ = child.start_kill();
             let _ = tokio::time::timeout(SSH_READ_ERROR_REAP_TIMEOUT, child.wait()).await;
             return None;

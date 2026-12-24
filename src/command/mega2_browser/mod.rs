@@ -624,6 +624,9 @@ pub fn read_key(stdin: &mut io::Stdin) -> io::Result<Key> {
     read_key_with_mode(stdin, false)
 }
 
+#[cfg(windows)]
+const ESCAPE_SEQUENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
 fn read_key_with_mode(stdin: &mut io::Stdin, text_input: bool) -> io::Result<Key> {
     #[cfg(unix)]
     {
@@ -635,7 +638,19 @@ fn read_key_with_mode(stdin: &mut io::Stdin, text_input: bool) -> io::Result<Key
         read_key_from_fd(stdin.as_raw_fd(), text_input)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = stdin;
+        let byte = terminal_windows::read_console_byte_blocking()?;
+        if byte != 0x1b {
+            return Ok(parse_input_byte(byte, text_input));
+        }
+        read_escape_sequence(|| {
+            terminal_windows::read_console_byte_with_timeout(ESCAPE_SEQUENCE_TIMEOUT)
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         read_key_from_stream(stdin, text_input)
     }
@@ -650,24 +665,44 @@ fn parse_input_byte(byte: u8, text_input: bool) -> Key {
     }
 }
 
-#[cfg(any(not(unix), test))]
+/// Parse the bytes following an initial ESC. `read_next` returns `None` when
+/// no continuation arrives within the platform's short timeout window.
+fn read_escape_sequence(mut read_next: impl FnMut() -> io::Result<Option<u8>>) -> io::Result<Key> {
+    let mut seq = [0u8; 16];
+    for index in 0..seq.len() {
+        let Some(byte) = read_next()? else {
+            return Ok(if index == 0 {
+                Key::Cancel
+            } else {
+                Key::Other('?')
+            });
+        };
+        seq[index] = byte;
+        if index == 0 && !matches!(byte, b'[' | b'O') {
+            return Ok(Key::Other('?'));
+        }
+        if index > 0 && (0x40..=0x7e).contains(&byte) {
+            return Ok(parse_key(0x1b, &seq[..=index]));
+        }
+    }
+    Ok(Key::Other('?'))
+}
+
+#[cfg(any(not(any(unix, windows)), test))]
 fn read_key_from_stream(stdin: &mut impl io::Read, text_input: bool) -> io::Result<Key> {
     let mut byte = [0u8; 1];
     stdin.read_exact(&mut byte)?;
     if byte[0] != 0x1b {
         return Ok(parse_input_byte(byte[0], text_input));
     }
-    let mut seq = [0u8; 16];
-    for index in 0..seq.len() {
-        stdin.read_exact(&mut seq[index..=index])?;
-        if index == 0 && !matches!(seq[index], b'[' | b'O') {
-            return Ok(Key::Other('?'));
+    read_escape_sequence(|| {
+        let mut next = [0u8; 1];
+        match stdin.read_exact(&mut next) {
+            Ok(()) => Ok(Some(next[0])),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error),
         }
-        if index > 0 && (0x40..=0x7e).contains(&seq[index]) {
-            return Ok(parse_key(byte[0], &seq[..=index]));
-        }
-    }
-    Ok(Key::Other('?'))
+    })
 }
 
 #[cfg(unix)]
@@ -679,24 +714,12 @@ fn read_key_from_fd(fd: libc::c_int, text_input: bool) -> io::Result<Key> {
 
     // Raw terminals may deliver each byte separately (VMIN=1). Wait for
     // each continuation byte, without blocking forever on a partial sequence.
-    let mut seq = [0u8; 16];
-    for index in 0..seq.len() {
+    read_escape_sequence(|| {
         if !poll_for_input(fd)? {
-            return Ok(if index == 0 {
-                Key::Cancel
-            } else {
-                Key::Other('?')
-            });
+            return Ok(None);
         }
-        seq[index] = read_byte_from_fd(fd)?;
-        if index == 0 && !matches!(seq[index], b'[' | b'O') {
-            return Ok(Key::Other('?'));
-        }
-        if index > 0 && (0x40..=0x7e).contains(&seq[index]) {
-            return Ok(parse_key(byte, &seq[..=index]));
-        }
-    }
-    Ok(Key::Other('?'))
+        read_byte_from_fd(fd).map(Some)
+    })
 }
 
 #[cfg(unix)]
@@ -1305,6 +1328,34 @@ mod tests {
         for expected in [Key::PageDown, Key::PageUp, Key::Left, Key::Quit] {
             assert_eq!(read_key_from_stream(&mut input, false).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn stream_input_maps_lone_escape_to_cancel_and_parses_csi_arrows() {
+        let mut lone_escape = io::Cursor::new(b"\x1b");
+        assert_eq!(
+            read_key_from_stream(&mut lone_escape, false).unwrap(),
+            Key::Cancel
+        );
+        let mut incomplete = io::Cursor::new(b"\x1b[");
+        assert_eq!(
+            read_key_from_stream(&mut incomplete, false).unwrap(),
+            Key::Other('?')
+        );
+        let mut arrows = io::Cursor::new(b"\x1b[A\x1b[B\x1b[C\x1b[D");
+        for expected in [Key::Up, Key::Down, Key::Right, Key::Left] {
+            assert_eq!(read_key_from_stream(&mut arrows, false).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn escape_sequence_timeout_returns_cancel_but_accepts_delayed_csi_bytes() {
+        assert_eq!(read_escape_sequence(|| Ok(None)).unwrap(), Key::Cancel);
+        let mut bytes = (*b"[B").into_iter();
+        assert_eq!(
+            read_escape_sequence(|| Ok(bytes.next())).unwrap(),
+            Key::Down
+        );
     }
 
     #[cfg(unix)]

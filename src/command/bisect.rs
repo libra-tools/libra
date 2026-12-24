@@ -2452,7 +2452,6 @@ async fn run_bisect_run(cmd: Vec<String>) -> CliResult<BisectOutput> {
     let (executable, args) = cmd
         .split_first()
         .ok_or_else(|| CliError::fatal("`bisect run` requires a command to execute"))?;
-
     // Marks must use the session's term names so a custom-term session
     // (`fast`/`slow`) keeps converging instead of hitting the `bad`/`good`
     // term-mismatch refusal (ADR-MX-11 §2).
@@ -2481,7 +2480,11 @@ async fn run_bisect_run(cmd: Vec<String>) -> CliResult<BisectOutput> {
             .map(|h| h.to_string()[..7].to_string())
             .unwrap_or_else(|| "(no HEAD)".to_string());
 
-        let status = Command::new(executable).args(args).status().map_err(|e| {
+        let mut command = build_bisect_run_command(executable, args).map_err(|e| {
+            CliError::fatal(format!("failed to prepare `{executable}`: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let status = command.status().map_err(|e| {
             CliError::fatal(format!("failed to spawn `{executable}`: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
@@ -2523,6 +2526,42 @@ async fn run_bisect_run(cmd: Vec<String>) -> CliResult<BisectOutput> {
         if remaining == 0 {
             return Err(BisectError::NoMoreCandidates.into());
         }
+    }
+}
+
+/// Build the executable command for `bisect run`.
+///
+/// On Windows an extensionless command is resolved through `PATH`/`PATHEXT`
+/// and `.cmd`/`.bat`/`.ps1`/shebang scripts are dispatched through their
+/// interpreter, matching hooks and merge drivers.
+fn build_bisect_run_command(executable: &str, args: &[String]) -> std::io::Result<Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        let resolved = crate::utils::command_line::resolve_windows_executable(executable)
+            .unwrap_or_else(|| std::path::PathBuf::from(executable));
+        let mut command = if resolved.is_file() {
+            let plan = libra_core::utils::windows_hooks::windows_hook_command(&resolved, args)
+                .map_err(|message| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+                })?;
+            let mut command = Command::new(&plan.program);
+            plan.configure_std_command(&mut command);
+            command
+        } else {
+            let mut command = Command::new(&resolved);
+            command.args(args);
+            command
+        };
+        command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new(executable);
+        command.args(args);
+        Ok(command)
     }
 }
 
@@ -3094,6 +3133,47 @@ mod tests {
         run_bisect_reset(None).await.unwrap();
         assert_eq!(Head::current_commit().await.unwrap().to_string(), hashes[0]);
         assert!(!BisectState::has_state().await.unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bisect_run_executes_extensionless_cmd_and_shebang_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let cmd_path = dir.path().join("check13.cmd");
+        std::fs::write(&cmd_path, b"@echo off\r\necho cmd-ok\r\nexit /b 0\r\n")
+            .expect("write check13.cmd");
+        let extensionless = dir.path().join("check13");
+        let mut cmd =
+            build_bisect_run_command(extensionless.to_str().expect("utf8 command path"), &[])
+                .expect("build extensionless .cmd command");
+        let output = cmd.output().expect("run extensionless .cmd");
+        assert!(
+            output.status.success(),
+            "extensionless .cmd failed: {}",
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+        );
+        assert!(
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stdout)
+                .contains("cmd-ok")
+        );
+
+        let script_path = dir.path().join("check13.sh");
+        std::fs::write(&script_path, b"#!/bin/sh\necho shebang-ok\nexit 0\n")
+            .expect("write check13.sh");
+        let mut cmd =
+            build_bisect_run_command(script_path.to_str().expect("utf8 shebang path"), &[])
+                .expect("build shebang command");
+        let output = cmd.output().expect("run shebang command");
+        assert!(
+            output.status.success(),
+            "shebang script failed: {}",
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+        );
+        assert!(
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stdout)
+                .contains("shebang-ok")
+        );
     }
 
     #[test]

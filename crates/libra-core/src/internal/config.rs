@@ -7698,11 +7698,19 @@ pub fn format_windows_shell_alias_command(
 }
 
 /// Build the `std::process::Command` for executing a [`ShellAliasInvocation`]
-/// using `/bin/sh -c '<body_without_bang> "$@"' sh <extra_args...>` on Unix
-/// (or `cmd.exe /V:OFF /S /C` on Windows), setting `GIT_PREFIX` and worktree
+/// using Git's POSIX shell contract (`sh -c '<body_without_bang> "$@"' sh
+/// <extra_args...>`), preferring Git for Windows' `sh.exe` and falling back to
+/// `cmd.exe` when no POSIX shell is available. Sets `GIT_PREFIX` and worktree
 /// cwd cleanly.
 pub fn build_shell_alias_command(inv: &ShellAliasInvocation) -> Result<std::process::Command> {
-    let mut cmd = crate::utils::shell_cmd::build_shell_command(&inv.shell_body, &inv.extra_args)?;
+    let mut cmd =
+        crate::utils::shell_cmd::build_git_posix_shell_command(&inv.shell_body, &inv.extra_args)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    }
     if let Some(root) = &inv.worktree_root {
         cmd.current_dir(root);
     }
@@ -13045,6 +13053,28 @@ mod include_and_alias_gic_tests {
         assert!(
             build_shell_alias_command(&nul_inv).is_err(),
             "NUL byte in forwarded shell alias arg must fail"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_alias_runs_posix_assignment_syntax() {
+        let inv = super::ShellAliasInvocation {
+            shell_body: "FOO=bar echo ok".to_string(),
+            worktree_root: None,
+            git_prefix: String::new(),
+            extra_args: Vec::new(),
+        };
+        let mut cmd = build_shell_alias_command(&inv).expect("build POSIX shell alias");
+        let output = cmd.output().expect("run POSIX shell alias");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']),
+            "ok"
         );
     }
 

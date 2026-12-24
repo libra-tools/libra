@@ -162,10 +162,35 @@ impl AutomationExecutor {
                 );
             }
         };
-        process.current_dir(&self.working_dir);
+        process
+            .current_dir(&self.working_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
         let timeout_duration =
             Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS));
-        let output = timeout(timeout_duration, process.output()).await;
+        let output = timeout(timeout_duration, async move {
+            #[cfg(windows)]
+            let mut child = process.spawn()?;
+            #[cfg(not(windows))]
+            let child = process.spawn()?;
+            #[cfg(windows)]
+            let _job = match child
+                .id()
+                .ok_or_else(|| std::io::Error::other("automation shell action has no process id"))
+                .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume)
+            {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(error);
+                }
+            };
+            child.wait_with_output().await
+        })
+        .await;
 
         match output {
             Ok(Ok(output)) => {
@@ -222,7 +247,7 @@ fn shell_command(command: &str) -> anyhow::Result<Command> {
     #[cfg(windows)]
     let process = {
         let mut process = process;
-        process.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        process.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
         process
     };
     Ok(process)
@@ -406,5 +431,43 @@ mod tests {
     #[test]
     fn windows_shell_command_rejects_empty_command() {
         assert!(shell_command("   ").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shell_timeout_returns_promptly_and_cleans_up_job() {
+        let rule = rule(
+            "timeout",
+            true,
+            AutomationAction::Shell {
+                command: "ping -n 10 127.0.0.1".to_string(),
+                timeout_ms: Some(200),
+            },
+        );
+        let executor = AutomationExecutor::live(".");
+        let started = std::time::Instant::now();
+        let result = executor
+            .spawn_allowed_shell(
+                &rule,
+                AutomationTrigger::Hook {
+                    event: HookEvent::SessionEnd,
+                },
+                "ping -n 10 127.0.0.1",
+                Some(200),
+                json!({}),
+                Utc::now(),
+            )
+            .await;
+        assert_eq!(result.status, AutomationRunStatus::Failed);
+        assert!(
+            result.message.contains("timed out"),
+            "unexpected result: {}",
+            result.message
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "timeout cleanup exceeded bounded window: {:?}",
+            started.elapsed()
+        );
     }
 }

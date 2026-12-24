@@ -211,7 +211,7 @@ pub fn code_workflow_replay_parse_visits() -> usize {
 }
 const CODE_WORKFLOW_APPEND_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const CODE_WORKFLOW_APPEND_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 const STALE_PROCESS_OWNER_RECORD_AGE: Duration = Duration::from_secs(30);
 
 /// Event persisted in a session JSONL stream.
@@ -5923,7 +5923,67 @@ fn process_appears_alive(
         // deliver a signal.
         unsafe { libc::kill(pid as i32, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::{FILETIME, HANDLE, STILL_ACTIVE},
+            System::Threading::{
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        let _ = (lock_path, recorded_boot_id);
+        // SAFETY: OpenProcess returns either null or an owned query-only handle.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            // A missing PID is a dead owner; access-denied keeps a still-live
+            // foreign owner fail-safe instead of reclaiming its lease.
+            return error.raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        // SAFETY: `raw` is a fresh non-null process handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut exit_code = 0u32;
+        // SAFETY: handle is live and exit_code is writable.
+        let exit_ok =
+            unsafe { GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut exit_code) };
+        if exit_ok == 0 || exit_code != STILL_ACTIVE as u32 {
+            return false;
+        }
+        if let Some(expected_starttime) = recorded_starttime {
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let mut creation = zero;
+            let mut exit_time = zero;
+            let mut kernel_time = zero;
+            let mut user_time = zero;
+            // SAFETY: handle is live and all FILETIME outputs are writable.
+            let times_ok = unsafe {
+                GetProcessTimes(
+                    handle.as_raw_handle() as HANDLE,
+                    &mut creation,
+                    &mut exit_time,
+                    &mut kernel_time,
+                    &mut user_time,
+                )
+            };
+            if times_ok == 0 {
+                return false;
+            }
+            let actual_starttime =
+                ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+            if actual_starttime != expected_starttime {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, recorded_starttime, recorded_boot_id);
         // Without a portable PID probe, treat a recent lock as live and a lock
@@ -5957,25 +6017,76 @@ fn current_process_owner_identity() -> &'static ProcessOwnerIdentity {
 }
 
 fn process_owner_identity_for_pid(pid: u32) -> ProcessOwnerIdentity {
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let starttime = fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            // /proc/<pid>/stat: fields after the command) — starttime is field 22.
-            let after_comm = stat.rsplit_once(')')?.1;
-            after_comm
-                .split_whitespace()
-                .nth(19)
-                .and_then(|value| value.parse::<u64>().ok())
-        });
-    ProcessOwnerIdentity {
-        pid,
-        starttime,
-        boot_id,
+    #[cfg(windows)]
+    {
+        ProcessOwnerIdentity {
+            pid,
+            starttime: windows_process_start_time(pid),
+            boot_id: None,
+        }
     }
+    #[cfg(not(windows))]
+    {
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let starttime = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // /proc/<pid>/stat: fields after the command) - starttime is field 22.
+                let after_comm = stat.rsplit_once(')')?.1;
+                after_comm
+                    .split_whitespace()
+                    .nth(19)
+                    .and_then(|value| value.parse::<u64>().ok())
+            });
+        ProcessOwnerIdentity {
+            pid,
+            starttime,
+            boot_id,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_start_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: OpenProcess returns either null or a fresh owned handle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a fresh non-null process handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut creation = zero;
+    let mut exit_time = zero;
+    let mut kernel_time = zero;
+    let mut user_time = zero;
+    // SAFETY: handle is live and all FILETIME outputs are writable.
+    let queried = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle() as HANDLE,
+            &mut creation,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
 }
 
 #[cfg(test)]
@@ -5993,6 +6104,37 @@ mod tests {
             error.to_string(),
             "pending consumer for IntentSpec revision receipt on Code command 'cancel-command-1' is followed by a later Web command; refusing startup recovery because the durable command order is inconsistent (start a new session or restore a consistent session log)"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_appears_alive_distinguishes_live_and_exited_pids() {
+        let current = std::process::id();
+        let identity = process_owner_identity_for_pid(current);
+        assert!(
+            identity.starttime.is_some(),
+            "Windows process identity must record creation time"
+        );
+        assert!(process_appears_alive(
+            current,
+            Path::new("unused"),
+            identity.starttime,
+            None
+        ));
+
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived Windows child");
+        let child_pid = child.id();
+        let child_start = process_owner_identity_for_pid(child_pid).starttime;
+        child.wait().expect("reap Windows child");
+        assert!(!process_appears_alive(
+            child_pid,
+            Path::new("unused"),
+            child_start,
+            None
+        ));
     }
 
     #[test]

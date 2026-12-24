@@ -633,6 +633,8 @@ pub(crate) async fn run_capture_queue_daemon(
                     );
                 }
                 let poll_interval = std::time::Duration::from_millis(args.poll_interval_ms);
+                let shutdown = crate::internal::process_terminate::ShutdownSignal::install().wait();
+                tokio::pin!(shutdown);
                 loop {
                     let report = writer
                         .drain_once(capture.as_ref())
@@ -660,8 +662,7 @@ pub(crate) async fn run_capture_queue_daemon(
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(poll_interval) => {}
-                        ctrl_c = tokio::signal::ctrl_c() => {
-                            let _ = ctrl_c;
+                        _ = &mut shutdown => {
                             let _ = writer.drain_once(capture.as_ref()).await;
                             return Ok(());
                         }

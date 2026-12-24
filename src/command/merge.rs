@@ -2083,17 +2083,24 @@ async fn attempt_external_merge_strategy(
     let executable = format!("git-merge-{name}");
     let resolved = crate::utils::path::find_executable_on_path(Path::new(&executable))
         .unwrap_or_else(|| PathBuf::from(&executable));
-    let mut command = Command::new(&resolved);
+    let mut strategy_args = Vec::new();
     for option in strategy_options {
-        command.arg(external_strategy_option_name(*option));
+        strategy_args.push(external_strategy_option_name(*option).to_string());
     }
     for base in &bases {
-        command.arg(base.to_string());
+        strategy_args.push(base.to_string());
     }
-    command.arg("--").arg("HEAD");
+    strategy_args.push("--".to_string());
+    strategy_args.push("HEAD".to_string());
     for (_, target_commit) in &resolved_targets {
-        command.arg(target_commit.id.to_string());
+        strategy_args.push(target_commit.id.to_string());
     }
+    let mut command =
+        build_external_merge_strategy_command(&resolved, &strategy_args).map_err(|error| {
+            MergeError::ExternalStrategyFailed {
+                name: format!("{name} ({error})"),
+            }
+        })?;
     command
         .current_dir(util::working_dir())
         .env(
@@ -8799,7 +8806,8 @@ impl ExternalMergeTempFiles {
 }
 
 fn quote_external_merge_value(value: &OsStr) -> Result<OsString, String> {
-    libra_core::utils::shell_cmd::quote_shell_argument(value).map_err(|error| error.to_string())
+    libra_core::utils::shell_cmd::quote_git_posix_shell_argument(value)
+        .map_err(|error| error.to_string())
 }
 
 fn expand_external_merge_path(path: &Path) -> Result<OsString, String> {
@@ -8897,8 +8905,14 @@ fn run_external_merge_driver(
     // The driver protocol communicates only through `%A`. Discarding the
     // child's streams prevents an untrusted amount of output from being held
     // in memory and keeps command/output details out of Libra diagnostics.
-    let status = libra_core::utils::shell_cmd::build_shell_script(&expanded)
+    let status = libra_core::utils::shell_cmd::build_git_posix_shell_script(&expanded)
         .and_then(|mut command| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+
+                command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+            }
             command
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -8945,6 +8959,28 @@ fn run_external_merge_driver(
         .map_err(|_| "external merge-driver result cache is unavailable".to_string())?
         .insert(key, outcome.clone());
     Ok(outcome)
+}
+
+fn build_external_merge_strategy_command(
+    resolved: &Path,
+    args: &[String],
+) -> Result<Command, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        let plan = libra_core::utils::windows_hooks::windows_hook_command(resolved, args)?;
+        let mut command = Command::new(&plan.program);
+        plan.configure_std_command(&mut command);
+        command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new(resolved);
+        command.args(args);
+        Ok(command)
+    }
 }
 
 /// Git renormalizes `%O`, `%A`, and `%B` before dispatching either a built-in
@@ -14446,6 +14482,83 @@ mod tests {
             }
             .to_string(),
             "merge would have to merge the submodule (gitlink) entry 'deps/vendor/lib': Libra does not support submodules"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_merge_driver_placeholders_roundtrip_through_git_posix_shell() {
+        let worktree = tempfile::tempdir().expect("tempdir worktree");
+        let path = Path::new("dir/odd ' $(touch PWNED).txt");
+        let merge_input = ExternalMergeInput {
+            path,
+            base_id: ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[1; 20]),
+            ours_id: ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[2; 20]),
+            theirs_id: ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[3; 20]),
+            base: b"base\n",
+            ours: b"ours\n",
+            theirs: b"theirs\n",
+            marker_length: 9,
+            labels: ExternalMergeLabels {
+                ancestor: "base",
+                ours: "HEAD",
+                theirs: "feature",
+            },
+        };
+        let files = ExternalMergeTempFiles::create_in(worktree.path(), &merge_input)
+            .expect("create protected inputs");
+        let expanded = expand_external_merge_command("printf '%s|%s' %P %S", &files, &merge_input)
+            .expect("expand merge command");
+        let output = libra_core::utils::shell_cmd::build_git_posix_shell_script(&expanded)
+            .expect("build Git POSIX shell command")
+            .output()
+            .expect("run Git POSIX shell command");
+        assert!(
+            output.status.success(),
+            "merge placeholder shell failed: {}",
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+        );
+        assert_eq!(
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stdout),
+            format!("{}|base", path.display())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_external_merge_strategy_dispatches_cmd_and_shebang() {
+        let dir = tempfile::tempdir().expect("tempdir strategy");
+        let cmd = dir.path().join("git-merge-cmd.cmd");
+        fs::write(&cmd, b"@echo off\r\necho merge-cmd-ok\r\nexit /b 0\r\n")
+            .expect("write cmd strategy");
+        let mut command =
+            build_external_merge_strategy_command(&cmd, &["--".to_string(), "HEAD".to_string()])
+                .expect("build cmd strategy command");
+        let output = command.output().expect("run cmd strategy");
+        assert!(
+            output.status.success(),
+            "cmd strategy failed: {}",
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+        );
+        assert!(
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stdout)
+                .contains("merge-cmd-ok")
+        );
+
+        let script = dir.path().join("git-merge-shebang");
+        fs::write(&script, b"#!/bin/sh\necho merge-shebang-ok\nexit 0\n")
+            .expect("write shebang strategy");
+        let mut command = build_external_merge_strategy_command(&script, &["--".to_string()])
+            .expect("build shebang strategy command");
+        let output = command.output().expect("run shebang strategy");
+        assert!(
+            output.status.success(),
+            "shebang strategy failed: {}",
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+        );
+        assert!(
+            libra_core::utils::shell_cmd::decode_windows_command_output(&output.stdout)
+                .contains("merge-shebang-ok")
         );
     }
 

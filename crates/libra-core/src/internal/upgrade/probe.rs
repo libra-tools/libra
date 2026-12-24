@@ -109,6 +109,18 @@ pub async fn run_post_install_probe(
 
 /// Spawn `program args…` in its own process group with `kill_on_drop`, wait
 /// up to `timeout`, and on timeout kill the whole group and reap it.
+#[cfg(windows)]
+fn windows_system_env_pairs() -> Vec<(&'static str, std::ffi::OsString)> {
+    ["SystemRoot", "WINDIR"]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(|value| (key, value))
+        })
+        .collect()
+}
+
 async fn run_probe(program: &Path, args: &[&str], timeout: Duration) -> ProbeOutcome {
     let mut command = Command::new(program);
     command
@@ -119,7 +131,12 @@ async fn run_probe(program: &Path, args: &[&str], timeout: Duration) -> ProbeOut
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
-    command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    {
+        for (key, value) in windows_system_env_pairs() {
+            command.env(key, value);
+        }
+        command.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
+    }
     #[cfg(unix)]
     {
         // Own process group so a hung probe cannot leave orphaned children.
@@ -137,6 +154,21 @@ async fn run_probe(program: &Path, args: &[&str], timeout: Duration) -> ProbeOut
 
     #[cfg(unix)]
     let pid = child.id();
+    #[cfg(windows)]
+    let job = match child
+        .id()
+        .ok_or_else(|| std::io::Error::other("upgrade probe has no process id"))
+        .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume)
+    {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return ProbeOutcome::Failed {
+                detail: format!("failed to attach upgrade probe to Windows job object: {error}"),
+            };
+        }
+    };
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
@@ -152,11 +184,13 @@ async fn run_probe(program: &Path, args: &[&str], timeout: Duration) -> ProbeOut
             detail: format!("failed to wait for probe: {e}"),
         },
         Err(_) => {
-            // Hard timeout: kill the whole process group, then reap.
+            // Hard timeout: kill the whole process group/job, then reap.
             #[cfg(unix)]
             if let Some(pid) = pid {
                 kill_process_group(pid);
             }
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill().await;
             let _ = child.wait().await;
             ProbeOutcome::TimedOut
@@ -192,6 +226,15 @@ pub fn run_sync_probe(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        for (key, value) in windows_system_env_pairs() {
+            command.env(key, value);
+        }
+        command.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -209,6 +252,17 @@ pub fn run_sync_probe(
     let mut child = command.spawn()?;
     #[cfg(unix)]
     let pid = child.id();
+    #[cfg(windows)]
+    let job = match crate::utils::windows_process::CaptureJob::attach_and_resume(child.id()) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ProbeOutcome::Failed {
+                detail: format!("failed to attach upgrade probe to Windows job object: {error}"),
+            });
+        }
+    };
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait()? {
@@ -225,6 +279,8 @@ pub fn run_sync_probe(
                 if std::time::Instant::now() >= deadline {
                     #[cfg(unix)]
                     kill_process_group(pid);
+                    #[cfg(windows)]
+                    drop(job);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(ProbeOutcome::TimedOut);

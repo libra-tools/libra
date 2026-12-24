@@ -521,15 +521,15 @@ pub(crate) async fn with_explicit_import_checkpoint_helper<F, T>(
 where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (program, deadline, future);
-        anyhow::bail!("explicit import checkpoint helpers require Unix process containment");
+        anyhow::bail!(
+            "explicit import checkpoint helpers require Unix or Windows process containment"
+        );
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-
         if Instant::now() >= deadline {
             anyhow::bail!("explicit import checkpoint helper validation exceeded its deadline");
         }
@@ -550,7 +550,16 @@ where
             .await
             .map_err(|_| anyhow::anyhow!("explicit import checkpoint helper validation exceeded its deadline"))?
             .map_err(|_| anyhow::anyhow!("explicit import checkpoint helper is unavailable; select an existing trusted Libra binary"))?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(windows)]
+        let executable = metadata.is_file()
+            && crate::utils::command_line::has_windows_executable_extension(program);
+        if !executable {
             anyhow::bail!(
                 "explicit import checkpoint helper must be an executable regular Libra binary"
             );
@@ -566,6 +575,30 @@ where
 
 fn helper_program_from_registered(running_program: Option<&Path>) -> Option<PathBuf> {
     running_program.map(Path::to_path_buf)
+}
+
+/// Clear inherited environment for a private helper while preserving the
+/// Windows system variables required for DLL loading, Winsock, and crypto
+/// initialization. The working directory is moved off the drive root (`/` is
+/// not portable on Windows) to a known existing directory.
+#[cfg(windows)]
+fn configure_clean_windows_helper_process(command: &mut tokio::process::Command) {
+    let system_root = std::env::var_os("SystemRoot").filter(|value| !value.is_empty());
+    let windir = std::env::var_os("WINDIR").filter(|value| !value.is_empty());
+    command.env_clear();
+    if let Some(value) = system_root.as_ref() {
+        command.env("SystemRoot", value);
+    }
+    if let Some(value) = windir.as_ref() {
+        command.env("WINDIR", value);
+    }
+    let working_dir = system_root
+        .as_deref()
+        .or(windir.as_deref())
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    command.current_dir(working_dir);
 }
 
 /// Launch the private helper that owns the bounded raw-byte phase of one
@@ -589,9 +622,11 @@ pub(crate) async fn read_live_claude_source_until(
     let Some(mut command) = registered_helper_command(AUTHORIZED_READ_HELPER_ARG) else {
         return LiveClaudeSourceRead::Failed;
     };
+    #[cfg(windows)]
+    configure_clean_windows_helper_process(&mut command);
+    #[cfg(not(windows))]
+    command.env_clear().current_dir(std::path::Path::new("/"));
     command
-        .env_clear()
-        .current_dir(std::path::Path::new("/"))
         .env(AUTHORIZED_READ_HELPER_CAP_ENV, cap.to_string())
         .env(AUTHORIZED_READ_HELPER_MODE_ENV, LIVE_CLAUDE_SOURCE_MODE);
     let output_cap = capture_redacted_output_cap(cap)
@@ -1034,9 +1069,11 @@ pub(crate) async fn read_live_codex_source_until(
     let Some(mut command) = registered_helper_command(AUTHORIZED_READ_HELPER_ARG) else {
         return LiveClaudeSourceRead::Failed;
     };
+    #[cfg(windows)]
+    configure_clean_windows_helper_process(&mut command);
+    #[cfg(not(windows))]
+    command.env_clear().current_dir(std::path::Path::new("/"));
     command
-        .env_clear()
-        .current_dir(Path::new("/"))
         .env(AUTHORIZED_READ_HELPER_CAP_ENV, cap.to_string())
         .env(AUTHORIZED_READ_HELPER_MODE_ENV, mode);
     let output_cap = capture_redacted_output_cap(cap)

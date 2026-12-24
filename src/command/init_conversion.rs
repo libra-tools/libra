@@ -1365,8 +1365,77 @@ fn roll_back_own_conversion_with_pinned(
     }
 }
 
-/// Non-Unix builds keep the marker/retry path and skip the signal hook.
-#[cfg(not(unix))]
+/// Windows keeps the same rollback contract for Ctrl-C, Ctrl-Break, and
+/// console-close events. The marker/retry path covers hard termination.
+#[cfg(windows)]
+pub fn install_signal_rollback(storage_root: PathBuf) {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+    let parent_dir = storage_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| storage_root.clone());
+    // Pin before registering handlers so an unpinnable parent never leaves
+    // process-wide handlers installed with no consumer.
+    let Ok(pinned_parent) = libra_core::utils::beneath::open_root(&parent_dir) else {
+        return;
+    };
+    let pinned_grandparent = parent_dir
+        .parent()
+        .filter(|gp| !gp.as_os_str().is_empty())
+        .and_then(|gp| {
+            libra_core::utils::beneath::open_root(gp)
+                .ok()
+                .map(|f| (gp.to_path_buf(), f))
+        });
+
+    let ctrl_c = ctrl_c().ok();
+    let ctrl_break = ctrl_break().ok();
+    let ctrl_close = ctrl_close().ok();
+    if ctrl_c.is_none() && ctrl_break.is_none() && ctrl_close.is_none() {
+        return;
+    }
+
+    let own_pid = std::process::id();
+    tokio::spawn(async move {
+        let wait_ctrl_c = async move {
+            if let Some(mut signal) = ctrl_c {
+                let _ = signal.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let wait_ctrl_break = async move {
+            if let Some(mut signal) = ctrl_break {
+                let _ = signal.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let wait_ctrl_close = async move {
+            if let Some(mut signal) = ctrl_close {
+                let _ = signal.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let code = tokio::select! {
+            _ = wait_ctrl_c => SIGNAL_EXIT_INT,
+            _ = wait_ctrl_break => SIGNAL_EXIT_INT,
+            _ = wait_ctrl_close => SIGNAL_EXIT_TERM,
+        };
+        roll_back_own_conversion_with_pinned(
+            &storage_root,
+            own_pid,
+            Some(pinned_parent),
+            pinned_grandparent.as_ref().map(|(p, f)| (p.as_path(), f)),
+        );
+        std::process::exit(code);
+    });
+}
+
+/// Other non-Unix builds keep the marker/retry path and skip the signal hook.
+#[cfg(not(any(unix, windows)))]
 pub fn install_signal_rollback(_storage_root: PathBuf) {}
 
 /// Test-only conversion failpoints (ADR-IG-05). Every one requires

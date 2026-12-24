@@ -350,19 +350,72 @@ pub fn diagnose_pi_project(
 /// first line as the bare version. A binary that cannot start or does not
 /// answer in time reports `None` rather than blocking the diagnostic.
 fn pi_binary_version(binary: &Path) -> Result<Option<String>> {
+    use std::time::Duration;
+
+    pi_binary_version_with_timeout(binary, Duration::from_secs(2))
+}
+
+#[cfg(windows)]
+fn build_pi_version_command(binary: &Path) -> Result<std::process::Command> {
+    let resolved = binary
+        .to_str()
+        .and_then(crate::utils::command_line::resolve_windows_executable)
+        .unwrap_or_else(|| binary.to_path_buf());
+    let args = ["--version".to_string()];
+    let plan = crate::utils::windows_hooks::windows_hook_command(&resolved, &args)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("failed to prepare {} --version", binary.display()))?;
+    let mut command = std::process::Command::new(&plan.program);
+    plan.configure_std_command(&mut command);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn build_pi_version_command(binary: &Path) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(binary);
+    command.arg("--version");
+    Ok(command)
+}
+
+fn pi_binary_version_with_timeout(
+    binary: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<String>> {
     use std::{
         io::Read,
         process::Stdio,
         time::{Duration, Instant},
     };
 
-    let mut child = std::process::Command::new(binary)
-        .arg("--version")
+    let mut command = build_pi_version_command(binary)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        command.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("failed to run {} --version", binary.display()))?;
+
+    #[cfg(windows)]
+    let job = match crate::utils::windows_process::CaptureJob::attach_and_resume(child.id()) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to attach {} --version to a Windows job object",
+                    binary.display()
+                )
+            });
+        }
+    };
+
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -371,7 +424,7 @@ fn pi_binary_version(binary: &Path) -> Result<Option<String>> {
         }
         text
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -379,12 +432,19 @@ fn pi_binary_version(binary: &Path) -> Result<Option<String>> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
+                // Close the job before waiting on the pipe reader: a cmd.exe
+                // shim that exits while a grandchild still holds stdout would
+                // otherwise deadlock `reader.join()`.
+                #[cfg(windows)]
+                drop(job);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
                 return Ok(None);
             }
             Err(error) => {
+                #[cfg(windows)]
+                drop(job);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
@@ -393,6 +453,10 @@ fn pi_binary_version(binary: &Path) -> Result<Option<String>> {
             }
         }
     }
+    // A cmd.exe shim can exit before a background descendant releases stdout;
+    // closing the job guarantees the reader observes EOF.
+    #[cfg(windows)]
+    drop(job);
     let text = reader.join().unwrap_or_default();
     Ok(text
         .lines()
@@ -789,6 +853,40 @@ mod path_slot {
 #[cfg(all(test, not(unix)))]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn pi_binary_version_runs_cmd_shim_and_returns_version() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shim = dir.path().join("pi.cmd");
+        std::fs::write(&shim, b"@echo off\r\necho pi 1.2.3\r\nexit /b 0\r\n")
+            .expect("write pi shim");
+        let version = pi_binary_version_with_timeout(&shim, std::time::Duration::from_secs(3))
+            .expect("run cmd shim")
+            .expect("version line");
+        assert_eq!(version, "1.2.3");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pi_binary_version_timeout_kills_cmd_pipe_holding_grandchild() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shim = dir.path().join("pi.cmd");
+        std::fs::write(
+            &shim,
+            b"@echo off\r\nstart \"\" /B \"%SystemRoot%\\System32\\ping.exe\" -n 10 127.0.0.1\r\n\"%SystemRoot%\\System32\\ping.exe\" -n 10 127.0.0.1\r\n",
+        )
+        .expect("write hanging pi shim");
+        let started = std::time::Instant::now();
+        let version = pi_binary_version_with_timeout(&shim, std::time::Duration::from_millis(300))
+            .expect("run hanging cmd shim");
+        assert!(version.is_none(), "hanging shim must time out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "timeout unexpectedly waited for background sleeper: {:?}",
+            started.elapsed()
+        );
+    }
 
     #[cfg(windows)]
     #[test]

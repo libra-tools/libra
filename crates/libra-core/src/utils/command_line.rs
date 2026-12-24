@@ -82,6 +82,33 @@ pub fn resolve_windows_executable(program: &str) -> Option<PathBuf> {
     resolve_windows_executable_with(program, path_var.as_deref(), pathext_var.as_deref())
 }
 
+/// Resolve a Windows command (possibly an `OsString`) through `PATH`/`PATHEXT`,
+/// preserving the original value when no executable file is found.
+#[cfg(windows)]
+pub fn resolve_windows_executable_os(program: &OsStr) -> OsString {
+    program
+        .to_str()
+        .and_then(resolve_windows_executable)
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| program.to_os_string())
+}
+
+/// Whether `path` has an extension listed in Windows `PATHEXT` (falling back
+/// to `.COM;.EXE;.BAT;.CMD`). Callers additionally require a regular file.
+pub fn has_windows_executable_extension(path: &Path) -> bool {
+    has_windows_executable_extension_with(path, env::var_os("PATHEXT").as_deref())
+}
+
+fn has_windows_executable_extension_with(path: &Path, pathext_var: Option<&OsStr>) -> bool {
+    let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let extension = format!(".{extension}");
+    parse_pathext(pathext_var)
+        .iter()
+        .any(|candidate| candidate.to_string_lossy().eq_ignore_ascii_case(&extension))
+}
+
 fn resolve_windows_executable_with(
     program: &str,
     path_var: Option<&OsStr>,
@@ -252,5 +279,26 @@ mod tests {
         let resolved = resolve_windows_executable_with(&program, None, Some(OsStr::new(".EXE")))
             .expect("explicit path should resolve");
         assert_eq!(resolved, exe);
+    }
+
+    #[test]
+    fn windows_executable_extension_check_follows_pathext() {
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        assert!(has_windows_executable_extension_with(
+            Path::new("libra.exe"),
+            pathext
+        ));
+        assert!(has_windows_executable_extension_with(
+            Path::new("shim.CMD"),
+            pathext
+        ));
+        assert!(!has_windows_executable_extension_with(
+            Path::new("script.sh"),
+            pathext
+        ));
+        assert!(!has_windows_executable_extension_with(
+            Path::new("README"),
+            pathext
+        ));
     }
 }

@@ -1505,22 +1505,58 @@ async fn read_stdin_bounded(deadline: CaptureDeadline) -> Result<Vec<u8>> {
 fn read_stdin_bounded_blocking(deadline: CaptureDeadline) -> Result<Vec<u8>> {
     use std::os::windows::io::AsRawHandle;
 
-    use windows_sys::Win32::{
-        Foundation::{ERROR_BROKEN_PIPE, HANDLE},
-        System::Pipes::PeekNamedPipe,
-    };
+    use windows_sys::Win32::Foundation::HANDLE;
 
-    const POLL_SLICE: Duration = Duration::from_millis(5);
     let stdin = std::io::stdin();
     let handle = stdin.as_raw_handle() as HANDLE;
-    let mut payload = Vec::new();
+    let mut reader = stdin.lock();
+    read_stdin_bounded_handle(handle, &mut reader, deadline)
+}
+
+#[cfg(windows)]
+fn read_stdin_bounded_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    reader: &mut impl Read,
+    deadline: CaptureDeadline,
+) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+    };
+
+    // SAFETY: handle is the live inherited stdin handle.
+    let file_type = unsafe { GetFileType(handle) };
+    match file_type {
+        FILE_TYPE_PIPE => read_stdin_pipe_bounded(handle, reader, deadline),
+        FILE_TYPE_CHAR => read_stdin_char_bounded(handle, reader, deadline),
+        FILE_TYPE_DISK => read_stdin_stream_bounded(reader, deadline),
+        other => bail!("unsupported Windows hook stdin handle type {other}"),
+    }
+}
+
+#[cfg(windows)]
+fn allocate_stdin_frame() -> Result<Vec<u8>> {
     let read_cap = MAX_STDIN_BYTES.saturating_add(1);
+    let mut payload = Vec::new();
     payload
         .try_reserve_exact(read_cap)
         .context("allocate bounded hook stdin frame")?;
     if payload.capacity() > read_cap {
         bail!("allocate bounded hook stdin frame exceeded its cap");
     }
+    Ok(payload)
+}
+
+#[cfg(windows)]
+fn read_stdin_pipe_bounded(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    reader: &mut impl Read,
+    deadline: CaptureDeadline,
+) -> Result<Vec<u8>> {
+    use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
+
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+    let read_cap = MAX_STDIN_BYTES.saturating_add(1);
+    let mut payload = allocate_stdin_frame()?;
     loop {
         let remaining = deadline
             .monotonic()
@@ -1560,14 +1596,162 @@ fn read_stdin_bounded_blocking(deadline: CaptureDeadline) -> Result<Vec<u8>> {
         let to_read = remaining_capacity
             .min(buffer.len())
             .min(usize::try_from(available).context("hook stdin availability exceeds usize")?);
-        let read = stdin
-            .lock()
+        let read = reader
             .read(&mut buffer[..to_read])
             .context("read hook stdin")?;
         if read == 0 {
             return Ok(payload);
         }
         payload.extend_from_slice(&buffer[..read]);
+    }
+}
+
+#[cfg(windows)]
+fn is_char_producing_key_event(record: &windows_sys::Win32::System::Console::INPUT_RECORD) -> bool {
+    use windows_sys::Win32::System::Console::KEY_EVENT;
+
+    if record.EventType != KEY_EVENT as u16 {
+        return false;
+    }
+    // SAFETY: EventType identifies KeyEvent as the active union field.
+    unsafe {
+        let key = record.Event.KeyEvent;
+        key.bKeyDown != 0 && key.uChar.UnicodeChar != 0
+    }
+}
+
+#[cfg(windows)]
+fn discard_console_input_records(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    records: &mut [windows_sys::Win32::System::Console::INPUT_RECORD],
+    count: usize,
+) -> Result<()> {
+    use windows_sys::Win32::System::Console::ReadConsoleInputW;
+
+    let count = count.min(records.len());
+    if count == 0 {
+        return Ok(());
+    }
+    let mut read = 0_u32;
+    // SAFETY: handle is a console input handle, records is writable for at least
+    // `count` entries, and read points to a writable u32.
+    let ok = unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), count as u32, &mut read) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("discard non-character console stdin input");
+    }
+    if read == 0 {
+        bail!("console stdin input queue emptied while discarding non-character events");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn console_has_queued_char_input(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<bool> {
+    use windows_sys::Win32::System::Console::{INPUT_RECORD, PeekConsoleInputW};
+
+    const PEEK_RECORDS: usize = 64;
+    let mut records = [INPUT_RECORD::default(); PEEK_RECORDS];
+    loop {
+        let mut count = 0_u32;
+        // SAFETY: handle is a console input handle, records is writable for its
+        // full length, and count points to a writable u32.
+        let ok = unsafe {
+            PeekConsoleInputW(
+                handle,
+                records.as_mut_ptr(),
+                records.len() as u32,
+                &mut count,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("peek console stdin input");
+        }
+        let count = usize::try_from(count)
+            .context("console stdin event count exceeds usize")?
+            .min(records.len());
+        if count == 0 {
+            return Ok(false);
+        }
+        if let Some(index) = records[..count]
+            .iter()
+            .position(is_char_producing_key_event)
+        {
+            if index > 0 {
+                discard_console_input_records(handle, &mut records, index)?;
+            }
+            return Ok(true);
+        }
+        discard_console_input_records(handle, &mut records, count)?;
+    }
+}
+
+#[cfg(windows)]
+fn read_stdin_char_bounded(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    reader: &mut impl Read,
+    deadline: CaptureDeadline,
+) -> Result<Vec<u8>> {
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+
+    let mut payload = allocate_stdin_frame()?;
+    let mut console_mode = 0_u32;
+    // SAFETY: handle is live and console_mode is writable. This fails cleanly
+    // for NUL and other character devices that are not console handles.
+    let is_console = unsafe { GetConsoleMode(handle, &mut console_mode) } != 0;
+    if is_console && !console_has_queued_char_input(handle)? {
+        return Ok(payload);
+    }
+
+    let read_cap = MAX_STDIN_BYTES.saturating_add(1);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if deadline.monotonic() <= Instant::now() {
+            bail!("capture ingress deadline expired while reading stdin");
+        }
+        let remaining_capacity = read_cap.saturating_sub(payload.len());
+        if remaining_capacity == 0 {
+            return Ok(payload);
+        }
+        let to_read = remaining_capacity.min(buffer.len());
+        match reader.read(&mut buffer[..to_read]) {
+            Ok(0) => return Ok(payload),
+            Ok(read) => {
+                payload.extend_from_slice(&buffer[..read]);
+                if is_console && !console_has_queued_char_input(handle)? {
+                    // Console handles have no EOF; discard non-character events
+                    // and drain only already-queued character input before
+                    // returning cleanly.
+                    return Ok(payload);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(payload),
+            Err(error) => return Err(error).context("read character hook stdin"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_stdin_stream_bounded(reader: &mut impl Read, deadline: CaptureDeadline) -> Result<Vec<u8>> {
+    let read_cap = MAX_STDIN_BYTES.saturating_add(1);
+    let mut payload = allocate_stdin_frame()?;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if deadline.monotonic() <= Instant::now() {
+            bail!("capture ingress deadline expired while reading stdin");
+        }
+        let remaining_capacity = read_cap.saturating_sub(payload.len());
+        if remaining_capacity == 0 {
+            return Ok(payload);
+        }
+        let to_read = remaining_capacity.min(buffer.len());
+        match reader.read(&mut buffer[..to_read]) {
+            Ok(0) => return Ok(payload),
+            Ok(read) => payload.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("read hook stdin"),
+        }
     }
 }
 
@@ -2492,6 +2676,71 @@ mod tests {
         fn hooks_are_installed(&self) -> Result<bool> {
             Ok(false)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_console_input_classifier_requires_key_down_and_unicode_char() {
+        use windows_sys::Win32::System::Console::{
+            FOCUS_EVENT, INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD,
+            KEY_EVENT_RECORD_0, MOUSE_EVENT, WINDOW_BUFFER_SIZE_EVENT,
+        };
+
+        fn key_event_record(key_down: bool, unicode_char: u16) -> INPUT_RECORD {
+            INPUT_RECORD {
+                EventType: KEY_EVENT as u16,
+                Event: INPUT_RECORD_0 {
+                    KeyEvent: KEY_EVENT_RECORD {
+                        bKeyDown: if key_down { 1 } else { 0 },
+                        uChar: KEY_EVENT_RECORD_0 {
+                            UnicodeChar: unicode_char,
+                        },
+                        ..KEY_EVENT_RECORD::default()
+                    },
+                },
+            }
+        }
+
+        assert!(is_char_producing_key_event(&key_event_record(
+            true,
+            u16::from(b'a')
+        )));
+        assert!(!is_char_producing_key_event(&key_event_record(
+            false,
+            u16::from(b'a')
+        )));
+        assert!(!is_char_producing_key_event(&key_event_record(true, 0)));
+        for event_type in [MOUSE_EVENT, WINDOW_BUFFER_SIZE_EVENT, FOCUS_EVENT] {
+            let record = INPUT_RECORD {
+                EventType: event_type as u16,
+                Event: INPUT_RECORD_0::default(),
+            };
+            assert!(!is_char_producing_key_event(&record));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_nul_stdin_returns_clean_empty_eof() {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
+        };
+
+        let nul = std::fs::OpenOptions::new()
+            .read(true)
+            .open("NUL")
+            .expect("open NUL device");
+        let handle = nul.as_raw_handle() as HANDLE;
+        // SAFETY: handle is a live NUL device handle.
+        assert_eq!(unsafe { GetFileType(handle) }, FILE_TYPE_CHAR);
+        let deadline = CaptureDeadline::from_budget_millis(1_000).expect("deadline");
+        let mut reader = &nul;
+        let payload = read_stdin_bounded_handle(handle, &mut reader, deadline)
+            .expect("NUL must be a clean empty EOF");
+        assert!(payload.is_empty());
     }
 
     #[test]

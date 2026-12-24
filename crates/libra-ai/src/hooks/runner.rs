@@ -217,6 +217,19 @@ impl HookRunner {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
             let mut child = command.spawn()?;
+            #[cfg(windows)]
+            let _job = match child
+                .id()
+                .ok_or_else(|| std::io::Error::other("hook process has no process id"))
+                .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume)
+            {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(error);
+                }
+            };
 
             if let Some(mut stdin) = child.stdin.take() {
                 // Hooks receive JSON on stdin, but some hooks intentionally ignore it and
@@ -284,7 +297,7 @@ fn hook_shell_command(script: &str) -> Command {
         .arg("/S")
         .arg("/C")
         .raw_arg(format!("\"{script}\""))
-        .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        .creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
     command
 }
 
@@ -377,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn test_pre_tool_use_timeout() {
         #[cfg(windows)]
-        let command = "ping -n 2 127.0.0.1 >nul";
+        let command = "start \"\" /B \"%SystemRoot%\\System32\\ping.exe\" -n 10 127.0.0.1";
         #[cfg(not(windows))]
         let command = "sleep 10";
         let (runner, _tmp) = make_runner(vec![HookDefinition {
@@ -389,6 +402,8 @@ mod tests {
             enabled: true,
         }]);
 
+        #[cfg(windows)]
+        let started = std::time::Instant::now();
         let action = runner
             .run_pre_tool_use("read_file", serde_json::json!({}))
             .await;
@@ -396,6 +411,12 @@ mod tests {
         if let HookAction::Block(reason) = action {
             assert!(reason.contains("timed out"), "unexpected reason: {reason}");
         }
+        #[cfg(windows)]
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "hook timeout must terminate the pipe-holding grandchild tree: {:?}",
+            started.elapsed()
+        );
     }
 
     // Scenario: a missing hook binary or non-zero exit returns HookResult::Error

@@ -511,8 +511,10 @@ fn default_global_attributes_path() -> Option<std::path::PathBuf> {
     crate::utils::util::home_dir().map(|home| home.join(".config").join("git").join("attributes"))
 }
 
-/// `GIT_EDITOR`: `GIT_EDITOR` > `core.editor` > `VISUAL` > `EDITOR`, then Git's
-/// fallback (`vi` when `TERM` is usable, otherwise exit 1 with no output).
+/// `GIT_EDITOR`: `GIT_EDITOR` > `core.editor` > `VISUAL` > `EDITOR`, then the
+/// platform default editor. Unix keeps Git's `TERM` gate (`vi` unless `TERM`
+/// is usable, otherwise exit 1 with no output); Windows probes `vi`/`vim` and
+/// falls back to `notepad.exe` without requiring `$TERM`.
 async fn editor_value() -> CliResult<String> {
     if let Some(editor) = crate::command::editor::resolve_editor().await {
         return Ok(editor);
@@ -530,8 +532,23 @@ async fn sequence_editor_value() -> CliResult<String> {
 }
 
 fn fallback_editor() -> CliResult<String> {
-    match std::env::var("TERM") {
-        Ok(term) if term != "dumb" => Ok("vi".to_string()),
+    fallback_editor_for_platform(
+        cfg!(windows),
+        std::env::var("TERM").ok().as_deref(),
+        &crate::command::editor::default_interactive_editor(),
+    )
+}
+
+fn fallback_editor_for_platform(
+    is_windows: bool,
+    term: Option<&str>,
+    default_editor: &str,
+) -> CliResult<String> {
+    if is_windows {
+        return Ok(default_editor.to_string());
+    }
+    match term {
+        Some(term) if term != "dumb" => Ok(default_editor.to_string()),
         _ => Err(CliError::silent_exit(1)),
     }
 }
@@ -570,7 +587,22 @@ fn write_var_output(text: &str) -> CliResult<()> {
 mod tests {
     use libra_core::internal::scoped_config::ConfigScope;
 
-    use super::{is_absent_config_scope_error, redact_var_config_entry};
+    use super::{
+        fallback_editor_for_platform, is_absent_config_scope_error, redact_var_config_entry,
+    };
+
+    #[test]
+    fn windows_var_editor_fallback_ignores_missing_term() {
+        assert_eq!(
+            fallback_editor_for_platform(true, None, "notepad.exe")
+                .expect("Windows does not require TERM"),
+            "notepad.exe"
+        );
+        assert!(
+            fallback_editor_for_platform(false, None, "vi").is_err(),
+            "Unix keeps Git's TERM dumb-terminal gate"
+        );
+    }
 
     #[test]
     fn redact_var_config_entry_scrubs_credentials_and_preserves_plain_values() {

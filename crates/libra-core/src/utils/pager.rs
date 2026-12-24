@@ -336,6 +336,18 @@ pub fn build_pager_command(command_str: &str) -> CliResult<Command> {
     Ok(cmd)
 }
 
+/// On Windows, `less` is commonly absent while the built-in `more.com`
+/// pager is always available. Fall back to `more` only when the configured
+/// pager itself is `less`; explicit custom pagers keep their own failure
+/// semantics.
+#[cfg(any(windows, test))]
+fn windows_pager_fallback_command(command: &str) -> Option<&'static str> {
+    let parts = crate::utils::command_line::split_windows_command_line(command).ok()?;
+    let program = parts.first()?.replace('\\', "/");
+    let stem = Path::new(&program).file_stem()?.to_str()?;
+    stem.eq_ignore_ascii_case("less").then_some("more")
+}
+
 /// Writer that targets either stdout or a pager process.
 #[derive(Debug)]
 pub struct Pager {
@@ -404,28 +416,25 @@ impl Pager {
         if command.is_empty() || command.eq_ignore_ascii_case("cat") {
             return Ok(Self::stdout());
         }
-        let mut cmd = match build_pager_command(command) {
-            Ok(cmd) => cmd,
-            Err(error) => {
-                tracing::debug!(
-                    error = %error.message(),
-                    "Windows pager is unavailable; writing directly to stdout"
-                );
-                return Ok(Self::stdout());
-            }
-        };
-        cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
-        match cmd.spawn() {
+        match spawn_windows_pager(command) {
             Ok(child) => Ok(Self {
                 target: OutputTarget::Pager(child),
                 closed: false,
             }),
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    "failed to spawn Windows pager; writing directly to stdout"
-                );
-                Ok(Self::stdout())
+            Err(primary_error) => {
+                if let Some(fallback) = windows_pager_fallback_command(command)
+                    && let Ok(child) = spawn_windows_pager(fallback)
+                {
+                    tracing::debug!(
+                        fallback,
+                        "Windows pager 'less' is unavailable; using 'more'"
+                    );
+                    return Ok(Self {
+                        target: OutputTarget::Pager(child),
+                        closed: false,
+                    });
+                }
+                Err(primary_error)
             }
         }
     }
@@ -505,6 +514,13 @@ impl Pager {
             Err(err) => Err(pager_io_error("write output", err)),
         }
     }
+}
+
+#[cfg(windows)]
+fn spawn_windows_pager(command: &str) -> CliResult<Child> {
+    let mut cmd = build_pager_command(command)?;
+    cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
+    cmd.spawn().map_err(pager_spawn_error)
 }
 
 fn should_use_pager() -> bool {
@@ -821,32 +837,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_less_pager_selects_more_fallback_only_for_less() {
+        assert_eq!(super::windows_pager_fallback_command("less"), Some("more"));
+        assert_eq!(
+            super::windows_pager_fallback_command("less -R"),
+            Some("more")
+        );
+        assert_eq!(
+            super::windows_pager_fallback_command(r"C:\Tools\less.exe"),
+            Some("more")
+        );
+        assert_eq!(super::windows_pager_fallback_command("more"), None);
+        assert_eq!(super::windows_pager_fallback_command("missing-pager"), None);
+    }
+
     #[cfg(windows)]
     #[test]
     #[serial(env)]
     fn windows_missing_pager_and_piped_auto_mode_fall_back_to_stdout() {
-        use super::{OutputTarget, Pager};
+        use super::{OutputTarget, Pager, StableErrorCode};
 
         let empty_dir = tempfile::tempdir().expect("tempdir");
         let _path = EnvGuard::set("PATH", empty_dir.path().to_str().expect("utf8 path"));
         let _git_pager = EnvGuard::set("GIT_PAGER", "missing-libra-pager --flag");
         let _pager = EnvGuard::set("PAGER", "missing-libra-pager");
 
-        // Even an explicit request to page must not fail or hang when the
-        // configured pager cannot be resolved through PATH/PATHEXT.
+        // LIBRA_PAGER=always surfaces a missing configured pager instead of
+        // silently writing to stdout.
         let _always = EnvGuard::set(LIBRA_PAGER_ENV, "always");
-        let mut pager = Pager::new().expect("missing pager should fall back to stdout");
+        let err = Pager::new().expect_err("forced missing pager must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::IoWriteFailed);
         assert!(
-            matches!(pager.target, OutputTarget::Stdout(_)),
-            "missing Windows pager must fall back to direct stdout"
+            err.message().contains("failed to execute pager"),
+            "unexpected pager error: {}",
+            err.message()
         );
-        pager
-            .write_line("direct stdout")
-            .expect("write fallback output");
-        pager.finish().expect("finish fallback pager");
 
-        // Auto mode with captured (non-TTY) stdout must likewise write
-        // directly without attempting to launch a pager.
+        // Auto mode with captured (non-TTY) stdout must write directly
+        // without attempting to launch a pager.
         let _auto = EnvGuard::set(LIBRA_PAGER_ENV, "auto");
         let pager = Pager::new().expect("non-TTY auto pager must not fail");
         assert!(

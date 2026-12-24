@@ -1182,10 +1182,13 @@ async fn compose_tag_message(
     );
 
     // An explicitly configured editor runs even without a TTY (so scripted
-    // editors work in tests/automation); `vi` is only assumed on a terminal.
+    // editors work in tests/automation); the platform default is only assumed
+    // on a terminal.
     let editor_cmd = match crate::command::editor::resolve_editor().await {
         Some(cmd) => cmd,
-        None if std::io::stdin().is_terminal() => "vi".to_string(),
+        None if std::io::stdin().is_terminal() => {
+            crate::command::editor::default_interactive_editor()
+        }
         None => return Err(TagError::NoEditor),
     };
 
@@ -1893,6 +1896,7 @@ async fn run_create_tag(
 }
 
 const MAX_TAG_SIGNING_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const TAG_SIGNING_PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_TAG_SIGNATURE_FILE_BYTES: usize = 1024 * 1024;
 const MAX_TAG_ALLOWED_SIGNERS_FILE_BYTES: usize = 1024 * 1024;
 const MAX_TAG_SSH_VERIFY_PRINCIPALS: usize = 64;
@@ -2000,6 +2004,7 @@ where
     Ok(out)
 }
 
+#[derive(Debug)]
 struct TagSubprocessOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
@@ -2026,10 +2031,27 @@ async fn run_tag_signing_subprocess(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to run signing program '{program}': {e}"))?;
+    #[cfg(windows)]
+    let job = match child
+        .id()
+        .ok_or_else(|| std::io::Error::other("signing program has no process id"))
+        .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume)
+    {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(TAG_SIGNING_PROCESS_REAP_TIMEOUT, child.wait()).await;
+            return Err(format!(
+                "failed to attach signing program '{program}' to Windows job object: {error}"
+            ));
+        }
+    };
     let child_stdin = child.stdin.take();
     let child_stdout = child
         .stdout
@@ -2075,10 +2097,16 @@ async fn run_tag_signing_subprocess(
 
     match tokio::time::timeout(timeout, io_future).await {
         Ok(res) => res,
-        Err(_) => Err(format!(
-            "signing program '{program}' timed out after {}ms",
-            timeout.as_millis()
-        )),
+        Err(_) => {
+            #[cfg(windows)]
+            drop(job);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(TAG_SIGNING_PROCESS_REAP_TIMEOUT, child.wait()).await;
+            Err(format!(
+                "signing program '{program}' timed out after {}ms",
+                timeout.as_millis()
+            ))
+        }
     }
 }
 
@@ -4182,6 +4210,30 @@ mod tests {
                 "is_valid_tag_name({name:?})"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_signing_subprocess_timeout_reaps_job_tree() {
+        let args = vec![
+            std::ffi::OsString::from("/C"),
+            std::ffi::OsString::from("ping -n 10 127.0.0.1 >nul"),
+        ];
+        let started = std::time::Instant::now();
+        let error = run_tag_signing_subprocess(
+            "cmd.exe",
+            &args,
+            None,
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .expect_err("slow signing subprocess must time out");
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "signing timeout cleanup exceeded bounded window: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

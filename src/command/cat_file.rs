@@ -3153,14 +3153,21 @@ fn run_smudge_filter(command: &str, filter_path: &str, content: &[u8]) -> CliRes
             .with_stable_code(StableErrorCode::IoWriteFailed)
             .with_exit_code(128)
     };
-    let expanded = libra_core::utils::shell_cmd::expand_shell_placeholder(
+    let expanded = libra_core::utils::shell_cmd::expand_git_posix_shell_placeholder(
         command,
         "%f",
         std::ffi::OsStr::new(filter_path),
     )
     .map_err(|e| fail(format!("could not prepare command: {e}")))?;
-    let mut child = libra_core::utils::shell_cmd::build_shell_script(&expanded)
-        .map_err(|e| fail(format!("could not prepare command: {e}")))?
+    let mut command = libra_core::utils::shell_cmd::build_git_posix_shell_script(&expanded)
+        .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3221,7 +3228,8 @@ fn run_smudge_filter(command: &str, filter_path: &str, content: &[u8]) -> CliRes
     }
     if !status.success() {
         let stderr_bytes = stderr_join.ok().and_then(Result::ok).unwrap_or_default();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let stderr_text =
+            libra_core::utils::shell_cmd::decode_windows_command_output(&stderr_bytes);
         return Err(fail(format!(
             "command exited with {}{}",
             status,
@@ -3257,11 +3265,17 @@ fn run_textconv_filter(command: &str, filter_path: &str, content: &[u8]) -> CliR
     let tmp_file_path = tmp_dir.path().join(safe_basename);
     std::fs::write(&tmp_file_path, content)
         .map_err(|e| fail(format!("could not write temp file: {e}")))?;
-    let mut process = libra_core::utils::shell_cmd::build_shell_command(
+    let mut process = libra_core::utils::shell_cmd::build_git_posix_shell_command(
         command,
         &[tmp_file_path.as_os_str().to_os_string()],
     )
     .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        process.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    }
     let mut child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3303,7 +3317,8 @@ fn run_textconv_filter(command: &str, filter_path: &str, content: &[u8]) -> CliR
     }
     if !status.success() {
         let stderr_bytes = stderr_join.ok().and_then(Result::ok).unwrap_or_default();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let stderr_text =
+            libra_core::utils::shell_cmd::decode_windows_command_output(&stderr_bytes);
         return Err(fail(format!(
             "command exited with {}{}",
             status,
