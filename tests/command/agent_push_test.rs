@@ -197,6 +197,31 @@ async fn seed_checkpoint_commit(
     scope: CheckpointScope,
     created_at: i64,
 ) -> String {
+    let transcript = format!("transcript for {checkpoint_id}");
+    seed_checkpoint_body(
+        conn,
+        repo,
+        checkpoint_id,
+        session_id,
+        scope,
+        created_at,
+        transcript.as_bytes(),
+    )
+    .await
+    .commit_hash
+    .to_string()
+}
+
+#[cfg(all(unix, feature = "storage-sqlite"))]
+async fn seed_checkpoint_body(
+    conn: &DatabaseConnection,
+    repo: &Path,
+    checkpoint_id: &str,
+    session_id: &str,
+    scope: CheckpointScope,
+    created_at: i64,
+    transcript: &[u8],
+) -> libra::internal::ai::history::CheckpointCommit {
     let repo_path = repo.join(".libra");
     let storage = Arc::new(ClientStorage::try_init(repo_path.join("objects")).expect("storage"));
     let history = HistoryManager::new_with_ref(
@@ -206,9 +231,9 @@ async fn seed_checkpoint_commit(
         TRACES_BRANCH,
     );
     let redactor = Redactor::new_default();
-    let (redacted, _) = redactor.redact(format!("transcript for {checkpoint_id}").as_bytes());
-    let metadata = format!(r#"{{"checkpoint_id":"{checkpoint_id}"}}"#);
-    let (meta_redacted, _) = redactor.redact(metadata.as_bytes());
+    let (redacted, _) = redactor.redact(transcript);
+    let metadata = serde_json::json!({"schema_version":2,"checkpoint_id":checkpoint_id,"session_id":session_id,"agent_kind":"claude_code","scope":scope.as_str(),"created_at":created_at});
+    let (meta_redacted, _) = redactor.redact(metadata.to_string().as_bytes());
     let (events_redacted, _) = redactor.redact(b"{}\n");
     let (report_redacted, _) = redactor.redact(b"{}");
     let marker = TracesInflightMarker::new(
@@ -299,7 +324,646 @@ async fn seed_checkpoint_commit(
         .await
         .expect("seeded checkpoint object index must be ready before invoking the CLI");
 
-    written.commit_hash.to_string()
+    written
+}
+
+#[cfg(all(unix, feature = "storage-sqlite"))]
+fn snapshot_command(binary: &Path, cwd: &Path, home: &Path) -> Command {
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LIBRA_TEST_HOME", home)
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_NO_AUTO_MAINTENANCE", "1")
+        .env("LIBRA_TEST_CAPTURE_SPOOL_NO_CONSUMER", "1");
+    cmd
+}
+
+/// Exercise the installed Claude Code capture interface with an isolated
+/// provider directory. A successful hook only acknowledges the spool entry,
+/// so wait for the materialized checkpoint and independently export it.
+#[cfg(all(unix, feature = "storage-sqlite"))]
+fn snapshot_hook(source: &Path, multipart: bool) -> (String, Vec<u8>) {
+    use std::{io::Write, process::Stdio};
+
+    use libra::internal::ai::observed_agents::claude_project_slug;
+    use serde_json::{Value, json};
+    let repo = source.canonicalize().unwrap();
+    let home = repo.parent().unwrap().join("provider-home");
+    let provider = "lts-claude";
+    let project = home
+        .join(".claude/projects")
+        .join(claude_project_slug(&repo));
+    fs::create_dir_all(&project).unwrap();
+    let transcript = project.join(format!("{provider}.jsonl"));
+    let marker = "Libra hook 真实采集";
+    let synthetic = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let line = json!({
+        "type":"assistant","uuid":"lts-assistant","sessionId":provider,"cwd":repo,
+        "message":{"role":"assistant","content":[{"type":"text","text":format!("{marker} {synthetic}")}]}
+    });
+    // Keep the browser oracle unchanged. For the deadline run use complete
+    // Claude messages, never an oversized synthetic line or a source bypass.
+    let mut records = Vec::new();
+    if multipart {
+        let padding = "x".repeat(4096);
+        for index in 0..192 {
+            let row = json!({
+                "type":"assistant","uuid":format!("lts-{index}"),"sessionId":provider,"cwd":repo,
+                "message":{"role":"assistant","content":[{"type":"text","text":format!("{index} {padding}")}]}
+            });
+            writeln!(records, "{row}").unwrap();
+        }
+    }
+    writeln!(records, "{line}").unwrap();
+    fs::write(&transcript, &records).unwrap();
+    let invoke = || snapshot_command(Path::new(env!("CARGO_BIN_EXE_libra")), &repo, &home);
+    let envelope = json!({"hook_event_name":"SessionEnd","session_id":provider,"cwd":repo,
+        "transcript_path":transcript, "last_assistant_message":"finished"});
+    let started = std::time::Instant::now();
+    let mut hook = invoke()
+        .args(["agent", "hooks", "claude-code", "session-end"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(envelope.to_string().as_bytes())
+        .unwrap();
+    assert!(hook.wait().unwrap().success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let _ = invoke().arg("__capture-spool-drain").output().unwrap();
+        let list = invoke()
+            .args(["--json", "agent", "checkpoint", "list"])
+            .output()
+            .unwrap();
+        assert!(list.status.success());
+        let body: Value = serde_json::from_slice(&list.stdout).unwrap();
+        if let Some(id) = body["data"]["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == "claude__lts-claude")
+            .and_then(|row| row["checkpoint_id"].as_str())
+        {
+            let capture_ms = started.elapsed().as_millis();
+            let out = invoke()
+                .args(["agent", "checkpoint", "export", id])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let text = std::str::from_utf8(&out.stdout).unwrap();
+            assert!(text.contains(marker) && !text.contains(&synthetic));
+            if multipart {
+                assert_eq!(text.lines().count(), 193);
+            }
+            eprintln!(
+                "LTS hook capture_ms={capture_ms} source_bytes={} export_bytes={}",
+                records.len(),
+                out.stdout.len()
+            );
+            return (id.to_owned(), out.stdout);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hook did not publish a checkpoint"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// S2 is excluded from S1 cost accounting. Browser-only samples exercise
+/// a split UTF-8 scalar at 64 KiB, repeated OIDs, a unique tail and empty data.
+#[cfg(all(unix, feature = "storage-sqlite"))]
+fn snapshot_secondary(round: usize) -> Vec<u8> {
+    match round {
+        100 => {
+            let mut block = br#"{"text":""#.to_vec();
+            block.resize(65_535, b'x');
+            block.extend_from_slice("界".as_bytes());
+            block.resize(262_140, b'y');
+            block.extend_from_slice(b"\"}\r\n");
+            let mut fixture = block.repeat(2);
+            fixture.extend_from_slice(br#"{"tail":"LTS-FINAL-MARKER"}"#);
+            fixture
+        }
+        101 => Vec::new(),
+        _ => format!("{{\"s2\":{round}}}\n").into_bytes(),
+    }
+}
+
+/// Default run checks the local writer. A live run requires an isolated
+/// loopback Mega2 stack and an explicitly supplied test-only token file.
+#[cfg(all(unix, feature = "storage-sqlite"))]
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn snapshot_roundtrip() {
+    use git_internal::{
+        hash::{HashKind, set_hash_kind_for_test},
+        internal::object::{ObjectTrait, commit::Commit, tree::Tree, types::ObjectType},
+    };
+    use libra::utils::object::git_object_hash;
+    use libra_core::internal::object_format::parse_repo_oid;
+    let format = std::env::var("LTS_HASH_KIND").unwrap_or_else(|_| "sha1".into());
+    let _hash = set_hash_kind_for_test(match format.as_str() {
+        "sha1" => HashKind::Sha1,
+        "sha256" => HashKind::Sha256,
+        _ => panic!("unsupported test format"),
+    });
+    // The frozen writer runs as a child against this test's temporary
+    // repository only. The child must demonstrate its original single-blob
+    // layout before the parent publishes the appended commit.
+    if let Ok(expected_tip) = std::env::var("LTS_APPEND_TO_TEST_TIP") {
+        let source = std::env::current_dir().unwrap();
+        assert!(source.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert_eq!(source.file_name().unwrap(), "source");
+        assert_eq!(
+            fs::read_to_string(source.join(".lts-rollback")).unwrap(),
+            expected_tip
+        );
+        let conn = connect_repo_db(&source).await;
+        assert_eq!(
+            local_traces_tip(&conn).await.as_deref(),
+            Some(expected_tip.as_str())
+        );
+        let body = b"{\"rollback\":true}\n".repeat(20_000);
+        let id = "ad000000-0000-4000-8000-000000000001";
+        let appended = seed_checkpoint_body(
+            &conn,
+            &source,
+            id,
+            "lts-session",
+            CheckpointScope::Committed,
+            1_700_001_000,
+            &body,
+        )
+        .await;
+        let storage = ClientStorage::try_init(source.join(".libra/objects")).unwrap();
+        let mut oid = appended.tree_oid;
+        for name in ["checkpoint", &id[..2], &id[2..], "manifest.json"] {
+            oid = Tree::from_bytes(&storage.get(&oid).unwrap(), oid)
+                .unwrap()
+                .tree_items
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .id;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&storage.get(&oid).unwrap()).unwrap();
+        assert_eq!(
+            json["entries"]["transcript"]["oid"],
+            git_object_hash("blob", &body).to_string()
+        );
+        conn.close().await.unwrap();
+        return;
+    }
+    let remote = std::env::var("LTS_MEGA2_URL").ok();
+    let token = std::env::var("LTS_MEGA2_TOKEN_FILE").ok();
+    assert_eq!(remote.is_some(), token.is_some());
+    let legacy = std::env::var_os("LTS_LEGACY_MULTIPART_DIR").map(PathBuf::from);
+    let hook = std::env::var_os("LTS_HOOK_DIR").map(PathBuf::from);
+    let multipart = std::env::var_os("LTS_HOOK_MULTIPART").is_some();
+    assert!(
+        !multipart || hook.is_some(),
+        "set LTS_HOOK_DIR for multipart capture"
+    );
+    let rounds: usize = std::env::var("LTS_ROUNDS")
+        .unwrap_or_else(|_| "4".into())
+        .parse()
+        .unwrap();
+    let rounds = if hook.is_some() || legacy.is_some() {
+        1
+    } else {
+        rounds
+    };
+    assert!((1..=100).contains(&rounds));
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let reader = root.path().join("reader");
+    for dir in [&source, &reader] {
+        super::init_repo_via_cli_with_format(dir, &format);
+        if let Some(url) = &remote {
+            url.strip_prefix("http://127.0.0.1:")
+                .and_then(|rest| rest.strip_suffix("/project.git"))
+                .and_then(|port| port.parse::<u16>().ok())
+                .expect("use the isolated loopback fixture");
+            assert!(
+                libra_command(dir)
+                    .args(["remote", "add", "origin", url])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    let conn = connect_repo_db(&source).await;
+    if hook.is_none() {
+        seed_stopped_session(&conn, "lts-session").await;
+        seed_stopped_session(&conn, "lts-session-two").await;
+    }
+    let mut bytes = Vec::new();
+    let mut manifests = Vec::new();
+    let mut scope = None;
+    let mut tip = String::new();
+    let push = |token: &str| {
+        let mut retries = 0;
+        loop {
+            let out = libra_command(&source)
+                .env_remove("LIBRA_MEGA2_TOKEN")
+                .args([
+                    "--json",
+                    "agent",
+                    "push",
+                    "--mega2",
+                    "--target",
+                    "/project",
+                    "--token-file",
+                    token,
+                ])
+                .output()
+                .unwrap();
+            if !out.status.success()
+                && retries < 3
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("query_timeout (HTTP 503); the remote kept its previous tip")
+            {
+                retries += 1;
+                eprintln!("LTS retained-tip timeout, retry {retries}");
+                std::thread::sleep(Duration::from_secs(2 * retries));
+                continue;
+            }
+            assert!(
+                out.status.success(),
+                "push failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            break serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["data"]
+                .clone();
+        }
+    };
+    let mut elapsed = Vec::new();
+    let browser = std::env::var_os("LTS_BROWSER_DIR").map(PathBuf::from);
+    let output = std::env::var_os("LTS_ORACLE_DIR").map(PathBuf::from);
+    assert!(
+        [&browser, &output, &hook, &legacy]
+            .iter()
+            .filter(|dir| dir.is_some())
+            .count()
+            <= 1
+    );
+    let oracle_dir = output
+        .as_ref()
+        .or(browser.as_ref())
+        .or(hook.as_ref())
+        .or(legacy.as_ref());
+    let mut oracle = Vec::new();
+    let mut schedule = Vec::new();
+    for round in 0..rounds {
+        schedule.push((round, false));
+        if matches!(round, 19 | 79) {
+            schedule.push((round, true));
+        }
+    }
+    if let Some(dir) = oracle_dir {
+        assert!(dir.is_absolute() && dir.is_dir());
+        assert!(!dir.join("oracle.json").exists());
+    }
+    if browser.is_some() {
+        assert!(remote.is_some());
+        schedule.extend([(100, true), (101, true)]);
+    }
+    for (round, second) in schedule {
+        let started = std::time::Instant::now();
+        if hook.is_some() {
+            let (id, body) = snapshot_hook(&source, multipart);
+            bytes = body;
+            tip = local_traces_tip(&conn).await.unwrap();
+            manifests.push((id, round, false));
+        } else {
+            if legacy.is_some() {
+                // Run this branch in the original 9f6df82 writer. Its hard
+                // threshold is exercised directly, outside hook capture.
+                let mut line = br#"{"text":""#.to_vec();
+                line.resize(1021, b'x');
+                line.extend_from_slice(b"\"}\n");
+                bytes = line.repeat(50 * 1024);
+                bytes.extend_from_slice(b"{\"tail\":\"LTS-LEGACY-END\"}\r\n");
+            } else if !second {
+                for seq in round * 100..(round + 1) * 100 {
+                    let start = bytes.len();
+                    bytes.extend_from_slice(format!(r#"{{"seq":{seq},"text":""#).as_bytes());
+                    bytes.resize(start + 1021, b'x');
+                    bytes.extend_from_slice(b"\"}\n");
+                }
+            }
+            let session = if second {
+                "lts-session-two"
+            } else {
+                "lts-session"
+            };
+            let prefix = if second { "ac" } else { "ab" };
+            let id = format!("{prefix}000000-0000-4000-8000-{round:012}");
+            let side = snapshot_secondary(round);
+            let payload = if second {
+                side.as_slice()
+            } else {
+                bytes.as_slice()
+            };
+            let written = seed_checkpoint_body(
+                &conn,
+                &source,
+                &id,
+                session,
+                CheckpointScope::Committed,
+                1_700_000_000 + manifests.len() as i64,
+                payload,
+            )
+            .await;
+            tip = written.commit_hash.to_string();
+            manifests.push((id, round, second));
+        }
+        if let Some(token) = &token {
+            let result = push(token);
+            assert_eq!(result["state"], "confirmed");
+            assert_eq!(result["tip"], tip);
+            let current = result["scope"].as_str().unwrap().to_owned();
+            assert_eq!(scope.get_or_insert(current.clone()).as_str(), current);
+        }
+        if !second {
+            elapsed.push(started.elapsed().as_millis());
+        }
+    }
+    conn.close().await.unwrap();
+    // The baseline fixture can also serve as a golden archive for the
+    // candidate CLI, without ever reopening the provider transcript.
+    if let Some(reader) = std::env::var_os("LTS_CANDIDATE_READER") {
+        assert!(
+            legacy.is_some() || std::env::var("LTS_EXPECT_LAYOUT").as_deref() == Ok("baseline")
+        );
+        for (id, round, second) in &manifests {
+            let out = snapshot_command(
+                Path::new(&reader),
+                &source,
+                &root.path().join("candidate-home"),
+            )
+            .args(["agent", "checkpoint", "export", id])
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "candidate reader rejected old snapshot: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if *second {
+                assert!(out.stdout == snapshot_secondary(*round));
+            } else if legacy.is_some() {
+                assert!(out.stdout == bytes);
+            } else {
+                assert!(out.stdout == bytes[..(*round + 1) * 102_400]);
+            }
+        }
+    }
+    let archive = if let (Some(token), Some(scope)) = (&token, &scope) {
+        let retry = push(token);
+        assert_eq!(retry["up_to_date"], true);
+        assert_eq!(retry["objects_pushed"], 0);
+        assert_eq!(retry["scope"], *scope);
+        let out = libra_command(&reader)
+            .env_remove("LIBRA_MEGA2_TOKEN")
+            .args([
+                "--json",
+                "mega2",
+                "traces",
+                "fetch",
+                "--remote",
+                "origin",
+                "--stream",
+                scope,
+                "--token-file",
+                token,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fetch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+        let report = &result["data"]["body"];
+        assert_eq!(report["tip"], tip);
+        let name = report["ref"].as_str().unwrap();
+        assert!(name.starts_with("refs/remotes/origin/traces/"));
+        let db = connect_repo_db(&reader).await;
+        let stored: String = db.query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT `commit` FROM reference WHERE name = ? AND kind = 'Branch' AND remote IS NULL",
+            [Value::from(name)],
+        )).await.unwrap().unwrap().try_get_by("commit").unwrap();
+        db.close().await.unwrap();
+        assert_eq!(stored, tip);
+        tip = stored;
+        assert!(!reader.join(".libra/objects/info/alternates").exists());
+        &reader
+    } else {
+        &source
+    };
+    let storage = ClientStorage::try_init(archive.join(".libra/objects")).unwrap();
+    let head = parse_repo_oid(&tip).unwrap();
+    let head_tree = Commit::from_bytes(&storage.get(&head).unwrap(), head)
+        .unwrap()
+        .tree_id;
+    // Walk the fetched graph, including obsolete tree revisions. Report the
+    // full reachable Git cost separately from unique S1 transcript bytes.
+    let mut reachable = std::collections::HashSet::new();
+    let mut pending = vec![head];
+    let mut git_bytes = 0;
+    while let Some(oid) = pending.pop() {
+        if !reachable.insert(oid) {
+            continue;
+        }
+        let (data, kind) = storage.get_typed(&oid).unwrap();
+        git_bytes += data.len();
+        match kind {
+            ObjectType::Commit => {
+                let commit = Commit::from_bytes(&data, oid).unwrap();
+                pending.extend(commit.parent_commit_ids);
+                pending.push(commit.tree_id);
+            }
+            ObjectType::Tree => pending.extend(
+                Tree::from_bytes(&data, oid)
+                    .unwrap()
+                    .tree_items
+                    .into_iter()
+                    .map(|item| item.id),
+            ),
+            ObjectType::Blob => {}
+            _ => panic!("unexpected object in archive"),
+        }
+    }
+    let pack_bytes: u64 = fs::read_dir(archive.join(".libra/objects/pack"))
+        .into_iter()
+        .flatten()
+        .map(|file| file.unwrap().path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "pack"))
+        .map(|file| fs::metadata(file).unwrap().len())
+        .sum();
+    let read = |oid: &git_internal::hash::ObjectHash| {
+        assert!(reachable.contains(oid));
+        let data = storage.get(oid).unwrap();
+        assert_eq!(&git_object_hash("blob", &data), oid);
+        data
+    };
+    let mut unique = std::collections::HashMap::new();
+    let mut secondary = std::collections::HashMap::new();
+    for (id, round, second) in manifests {
+        let mut manifest = head_tree;
+        for name in ["checkpoint", &id[..2], &id[2..], "manifest.json"] {
+            manifest = Tree::from_bytes(&storage.get(&manifest).unwrap(), manifest)
+                .unwrap()
+                .tree_items
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .id;
+        }
+        let unique = if second { &mut secondary } else { &mut unique };
+        let json: serde_json::Value = serde_json::from_slice(&read(&manifest)).unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&read(
+            &parse_repo_oid(json["entries"]["metadata"]["oid"].as_str().unwrap()).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            metadata["session_id"],
+            if hook.is_some() {
+                "claude__lts-claude"
+            } else if second {
+                "lts-session-two"
+            } else {
+                "lts-session"
+            }
+        );
+        assert_eq!(metadata["checkpoint_id"], id);
+        let entry = &json["entries"]["transcript"];
+        let pieces = entry["parts"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(entry), Vec::as_slice);
+        if multipart {
+            assert_eq!(entry["chunked"], true);
+            assert!(pieces.len() >= 4, "expected at least four transcript parts");
+            eprintln!("LTS hook verified_parts={}", pieces.len());
+        }
+        if legacy.is_some() {
+            assert_eq!(pieces.len(), 2, "use the frozen 50 MiB writer");
+            assert_eq!(pieces[0]["byte_len"], 50 * 1024 * 1024);
+        }
+        let mut reconstructed = Vec::new();
+        for part in pieces {
+            let oid =
+                libra_core::internal::object_format::parse_repo_oid(part["oid"].as_str().unwrap())
+                    .unwrap();
+            let payload = unique.entry(oid).or_insert_with(|| read(&oid));
+            assert_eq!(part["byte_len"], payload.len());
+            reconstructed.extend_from_slice(payload);
+        }
+        if oracle_dir.is_some() {
+            use sha2::{Digest, Sha256};
+            oracle.push(serde_json::json!({
+                "session_key":metadata["session_id"], "checkpoint_key":id,
+                "bytes":reconstructed.len(), "digest":format!("{:x}",Sha256::digest(&reconstructed))
+            }));
+        }
+        if hook.is_some() || legacy.is_some() {
+            assert!(
+                reconstructed == bytes,
+                "captured bytes differ from the independent CLI export"
+            );
+            continue;
+        }
+        if second {
+            assert!(
+                reconstructed == snapshot_secondary(round),
+                "S2 differs at {round}"
+            );
+            continue;
+        }
+        assert!(
+            reconstructed == bytes[..(round + 1) * 102_400],
+            "round {} differs",
+            round + 1
+        );
+    }
+    let total = unique.values().map(Vec::len).sum::<usize>();
+    elapsed.sort_unstable();
+    let p95 = elapsed[(rounds * 95).div_ceil(100) - 1];
+    if legacy.is_some() {
+        assert_eq!((unique.len(), total), (2, bytes.len()));
+    } else if std::env::var("LTS_EXPECT_LAYOUT").as_deref() == Ok("baseline") {
+        assert_eq!(
+            (unique.len(), total),
+            (rounds, 102_400 * rounds * (rounds + 1) / 2)
+        );
+    } else if rounds == 100 {
+        assert_eq!(secondary.len(), if browser.is_some() { 5 } else { 2 });
+        assert_eq!((unique.len(), total), (138, 23_240_704));
+    } else if rounds == 4 {
+        assert_eq!((unique.len(), total), (5, 761_856));
+    }
+    eprintln!(
+        "LTS archive={} format={format} rounds={rounds} tip={tip} distinct={} bytes={total} p95_ms={p95} git_objects={} git_bytes={git_bytes} fetch_pack_bytes={pack_bytes}",
+        scope.as_deref().unwrap_or("local"),
+        unique.len(),
+        reachable.len()
+    );
+    if let Some(dir) = oracle_dir {
+        let file = fs::File::create_new(dir.join("oracle.json")).unwrap();
+        serde_json::to_writer_pretty(
+            file,
+            &serde_json::json!({"stream_id": scope,"tip":tip,"snapshots":oracle}),
+        )
+        .unwrap();
+    }
+    if let Some(previous) = std::env::var_os("LTS_ROLLBACK_WRITER") {
+        let previous = PathBuf::from(previous).canonicalize().unwrap();
+        fs::write(source.join(".lts-rollback"), &tip).unwrap();
+        let status = snapshot_command(&previous, &source, &root.path().join("rollback-home"))
+            .env("TMPDIR", root.path())
+            .env("LTS_HASH_KIND", &format)
+            .env("RUST_MIN_STACK", "33554432")
+            .env("LTS_APPEND_TO_TEST_TIP", &tip)
+            .args([
+                "--exact",
+                "command::agent_push_test::snapshot_roundtrip",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let db = connect_repo_db(&source).await;
+        let appended = local_traces_tip(&db).await.unwrap();
+        db.close().await.unwrap();
+        assert_ne!(tip, appended);
+        if let Some(token) = &token {
+            let result = push(token);
+            assert_eq!(result["old_tip"], tip);
+            assert_eq!(result["tip"], appended);
+            assert_eq!(result["state"], "confirmed");
+            assert_eq!(result["scope"].as_str(), scope.as_deref());
+        }
+        eprintln!("LTS rollback old_tip={tip} appended_tip={appended}");
+    }
 }
 
 #[cfg(all(unix, feature = "storage-sqlite"))]

@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 18:19:54 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-04，最终远端验收待执行。
+> 2026-12-25 20:47:55 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-05，最终远端验收待执行。
 
 ## 使用规则
 
@@ -109,7 +109,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | in-progress / locally-accepted |
 | LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | in-progress / locally-accepted |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | in-progress / locally-accepted |
-| LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
+| LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | in-progress / locally-accepted |
 
 ## 任务卡
 
@@ -628,7 +628,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 对同一批合成数据做新旧 writer 端到端对照，验证归档、查询和恢复。
 
@@ -642,20 +642,20 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] legacy 完成协议矩阵
-- [ ] active 完成协议矩阵
-- [ ] 已发布 manifest 的每个 part 都是本流可见成员
-- [ ] fetch 后离线重组与原逻辑摘要一致
-- [ ] 重推相同 tip 不增加最终对象数
-- [ ] 唯一正文体积达到 ADR-LTS-02
-- [ ] 按新旧策略分别记录传输字节
-- [ ] 回退 writer 后仍可追加到原 stream
+- [x] legacy 完成协议矩阵
+- [x] active 完成协议矩阵
+- [x] 已发布 manifest 的每个 part 都是本流可见成员
+- [x] fetch 后离线重组与原逻辑摘要一致
+- [x] 重推相同 tip 不增加最终对象数
+- [x] 唯一正文体积达到 ADR-LTS-02
+- [x] 按新旧策略分别记录传输字节
+- [x] 回退 writer 后仍可追加到原 stream
 
 **Verification:**
 
-- [ ] `cargo test -p libra-ai --lib snapshot_roundtrip`
-- [ ] `cargo test --test command_test agent_push_test`
-- [ ] 执行共享负载，按本卡验收项在实施证据汇总登记逐项结果及该阶段实际依赖 SHA（后续仓库未参与时明确记 N/A）
+- [x] `cargo test -p libra-ai --lib snapshot_roundtrip`
+- [x] `cargo test --test command_test agent_push_test`
+- [x] 执行共享负载，按本卡验收项在实施证据汇总登记逐项结果及该阶段实际依赖 SHA（后续仓库未参与时明确记 N/A）
 
 **Full-suite trigger:** T-5 明确执行全量收口
 
@@ -809,6 +809,12 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 18:07:59 UTC · LTS-03 · signed · 13bd3baf2a3cae7d3dc66ed0fb9bcbb221adcb0f，父 bc46b924，树 fde008e2616866b36c7b0e016881d6ebcb50c4b1。验签、DCO、8 文件逐项核对与工作区清洁通过。
 - 2026-12-25 18:15:53 UTC · LTS-04 · local · 父 13bd3ba。Rust 1.101 的 snapshot_compat 1/1，agent_checkpoint_export_test 17/17，当前卡新写入样本由固定旧版 0.30.810 读取。另独立回放历史候选四组 408/408，不代替本次新归档。版本、安装及安装 Nextest 各 2/2，格式、严格 Clippy 通过。摘要 1b3a8bb329e34be04bb5a54bfad6231d636fe78dfe2c5262ddaf78690b2ed54c。
 - 2026-12-25 18:19:54 UTC · LTS-04 · note · 补验清单 63f03cd2b9301a9c6c8111a108059228b741f360985b21b5471456b30a02188f。当前 CLI 47a70300 对 v1_claude_code 固定树 188c5b17 逐字节 450 B 一致，旧 51bededc 驱动的单片 4/4、50 MiB+27 B 双片 1/1 一致。在同库经真实 hook 依次 .810→.811→.810→.811 追加四次，两版每轮回读全部历史一致。显式设置 LTS_BASELINE_READER=0.30.810 对应二进制路径，snapshot_compat_export_shared_parts 通过。另 ref_cas_head_changed_rebuilds_commit_before_retry 与 scoped_checkpoint_retry_indexes_only_winning_attempt_objects 均通过。清理断言限 prune 后存活快照导出。
+- 2026-12-25 18:21:16 UTC · LTS-04 · review · Codex 独立复核与本机 Claude PASS，清单 2a522959bfef6f43342f74bb369bc6515dad942fe3a5c844a1e3171feb302c71，Claude 回执 c5563eb7d788f872a8aee23d31dc3be989a0b944a2fb30f0008b4010699c4648。Codex 核实并接受剩余 P2。见 main-local/LTS-04/{oracle.py,oracle.log,again.log,old.sh}，.811 为本轮候选 47a7030021e135f702749e19083effabd4794e7b115b7b8c76efb0765bef4eb0，.810 为 9b20f77454cf190596dd197f235079e1a7ff8f009f9429bc299b86836766f434。旧读者以显式变量实测为准，清理仅验 prune，重复会话仅为受控夹具且校验完整输出。
+- 2026-12-25 18:21:16 UTC · LTS-04 · signed · e19ccc726e830654868ca834802e264819f9c1aa，父 13bd3baf，树 af163c5fd4805c580347e658388aeb071a641ddf。验签、DCO、5 文件逐项核对与工作区清洁通过。
+- 2026-12-25 20:47:49 UTC · LTS-05 · note · 2026-12-25 19:14:19–20:42:16 UTC，Libra 父 e19ccc726e830654868ca834802e264819f9c1aa 加本卡，CLI ce930f1e、驱动 a85aa8bc；对照 0.30.810（9b20f774、51bededc）。Mega2 18de7cdcfedc87076cc6b7e6f5735e0a9b829ff0，服务 06d87cb1，MegaUI N/A。legacy、active 各 SHA-1/256 新旧空栈共 8 组，每组 S1 百轮、S2 两次，816/816 逐提交重组吻合。流内可见集合等于 Git 可达集合，重推同 tip 前后旧 1023、新 1061 均无新增，孤立 0。新旧读者交叉各 408/408。另开 8 栈，同流回滚追加 4/4、旧双片 4/4。清理后专库 0。
+- 2026-12-25 20:47:49 UTC · LTS-05 · note · 按 legacy SHA-1、legacy SHA-256、active SHA-1、active SHA-256 顺序，旧→新上传 PACK 字节 2642770→2858759、2730488→2995215、2642784→2858756、2730503→2995213（增加约 8.17% 至 9.70%），取回 2623310→485992、2708142→619649、2623329→485989、2708159→619650。S1 唯一正文 517120000→23240704 B（减少 95.51%，末次正文 2.2696 倍）。逐组指标和 tip 见 log-lts05-final/runs/lts-vfz1lo3c/logs/summary.json，摘要 bebb2fe6803c1ad37320419063ba53e8ab4d1d638d3c6304bf7b1ea17b0398ff。
+- 2026-12-25 20:47:49 UTC · LTS-05 · note · 正式 Linux arm64 0.30.767（59faca46）在私有动态库隔离环境显式设置 LIBRA_TEST_OLD_BINARY，namespace_reference_old_binary_refuses 1/1，另验 status 与 config set --local 均因库版本太新退出 128，四文件逐字不变。未改系统 PATH。收口两项二次通过，授权读取见 DEFER-LTS-04。commit_partial_pathspec_scaling 首轮中位比 21.60 倍超过 20 倍，降载后原用例候选 4.47x、基线 10.27x 均通过。保留首轮结果，不认定基线故障。
+- 2026-12-25 20:47:55 UTC · LTS-05 · local · 专项 905c87c2、终态 69ad9fd1。Rust 1.101，snapshot_roundtrip 1/1、agent_push_test 9/9，旧读者本轮 204/204，另回放历史 408/408。终态 34 项命令通过，含版本与安装、GUI 137、真实 hook 后 doctor、格式及严格 Clippy，20 轮写入与并发各通过，P95 为 2449 与 2522 ms。cargo build --release --locked 得 0.30.811（1be552d1）。Linux 双环境全量 22540/22540，39 慢、2 次二试、53 配置跳过，含串行登记 27 项，生成配置无漂移。2743 文件校验一致，全量后签名前只回填两份计划。证据清单 528f62613a1fa04430b310fb2880bd3216c3290d1d56b1ffa585fb34f34bf73a。源码构建须包含 #1403，已发布 0.30.811 不含本组。网站、PR 检查和主线验收另行核对。
 
 ### v0.8 及此前的历史回执
 
@@ -1039,6 +1045,9 @@ R1 · 2026-12-22 08:22:03 UTC · 三位独立审阅者分别核对容量与恢�
 
 
 **DEFER-LTS-03** · 2026-12-25 18:01:55 UTC，LTS-03 的 T-5 中，`subagent_content::tests::bounded_discovery_outer_cancellation_kills_pipe_holding_descendant` 首次在 `crates/libra-ai/src/subagent_content.rs:8787` 观察到发现助手早于外层取消结束，第二次通过。单独诊断 10 轮有 1 次复现。未改该模块。用上方 0b0f98b33 纯基线原测试重编，35 轮中第 1 轮同一行复现，第 3、27 轮触发同一用例的第 8799 行断言，其余 32 轮通过。日志摘要 `be16878766cb8875eed4f092647841a59e887b00f3b5d8628446530c6bb9eb65`。此项归属子代理发现助手的进程取消与测试夹具，独立核查其进程组和管道时重启。未判定根因。后续全量仍保留原用例，重试耗尽即阻塞。
+
+
+**DEFER-LTS-04** · 2026-12-25 20:47:55 UTC，LTS-05 收口中，授权读取助手的 `registered_helper_outer_cancellation_kills_descendant_holding_pipes` 首次在 `crates/libra-ai/src/authorized_read.rs:2081` 观察到外层取消前助手已结束，第二次通过。隔离复测候选与 0b0f98b33 纯基线各 35 轮，源码摘要均为 `c8cce439f2a260535d8d3352b26a82a1aab19ecc5b004c986fed8e892ec2b792`。候选第 1 轮、基线第 1 与 11 轮复现同一断言。两树另各 1 次触发第 2093 行，其余 33 和 32 轮通过。对照日志 `ae31434f4b1db49a2378f4abdee76157eec73f63649dc20865e3c40b56f1ca65`。留待授权读取助手进程管理专项复查时序，未推断具体根因。未改测试，后续门仍保留原用例，重试耗尽即阻塞。
 
 ## 完成判据
 

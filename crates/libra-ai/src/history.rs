@@ -12685,6 +12685,35 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_roundtrip() {
+        let block = b"{}\n".repeat(SNAPSHOT_TARGET_BYTES / 3);
+        let mut input = block.repeat(2);
+        input.extend_from_slice("尾行".as_bytes());
+        let previous =
+            chunk_transcript_line_safe(&input, TRANSCRIPT_CHUNK_THRESHOLD_BYTES).unwrap();
+        let parts = snapshot_parts(
+            &input,
+            SNAPSHOT_TARGET_BYTES,
+            TRANSCRIPT_CHUNK_THRESHOLD_BYTES,
+            |_| Ok(0),
+        )
+        .unwrap();
+        assert_eq!(previous.len(), 1);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], parts[1]);
+        assert_eq!(
+            checkpoint_content_hash(&parts),
+            checkpoint_content_hash(&previous)
+        );
+        assert_ne!(
+            checkpoint_content_hash(&parts[1..]),
+            checkpoint_content_hash(&previous)
+        );
+        let archived: Vec<_> = parts.iter().map(|part| part.to_vec()).collect();
+        assert_eq!(reassemble_transcript_chunks(&archived), input);
+    }
+
+    #[test]
     fn snapshot_partition_real_byte_boundaries() {
         const SOFT: usize = 256 * 1024;
         const HARD: usize = 50 * 1024 * 1024;
