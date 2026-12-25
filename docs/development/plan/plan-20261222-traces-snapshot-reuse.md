@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 12:07:21 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-02，最终远端验收待执行。
+> 2026-12-25 12:23:16 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-01，最终远端验收待执行。
 
 ## 使用规则
 
@@ -103,7 +103,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 |---|---|---|---|
 | FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | done / complete |
 | FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
-| LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | pending / 空 |
+| LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | in-progress / locally-accepted |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | pending / 空 |
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
@@ -250,7 +250,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 在现有单测模块构造可重复的逐轮追加输入，保留旧策略作为测试对照。
 
@@ -264,14 +264,14 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 历史布局的每次重组等于当轮脱敏输入
-- [ ] 100 轮基线累计恰为 5050 × 100 KiB
-- [ ] 相同正文的重复引用只计一次唯一 OID
-- [ ] 空正文沿用单 Blob
+- [x] 历史布局的每次重组等于当轮脱敏输入
+- [x] 100 轮基线累计恰为 5050 × 100 KiB
+- [x] 相同正文的重复引用只计一次唯一 OID
+- [x] 空正文沿用单 Blob
 
 **Verification:**
 
-- [ ] `cargo test -p libra-ai --lib snapshot_baseline`
+- [x] `cargo test -p libra-ai --lib snapshot_baseline`
 
 **Full-suite trigger:** none
 
@@ -790,6 +790,9 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 
 - 2026-12-25 12:05:31 UTC · FIX-LTS-02 · local · 以 e6ea9a9 追加恢复，四个版本文件与 0b0f98b33 逐字一致。Rust 1.101.0 的版本与安装器各 2/2，安装 Nextest 2/2，bash -n、格式、严格 Clippy 通过，Bloom 单测 1/1、命令 5/5、Nextest 6/6。Linux arm64 Git 2.56.0 单层、分层、旧 v1、错标 v2 和非 ASCII 查询通过。cf 相同命令页在 R6b 本地验收，网站交付单独核对。首轮 Linux 诊断误复用旧测试，停止后重新复制同源文件并重编。T-1 双环境运行 6,728.576 秒，22,527/22,527 通过，36 慢、5 项第二次通过，53 项按配置跳过。重试包括下方两项基线记录覆盖的四个用例及并发迁移断言，后者另跑 10/10。摘要 3ea2232ae1577f8cbe77b6879655e72ca71445d9633a83e105c9f46834e687cb。2,743 项全量输入与本次变更仅两份验收计划文本不同。
 - 2026-12-25 12:07:21 UTC · FIX-LTS-02 · note · ER-13 补记。并发迁移用例 db_migration_test::agent_kind_check_rebuild_runs_once_under_concurrent_upgrades 在独立复测未复现，未判定为基线问题，后续保留该用例。专项摘要 88ef79bf74e6147e0c4aa5e5b0c82799fe24d45390f2bb5693aeae5b25c82d0a 与前项 T-1 结果配套。官网独立记录显示 cf 的 0458719a4ceb9dfb281400e18ada9eb7cb2803f4 已推送，作业 159816826119 成功，英中两语的 agent、commit-graph 四页均返回 200。
+- 2026-12-25 12:09:35 UTC · FIX-LTS-02 · review · Codex 与本机 Claude R2 PASS，清单 8a7b02addb5abe162c2160b944818a22377b35c4b99e190aa1c0b17329e1f689。Libra 协调人 Codex 接受 P2 并补记适用范围。跨平台写入和验证需含 #1403 的构建，仍报 0.30.811 的正式版不含该修复。主协调者在最终 CI 核实旧版迁移拒绝、GPG、MCP 限流与原生 Git 2.56 的 blame 差异，不以旧失败作通过凭据。Linux arm64 Rust 1.99.1 的 T-1 日志窗口为 2026-12-25 10:04:47 至 12:04:44 UTC，Nextest 440d508b-bd85-4313-89f1-2690704947d1。Git 2.56.0 分层与兼容实测摘要分别为 3d18ce4eb6ffee18b341f4e2cf8933c7029cd399f5e6424f6cf3c843755884a5、8ab5b4b0405eaed4dfa6a2e6015a5fdbeaf9f8257a2df07f8106da63abffaf6a。
+- 2026-12-25 12:09:35 UTC · FIX-LTS-02 · signed · 4777ff00efd60972a4ce53edf38a092987be9cf0，父 e6ea9a9，树 c7aca4467a07ee5256f67c662d00db818f62e759。签名、DCO、六文件逐字节核对和干净工作区通过。
+- 2026-12-25 12:23:16 UTC · LTS-01 · local · 父 4777ff0。1 项 snapshot_baseline 通过，100 轮旧布局逐轮重组相同，100 个唯一对象、100 次引用、517,120,000 字节。复用首行的对照为 101 个唯一对象、200 次引用、517,018,624 字节，空输入保留单 Blob。Rust 1.101，版本及安装夹具各 2/2，Nextest 安装 2/2，格式和严格 Clippy 通过。仅修改模块内测试及两份计划，无额外 ER-13 触发。摘要 4fa85efdb0625da7d68b168e400245cca4cbb65a7c753f8e942851183004bd80。
 
 ### v0.8 及此前的历史回执
 

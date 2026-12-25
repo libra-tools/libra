@@ -12543,6 +12543,63 @@ mod tests {
     // AG-20: E5 line-safe chunking
     // -------------------------------------------------------------------
 
+    fn snapshot_fixture() -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let mut bytes = Vec::with_capacity(10_240_000);
+        for seq in 0..10_000 {
+            let start = bytes.len();
+            bytes.extend_from_slice(format!(r#"{{"seq":{seq},"text":""#).as_bytes());
+            bytes.resize(start + 1021, b'x');
+            bytes.extend_from_slice(b"\"}\n");
+        }
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "e36d54cf82011f698f6cc2a60a6980208159e1d049a7dd0f2a58d224523768ae"
+        );
+        bytes
+    }
+
+    fn snapshot_cost(split: impl Fn(&[u8]) -> Vec<&[u8]>) -> (usize, usize, usize) {
+        let bytes = snapshot_fixture();
+        let mut seen = std::collections::HashMap::new();
+        let mut refs = 0;
+        for round in 1..=100 {
+            let input = &bytes[..round * 102_400];
+            let parts = split(input);
+            refs += parts.len();
+            assert_eq!(parts.concat(), input);
+            for part in parts {
+                let oid = crate::utils::object::git_object_hash_for_kind(
+                    "blob",
+                    part,
+                    git_internal::hash::HashKind::Sha1,
+                );
+                seen.entry(oid).or_insert(part.len());
+            }
+        }
+        (seen.len(), refs, seen.values().sum())
+    }
+
+    #[test]
+    fn snapshot_baseline() {
+        assert_eq!(
+            snapshot_cost(|bytes| chunk_transcript_line_safe(
+                bytes,
+                TRANSCRIPT_CHUNK_THRESHOLD_BYTES
+            )
+            .unwrap()),
+            (100, 100, 517_120_000)
+        );
+        assert_eq!(
+            snapshot_cost(|bytes| vec![&bytes[..1024], &bytes[1024..]]),
+            (101, 200, 517_018_624)
+        );
+        assert_eq!(
+            chunk_transcript_line_safe(b"", TRANSCRIPT_CHUNK_THRESHOLD_BYTES).unwrap(),
+            vec![b"".as_slice()]
+        );
+    }
+
     /// Small inputs (≤ max) come back as one borrowed chunk, unsplit.
     #[test]
     fn chunker_returns_single_chunk_at_or_below_threshold() {
