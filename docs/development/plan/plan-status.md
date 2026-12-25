@@ -1605,7 +1605,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
-| [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md) | Transcript 快照分片复用 | 实施中 | 2026-12-24 22:29:56 UTC · v0.8 · FIX-LTS-01 已发布 v0.30.811，FIX-LTS-02 在 0b0f98b33 上完成 v0.30.812 本地安装与验收。远端验收待执行。R2 仅覆盖原方案，v0.3 前置卡单独评审。 |
+| [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md) | Transcript 快照分片复用 | 实施中 | 2026-12-25 12:07:21 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-02，最终远端验收待执行。 R2 仅覆盖原方案，v0.9 以当次复审为准。 |
 | [`issues/1268.md`](issues/1268.md) | Git 兼容（`checkout` 非法组合与 path 冲突诊断） | 实施中 | **2026-12-19 07:37:39 UTC：** 单卡 `I1268-01` 为 `in-progress`，Acceptance 为空；基线固定 `2408fe88ddaf981e21289545dc8ced0510aa872b`。已用 Git `2.52.0.windows.1` 独立 scratch 仓库实测 detach+paths、orphan+tracking、track/branch+paths 与非法 `-b`/`-B` start-point 的 exit/stdout/stderr 及全状态不变；本地实现与 focused/Cargo/build/全量验证由主 Agent 串行核对，未提交、未发布、未验收。 |
 | [`plan-20261129-release-channel-split.md`](plan-20261129-release-channel-split.md) | 发行通道拆分（SQLite 默认 `stable` / Redb `beta`，方案 A） | 已收口 | **2026-11-29 15:17:42 UTC 全计划正式收口（`26/26` 活动卡全部 `done / complete`）：** `DEP-CH-01`/`CH-01`/`CH-01b`（`../libra-backend` `cf` `0fdeba4` + `9886a98`、Vitest 51/51、Workers Builds `141293683446` & `141391451054` `success`）、`CH-03`..`CH-07c`（`v0.30.754`/`v0.30.758`/`v0.30.759`）、`REL-CH-01`（`CH-08`/`CH-09`/`CH-09b` → `CH-10` 首版双通道同 tag 发布 **`v0.30.767`**，`release.yml` Run `46271175724` 全部 9 Job `success`）及 Phase 3（`CH-11`/`CH-11c`/`CH-11b`/`CH-12`：线上双 manifest Ed25519 验签 `stable` rev `279` / `beta` rev `1`、4 平台 SHA-256 互异、实机双通道安装与双向切换全绿、4 个官网文档页 HTTP 200）全部完成并通过 Codex `PASS`；终态纯文档提交 D 组 CI 按 `v2.14` 预登记协议于下次例行同步补记。 |
 | [`plan-20261121-redb-storage-concurrency.md`](plan-20261121-redb-storage-concurrency.md) | `v2.16` | **已收口（154 / 154 卡）** | 154 卡（Track A 114 + Track B 40） | **全计划 154 / 154 卡 100% 完成！** Track A 114/114 + Track B 40/40（`REL-RB-01` 146 生产文件接线 + `syn 2.0` 全树 AST 审计守卫 0 违规、`RB-31`/`RB-31b` 显式 SQLite 锁定 + 全量 `compat-redb-queue` + 双 `keyring` CI、`RB-32`/`RB-32b` 双后端 `libra` + 无 `keyring` `libra-migrate` 协同打包与切前审计、`REL-RB-03` 运行时默认切 Redb + 仓库/配置/活 Spool 双向 SQLite 回退与文档同步、`REL-RB-02` `Cargo.toml` 默认 Feature 切至 `["storage-redb", "storage-queue"]` 与最终默认+`keyring` 全 4 路径拒收审计）全部验证通过并推送 `main`（`v0.30.592`；外部网站仓库 `/Volumes/Sea/libra-backend` 未挂载于本 Linux 主机，按实留证） |
@@ -1877,7 +1877,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ### [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md)（Transcript 快照分片复用）
 
-2026-12-24 22:29:56 UTC · v0.8 · FIX-LTS-01 已发布 v0.30.811，FIX-LTS-02 在 0b0f98b33 上完成 v0.30.812 本地安装与验收。远端验收待执行。R2 仅覆盖原方案，v0.3 前置卡单独评审。
+2026-12-25 12:07:21 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-02，最终远端验收待执行。 R2 仅覆盖原方案，v0.9 以当次复审为准。
 
 **R2 冻结回执** · 2026-12-22 08:23:26 UTC · 本仓计划 SHA-256 `12c4c47bc0fbe7ab145c259225178fdd4842c17527143f545e8e312cd1befdfd`。三位独立审阅者分别复核三份计划，存储与资源预算 PASS、接口与会话归属 PASS、跨仓依赖及全链路验收设计 PASS。R1 问题已关闭。三仓 25 卡依赖无环，容量基准与双端查询契约已比对。结论限上述冻结正文，不代表联调或发布通过。
 
@@ -1885,7 +1885,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 |---|---|---|---|
 | FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | done / complete |
 | FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
-| LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | blocked / 空 |
+| LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | pending / 空 |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | pending / 空 |
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
@@ -2295,6 +2295,13 @@ SBX-01..05 `done/locally-accepted`；**发布步按 DEFER-SBX-06 正式延后**�
 
 ## 五、延后决策或实施项（DEFER-* 汇总）
 
+### [Transcript 快照分片复用](plan-20261222-traces-snapshot-reuse.md)（2026-12-25 11:31:21 UTC）
+
+- DEFER-LTS-01 记录 Hermes SQLite WAL 的只读目录断言。
+- DEFER-LTS-02 记录临时 Git 仓自动维护锁引起的快照差异。
+
+两项均在 0b0f98b33 独立复现，重启条件和对照证据见计划。全量重试耗尽仍阻塞交付。
+
 ### `plan-20261120-ui-real-data.md` 的延后边界（2026-11-20 17:10:00 UTC）
 
 - DEFER-UID-01：窗口内写操作（restore/trust/rebase/checkout/导入/克隆/触发 run/memory rebuild）不在本计划内；重启条件为只读数据面稳定且维护者立项，承接位置为未来 `libra ui` 写操作计划（不登记 outgoing DEP）。
@@ -2387,7 +2394,7 @@ DEFER-AD-01..16：Git advice、ignored 相对路径、`add -u --ignore-missing` 
 
 | DEP-ID | 类型 | 内容 | 现状 |
 |---|---|---|---|
-| DEP-LTS-01 | 跨仓前置（[快照复用](plan-20261222-traces-snapshot-reuse.md) ← Mega2 MTS-01） | MTS-01 的隔离栈与合成归档对照，供 LTS-05 使用。只依赖现有 Git push/fetch，不等待新 API。 | 本地联调通过，未发布 |
+| DEP-LTS-01 | 跨仓前置（[快照复用](plan-20261222-traces-snapshot-reuse.md) ← Mega2 MTS-01） | MTS-01 的隔离栈与合成归档对照，供 LTS-05 使用。只依赖现有 Git push/fetch，不等待新 API。 | 本地联调通过，见 v0.9 实测范围。MTS-01 本地提交 badea026，远端版本交付按 Mega2 回执另验 |
 | DEP-UID-01 | 跨计划前置（`plan-20261120-ui-real-data.md` ← capture-queue） | `UID-02`/`UID-03`/`UID-07` 消费 `.libra/private/capture.db` 的 `agent_session`/`agent_checkpoint`/`agent_session_commit` 与只读打开 API；CQ-04 已 `done`/`complete`；布局变化时这些卡置 `blocked` 并登记 `FIX-*`；等待上限 1 个发布切片 | 2026-11-20 20:05:00 UTC 复核；产物已在 main（`src/internal/ai/capture/store.rs:93`） |
 | DEP-UID-02 | 跨计划前置（`plan-20261120-ui-real-data.md` ← `plan-20260926.md` DM-11 读面） | `UID-05`/`UID-07` 只消费 `memory` 读面（伴生有界 API 由 `UID-05` 新增，保留 `list_episodes` 原签名）；只要求 API 在 main 可用（DM-11 卡面 `locally-accepted`，不要求其 `done`）；API 变更时这些卡置 `blocked`；等待上限 1 个发布切片 | 2026-11-20 20:05:00 UTC 复核；API 已合入 main（`src/internal/ai/memory/reader.rs:198`） |
 | DEP-UID-03 | 跨计划文件级写集窗口（`plan-20261120-ui-real-data.md` ↔ `plan-20261117-*.md`） | 本计划每卡写 `COMPATIBILITY.md`、`docs/commands/ui.md`、`docs/development/commands/README.md`、`plan-status.md`（整文件）；开工前扫描 15 份 20261117 计划的 `in-progress` 卡，确认无卡写同一文件（不论行）；窗口上限 1 个发布切片，超时置 `blocked` | 2026-11-20 20:05:00 UTC 复核；`UID-02`/`UID-03` 写集窗口已按串行链登记，未与 20261117 计划相交 |
