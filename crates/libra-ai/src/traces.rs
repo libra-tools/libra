@@ -660,6 +660,79 @@ pub fn transcript_chunk_threshold() -> usize {
     TRANSCRIPT_CHUNK_THRESHOLD_BYTES
 }
 
+#[cfg(test)]
+/// Soft layout target. The existing E5 maximum remains a hard per-line limit.
+pub(crate) const SNAPSHOT_TARGET_BYTES: usize = 256 * 1024;
+#[cfg(test)]
+pub(crate) const SNAPSHOT_MANIFEST_LIMIT: usize = 1024 * 1024;
+#[cfg(test)]
+const SNAPSHOT_MAX_PARTS: usize = 999;
+
+#[cfg(test)]
+fn oversized_transcript_line(line_len: usize, max_size: usize) -> anyhow::Error {
+    anyhow!(
+        "transcript line of {line_len} bytes exceeds the {max_size}-byte chunk \
+         threshold; refusing to split mid-line (E5). Raise the threshold or fix \
+         the producer emitting the oversized line"
+    )
+}
+
+#[cfg(test)]
+/// Preserve every byte of each complete line, including a CR before LF.
+/// Re-plan before any write if the ordered manifest would exceed a wire bound.
+pub(crate) fn snapshot_parts(
+    bytes: &[u8],
+    target: usize,
+    hard: usize,
+    mut manifest_size: impl FnMut(&[&[u8]]) -> Result<usize>,
+) -> Result<Vec<&[u8]>> {
+    if target == 0 || hard == 0 {
+        bail!("transcript chunk size must be greater than zero");
+    }
+    let mut size = target.min(hard);
+    loop {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut offset = 0;
+        if bytes.len() > size {
+            for line in bytes.split_inclusive(|&b| b == b'\n') {
+                if line.len() > hard {
+                    return Err(oversized_transcript_line(line.len(), hard));
+                }
+                if offset > start && offset - start + line.len() > size {
+                    parts.push(&bytes[start..offset]);
+                    start = offset;
+                    if parts.len() == SNAPSHOT_MAX_PARTS {
+                        break;
+                    }
+                }
+                offset += line.len();
+            }
+        }
+        if parts.len() < SNAPSHOT_MAX_PARTS {
+            parts.push(&bytes[start..]);
+            let manifest_bytes = manifest_size(&parts)?;
+            if manifest_bytes <= SNAPSHOT_MANIFEST_LIMIT {
+                return Ok(parts);
+            }
+            if size == hard {
+                bail!(
+                    "E5 transcript manifest is {manifest_bytes} bytes (limit {SNAPSHOT_MANIFEST_LIMIT} bytes), part count {}; reduce transcript or artifact volume before retrying",
+                    parts.len()
+                );
+            }
+        } else if size == hard {
+            // The last line that forced a split still needs a part. We stopped
+            // counting at the cap, so report a lower bound, not an exact total.
+            bail!(
+                "E5 transcript of {} bytes needs more than {SNAPSHOT_MAX_PARTS} parts at the {hard}-byte limit; reduce transcript volume before retrying",
+                bytes.len()
+            );
+        }
+        size = size.saturating_mul(2).min(hard);
+    }
+}
+
 /// Split JSONL bytes into chunks of at most `max_size` bytes, cutting only
 /// at line boundaries (`\n` stays with the line it terminates). E5 contract:
 /// a single line whose bytes (including its terminator) exceed `max_size`

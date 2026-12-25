@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 12:23:16 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-01，最终远端验收待执行。
+> 2026-12-25 12:31:03 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-02，最终远端验收待执行。
 
 ## 使用规则
 
@@ -104,7 +104,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | done / complete |
 | FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
 | LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | in-progress / locally-accepted |
-| LTS-02 | 实现行边界分片策略 | LTS-01 | pending / 空 |
+| LTS-02 | 实现行边界分片策略 | LTS-01 | in-progress / locally-accepted |
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
 | LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
@@ -311,7 +311,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 先在测试域实现纯切片函数，比较候选目标并冻结参数。
 
@@ -325,16 +325,16 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 相同输入得到相同边界
-- [ ] 未追加到的完整前缀分片 OID 稳定
-- [ ] 跨软目标的长行完整保留
-- [ ] 超过旧硬上限时沿用原错误
-- [ ] 超出三位序号范围时走兼容策略
-- [ ] 容量基准达到 ADR-LTS-02
+- [x] 相同输入得到相同边界
+- [x] 未追加到的完整前缀分片 OID 稳定
+- [x] 跨软目标的长行完整保留
+- [x] 超过旧硬上限时沿用原错误
+- [x] 超出三位序号范围时走兼容策略
+- [x] 容量基准达到 ADR-LTS-02
 
 **Verification:**
 
-- [ ] `cargo test -p libra-ai --lib snapshot_partition`
+- [x] `cargo test -p libra-ai --lib snapshot_partition`
 
 **Full-suite trigger:** none
 
@@ -793,6 +793,9 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 12:09:35 UTC · FIX-LTS-02 · review · Codex 与本机 Claude R2 PASS，清单 8a7b02addb5abe162c2160b944818a22377b35c4b99e190aa1c0b17329e1f689。Libra 协调人 Codex 接受 P2 并补记适用范围。跨平台写入和验证需含 #1403 的构建，仍报 0.30.811 的正式版不含该修复。主协调者在最终 CI 核实旧版迁移拒绝、GPG、MCP 限流与原生 Git 2.56 的 blame 差异，不以旧失败作通过凭据。Linux arm64 Rust 1.99.1 的 T-1 日志窗口为 2026-12-25 10:04:47 至 12:04:44 UTC，Nextest 440d508b-bd85-4313-89f1-2690704947d1。Git 2.56.0 分层与兼容实测摘要分别为 3d18ce4eb6ffee18b341f4e2cf8933c7029cd399f5e6424f6cf3c843755884a5、8ab5b4b0405eaed4dfa6a2e6015a5fdbeaf9f8257a2df07f8106da63abffaf6a。
 - 2026-12-25 12:09:35 UTC · FIX-LTS-02 · signed · 4777ff00efd60972a4ce53edf38a092987be9cf0，父 e6ea9a9，树 c7aca4467a07ee5256f67c662d00db818f62e759。签名、DCO、六文件逐字节核对和干净工作区通过。
 - 2026-12-25 12:23:16 UTC · LTS-01 · local · 父 4777ff0。1 项 snapshot_baseline 通过，100 轮旧布局逐轮重组相同，100 个唯一对象、100 次引用、517,120,000 字节。复用首行的对照为 101 个唯一对象、200 次引用、517,018,624 字节，空输入保留单 Blob。Rust 1.101，版本及安装夹具各 2/2，Nextest 安装 2/2，格式和严格 Clippy 通过。仅修改模块内测试及两份计划，无额外 ER-13 触发。摘要 4fa85efdb0625da7d68b168e400245cca4cbb65a7c753f8e942851183004bd80。
+- 2026-12-25 12:25:19 UTC · LTS-01 · review · Codex 独立复核与本机 Claude PASS，清单 a7b3ec7f0bc49ddbd0876bbb303217523c808f62e564535de0a0451ee072c964，Claude 回执 767f3be9e7f223179b085ec52b963688c37154bef414f9a0f2e5b84ebf6d5e29。Codex 接受分片器单测限定范围，耗时 0.63 秒，写入调用者由 LTS-03 覆盖。安装 Nextest 及严格 Clippy 实际参数已核。
+- 2026-12-25 12:25:19 UTC · LTS-01 · signed · 4c1119d0ed3aac284818fe0779621da02cca8742，父 4777ff00，树 4a1e0ee916560447094a4f3207c660453b0477b4。验签、DCO、3 文件逐项核对与工作区清洁通过。
+- 2026-12-25 12:31:03 UTC · LTS-02 · local · 父 4c1119d。Rust 1.101 的 snapshot_partition 三项均通过。覆盖行边界、完整前缀、空输入、50 MiB 硬上限及兼容回退。64、256、1024 KiB 目标的唯一正文字节分别为 13,279,232、23,240,704、60,989,440；256 KiB 对应 138 个对象和 2,022 次引用。此阶段仅测试辅助逻辑，实际写入由 LTS-03 验证。版本、安装和安装 Nextest 均 2/2，格式、严格 Clippy 通过。摘要 a5ccc772d4d24e4bcc8f93b0b68f39dc03a0d3f004363041d078ba006436f7b0。
 
 ### v0.8 及此前的历史回执
 

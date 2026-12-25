@@ -9951,6 +9951,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::internal::ai::traces::{SNAPSHOT_TARGET_BYTES, snapshot_parts};
 
     async fn drain_rejected_cleanup_in_invocation_scope(manager: &HistoryManager) -> Result<()> {
         // Production cleanup runs under the CLI invocation-local object-index
@@ -12598,6 +12599,125 @@ mod tests {
             chunk_transcript_line_safe(b"", TRANSCRIPT_CHUNK_THRESHOLD_BYTES).unwrap(),
             vec![b"".as_slice()]
         );
+    }
+
+    #[test]
+    fn snapshot_partition() {
+        for (target, expected) in [
+            (64, (250, 7938, 13_279_232)),
+            (256, (138, 2022, 23_240_704)),
+            (1024, (109, 544, 60_989_440)),
+        ] {
+            assert_eq!(
+                snapshot_cost(|input| {
+                    snapshot_parts(
+                        input,
+                        target * 1024,
+                        TRANSCRIPT_CHUNK_THRESHOLD_BYTES,
+                        |_| Ok(0),
+                    )
+                    .unwrap()
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_partition_real_byte_boundaries() {
+        const SOFT: usize = 256 * 1024;
+        const HARD: usize = 50 * 1024 * 1024;
+        assert_eq!(SNAPSHOT_TARGET_BYTES, SOFT);
+        assert_eq!(TRANSCRIPT_CHUNK_THRESHOLD_BYTES, HARD);
+        fn split(bytes: &[u8]) -> anyhow::Result<Vec<&[u8]>> {
+            snapshot_parts(
+                bytes,
+                SNAPSHOT_TARGET_BYTES,
+                TRANSCRIPT_CHUNK_THRESHOLD_BYTES,
+                |_| Ok(0),
+            )
+        }
+
+        // Two complete records fit through SOFT exactly. A single extra
+        // byte must move the entire second record to the next part.
+        for len in [SOFT - 1, SOFT, SOFT + 1] {
+            let mut body = vec![b'x'; len];
+            let first = SOFT - 4;
+            body[first - 1] = b'\n';
+            body[len - 1] = b'\n';
+            let parts = split(&body).unwrap();
+            if len <= SOFT {
+                assert_eq!(parts, [body.as_slice()]);
+            } else {
+                assert_eq!(parts, [&body[..first], &body[first..]]);
+                body[first - 1] = b'x';
+                assert_eq!(split(&body).unwrap(), [body.as_slice()]);
+            }
+        }
+
+        // The terminating LF counts toward the hard per-line limit.
+        let mut body = vec![b'x'; HARD + 1];
+        for len in [HARD - 1, HARD, HARD + 1] {
+            body[len - 1] = b'\n';
+            let line = &body[..len];
+            if len <= HARD {
+                assert_eq!(split(line).unwrap(), [line]);
+            } else {
+                let old = chunk_transcript_line_safe(line, HARD).unwrap_err();
+                assert_eq!(split(line).unwrap_err().to_string(), old.to_string());
+            }
+            body[len - 1] = b'x';
+        }
+        body[HARD - 1] = b'\n';
+        assert_eq!(split(&body).unwrap(), [&body[..HARD], &body[HARD..]]);
+    }
+
+    #[test]
+    fn snapshot_partition_boundaries() {
+        fn split(bytes: &[u8]) -> Vec<&[u8]> {
+            snapshot_parts(bytes, 4, 8, |_| Ok(0)).unwrap()
+        }
+        let before = split(b"a\r\n1234567\nxy");
+        let after = split(b"a\r\n1234567\nxy\nz");
+        assert_eq!(&before[..2], &after[..2]);
+        assert_eq!(before[1], b"1234567\n");
+        assert_eq!(after.concat(), b"a\r\n1234567\nxy\nz");
+        assert_eq!(split(b""), vec![b"".as_slice()]);
+        assert!(snapshot_parts(b"12345678\n", 4, 8, |_| Ok(0)).is_err());
+        assert_eq!(
+            snapshot_parts(&[b'\n'; 999], 1, 2, |_| Ok(0))
+                .unwrap()
+                .len(),
+            999
+        );
+        assert_eq!(
+            snapshot_parts(&[b'\n'; 1000], 1, 2, |_| Ok(0))
+                .unwrap()
+                .len(),
+            500
+        );
+        let count_error = snapshot_parts(&[b'\n'; 1000], 1, 1, |_| Ok(0))
+            .unwrap_err()
+            .to_string();
+        assert!(count_error.contains("1000 bytes needs more than 999 parts"));
+        assert!(count_error.contains("reduce transcript volume"));
+        assert_eq!(
+            snapshot_parts(b"a\nb\nc\n", 2, 8, |parts| Ok(if parts.len() == 1 {
+                0
+            } else {
+                usize::MAX
+            }))
+            .unwrap()
+            .len(),
+            1
+        );
+        let limit = crate::internal::ai::traces::SNAPSHOT_MANIFEST_LIMIT;
+        assert!(snapshot_parts(b"a\n", 2, 8, |_| Ok(limit)).is_ok());
+        let manifest_error = snapshot_parts(b"a\n", 2, 8, |_| Ok(limit + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(manifest_error.contains(&format!("{} bytes (limit {limit} bytes)", limit + 1)));
+        assert!(manifest_error.contains("reduce transcript or artifact volume"));
     }
 
     /// Small inputs (≤ max) come back as one borrowed chunk, unsplit.
