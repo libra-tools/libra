@@ -398,6 +398,7 @@ pub(crate) fn apply_windows_runtime_env(command: &mut Command) {
             "WINDIR",
             "COMSPEC",
             "PATHEXT",
+            "PATH",
             "TEMP",
             "TMP",
         ] {
@@ -425,8 +426,9 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
     command.args(args).current_dir(cwd).env_clear();
     apply_windows_runtime_env(&mut command);
+    #[cfg(not(windows))]
+    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     command
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
