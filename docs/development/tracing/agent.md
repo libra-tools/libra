@@ -1144,6 +1144,8 @@ checkpoint/<checkpoint_id[0..2]>/<checkpoint_id[2..]>/
 - `agent_kind=gemini` 的存量 session/checkpoint 行继续可读（read-only）；doctor 对残留 gemini hooks 配置给出指向卸载通道（AG-17 gemini uninstall-only 契约）的 actionable 提示。
 - v1→E4-libra 提供 migration notes 与 schema pin test；reader fallback 为主路径，`refs/libra/traces` 一次性 backfill/重写为可选项，不做则 release notes 说明 v1 checkpoint 长期以 legacy 形态可读。
 
+`agent doctor` 对重复分片按序核对各路径与树中 OID，索引按 OID 修复一次。旧版 doctor 可能对这类快照误报缺失，请升级后复核。
+
 ### E5：Transcript chunking
 
 - 阈值 `50 * 1024 * 1024`；chunk suffix `.%03d`。

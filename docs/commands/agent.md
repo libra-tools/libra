@@ -1575,6 +1575,12 @@ requires no data migration. These diagnostics first ship in the release
 containing OG-06; the source change alone is not a release announcement.
 
 
+Identical transcript parts can share an object. Doctor checks each ordered
+part path against its tree entry and repairs the index once per object.
+Older versions may report `missing_objects` for a healthy checkpoint with
+shared parts. Upgrade Libra and rerun `libra agent doctor` before attempting
+repair. Export still reads each declared position in order.
+
 | `inconsistency_type` | Meaning | `--repair` action |
 |----------------------|---------|-------------------|
 | `stale_catalog_row` | An `agent_checkpoint` row's `traces_commit`/`tree_oid`/`metadata_blob_oid` disagree with the checkpoint still reachable from `refs/libra/traces` | Rebuild the row's OID columns from the ref (idempotent UPDATE) |

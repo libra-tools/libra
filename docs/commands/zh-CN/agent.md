@@ -1073,6 +1073,8 @@ OpenCode 的 JSON hook 状态新增 `provider_hooks[].events[]`，每项包含 `
 发布，源码交付本身不代表已发稳定版。
 
 
+同一快照内相同的分片可以复用同一对象。`agent doctor` 按顺序逐片核对分片路径和树条目，每个对象只修复一次索引。旧版 `agent doctor` 可能对含重复分片的正常快照误报 `missing_objects`。请先升级 Libra，重新执行 `libra agent doctor` 后再决定是否修复。导出仍会依次读取每个声明位置。
+
 | `inconsistency_type` | 含义 | `--repair` 动作 |
 |----------------------|------|----------------|
 | `stale_catalog_row` | `agent_checkpoint` 行的 `traces_commit`/`tree_oid`/`metadata_blob_oid` 与仍可从 `refs/libra/traces` 到达的 checkpoint 不一致 | 从 ref 重建该行的 OID 列（幂等 UPDATE） |

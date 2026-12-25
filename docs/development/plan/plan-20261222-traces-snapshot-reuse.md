@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 12:31:03 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-02，最终远端验收待执行。
+> 2026-12-25 15:02:11 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-03，最终远端验收待执行。
 
 ## 使用规则
 
@@ -105,7 +105,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
 | LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | in-progress / locally-accepted |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | in-progress / locally-accepted |
-| FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
+| FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | in-progress / locally-accepted |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
 | LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
@@ -374,7 +374,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 在 E5 树中逐位置核对分片声明，按唯一对象修复索引。
 
@@ -384,21 +384,21 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 同一正文对象在不同位置合法复用。
-- [ ] 重复路径被拒绝。
-- [ ] 路径对应的 OID 与树不符时拒绝修复。
-- [ ] 次序错乱的分片声明被拒绝。
-- [ ] 未声明的分片使核验失败。
-- [ ] 生命周期与正文内容相同时保留两种树角色的核验证据。
-- [ ] 合成 E5 归档按唯一 OID 补齐索引。
-- [ ] 第二次修复不再写入索引。
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 同一正文对象在不同位置合法复用。
+- [x] 重复路径被拒绝。
+- [x] 路径对应的 OID 与树不符时拒绝修复。
+- [x] 次序错乱的分片声明被拒绝。
+- [x] 未声明的分片使核验失败。
+- [x] 生命周期与正文内容相同时保留两种树角色的核验证据。
+- [x] 合成 E5 归档按唯一 OID 补齐索引。
+- [x] 第二次修复不再写入索引。
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `cargo test -p libra --lib snapshot_doctor_binds_each_shared_part_to_one_tree_leaf`
-- [ ] `cargo test -p libra --lib shared_empty_blob_object_index_priority_is_deterministic_and_sticky`
-- [ ] `cargo test --test agent_ai_suite agent_doctor_repair_test::`
+- [x] `cargo test -p libra --lib snapshot_doctor_binds_each_shared_part_to_one_tree_leaf`
+- [x] `cargo test -p libra --lib shared_empty_blob_object_index_priority_is_deterministic_and_sticky`
+- [x] `cargo test --test agent_ai_suite agent_doctor_repair_test::`
 
 **Full-suite trigger:** T-5 明确执行全量，覆盖共享对象索引修复。
 
@@ -796,6 +796,9 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 12:25:19 UTC · LTS-01 · review · Codex 独立复核与本机 Claude PASS，清单 a7b3ec7f0bc49ddbd0876bbb303217523c808f62e564535de0a0451ee072c964，Claude 回执 767f3be9e7f223179b085ec52b963688c37154bef414f9a0f2e5b84ebf6d5e29。Codex 接受分片器单测限定范围，耗时 0.63 秒，写入调用者由 LTS-03 覆盖。安装 Nextest 及严格 Clippy 实际参数已核。
 - 2026-12-25 12:25:19 UTC · LTS-01 · signed · 4c1119d0ed3aac284818fe0779621da02cca8742，父 4777ff00，树 4a1e0ee916560447094a4f3207c660453b0477b4。验签、DCO、3 文件逐项核对与工作区清洁通过。
 - 2026-12-25 12:31:03 UTC · LTS-02 · local · 父 4c1119d。Rust 1.101 的 snapshot_partition 三项均通过。覆盖行边界、完整前缀、空输入、50 MiB 硬上限及兼容回退。64、256、1024 KiB 目标的唯一正文字节分别为 13,279,232、23,240,704、60,989,440；256 KiB 对应 138 个对象和 2,022 次引用。此阶段仅测试辅助逻辑，实际写入由 LTS-03 验证。版本、安装和安装 Nextest 均 2/2，格式、严格 Clippy 通过。摘要 a5ccc772d4d24e4bcc8f93b0b68f39dc03a0d3f004363041d078ba006436f7b0。
+- 2026-12-25 12:32:34 UTC · LTS-02 · review · Codex 独立复核与本机 Claude PASS，清单 4b35bc702e4f1c206cdf0f908c04f1e42d3da97e4f91eac979ba9cbb8ede3413，Claude 回执 50da9688a78f1d96c96e7d60c1de0e79ea5d04a9c13b504075da2c443a9ebb42。Codex 接受 P2 并核算 256 KiB 为达标方案中唯一对象最少者，2.2696 倍与 95.5057% 降幅均达标。清单超限回退可重切前缀，不承诺跨目标保留 OID。共享错误构造与实际序列化在 LTS-03 核对。
+- 2026-12-25 12:32:34 UTC · LTS-02 · signed · 4619245a1bdb0571303cf736a4b526055cac0efa，父 4c1119d0，树 a36e4a5bfabc7aca70160086be8223874c199ef2。验签、DCO、4 文件逐项核对与工作区清洁通过。
+- 2026-12-25 15:02:11 UTC · FIX-LTS-03 · local · 父 4619245。Rust 1.101 下 doctor 绑定与角色单测各 1 项、集成 47 项通过。版本、安装及安装 Nextest 均 2/2，格式与严格 Clippy 通过。摘要 45c98b136a17a9f47760b745245010daa76867f04fa469c1bc7a450446d6767f。ER-06 的 COMPATIBILITY.md、agent 命令英中两页和 tracing/agent.md 各与已审中间稿一致，cf 同源页的本地验收摘要 7abf35e2306353a7b80e289b8884bab371cb44f248e8225e52b8570e5b96c52b，网站远端另验。Linux arm64 Rust 1.99.1 T-5 双环境 17dd8ebc-189d-4e21-afc2-9a75a3476a55，6,762.119 秒，22,533 项全过，35 慢、无重试，另 53 项配置跳过。仅对临时 git-src 夹具关闭自动维护。首次测试启动前输入重定向失败，第二轮 2,743 文件与首次相同，复用同源 CLI 后重编测试。外层重复编译提示检查未命中，已逐项核实源摘要和目标用例。全量摘要 52d69071dcac84ef064e6b37e02fb2afddb2aa8063a3b142b0cedc3aecb0277c。
 
 ### v0.8 及此前的历史回执
 

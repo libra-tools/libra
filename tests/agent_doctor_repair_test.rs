@@ -3360,6 +3360,36 @@ async fn class1_missing_manifest_is_not_legacy_and_other_sidecars_still_checked(
     }
 }
 
+/// E5 `[A, A, B]` has three logical positions and only two index rows.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn snapshot_doctor_repairs_shared_transcript_parts_once() {
+    let repo = DoctorRepo::init();
+    // Construct an E5 tree directly so the fixture works independently of
+    // the writer's soft target, including the old 50 MiB layout.
+    let seed = seed_doctor_fixture(&repo, true);
+    seed_doctor_rows(&repo, &seed).await;
+    let row = repo.checkpoint_rows().await.remove(0);
+    let first = sidecar_oid(&repo, &row, "transcript/claude_code.jsonl.001");
+    let second = sidecar_oid(&repo, &row, "transcript/claude_code.jsonl.002");
+    let last = sidecar_oid(&repo, &row, "transcript/claude_code.jsonl.003");
+    assert_eq!(first, second);
+    assert_ne!(first, last);
+    let oids = [first.as_str(), last.as_str()];
+    assert!(repo.object_index_rows(&oids).await.is_empty());
+    let report = repo.doctor_json(true);
+    assert_eq!(findings(&report).len(), 1, "{report}");
+    assert_eq!(
+        findings(&report)[0]["inconsistency_type"],
+        json!("missing_object_index")
+    );
+    assert_eq!(findings(&report)[0]["repaired"], json!(true));
+    let actual = repo.object_index_rows(&oids).await;
+    assert_eq!(actual.len(), 2);
+    assert!(actual.iter().all(|item| item.1 == "agent_transcript"));
+    assert_store_clean(&repo.doctor_json(true));
+}
+
 /// DELETE the `object_index` rows of E4 sidecar objects (manifest,
 /// lifecycle events, transcript): doctor detects `missing_object_index`
 /// and `--repair` re-inserts rows equal to the writer-enqueued baseline —
@@ -3444,7 +3474,7 @@ async fn class3_missing_sidecar_object_index_rows_reinserted() {
 /// Everything seeded for the v1 fixture checkpoint: object OIDs (for the
 /// byte-identity check) plus its catalog row.
 #[cfg(feature = "storage-sqlite")]
-struct V1Seed {
+struct DoctorSeed {
     checkpoint_id: String,
     object_oids: Vec<String>,
 }
@@ -3457,9 +3487,10 @@ struct V1Seed {
 /// traces commit with `Libra-*` trailers, the `reference` row, and the
 /// `agent_session` / `agent_checkpoint` rows the v1 writer would have
 /// written. Deliberately does NOT seed `object_index` rows — legacy-v1
-/// checkpoints are exempt from class 3 too.
+/// checkpoints are exempt from class 3 too. With `shared_parts`, replace
+/// the v1 transcript tree with an E5 fixture that needs class 3 repair.
 #[cfg(feature = "storage-sqlite")]
-fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
+fn seed_doctor_fixture(repo: &DoctorRepo, shared_parts: bool) -> DoctorSeed {
     let libra_dir = repo.repo.join(".libra");
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join(
         "tests/fixtures/agent_checkpoints/v1_claude_code/85/ae75d2-4c53-465a-b890-a9f861a50cc7",
@@ -3495,25 +3526,47 @@ fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
         libra::utils::object::write_git_object(&libra_dir, "tree", &data)
             .expect("write fixture tree")
     };
-    // v1 inner layout: metadata.json + transcript/<provider> (no
-    // extension), and crucially NO manifest.json.
-    let transcript_tree = write_tree(vec![TreeItem::new(
+    let mut inner = vec![TreeItem::new(
         TreeItemMode::Blob,
-        transcript_oid,
-        "claude_code".to_string(),
-    )]);
-    let inner_tree = write_tree(vec![
-        TreeItem::new(
+        metadata_oid,
+        "metadata.json".into(),
+    )];
+    let transcript_tree = if shared_parts {
+        let tail = write_blob(b"{}\n");
+        let mut parts = Vec::new();
+        let mut entries = Vec::new();
+        for (index, oid) in [transcript_oid, transcript_oid, tail]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("claude_code.jsonl.{:03}", index + 1);
+            parts.push(
+                json!({"path":format!("transcript/{name}"),"oid":oid.to_string(),
+                 "byte_len":if oid == tail { 3 } else {transcript_bytes.len()}}),
+            );
+            entries.push(TreeItem::new(TreeItemMode::Blob, oid, name));
+        }
+        let manifest = json!({"schema_version":1,"checkpoint_id":checkpoint_id,
+            "entries":{"transcript":{"path":"transcript/claude_code.jsonl","byte_len":transcript_bytes.len()*2+3,"chunked":true,"parts":parts}}});
+        inner.push(TreeItem::new(
             TreeItemMode::Blob,
-            metadata_oid,
-            "metadata.json".to_string(),
-        ),
-        TreeItem::new(
-            TreeItemMode::Tree,
-            transcript_tree,
-            "transcript".to_string(),
-        ),
-    ]);
+            write_blob(&serde_json::to_vec(&manifest).unwrap()),
+            "manifest.json".into(),
+        ));
+        write_tree(entries)
+    } else {
+        write_tree(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            transcript_oid,
+            "claude_code".into(),
+        )])
+    };
+    inner.push(TreeItem::new(
+        TreeItemMode::Tree,
+        transcript_tree,
+        "transcript".into(),
+    ));
+    let inner_tree = write_tree(inner);
     let prefix_tree = write_tree(vec![TreeItem::new(
         TreeItemMode::Tree,
         inner_tree,
@@ -3552,7 +3605,7 @@ fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
     let commit_oid = libra::utils::object::write_git_object(&libra_dir, "commit", &commit_data)
         .expect("write fixture commit");
 
-    V1Seed {
+    DoctorSeed {
         checkpoint_id,
         object_oids: vec![
             metadata_oid.to_string(),
@@ -3568,7 +3621,7 @@ fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
 }
 
 #[cfg(feature = "storage-sqlite")]
-async fn seed_v1_rows(repo: &DoctorRepo, seed: &V1Seed) {
+async fn seed_doctor_rows(repo: &DoctorRepo, seed: &DoctorSeed) {
     let session_id = "claude__fixture-v1-claude";
     let root_tree = &seed.object_oids[6];
     let commit_oid = &seed.object_oids[7];
@@ -3623,8 +3676,8 @@ async fn seed_v1_rows(repo: &DoctorRepo, seed: &V1Seed) {
 #[tokio::test]
 async fn legacy_v1_fixture_classified_and_never_repaired() {
     let repo = DoctorRepo::init();
-    let seed = seed_v1_fixture(&repo);
-    seed_v1_rows(&repo, &seed).await;
+    let seed = seed_doctor_fixture(&repo, false);
+    seed_doctor_rows(&repo, &seed).await;
 
     // A real v2 checkpoint on top — the writer splices onto the v1 parent,
     // proving mixed v1/v2 chains classify correctly.
