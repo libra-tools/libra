@@ -4133,10 +4133,10 @@ async fn collect_reachable_objects_redb(
         })?
     {
         if let Some(oid) = journal.pre_view_oid.as_deref() {
-            walk_strict_oid("operation_journal", "pre_view_oid", oid, &mut reachable)?;
+            walk_v2_view_oid("operation_journal", "pre_view_oid", oid, &mut reachable)?;
         }
         if let Some(oid) = journal.target_view_oid.as_deref() {
-            walk_strict_oid("operation_journal", "target_view_oid", oid, &mut reachable)?;
+            walk_v2_view_oid("operation_journal", "target_view_oid", oid, &mut reachable)?;
         }
     }
 
@@ -4346,6 +4346,22 @@ async fn collect_reachable_objects_redb(
             CliError::fatal(format!("failed to open metadata store for GC roots: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
+    let parents = crate::internal::ai::capture::pending::gc_parent_roots_with_store(
+        &*meta_store,
+        repo_id.as_deref(),
+    )
+    .await
+    .map_err(|_| {
+        CliError::fatal("capture recovery headers cannot be trusted while computing GC roots; run 'libra agent doctor'")
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    for parent in parents {
+        let hash = parse_object_hash(&parent).ok_or_else(|| {
+            CliError::fatal("capture recovery parent proof is invalid")
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let inflight_rows = meta_store
         .list_metadata_scope(crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str())
@@ -5620,7 +5636,7 @@ async fn collect_registered_store_roots<C: sea_orm::ConnectionTrait>(
             "operation_journal",
             "SELECT pre_view_oid, target_view_oid FROM operation_journal",
             &["pre_view_oid", "target_view_oid"],
-            CellMode::StrictOid,
+            CellMode::V2View,
         ),
         (
             "change_revision",

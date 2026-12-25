@@ -3602,6 +3602,19 @@ pub trait MetadataStore: Send + Sync {
     /// List every entry in `scope` across all targets ordered by `(target ASC, key ASC)`.
     async fn list_metadata_scope(&self, scope: &str) -> StorageResult<Vec<MetadataEntryRecord>>;
 
+    /// Read small metadata records from one snapshot. Reject excess records
+    /// and oversized values before materializing the result.
+    async fn list_metadata_scopes_bounded(
+        &self,
+        _scopes: &[&str],
+        _max_rows: usize,
+        _max_bytes: usize,
+    ) -> StorageResult<Vec<MetadataEntryRecord>> {
+        Err(StorageBackendError::BackendInternal {
+            detail: "bounded metadata reads are unavailable on this store".into(),
+        })
+    }
+
     /// Delete every entry for `(scope, target)` and return the removed count.
     async fn delete_metadata_target(&self, scope: &str, target: &str) -> StorageResult<u64>;
 
