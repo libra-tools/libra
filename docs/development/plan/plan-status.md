@@ -1605,7 +1605,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
-| [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md) | Transcript 快照分片复用 | 实施中 | 2026-12-22 17:39:00 UTC · FIX-LTS-01 本地 0.30.811 通过 C 组第 ①–⑤ 步及升版后的 Claude R2 复审，已补齐 D 门记录。尚未安装、签推或发布。FIX-LTS-02、LTS-01 仍受阻。R2 仅覆盖原方案，v0.3 前置卡单独评审。 |
+| [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md) | Transcript 快照分片复用 | 实施中 | 2026-12-24 22:29:56 UTC · v0.8 · FIX-LTS-01 已发布 v0.30.811，FIX-LTS-02 在 0b0f98b33 上完成 v0.30.812 本地安装与验收。远端验收待执行。R2 仅覆盖原方案，v0.3 前置卡单独评审。 |
 | [`issues/1268.md`](issues/1268.md) | Git 兼容（`checkout` 非法组合与 path 冲突诊断） | 实施中 | **2026-12-19 07:37:39 UTC：** 单卡 `I1268-01` 为 `in-progress`，Acceptance 为空；基线固定 `2408fe88ddaf981e21289545dc8ced0510aa872b`。已用 Git `2.52.0.windows.1` 独立 scratch 仓库实测 detach+paths、orphan+tracking、track/branch+paths 与非法 `-b`/`-B` start-point 的 exit/stdout/stderr 及全状态不变；本地实现与 focused/Cargo/build/全量验证由主 Agent 串行核对，未提交、未发布、未验收。 |
 | [`plan-20261129-release-channel-split.md`](plan-20261129-release-channel-split.md) | 发行通道拆分（SQLite 默认 `stable` / Redb `beta`，方案 A） | 已收口 | **2026-11-29 15:17:42 UTC 全计划正式收口（`26/26` 活动卡全部 `done / complete`）：** `DEP-CH-01`/`CH-01`/`CH-01b`（`../libra-backend` `cf` `0fdeba4` + `9886a98`、Vitest 51/51、Workers Builds `141293683446` & `141391451054` `success`）、`CH-03`..`CH-07c`（`v0.30.754`/`v0.30.758`/`v0.30.759`）、`REL-CH-01`（`CH-08`/`CH-09`/`CH-09b` → `CH-10` 首版双通道同 tag 发布 **`v0.30.767`**，`release.yml` Run `46271175724` 全部 9 Job `success`）及 Phase 3（`CH-11`/`CH-11c`/`CH-11b`/`CH-12`：线上双 manifest Ed25519 验签 `stable` rev `279` / `beta` rev `1`、4 平台 SHA-256 互异、实机双通道安装与双向切换全绿、4 个官网文档页 HTTP 200）全部完成并通过 Codex `PASS`；终态纯文档提交 D 组 CI 按 `v2.14` 预登记协议于下次例行同步补记。 |
 | [`plan-20261121-redb-storage-concurrency.md`](plan-20261121-redb-storage-concurrency.md) | `v2.16` | **已收口（154 / 154 卡）** | 154 卡（Track A 114 + Track B 40） | **全计划 154 / 154 卡 100% 完成！** Track A 114/114 + Track B 40/40（`REL-RB-01` 146 生产文件接线 + `syn 2.0` 全树 AST 审计守卫 0 违规、`RB-31`/`RB-31b` 显式 SQLite 锁定 + 全量 `compat-redb-queue` + 双 `keyring` CI、`RB-32`/`RB-32b` 双后端 `libra` + 无 `keyring` `libra-migrate` 协同打包与切前审计、`REL-RB-03` 运行时默认切 Redb + 仓库/配置/活 Spool 双向 SQLite 回退与文档同步、`REL-RB-02` `Cargo.toml` 默认 Feature 切至 `["storage-redb", "storage-queue"]` 与最终默认+`keyring` 全 4 路径拒收审计）全部验证通过并推送 `main`（`v0.30.592`；外部网站仓库 `/Volumes/Sea/libra-backend` 未挂载于本 Linux 主机，按实留证） |
@@ -1877,17 +1877,19 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ### [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md)（Transcript 快照分片复用）
 
-2026-12-22 17:39:00 UTC · FIX-LTS-01 本地 0.30.811 通过 C 组第 ①–⑤ 步及升版后的 Claude R2 复审，已补齐 D 门记录。尚未安装、签推或发布。FIX-LTS-02、LTS-01 仍受阻。R2 仅覆盖原方案，v0.3 前置卡单独评审。
+2026-12-24 22:29:56 UTC · v0.8 · FIX-LTS-01 已发布 v0.30.811，FIX-LTS-02 在 0b0f98b33 上完成 v0.30.812 本地安装与验收。远端验收待执行。R2 仅覆盖原方案，v0.3 前置卡单独评审。
 
 **R2 冻结回执** · 2026-12-22 08:23:26 UTC · 本仓计划 SHA-256 `12c4c47bc0fbe7ab145c259225178fdd4842c17527143f545e8e312cd1befdfd`。三位独立审阅者分别复核三份计划，存储与资源预算 PASS、接口与会话归属 PASS、跨仓依赖及全链路验收设计 PASS。R1 问题已关闭。三仓 25 卡依赖无环，容量基准与双端查询契约已比对。结论限上述冻结正文，不代表联调或发布通过。
 
 | 卡片 | 目标 | 前置 | Lifecycle / Acceptance |
 |---|---|---|---|
-| FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | in-progress / locally-accepted |
-| FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | blocked / 空 |
+| FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | done / complete |
+| FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
 | LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | blocked / 空 |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | pending / 空 |
-| LTS-03 | 切换新写入的物理布局 | LTS-02 | pending / 空 |
+| FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
+| FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
+| LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
 

@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> v0.3 · R2 原方案已通过，新增两张独立前置修复卡 · 2026-12-22 17:39:00 UTC · FIX-LTS-01 本地 0.30.811 通过 C 组第 ①–⑤ 步及升版后的 Claude R2 复审，已补齐 D 门记录。尚未安装、签推或发布。FIX-LTS-02、LTS-01 仍受阻。
+> 2026-12-24 22:29:56 UTC · v0.8 · FIX-LTS-01 已发布 v0.30.811，FIX-LTS-02 在 0b0f98b33 上完成 v0.30.812 本地安装与验收。远端验收待执行。
 
 ## 使用规则
 
@@ -53,10 +53,15 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | 2026-12-22 10:31:02 UTC | 本地专项 | LTS-01..05 已实现，8 组归档、816 份快照及回退专项通过。全量基线与发布门未完成。 |
 | 2026-12-22 12:11:53 UTC | 资格验证 | 基线更新到 486e9d2。增补真实阈值及旧读者 408 份回放。 |
 | 2026-12-22 17:15:19 UTC | v0.3 | ER-10、ER-13 对两项独立基线失败登记 FIX-LTS-01、FIX-LTS-02，阻塞 LTS-01，后续沿原依赖链发布。 |
+| 2026-12-24 14:28:12 UTC | v0.4 | 纳入上游 #1316 及 Windows 测试更新。补列 FIX-LTS-02 官网页、FIX-LTS-02 与 LTS-03 的兼容矩阵、LTS-04 测试索引与 LTS-05 测试索引和串行登记表，保持七张独立卡的依赖和发布边界。 |
+| 2026-12-24 14:37:02 UTC | v0.5 | ER-05 R1 发现重复 OID 误报。LTS-03 同步处理同一物理布局的 doctor 校验与索引修复，新增 1 个生产落点、1 个生产文件及 2 项验证，维持原依赖及独立发布边界。 |
+| 2026-12-24 14:42:47 UTC | v0.6 | ER-05、G-03 复核后拆出 FIX-LTS-03，使用独立构造的旧协议归档。复核各卡验收与验证计数，更新对应写集和前置条件。 |
+| 2026-12-24 15:26:50 UTC | v0.7 | 根据 ER-05 R4 评审拆出 FIX-LTS-04，先阻止 GUI 拼接缺片正文。补充 FIX-LTS-02 跨版本验证和独立 Git 对象目录的重建说明。 |
+| 2026-12-24 16:31:58 UTC | v0.8 | 固定 `0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`。按 #1346 保留测试套件合并、显式目标和文档更新，调整 FIX-LTS-03 的验证命令与测试索引；已合入的 FIX-LTS-01 保留当时验证记录。 |
 
 ## 适用范围与成功定义
 
-仅改变脱敏后的物理分片与配套测试。以唯一正文放大率、旧读者兼容性和 Git 恢复为准，API 展示由 MTS 与 TUI 验收。
+快照功能改变脱敏后的物理分片。独立前置卡处理构建、跨平台兼容以及旧协议下已有的 doctor 分片核验问题。以唯一正文放大率、旧读者兼容性和 Git 恢复为准，API 展示由 MTS 与 TUI 验收。
 
 ## 全局工程约束
 
@@ -76,7 +81,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 ### 发布分组与并发窗口
 
-本轮发布者为主协调 Codex，负责唯一版本窗口、签名、PR、发布与远端验收。按表内顺序串行，FIX-LTS-01 → FIX-LTS-02 → LTS-01。LTS-01 同时显式依赖两张前置卡。合并候选的先行测试仅为资格证据，后续各卡须独立通过 A/B、评审和 C/D。前置修复完成前，LTS-01 保持 blocked。每卡发版前核对上游版本及三处版本面，补丁号加一，工具链刷新锁文件。签名检查依次读取 commit.gpgSign、vault.signing，提交使用 `libra commit -S -s`。
+本轮发布者为主协调 Codex，负责唯一版本窗口、签名、PR、发布与远端验收。按表内顺序串行，FIX-LTS-01 → FIX-LTS-02 → LTS-01 → LTS-02 → FIX-LTS-03 → FIX-LTS-04 → LTS-03 → LTS-04 → LTS-05。LTS-01 同时显式依赖两张前置卡。合并候选的先行测试仅为资格证据，后续各卡须独立通过 A/B、评审和 C/D。前置修复完成前，LTS-01 保持 blocked。每卡发版前核对上游版本及三处版本面，补丁号加一，工具链刷新锁文件。签名检查依次读取 commit.gpgSign、vault.signing，提交使用 `libra commit -S -s`。
 
 **各独立卡远端门。** 每卡推送独立 feature 分支，PR 同一 head SHA 的 `base.yml`（format、clippy、redundancy、test 与 compat-redb-queue 各分片和汇总）与 `codeql.yml`（analyze）按实际条件检查，通过后 squash 合并，验证 merge SHA 的 main push 运行。对 merge SHA 用 `gh release create` 创建对应版本，核实 `release.yml` 的 v* tag push 及适用 build-and-upload、upload-install-scripts、update-homebrew-tap、verify-homebrew-formula、request-stable-manifest 或 request-beta-manifest。检查 R2/CDN 下载、版本与 Homebrew 证据。未触发或取消不计成功，按适用条件记录跳过。已发布失败只前滚。以上远端证据逐卡绑定，不由本地合并候选代替。
 
@@ -92,11 +97,13 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 | 任务 | 交付 | 前置 | Lifecycle / Acceptance |
 |---|---|---|---|
-| FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | in-progress / locally-accepted |
-| FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | blocked / 空 |
+| FIX-LTS-01 | 恢复 Windows LFS 测试目标编译 | none | done / complete |
+| FIX-LTS-02 | 原生 Git changed-path v1 的平台互操作 | FIX-LTS-01 | in-progress / locally-accepted |
 | LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | blocked / 空 |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | pending / 空 |
-| LTS-03 | 切换新写入的物理布局 | LTS-02 | pending / 空 |
+| FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | pending / 空 |
+| FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
+| LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
 
@@ -107,24 +114,26 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 | 任务 | type | axis | recovery | complete | self-contained | AC | VER | landing / prod-files | scope | deps | writeset | release | split-from | exception |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | FIX-LTS-01 | implementation | 恢复 Windows LFS 测试目标编译 | 回退测试 crate 属性 | yes | yes | 2/8 | 2/8 | 0 / 0 | S | none | 串行 | independent | N/A | N/A |
-| FIX-LTS-02 | implementation | Git v1 平台互操作 | 重建提交图 | yes | yes | 3/8 | 3/8 | 1 / 1 | S | FIX-LTS-01 | 串行 | independent | N/A | N/A |
+| FIX-LTS-02 | implementation | Git v1 平台互操作 | 重建提交图 | yes | yes | 8/8 | 3/8 | 1 / 1 | S | FIX-LTS-01 | 串行 | independent | N/A | N/A |
 | LTS-01 | implementation | 冻结旧布局与成本基线 | 恢复旧写入策略并复测混合历史 | yes | yes | 4/8 | 1/8 | 0 / 0 | M | FIX-LTS-01,FIX-LTS-02 | 串行 | independent | N/A | N/A |
 | LTS-02 | implementation | 实现行边界分片策略 | 恢复旧写入策略并复测混合历史 | yes | yes | 6/8 | 1/8 | 0 / 0 | M | LTS-01 | 序列化于 LTS-01 | independent | N/A | N/A |
-| LTS-03 | implementation | 切换新写入的物理布局 | 恢复旧写入策略并复测混合历史 | yes | yes | 7/8 | 1/8 | 1 / 2 | M | LTS-02 | 序列化于 LTS-02 | independent | N/A | N/A |
-| LTS-04 | implementation | 验证旧读者与共享对象生命周期 | 恢复旧写入策略并复测混合历史 | yes | yes | 6/8 | 3/8 | 0 / 0 | M | LTS-03 | 序列化于 LTS-03 | independent | N/A | N/A |
-| LTS-05 | implementation | 验证 Mega2 归档成本与恢复 | 恢复旧写入策略并复测混合历史 | yes | yes | 7/8 | 3/8 | 0 / 0 | M | LTS-04,DEP-LTS-01 | 序列化于 LTS-04 | independent | N/A | N/A |
+| FIX-LTS-03 | implementation | doctor 共享分片核验 | 恢复旧校验并暂停相关修复 | yes | yes | 8/8 | 3/8 | 1 / 1 | S | LTS-02 | 串行 | independent | LTS-03 | N/A |
+| FIX-LTS-04 | implementation | GUI 缺片正文处理 | 恢复原 GUI 读取逻辑 | yes | yes | 3/8 | 1/8 | 1 / 1 | S | FIX-LTS-03 | 串行 | independent | LTS-03 | N/A |
+| LTS-03 | implementation | 切换新写入的物理布局 | 恢复旧写入策略并复测混合历史 | yes | yes | 8/8 | 2/8 | 1 / 2 | M | LTS-02,FIX-LTS-03,FIX-LTS-04 | 序列化于 FIX-LTS-04 | independent | N/A | N/A |
+| LTS-04 | implementation | 验证旧读者与共享对象生命周期 | 恢复旧写入策略并复测混合历史 | yes | yes | 8/8 | 3/8 | 0 / 0 | M | LTS-03 | 序列化于 LTS-03 | independent | N/A | N/A |
+| LTS-05 | implementation | 验证 Mega2 归档成本与恢复 | 恢复旧写入策略并复测混合历史 | yes | yes | 8/8 | 3/8 | 0 / 0 | M | LTS-04,DEP-LTS-01 | 序列化于 LTS-04 | independent | N/A | N/A |
 
 ### Task FIX-LTS-01: 恢复 Windows LFS 测试目标编译
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / locally-accepted
+**Lifecycle / Acceptance:** done / complete
 
 **Description:** 仅放宽测试 crate 的编译期递归深度上限，保留原测试逻辑及所有断言。
 
 **Out of scope:** 不改 LFS 生产路径、全局编译参数、测试筛选器和线程栈。
 
-**Current evidence:** 基线 486e9d2 的 tests/windows_lfs_test.rs:837 使用多线程 tokio 测试，Rust 1.99.1 的类型查询需要 130 层，超过默认 128。
+**Current evidence:** 基线 486e9d2 的 tests/windows_lfs_test.rs:837 使用多线程 tokio 测试，Rust 1.99.1 的类型查询需要 130 层，超过默认 128。下列已勾选项为 #1316 合入时的历史证据。#1346 后递归上限由 misc_core_suite 承载；在新基线复验用 `cargo test --test misc_core_suite windows_lfs_test::`、`cargo nextest run --test misc_core_suite -E 'test(windows_lfs_test::)'`。安装烟测改用 `cargo test --test misc_core_suite install_smoke_test::`。
 
 **Acceptance criteria:**
 
@@ -174,7 +183,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** blocked / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 按目标平台 C char 符号规则生成新 v1 过滤器，并兼容旧图。
 
@@ -184,15 +193,20 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Acceptance criteria:**
 
-- [ ] 固定 signed 与 unsigned 两个 Git 2.56.0 的 v1 向量，原生平台输出与其参考编码一致。
-- [ ] 接受两种 v1 旧数据，每个过滤器的全部路径须匹配同一编码。拒绝错标 v2 的 signed 样本。
-- [ ] Linux arm64 的原生 Git 能读取新图上的 café 路径，单层、分层与损坏校验均通过。
+- [x] 支持 Git 2.56.0 signed v1 黄金向量。
+- [x] 支持 Git 2.56.0 unsigned v1 黄金向量。
+- [x] 新 v1 输出等于目标 ABI 的参考向量。
+- [x] v1 校验要求一个过滤器的所有路径匹配同一编码。
+- [x] 拒绝错标 v2 的 signed 样本。
+- [x] Linux arm64 原生 Git 能在单层新图上读取 café 历史。
+- [x] 分层图通过原生校验。
+- [x] 损坏图校验失败。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p libra --lib bloom_filter_bytes_match_git_v1_reference_vectors`
-- [ ] `source .env.test && cargo test --test command_test command::commit_graph_test`
-- [ ] `source .env.test && cargo nextest run -p libra -E 'test(bloom_filter_bytes_match_git_v1_reference_vectors) | test(command::commit_graph_test::)'`
+- [x] `source .env.test && cargo test -p libra --lib bloom_filter_bytes_match_git_v1_reference_vectors`
+- [x] `source .env.test && cargo test --test command_test command::commit_graph_test`
+- [x] `source .env.test && cargo nextest run -p libra -E 'test(bloom_filter_bytes_match_git_v1_reference_vectors) | test(command::commit_graph_test::)'`
 
 **Full-suite trigger:** none，I 限于 commit-graph 私有逻辑、同模块测试及文档。
 
@@ -200,13 +214,13 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Deliverables:** N/A
 
-**Implementation write set:** src/command/commit_graph.rs、docs/commands/commit-graph.md、docs/commands/zh-CN/commit-graph.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+**Implementation write set:** src/command/commit_graph.rs、docs/commands/commit-graph.md、docs/commands/zh-CN/commit-graph.md、../libra-backend/apps/tanstack-app/content/docs/commands/commit-graph.en.md、COMPATIBILITY.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
 
 **Release write set:** Inherited
 
 **Files likely touched:** src/command/commit_graph.rs、docs/commands/commit-graph.md、docs/commands/zh-CN/commit-graph.md
 
-**Docs and compatibility impact:** 补充跨 ABI 的重新生成步骤，按 ER-06a 核对并同步 cf 上的命令页。
+**Docs and compatibility impact:** docs/commands/commit-graph.md 和 docs/commands/zh-CN/commit-graph.md 补充跨 ABI 的重新生成步骤，COMPATIBILITY.md 登记跨平台兼容限制。按 ER-06a 核对并同步 cf 上的 ../libra-backend/apps/tanstack-app/content/docs/commands/commit-graph.en.md。既有命令、选项和错误码保持不变。
 
 **Rollback mode:** revert
 
@@ -226,7 +240,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **D 门:** 执行“各独立卡远端门”。本卡 feature PR 的 head SHA 与 main push 的 merge SHA 分别核对 base.yml 全部分片与汇总、CodeQL analyze 两个矩阵项。对该 merge SHA 执行 gh release create，按本卡版本 tag 核对 release.yml 的适用构建、上传、分发和下载验证。
 
-**Granularity:** `type=implementation; axis=Git v1 平台互操作; recovery=重建提交图; complete=yes; self-contained=yes; AC=3/8; VER=3/8; landing=1; prod-files=1; scope=S; deps=FIX-LTS-01; writeset=串行; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=Git v1 平台互操作; recovery=重建提交图; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=S; deps=FIX-LTS-01; writeset=串行; release=independent; split-from=N/A; exception=N/A`
 
 ### Task LTS-01: 冻结旧布局与成本基线
 
@@ -352,6 +366,126 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Granularity:** `type=implementation; axis=实现行边界分片策略; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=6/8; VER=1/8; landing=0; prod-files=0; scope=M; deps=LTS-01; writeset=序列化于 LTS-01; release=independent; split-from=N/A; exception=N/A`
 
+### Task FIX-LTS-03: 修复共享分片的 doctor 核验
+
+**Task type:** implementation
+
+**Lifecycle / Acceptance:** pending / 空
+
+**Description:** 在 E5 树中逐位置核对分片声明，按唯一对象修复索引。
+
+**Out of scope:** 不切换写入布局，不重写历史，不调整导出格式。
+
+**Current evidence:** doctor.rs 原先把同一角色内重复出现的 OID 视为损坏，且按 OID 合并修复目标后丢失另一角色的树证据。旧版 E5 多片归档也能表示重复内容。
+
+**Acceptance criteria:**
+
+- [ ] 同一正文对象在不同位置合法复用。
+- [ ] 重复路径被拒绝。
+- [ ] 路径对应的 OID 与树不符时拒绝修复。
+- [ ] 次序错乱的分片声明被拒绝。
+- [ ] 未声明的分片使核验失败。
+- [ ] 生命周期与正文内容相同时保留两种树角色的核验证据。
+- [ ] 合成 E5 归档按唯一 OID 补齐索引。
+- [ ] 第二次修复不再写入索引。
+- [ ] ER-06 逐文件验收下列文档同步。
+
+**Verification:**
+
+- [ ] `cargo test -p libra --lib snapshot_doctor_binds_each_shared_part_to_one_tree_leaf`
+- [ ] `cargo test -p libra --lib shared_empty_blob_object_index_priority_is_deterministic_and_sticky`
+- [ ] `cargo test --test agent_ai_suite agent_doctor_repair_test::`
+
+**Full-suite trigger:** T-5 明确执行全量，覆盖共享对象索引修复。
+
+**Dependencies:** LTS-02
+
+**Deliverables:** N/A
+
+**Implementation write set:** src/command/agent/doctor.rs、tests/agent_doctor_repair_test.rs、tests/INDEX.md、docs/commands/agent.md、docs/commands/zh-CN/agent.md、docs/development/tracing/agent.md、COMPATIBILITY.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+
+**Release write set:** Inherited
+
+**Files likely touched:** src/command/agent/doctor.rs、tests/agent_doctor_repair_test.rs、tests/INDEX.md
+
+**Docs and compatibility impact:** docs/commands/agent.md、docs/commands/zh-CN/agent.md、docs/development/tracing/agent.md、COMPATIBILITY.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md。登记旧版误报与升级后复查步骤。未增加命令选项或错误码。
+
+**Rollback mode:** revert
+
+**Migration and rollback:** 保留现有对象与索引，恢复旧核验逻辑后暂停对含重复分片的快照做自动修复，发布后前滚修正。
+
+**Security and privacy:** 保持内容无关诊断，仅从树中存在的对象推导修复目标。
+
+**Performance budget:** 沿用 4096 项声明、树条目及对象上限，仅保存路径和对象标识，无正文副本。
+
+**Estimated scope:** S
+
+**Version increment:** patch
+
+**Release boundary:** independent
+
+**C/D coverage from:** self
+
+**D 门:** 执行“各独立卡远端门”，核对本卡 PR、main、tag 和分发结果。
+
+**Granularity:** `type=implementation; axis=doctor 共享分片核验; recovery=恢复旧校验并暂停相关修复; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=S; deps=LTS-02; writeset=串行; release=independent; split-from=LTS-03; exception=N/A`
+
+### Task FIX-LTS-04: 拒绝在 GUI 中拼接缺片正文
+
+**Task type:** implementation
+
+**Lifecycle / Acceptance:** pending / 空
+
+**Description:** 读取会话详情时，只要当前快照在读取上限内有正文分片无法读取，就放弃该快照的正文，沿用现有的历史快照和生命周期事件回退路径。
+
+**Out of scope:** 不改写入布局、CLI 导出、事件解析、界面控件、读取上限或索引。
+
+**Current evidence:** R4 复审发现 session_detail.rs 在读取失败后继续拼接后文。旧版多片归档也可能出现该问题，新布局使较短正文也能触发此路径。
+
+**Acceptance criteria:**
+
+- [ ] 合成旧协议三位置归档中间对象缺失时，正文读取返回空结果。
+- [ ] 恢复中间对象后，按原顺序读取全部三条记录，首尾重复对象保留两次。
+- [ ] 恢复后的完整正文未标记截断。
+
+**Verification:**
+
+- [ ] `cargo test -p libra-gui --lib data::session_detail::tests`
+
+**Full-suite trigger:** none，改动仅涉及 GUI 私有读取函数及同模块测试。
+
+**Dependencies:** FIX-LTS-03
+
+**Deliverables:** N/A
+
+**Implementation write set:** crates/libra-gui/src/data/session_detail.rs、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+
+**Release write set:** Inherited
+
+**Files likely touched:** crates/libra-gui/src/data/session_detail.rs
+
+**Docs and compatibility impact:** N/A，恢复现有完整正文语义，沿用历史快照来源标记，不改变命令、归档格式或公开接口。
+
+**Rollback mode:** revert
+
+**Migration and rollback:** 无数据迁移。恢复原 GUI 读取逻辑后，应避免用缺片归档的会话详情核对完整正文，修复后前滚。
+
+**Security and privacy:** 不写入归档，不展示缺片两侧拼接出的内容或原始对象读取错误。
+
+**Performance budget:** 沿用 4 MiB 正文读取上限，遇到首个读取错误即返回，不增加对象读取次数。
+
+**Estimated scope:** S
+
+**Version increment:** patch
+
+**Release boundary:** independent
+
+**C/D coverage from:** self
+
+**D 门:** 执行“各独立卡远端门”，核对本卡 PR、main、tag 和分发结果。
+
+**Granularity:** `type=implementation; axis=GUI 缺片正文处理; recovery=恢复原 GUI 读取逻辑; complete=yes; self-contained=yes; AC=3/8; VER=1/8; landing=1; prod-files=1; scope=S; deps=FIX-LTS-03; writeset=串行; release=independent; split-from=LTS-03; exception=N/A`
+
 ### Task LTS-03: 切换新写入的物理布局
 
 **Task type:** implementation
@@ -371,9 +505,10 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 **Acceptance criteria:**
 
 - [ ] 单片使用 oid
-- [ ] 多片按序声明路径与实际字节数
+- [ ] 多片声明与按原顺序生成的 (path, oid, byte_len) 元组序列逐项相等
 - [ ] 逻辑内容哈希与旧策略逐字节一致
-- [ ] 中间改写和截短后不引用过期尾部
+- [ ] 中间改写后不引用过期尾部
+- [ ] 截短后不引用过期尾部
 - [ ] 重复 OID 保留所有逻辑位置
 - [ ] 注入写失败后无半成品 ref
 - [ ] 敏感标记跨分片边界仍不落盘
@@ -381,21 +516,22 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Verification:**
 
-- [ ] `cargo build --bin libra && cargo test -p libra-ai --lib snapshot_writer`
+- [ ] `cargo build --bin libra`
+- [ ] `cargo test -p libra-ai --lib snapshot_writer`
 
 **Full-suite trigger:** T-5 存储及读取路径显式全量
 
-**Dependencies:** LTS-02 交付的「实现行边界分片策略」验收结果。
+**Dependencies:** LTS-02，FIX-LTS-03，FIX-LTS-04。
 
 **Deliverables:** N/A
 
-**Implementation write set:** crates/libra-ai/src/history.rs、crates/libra-ai/src/traces.rs、docs/development/tracing/agent.md、docs/commands/agent.md、docs/commands/zh-CN/agent.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+**Implementation write set:** crates/libra-ai/src/history.rs、crates/libra-ai/src/traces.rs、docs/development/tracing/agent.md、docs/commands/agent.md、docs/commands/zh-CN/agent.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md、COMPATIBILITY.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
 
 **Release write set:** Inherited
 
 **Files likely touched:** crates/libra-ai/src/history.rs、crates/libra-ai/src/traces.rs
 
-**Docs and compatibility impact:** docs/development/tracing/agent.md、docs/commands/agent.md、docs/commands/zh-CN/agent.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md。校对本卡行为、限制和兼容说明。
+**Docs and compatibility impact:** docs/development/tracing/agent.md、docs/commands/agent.md、docs/commands/zh-CN/agent.md、../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md、COMPATIBILITY.md。校对本卡行为、限制和兼容说明。
 
 **Rollback mode:** revert
 
@@ -415,7 +551,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **D 门:** 执行“各独立卡远端门”。本卡 feature PR 的 head SHA 与 main push 的 merge SHA 分别核对 base.yml 全部分片与汇总、CodeQL analyze 两个矩阵项。对该 merge SHA 执行 gh release create，按本卡版本 tag 核对 release.yml 的适用构建、上传、分发和下载验证。
 
-**Granularity:** `type=implementation; axis=切换新写入的物理布局; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=7/8; VER=1/8; landing=1; prod-files=2; scope=M; deps=LTS-02; writeset=序列化于 LTS-02; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=切换新写入的物理布局; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=2; scope=M; deps=LTS-02,FIX-LTS-03,FIX-LTS-04; writeset=序列化于 FIX-LTS-04; release=independent; split-from=N/A; exception=N/A`
 
 ### Task LTS-04: 验证旧读者与共享对象生命周期
 
@@ -435,7 +571,9 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Acceptance criteria:**
 
-- [ ] 新读者导出 v1、旧单片和旧多片黄金样本与预期逐字节一致
+- [ ] 新读者导出 v1 黄金样本与预期逐字节一致
+- [ ] 新读者导出旧单片黄金样本与预期逐字节一致
+- [ ] 新读者导出旧多片黄金样本与预期逐字节一致
 - [ ] 基线读者可读取新布局
 - [ ] 损坏分片不会返回成功的完整正文
 - [ ] 清理一个引用后仍可导出另一存活快照
@@ -454,11 +592,11 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Deliverables:** N/A
 
-**Implementation write set:** crates/libra-ai/src/history.rs、tests/command/agent_checkpoint_export_test.rs、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+**Implementation write set:** crates/libra-ai/src/history.rs、tests/command/agent_checkpoint_export_test.rs、tests/INDEX.md、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
 
 **Release write set:** Inherited
 
-**Files likely touched:** crates/libra-ai/src/history.rs、tests/command/agent_checkpoint_export_test.rs
+**Files likely touched:** crates/libra-ai/src/history.rs、tests/command/agent_checkpoint_export_test.rs、tests/INDEX.md
 
 **Docs and compatibility impact:** N/A，仅测试或内部对照，不调整公开接口。
 
@@ -480,7 +618,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **D 门:** 执行“各独立卡远端门”。本卡 feature PR 的 head SHA 与 main push 的 merge SHA 分别核对 base.yml 全部分片与汇总、CodeQL analyze 两个矩阵项。对该 merge SHA 执行 gh release create，按本卡版本 tag 核对 release.yml 的适用构建、上传、分发和下载验证。
 
-**Granularity:** `type=implementation; axis=验证旧读者与共享对象生命周期; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=6/8; VER=3/8; landing=0; prod-files=0; scope=M; deps=LTS-03; writeset=序列化于 LTS-03; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=验证旧读者与共享对象生命周期; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=0; prod-files=0; scope=M; deps=LTS-03; writeset=序列化于 LTS-03; release=independent; split-from=N/A; exception=N/A`
 
 ### Task LTS-05: 验证 Mega2 归档成本与恢复
 
@@ -500,7 +638,8 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Acceptance criteria:**
 
-- [ ] legacy 与 active 各自完成协议矩阵
+- [ ] legacy 完成协议矩阵
+- [ ] active 完成协议矩阵
 - [ ] 已发布 manifest 的每个 part 都是本流可见成员
 - [ ] fetch 后离线重组与原逻辑摘要一致
 - [ ] 重推相同 tip 不增加最终对象数
@@ -520,11 +659,11 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **Deliverables:** N/A
 
-**Implementation write set:** crates/libra-ai/src/history.rs、tests/command/agent_push_test.rs、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
+**Implementation write set:** crates/libra-ai/src/history.rs、tests/command/agent_push_test.rs、tests/INDEX.md、tests/SERIAL_REGISTRY.tsv、docs/development/plan/plan-20261222-traces-snapshot-reuse.md、docs/development/plan/plan-status.md
 
 **Release write set:** Inherited
 
-**Files likely touched:** crates/libra-ai/src/history.rs、tests/command/agent_push_test.rs
+**Files likely touched:** crates/libra-ai/src/history.rs、tests/command/agent_push_test.rs、tests/INDEX.md、tests/SERIAL_REGISTRY.tsv
 
 **Docs and compatibility impact:** N/A，仅测试或内部对照，不调整公开接口。
 
@@ -546,7 +685,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 
 **D 门:** 执行“各独立卡远端门”。本卡 feature PR 的 head SHA 与 main push 的 merge SHA 分别核对 base.yml 全部分片与汇总、CodeQL analyze 两个矩阵项。对该 merge SHA 执行 gh release create，按本卡版本 tag 核对 release.yml 的适用构建、上传、分发和下载验证。
 
-**Granularity:** `type=implementation; axis=验证 Mega2 归档成本与恢复; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=7/8; VER=3/8; landing=0; prod-files=0; scope=M; deps=LTS-04,DEP-LTS-01; writeset=序列化于 LTS-04; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=验证 Mega2 归档成本与恢复; recovery=恢复旧写入策略并复测混合历史; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=0; prod-files=0; scope=M; deps=LTS-04,DEP-LTS-01; writeset=序列化于 LTS-04; release=independent; split-from=N/A; exception=N/A`
 
 ## 测试矩阵
 
@@ -554,6 +693,7 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 |---|---|---|
 | 测试编译 | Rust 1.99.1，Windows LFS 测试 crate | 仅该目标放宽编译递归上限，六项通过 |
 | 提交图 | Git 2.56.0 v1 两种平台向量、错标 v2 | 原生读写和旧图校验正确 |
+| doctor | 合成 E5 多片重复对象、空生命周期与空正文 | 按路径与对象核验，按唯一 OID 修复索引 |
 | 正常追加 | 同一流内 S1 的 100 次追加，S2 穿插两个检查点 | S1 和 S2 的真实归属独立，按清单逐个还原 |
 | 边界 | 空、缺失、部分、无末尾换行、CRLF、多字节字符、长行、重复块 | 明确状态，不拼接不同快照，不截断字符 |
 | 旧新混合 | 旧单片、旧 50 MiB 多片、新多片、相同内容不同布局 | 对应快照的逻辑字节相等，允许 OID 不同 |
@@ -569,6 +709,8 @@ spike 提供本地验收证据即可进入承载点，D 门归属见卡片。无
 | FIX-LTS-02 | 兼容原生路径过滤器 | commit_graph_test | café 路径可读 |
 | LTS-01 | 冻结旧布局与成本基线 | snapshot_baseline | 空正文沿用单 Blob |
 | LTS-02 | 实现行边界分片策略 | snapshot_partition | 容量基准达到 ADR-LTS-02 |
+| FIX-LTS-03 | 逐片核验 | snapshot_doctor | 重复对象只修复一次 |
+| FIX-LTS-04 | GUI 缺片正文处理 | snapshot_gui | 中间对象缺失时不显示拼接正文 |
 | LTS-03 | 切换新写入的物理布局 | snapshot_writer | 敏感标记跨分片边界仍不落盘 |
 | LTS-04 | 验证旧读者与共享对象生命周期 | snapshot_compat | 同一测试库混写新旧布局可继续追加 |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | snapshot_roundtrip | 回退 writer 后仍可追加到原 stream |
@@ -623,6 +765,17 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 同步开发文档及中英文 agent 文档。网站同步前核验 libra-backend 的 VCS 类型与 cf 分支，按 ER-06a 逐文件登记。无 CLI、SQLite、公开错误码或新 test target 变化。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+- 2026-12-24 17:52:05 UTC · FIX-LTS-01。签名及 DCO 提交 a8511bb169666f87ad0ba61613a1041412429ba5，PR #1316 的 base.yml 51140315402 与 CodeQL 51140315195 通过。合并 cc7121d7264615a614b13e3a80ad5a84f86722fa，main 上 51238998794、51238998889 通过。v0.30.811 指向该合并，release.yml [51604679572](https://github.com/libra-tools/libra/actions/runs/51604679572) 第三次验证 9/9。头两次 Homebrew 验证因 macOS 队列没有分配运行器取消。在恢复后仅重跑验证 159604739808，未重复上传。两个安装器版本、stable 与 beta 各四个平台的下载长度及 SHA-256 均与各自清单一致。官网安装的 darwin-arm64 稳定版在四组真实身份链路上逐组通过 833177 B、7 页、同 tip 零新增对象复验。
+
+- 2026-12-24 22:29:56 UTC · FIX-LTS-02 升版后复测。版本一致性 2/2、安装脚本 2/2、参考向量 1/1、命令测试 5/5、nextest 6/6、格式、严格 Clippy 与 release 构建通过。隔离安装 0.30.812，SHA-256 为 b00c4cd3e1609152a2129cfa39c949a604371bb9ac198848c63f604393de6086。另有未改动的 session、grep 和 read_tree 构建警告及 block 依赖兼容提示。
+- 2026-12-24 17:52:05 UTC · FIX-LTS-02。0b0f98b33 独立树，版本面 2/2，misc_core_suite 的 Bash 与 PowerShell 7.7.1 冒烟 2/2，v1 参考向量 1/1、command::commit_graph_test 5/5、nextest 6/6，nightly fmt、全目标全特性 Clippy -D warnings 通过。Linux arm64 Git 2.56.0 读写 café，单文件、split replace、两层 split 均通过。旧版验证新图如预期报告 LBR-REPO-002，已同步两语说明与官网英文页，独立 Claude 及 Codex 复审通过。macOS 调试链接有 compact unwind 警告。未升版，未发布。
+
+- 2026-12-24 14:42:47 UTC · v0.5 本机 Claude R2 静态复审 PASS，记录子代理预算和标题时间两项 P2。交叉复审指出多角色共享 OID 证据丢失及独立验收计数超限。v0.6 改为按树角色保留证据，补测错序和共享空对象，并将 doctor 拆为独立前置修复。标题时间已同步，合并候选将另复测 8 秒子代理预算。
+
+- 2026-12-24 14:37:02 UTC · 本机 Claude R1 对合并候选补丁 `69bb46192d062f9dd4094e304990e5f1d6f12418801ab9d765a2d059923e60a5` 给出 FAIL。用修复前 256 KiB 候选、三个合成 Claude JSONL 记录 `[A,A,B]` 和真实 hook 重现。两个正文对象均已建立索引，doctor 仍报告 `missing_objects`。LTS-03 补充路径与对象一一核对及修复测试，待复验。
+
+- 2026-12-24 14:28:12 UTC · 隔离克隆 main `0de426ab9c9bdceb9cf7708f72029a26767f19fe`，保留 [#1316](https://github.com/libra-tools/libra/pull/1316) 的 `cc7121d7264615a614b13e3a80ad5a84f86722fa` 和后续 Windows 测试。顺序应用 FIX-LTS-02、LTS-01..05，合并候选用于本地回归。独立卡须按各自最终版本重新验收。
 
 - 2026-12-22 17:39:00 UTC · FIX-LTS-01 升版后本机 Claude R2 审查 `d07141344213b31309663d722213069e25141bc45b5ec0210c661645962badb4` 结论 PASS。随后仅按 P2 建议补齐各卡 D 门及索引中原 R2 回执的适用范围。
 

@@ -702,8 +702,22 @@ struct ParsedCommitGraphLayer {
     bloom_filters: Option<ParsedBloomFilters>,
 }
 
-fn murmur3_byte(b: u8, hash_version: u32) -> u32 {
-    if hash_version == BLOOM_HASH_VERSION_V1 {
+// Git v1 promoted plain C char, whose signedness depends on the target ABI.
+// Git v2 always promotes unsigned bytes.
+#[derive(Clone, Copy)]
+enum BloomBytes {
+    Signed,
+    Unsigned,
+}
+
+const NATIVE_V1_BYTES: BloomBytes = if std::ffi::c_char::MIN == 0 {
+    BloomBytes::Unsigned
+} else {
+    BloomBytes::Signed
+};
+
+fn murmur3_byte(b: u8, bytes: BloomBytes) -> u32 {
+    if matches!(bytes, BloomBytes::Signed) {
         // Git Bloom filter v1 sign-extended `char` on signed-char platforms.
         (b as i8) as i32 as u32
     } else {
@@ -711,7 +725,7 @@ fn murmur3_byte(b: u8, hash_version: u32) -> u32 {
     }
 }
 
-fn murmur3_seeded(seed: u32, data: &[u8], hash_version: u32) -> u32 {
+fn murmur3_seeded(seed: u32, data: &[u8], bytes: BloomBytes) -> u32 {
     const C1: u32 = 0xcc9e_2d51;
     const C2: u32 = 0x1b87_3593;
     const R1: u32 = 15;
@@ -723,10 +737,10 @@ fn murmur3_seeded(seed: u32, data: &[u8], hash_version: u32) -> u32 {
     let nblocks = data.len() / 4;
     for i in 0..nblocks {
         let base = i * 4;
-        let byte0 = murmur3_byte(data[base], hash_version);
-        let byte1 = murmur3_byte(data[base + 1], hash_version);
-        let byte2 = murmur3_byte(data[base + 2], hash_version);
-        let byte3 = murmur3_byte(data[base + 3], hash_version);
+        let byte0 = murmur3_byte(data[base], bytes);
+        let byte1 = murmur3_byte(data[base + 1], bytes);
+        let byte2 = murmur3_byte(data[base + 2], bytes);
+        let byte3 = murmur3_byte(data[base + 3], bytes);
         let mut k = byte0 | (byte1 << 8) | (byte2 << 16) | (byte3 << 24);
         k = k.wrapping_mul(C1).rotate_left(R1).wrapping_mul(C2);
         hash ^= k;
@@ -736,13 +750,13 @@ fn murmur3_seeded(seed: u32, data: &[u8], hash_version: u32) -> u32 {
     let tail = &data[nblocks * 4..];
     let mut k1: u32 = 0;
     if tail.len() >= 3 {
-        k1 ^= murmur3_byte(tail[2], hash_version) << 16;
+        k1 ^= murmur3_byte(tail[2], bytes) << 16;
     }
     if tail.len() >= 2 {
-        k1 ^= murmur3_byte(tail[1], hash_version) << 8;
+        k1 ^= murmur3_byte(tail[1], bytes) << 8;
     }
     if !tail.is_empty() {
-        k1 ^= murmur3_byte(tail[0], hash_version);
+        k1 ^= murmur3_byte(tail[0], bytes);
         k1 = k1.wrapping_mul(C1).rotate_left(R1).wrapping_mul(C2);
         hash ^= k1;
     }
@@ -756,13 +770,13 @@ fn murmur3_seeded(seed: u32, data: &[u8], hash_version: u32) -> u32 {
     hash
 }
 
-fn add_entry_to_bloom_filter(buf: &mut [u8], entry: &[u8], hash_version: u32, num_hashes: u32) {
+fn add_entry_to_bloom_filter(buf: &mut [u8], entry: &[u8], bytes: BloomBytes, num_hashes: u32) {
     let num_bits = (buf.len() as u64) * 8;
     if num_bits == 0 {
         return;
     }
-    let h1 = murmur3_seeded(BLOOM_SEED_A, entry, hash_version);
-    let h2 = murmur3_seeded(BLOOM_SEED_B, entry, hash_version);
+    let h1 = murmur3_seeded(BLOOM_SEED_A, entry, bytes);
+    let h2 = murmur3_seeded(BLOOM_SEED_B, entry, bytes);
     for i in 0..num_hashes {
         let h = h1.wrapping_add(i.wrapping_mul(h2));
         let bit = (u64::from(h) % num_bits) as usize;
@@ -770,13 +784,13 @@ fn add_entry_to_bloom_filter(buf: &mut [u8], entry: &[u8], hash_version: u32, nu
     }
 }
 
-fn bloom_filter_contains(filter: &[u8], entry: &[u8], hash_version: u32, num_hashes: u32) -> bool {
+fn bloom_filter_contains(filter: &[u8], entry: &[u8], bytes: BloomBytes, num_hashes: u32) -> bool {
     if filter.is_empty() {
         return false;
     }
     let num_bits = (filter.len() as u64) * 8;
-    let h1 = murmur3_seeded(BLOOM_SEED_A, entry, hash_version);
-    let h2 = murmur3_seeded(BLOOM_SEED_B, entry, hash_version);
+    let h1 = murmur3_seeded(BLOOM_SEED_A, entry, bytes);
+    let h2 = murmur3_seeded(BLOOM_SEED_B, entry, bytes);
     for i in 0..num_hashes {
         let h = h1.wrapping_add(i.wrapping_mul(h2));
         let bit = (u64::from(h) % num_bits) as usize;
@@ -787,7 +801,31 @@ fn bloom_filter_contains(filter: &[u8], entry: &[u8], hash_version: u32, num_has
     true
 }
 
+fn bloom_filter_covers(
+    filter: &[u8],
+    changed: &HashSet<Vec<u8>>,
+    hash_version: u32,
+    num_hashes: u32,
+) -> bool {
+    // Old Libra graphs always used signed bytes. A v1 filter has no ABI tag,
+    // so require all changed paths to agree with one encoding of that filter.
+    let covers = |bytes| {
+        changed
+            .iter()
+            .all(|entry| bloom_filter_contains(filter, entry, bytes, num_hashes))
+    };
+    covers(BloomBytes::Unsigned)
+        || (hash_version == BLOOM_HASH_VERSION_V1 && covers(BloomBytes::Signed))
+}
+
 fn encode_bloom_filter(entries: Option<&HashSet<Vec<u8>>>) -> Vec<u8> {
+    encode_bloom_filter_with_bytes(entries, NATIVE_V1_BYTES)
+}
+
+fn encode_bloom_filter_with_bytes(
+    entries: Option<&HashSet<Vec<u8>>>,
+    bytes: BloomBytes,
+) -> Vec<u8> {
     let Some(entries) = entries else {
         return vec![0xff];
     };
@@ -802,12 +840,7 @@ fn encode_bloom_filter(entries: Option<&HashSet<Vec<u8>>>) -> Vec<u8> {
         .max(1);
     let mut buf = vec![0u8; num_bytes];
     for entry in entries {
-        add_entry_to_bloom_filter(
-            &mut buf,
-            entry,
-            BLOOM_HASH_VERSION_V1,
-            BLOOM_DEFAULT_NUM_HASHES,
-        );
+        add_entry_to_bloom_filter(&mut buf, entry, bytes, BLOOM_DEFAULT_NUM_HASHES);
     }
     buf
 }
@@ -2241,20 +2274,16 @@ async fn execute_verify(args: CommitGraphVerifyArgs, output: &OutputConfig) -> C
                                 ))
                                 .with_stable_code(StableErrorCode::RepoCorrupt));
                             }
-                        } else {
-                            for path_bytes in &changed {
-                                if !bloom_filter_contains(
-                                    filter,
-                                    path_bytes,
-                                    bloom.hash_version,
-                                    bloom.num_hashes,
-                                ) {
-                                    return Err(CliError::failure(format!(
-                                        "commit-graph changed-path Bloom filter for commit {oid} is missing expected changed path"
-                                    ))
-                                    .with_stable_code(StableErrorCode::RepoCorrupt));
-                                }
-                            }
+                        } else if !bloom_filter_covers(
+                            filter,
+                            &changed,
+                            bloom.hash_version,
+                            bloom.num_hashes,
+                        ) {
+                            return Err(CliError::failure(format!(
+                                "commit-graph changed-path Bloom filter for commit {oid} is missing expected changed path"
+                            ))
+                            .with_stable_code(StableErrorCode::RepoCorrupt));
                         }
                     }
                 }
@@ -2457,11 +2486,28 @@ mod tests {
         let mut c3 = HashSet::new();
         insert_changed_path_and_ancestors("a/b/c.txt", &mut c3, BLOOM_MAX_CHANGED_PATHS);
         insert_changed_path_and_ancestors("dir/café.txt", &mut c3, BLOOM_MAX_CHANGED_PATHS);
+        // Git 2.56 --changed-paths v1, signed-char and Linux arm64 respectively.
+        let signed = encode_bloom_filter_with_bytes(Some(&c3), BloomBytes::Signed);
+        let unsigned = encode_bloom_filter_with_bytes(Some(&c3), BloomBytes::Unsigned);
+        assert_eq!(bytes_to_hex(&signed), "a833312566ef2a");
+        assert_eq!(bytes_to_hex(&unsigned), "a8b1312566672a");
+        let native = encode_bloom_filter(Some(&c3));
         assert_eq!(
-            bytes_to_hex(&encode_bloom_filter(Some(&c3))),
-            "a833312566ef2a",
-            "UTF-8 non-ASCII path must match Git 2.56 v1 signed-char BDAT bytes"
+            &native,
+            if std::ffi::c_char::MIN == 0 {
+                &unsigned
+            } else {
+                &signed
+            }
         );
+        let covers = |filter: &[u8], version| {
+            bloom_filter_covers(filter, &c3, version, BLOOM_DEFAULT_NUM_HASHES)
+        };
+        assert!(covers(&signed, BLOOM_HASH_VERSION_V1));
+        assert!(covers(&unsigned, BLOOM_HASH_VERSION_V1));
+        assert!(!covers(&signed, BLOOM_HASH_VERSION_V2));
+        assert!(covers(&unsigned, BLOOM_HASH_VERSION_V2));
+        assert!(!covers(&[0; 7], BLOOM_HASH_VERSION_V1));
 
         let empty: HashSet<Vec<u8>> = HashSet::new();
         assert_eq!(encode_bloom_filter(Some(&empty)), vec![0x00]);
