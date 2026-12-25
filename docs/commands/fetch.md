@@ -191,6 +191,10 @@ advertised source names rather than local destinations, and short negatives are
 not DWIM-expanded: `^alternate` is accepted but does not match
 `refs/heads/alternate` (Git 2.52.0 behaves the same). Use
 `^refs/heads/alternate` or a full single-`*` source pattern to exclude a branch.
+A full 40-hex SHA-1 object ID is valid as a positive source but is rejected as an
+invalid negative refspec before discovery or any object/ref write. Negative
+filtering precedes duplicate-destination validation, so an excluded wildcard
+source cannot conflict with another positive source for the same destination.
 
 `remote.<name>.fetch` may contain positive and negative values. Repeatable
 `fetch.negativeRefSpec=^<pattern>` values add negatives to configured/default
@@ -235,6 +239,19 @@ libra config remote.origin.prune false  # but never for origin
 ```
 
 ## Options
+
+`--prefetch` preserves negative refspecs while filtering positive refspecs that
+have no destination or whose source starts with `refs/tags/`. Each surviving
+mapping keeps its source, becomes forced (`+`), and has its destination
+rewritten by removing one leading `refs/` (if present) and then prefixing
+`refs/prefetch/`; for example, `refs/remotes/origin/main` becomes
+`refs/prefetch/remotes/origin/main`.
+
+If no positive refspec remains, including a configured or explicit tag-only
+selection, prefetch succeeds as an empty no-op and does not fall back to
+fetching the remote's ordinary `HEAD`. The existing `--no-tags` behavior still
+applies. This fetch flag does not make the separate `maintenance` `prefetch`
+task equivalent.
 
 `--no-write-fetch-head` updates objects and refs but leaves `FETCH_HEAD`
 untouched (not created, not rewritten) for every form — single remote, `--all` and
@@ -313,6 +330,7 @@ auto-follow never overwrites an existing local tag and never fails for it.
 | `--negotiation-tip <commit>` | Restrict the negotiation `have` set to commits reachable from the given commit or ref (repeatable). Accepted by the local transport, which computes the object difference from the narrowed set. A missing/unresolvable tip errors. | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | Fetch every tag from the remote into the local `refs/tags/*` (overrides the default auto-follow and `remote.<name>.tagOpt`). | `libra fetch origin --tags` |
 | `--no-tags` | Fetch no tags at all, not even tags reachable from fetched commits (overrides the default auto-follow). | `libra fetch origin --no-tags` |
+| `--prefetch` | Preserve negatives; omit destination-less positives and positives with `refs/tags/*` sources, and force surviving destinations under `refs/prefetch/*` after stripping one leading `refs/`. Empty tag-only selections succeed without remote-HEAD fallback. Separate from maintenance prefetch. | `libra fetch --prefetch --no-tags origin` |
 | `--no-auto-gc` | Do not run a repacking/gc pass after fetching. Accepted no-op for Git parity: Libra's fetch never triggers an automatic gc, so there is nothing to disable. | `libra fetch origin --no-auto-gc` |
 | `--no-progress` | Do not show the progress meter (the "Receiving objects" spinner / remote progress) on stderr, matching `git fetch --no-progress`. | `libra fetch origin --no-progress` |
 | `-p`, `--prune` | After the fetch, delete remote-tracking refs under `refs/remotes/<remote>/*` that are not live destinations of the effective configured refspec mapping. On a `--mirror` remote (`+refs/*:refs/*`), delete mirrored refs the source no longer advertises (locked short names such as `main` are skipped). A one-off explicit refspec retains the configured mapped destinations, ordinary advertised scope, and its selected destination. Deletions plus an audit reflog entry run in one transaction. Local branches, tags, `refs/remotes/<remote>/HEAD`, and other remotes are never touched on a non-mirror fetch. With `--dry-run`, stale refs are reported but not deleted. Overrides the `remote.<name>.prune` / `fetch.prune` config defaults. | `libra fetch origin -p` |

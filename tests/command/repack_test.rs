@@ -628,6 +628,7 @@ struct Issue1266SplitKeepRepo {
     unkept_pack: PathBuf,
     kept_pack: PathBuf,
     kept_oid: String,
+    fresh_oid: String,
 }
 
 /// Whether the verbose index listing contains the exact object id, rather than
@@ -648,6 +649,16 @@ fn issue1266_pack_contains(repo: &Path, pack: &Path, oid: &str) -> bool {
 /// Reproduce the first t7700-repack setup: one pack has every reachable object
 /// except file2, and a second pack has only file2 and a non-empty .keep file.
 fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
+    issue1266_split_keep_repo_impl(false)
+}
+
+/// Variant whose old unkept pack also duplicates the object pinned by the kept
+/// pack, so deletion needs kept-pack coverage as well as the replacement pack.
+fn issue1266_split_keep_repo_with_kept_object_in_unkept_pack() -> Issue1266SplitKeepRepo {
+    issue1266_split_keep_repo_impl(true)
+}
+
+fn issue1266_split_keep_repo_impl(duplicate_kept_object: bool) -> Issue1266SplitKeepRepo {
     let repo = create_committed_repo_via_cli();
     fs::write(repo.path().join("file1"), "one\n").expect("write file1");
     fs::write(repo.path().join("file2"), "two\n").expect("write file2");
@@ -693,6 +704,9 @@ fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
         1,
         "only the file2 blob belongs in the kept pack"
     );
+    if duplicate_kept_object {
+        without_file2.push_str(&file2_only);
+    }
 
     let first = run_libra_with_stdin(&["pack-objects"], repo.path(), without_file2.as_bytes());
     assert_cli_success(&first, "pack all objects except file2");
@@ -711,14 +725,45 @@ fn issue1266_split_keep_repo() -> Issue1266SplitKeepRepo {
     assert!(unkept_pack.with_extension("idx").exists());
     assert!(kept_pack.with_extension("idx").exists());
     assert!(issue1266_pack_contains(repo.path(), &kept_pack, &kept_oid));
+    assert_eq!(
+        issue1266_pack_contains(repo.path(), &unkept_pack, &kept_oid),
+        duplicate_kept_object,
+        "the fixture must control whether the old unkept pack duplicates the kept object"
+    );
     fs::write(kept_pack.with_extension("keep"), ISSUE1266_KEEP_SENTINEL)
         .expect("write issue1266 .keep sentinel");
+
+    // Force a real replacement: this reachable commit did not exist when either
+    // split pack was written, so a no-op cannot satisfy the result assertions.
+    fs::write(repo.path().join("fresh"), "fresh\n").expect("write fresh file");
+    assert_cli_success(
+        &run_libra_command(&["add", "fresh"], repo.path()),
+        "add fresh file after split packs",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "issue1266 fresh commit", "--no-verify"],
+            repo.path(),
+        ),
+        "commit fresh object after split packs",
+    );
+    let fresh_oid_out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&fresh_oid_out, "resolve fresh commit");
+    let fresh_oid = String::from_utf8_lossy(&fresh_oid_out.stdout)
+        .trim()
+        .to_string();
+    assert!(!issue1266_pack_contains(
+        repo.path(),
+        &unkept_pack,
+        &fresh_oid,
+    ));
 
     Issue1266SplitKeepRepo {
         repo,
         unkept_pack,
         kept_pack,
         kept_oid,
+        fresh_oid,
     }
 }
 
@@ -763,18 +808,26 @@ fn issue1266_assert_split_keep_result(
         replacement.with_extension("idx").exists(),
         "replacement index must be published"
     );
-    // Pack names are content-derived. If the replacement has exactly the first
-    // split pack's contents, the shared writer deliberately reuses that path.
-    if replacement.as_path() != fixture.unkept_pack.as_path() {
-        assert!(
-            !fixture.unkept_pack.exists(),
-            "a distinct fully covered unkept pack must be removed"
-        );
-        assert!(
-            !fixture.unkept_pack.with_extension("idx").exists(),
-            "a distinct fully covered unkept index must be removed"
-        );
-    }
+    // The fresh commit forces different replacement bytes and therefore a new
+    // content-derived path; reusing the original pack would prove a no-op.
+    assert_ne!(
+        replacement.as_path(),
+        fixture.unkept_pack.as_path(),
+        "the fresh commit must produce a changed replacement pack"
+    );
+    assert!(
+        !fixture.unkept_pack.exists(),
+        "the fully covered unkept pack must be removed"
+    );
+    assert!(
+        !fixture.unkept_pack.with_extension("idx").exists(),
+        "the fully covered unkept index must be removed"
+    );
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        replacement,
+        &fixture.fresh_oid,
+    ));
     assert!(issue1266_pack_contains(
         fixture.repo.path(),
         &fixture.kept_pack,
@@ -827,6 +880,607 @@ fn issue1266_t7700_keep_pack_object_is_not_duplicated() {
         "issue1266 t7700 repack -A -d -l",
         &kept_pack_bytes,
         &kept_idx_bytes,
+    );
+}
+
+#[test]
+fn issue1266_repack_all_delete_kept_pack_counts_as_old_pack_coverage() {
+    let fixture = issue1266_split_keep_repo_with_kept_object_in_unkept_pack();
+    let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+    let kept_idx_bytes =
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read original kept index");
+    let output = run_libra_command(&["repack", "-a", "-d"], fixture.repo.path());
+    issue1266_assert_split_keep_result(
+        &fixture,
+        &output,
+        "issue1266 repack -a -d with kept object duplicated in old pack",
+        &kept_pack_bytes,
+        &kept_idx_bytes,
+    );
+}
+
+#[test]
+fn issue1266_repack_revalidation_fails_closed_for_damaged_kept_providers() {
+    for (mode, expected_code) in [
+        ("missing-pack", "LBR-IO-001"),
+        ("missing-index", "LBR-IO-001"),
+        ("corrupt-pack", "LBR-REPO-002"),
+        ("corrupt-index", "LBR-REPO-002"),
+        ("mismatched-index", "LBR-REPO-002"),
+        ("substitute-valid-pair", "LBR-REPO-002"),
+    ] {
+        let fixture = issue1266_split_keep_repo_with_kept_object_in_unkept_pack();
+        let kept_idx = fixture.kept_pack.with_extension("idx");
+        let unkept_idx = fixture.unkept_pack.with_extension("idx");
+        let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+        let kept_idx_bytes = fs::read(&kept_idx).expect("read original kept index");
+        let unkept_pack_bytes = fs::read(&fixture.unkept_pack).expect("read original unkept pack");
+        let unkept_idx_bytes = fs::read(&unkept_idx).expect("read original unkept index");
+        let loose_before: HashMap<PathBuf, Vec<u8>> = loose_object_ids(fixture.repo.path())
+            .into_iter()
+            .map(|oid| {
+                let path = fixture
+                    .repo
+                    .path()
+                    .join(".libra/objects")
+                    .join(&oid[..2])
+                    .join(&oid[2..]);
+                let bytes = fs::read(&path).expect("read original loose object");
+                (path, bytes)
+            })
+            .collect();
+        assert!(
+            !loose_before.is_empty(),
+            "{mode}: the fixture must include loose objects"
+        );
+        let donor_pack = if mode == "substitute-valid-pair" {
+            let packed = run_libra_with_stdin(
+                &["pack-objects"],
+                fixture.repo.path(),
+                format!("{}\n", fixture.fresh_oid).as_bytes(),
+            );
+            assert_cli_success(&packed, "write valid replacement donor pack");
+            let donor = pack_files(fixture.repo.path())
+                .into_iter()
+                .find(|pack| pack != &fixture.unkept_pack && pack != &fixture.kept_pack)
+                .expect("fresh-only donor pack must be published");
+            assert!(!issue1266_pack_contains(
+                fixture.repo.path(),
+                &donor,
+                &fixture.kept_oid,
+            ));
+            Some(donor)
+        } else if mode == "mismatched-index" {
+            Some(fixture.unkept_pack.clone())
+        } else {
+            None
+        };
+        let donor = donor_pack
+            .as_ref()
+            .map(|path| path.to_str().expect("UTF-8 donor pack path"));
+        let mut env = vec![("LIBRA_TEST_REPACK_DAMAGE_KEPT_PROVIDER", mode)];
+        if let Some(donor) = donor {
+            env.push(("LIBRA_TEST_REPACK_KEPT_PROVIDER_DONOR", donor));
+        }
+
+        // The failpoint runs after kept-pack selection and replacement publication,
+        // under the exclusive deletion lock but immediately before revalidation.
+        let output = run_libra_command_with_env(&["repack", "-a", "-d"], fixture.repo.path(), &env);
+        assert!(
+            !output.status.success(),
+            "{mode}: revalidation must reject the damaged kept provider"
+        );
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            diagnostic.contains("failed to revalidate kept pack")
+                && diagnostic.contains(expected_code),
+            "{mode}: revalidation error must remain visible, got: {diagnostic}"
+        );
+        assert!(
+            fixture.unkept_pack.exists() && unkept_idx.exists(),
+            "{mode}: the old unkept provider must survive the refused deletion"
+        );
+        assert_eq!(
+            fs::read(&fixture.unkept_pack).expect("read retained unkept pack"),
+            unkept_pack_bytes,
+            "{mode}: the old unkept pack bytes must remain unchanged"
+        );
+        assert_eq!(
+            fs::read(&unkept_idx).expect("read retained unkept index"),
+            unkept_idx_bytes,
+            "{mode}: the old unkept index bytes must remain unchanged"
+        );
+        for (path, bytes) in &loose_before {
+            assert_eq!(
+                fs::read(path).expect("read retained loose object"),
+                *bytes,
+                "{mode}: loose object '{}' must remain unchanged",
+                path.display()
+            );
+        }
+
+        // Restore the original provider pair; all remaining packs must then
+        // support a clean fsck.
+        fs::write(&fixture.kept_pack, kept_pack_bytes).expect("restore kept pack");
+        fs::write(&kept_idx, kept_idx_bytes).expect("restore kept index");
+        assert_cli_success(
+            &run_libra_command(&["fsck"], fixture.repo.path()),
+            &format!("fsck after repairing injected {mode}"),
+        );
+    }
+}
+
+#[test]
+fn issue1266_valid_provider_replacement() {
+    let fixture = issue1266_split_keep_repo_with_kept_object_in_unkept_pack();
+    let packed = run_libra_with_stdin(
+        &["pack-objects"],
+        fixture.repo.path(),
+        format!("{}\n{}\n", fixture.fresh_oid, fixture.kept_oid).as_bytes(),
+    );
+    assert_cli_success(
+        &packed,
+        "write provider donor retaining the selected object",
+    );
+    let donor = pack_files(fixture.repo.path())
+        .into_iter()
+        .find(|pack| pack != &fixture.unkept_pack && pack != &fixture.kept_pack)
+        .expect("selected-object donor pack must be published");
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &donor,
+        &fixture.kept_oid,
+    ));
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &donor,
+        &fixture.fresh_oid,
+    ));
+    let donor_pack_bytes = fs::read(&donor).expect("read selected-object donor pack");
+    let donor_idx_bytes = fs::read(donor.with_extension("idx")).expect("read donor index");
+
+    let output = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        fixture.repo.path(),
+        &[
+            (
+                "LIBRA_TEST_REPACK_DAMAGE_KEPT_PROVIDER",
+                "substitute-valid-pair",
+            ),
+            (
+                "LIBRA_TEST_REPACK_KEPT_PROVIDER_DONOR",
+                donor.to_str().expect("UTF-8 donor path"),
+            ),
+        ],
+    );
+    assert_cli_success(
+        &output,
+        "a valid provider pair retaining every selected object must be accepted",
+    );
+    assert_eq!(
+        fs::read(&fixture.kept_pack).expect("read replaced kept pack"),
+        donor_pack_bytes
+    );
+    assert_eq!(
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read replaced kept index"),
+        donor_idx_bytes
+    );
+    assert_eq!(
+        fs::read(fixture.kept_pack.with_extension("keep")).expect("read retained .keep"),
+        ISSUE1266_KEEP_SENTINEL
+    );
+    assert!(
+        !fixture.unkept_pack.exists() && !donor.exists(),
+        "covered old providers must be removed after successful revalidation"
+    );
+    assert_eq!(pack_files(fixture.repo.path()).len(), 2);
+    let readable = run_libra_command(&["cat-file", "-p", &fixture.kept_oid], fixture.repo.path());
+    assert_cli_success(
+        &readable,
+        "selected object remains readable after valid replacement",
+    );
+    assert_eq!(readable.stdout, b"two\n");
+    assert_cli_success(
+        &run_libra_command(&["fsck"], fixture.repo.path()),
+        "object store remains consistent after valid provider replacement",
+    );
+}
+
+#[test]
+fn issue1266_provider_oid_binding() {
+    let fixture = issue1266_split_keep_repo();
+    let packed = run_libra_with_stdin(
+        &["pack-objects"],
+        fixture.repo.path(),
+        format!("{}\n", fixture.fresh_oid).as_bytes(),
+    );
+    assert_cli_success(&packed, "write second kept provider");
+    let second = pack_files(fixture.repo.path())
+        .into_iter()
+        .find(|pack| pack != &fixture.unkept_pack && pack != &fixture.kept_pack)
+        .expect("second kept provider must be published");
+    fs::write(second.with_extension("keep"), ISSUE1266_KEEP_SENTINEL)
+        .expect("pin second kept provider");
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &second,
+        &fixture.fresh_oid,
+    ));
+    assert!(!issue1266_pack_contains(
+        fixture.repo.path(),
+        &second,
+        &fixture.kept_oid,
+    ));
+
+    let unkept_idx = fixture.unkept_pack.with_extension("idx");
+    let unkept_pack_bytes = fs::read(&fixture.unkept_pack).expect("read original unkept pack");
+    let unkept_idx_bytes = fs::read(&unkept_idx).expect("read original unkept index");
+    let loose_before: HashMap<PathBuf, Vec<u8>> = loose_object_ids(fixture.repo.path())
+        .into_iter()
+        .map(|oid| {
+            let path = fixture
+                .repo
+                .path()
+                .join(".libra/objects")
+                .join(&oid[..2])
+                .join(&oid[2..]);
+            let bytes = fs::read(&path).expect("read original loose object");
+            (path, bytes)
+        })
+        .collect();
+
+    let output = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        fixture.repo.path(),
+        &[(
+            "LIBRA_TEST_REPACK_DAMAGE_KEPT_PROVIDER",
+            "swap-provider-pairs",
+        )],
+    );
+    assert!(
+        !output.status.success(),
+        "swapped provider OIDs must fail closed"
+    );
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        diagnostic.contains("selected object(s) are no longer present")
+            && diagnostic.contains("LBR-REPO-002"),
+        "per-provider selected-OID error must remain visible, got: {diagnostic}"
+    );
+    // A union-only validator would accept this swap; each provider must fail its own selected set.
+    assert!(!issue1266_pack_contains(
+        fixture.repo.path(),
+        &fixture.kept_pack,
+        &fixture.kept_oid,
+    ));
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &fixture.kept_pack,
+        &fixture.fresh_oid,
+    ));
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &second,
+        &fixture.kept_oid,
+    ));
+    assert_eq!(
+        fs::read(&fixture.unkept_pack).expect("old unkept pack must survive"),
+        unkept_pack_bytes
+    );
+    assert_eq!(
+        fs::read(&unkept_idx).expect("old unkept index must survive"),
+        unkept_idx_bytes
+    );
+    for (path, bytes) in &loose_before {
+        assert_eq!(
+            fs::read(path).expect("loose object must survive refused deletion"),
+            *bytes,
+            "loose object '{}' changed",
+            path.display()
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["fsck"], fixture.repo.path()),
+        "swapped pairs remain valid even though their selected OIDs moved",
+    );
+}
+
+#[test]
+fn issue1266_repack_empty_replacement_revalidates_sha256_kept_provider() {
+    let root = tempdir().expect("SHA-256 kept-provider root");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("create SHA-256 repository directory");
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format", "sha256"], &repo),
+        "init SHA-256 repository",
+    );
+    configure_identity_via_cli(&repo);
+    fs::write(repo.join("tracked.txt"), "sha256 kept provider\n")
+        .expect("write SHA-256 tracked file");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo),
+        "add SHA-256 tracked file",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "SHA-256 kept provider", "--no-verify"],
+            &repo,
+        ),
+        "commit SHA-256 tracked file",
+    );
+    let head = run_libra_command(&["rev-parse", "HEAD"], &repo);
+    assert_cli_success(&head, "resolve SHA-256 HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    assert_eq!(head_oid.len(), 64, "fixture must use SHA-256");
+    let redundant =
+        run_libra_with_stdin(&["pack-objects"], &repo, format!("{head_oid}\n").as_bytes());
+    assert_cli_success(&redundant, "pack a redundant SHA-256 commit");
+    let redundant_pack = {
+        let packs = pack_files(&repo);
+        assert_eq!(packs.len(), 1, "one redundant SHA-256 pack must exist");
+        packs[0].clone()
+    };
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], &repo),
+        "pack complete SHA-256 reachability before pinning",
+    );
+    let packs = pack_files(&repo);
+    assert_eq!(
+        packs.len(),
+        2,
+        "redundant and full SHA-256 packs must exist"
+    );
+    let kept_pack = packs
+        .iter()
+        .find(|pack| **pack != redundant_pack)
+        .expect("full SHA-256 pack must differ from the redundant pack")
+        .clone();
+    fs::write(kept_pack.with_extension("keep"), ISSUE1266_KEEP_SENTINEL).expect("pin SHA-256 pack");
+    let kept_pack_bytes = fs::read(&kept_pack).expect("read SHA-256 kept pack");
+    let kept_idx_bytes =
+        fs::read(kept_pack.with_extension("idx")).expect("read SHA-256 kept index");
+
+    let output = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        &repo,
+        &[("LIBRA_TEST_REPACK_FORCE_SHA1_FOR_KEPT_VALIDATION", "1")],
+    );
+    assert_cli_success(
+        &output,
+        "empty replacement must restore the selected SHA-256 kind before validation",
+    );
+    assert!(
+        !redundant_pack.exists() && !redundant_pack.with_extension("idx").exists(),
+        "reaching the deletion phase must remove the redundant unkept provider"
+    );
+    assert_eq!(pack_files(&repo), vec![kept_pack.clone()]);
+    assert_eq!(
+        fs::read(&kept_pack).expect("read retained SHA-256 pack"),
+        kept_pack_bytes
+    );
+    assert_eq!(
+        fs::read(kept_pack.with_extension("idx")).expect("read retained SHA-256 index"),
+        kept_idx_bytes
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &head_oid], &repo),
+        "SHA-256 HEAD remains readable",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], &repo),
+        "SHA-256 object store remains consistent",
+    );
+}
+
+#[test]
+fn issue1266_repack_all_delete_empty_replacement_removes_kept_covered_old_packs() {
+    let fixture = issue1266_split_keep_repo();
+    fs::remove_file(fixture.kept_pack.with_extension("keep"))
+        .expect("unpin the original split pack before building the full pack");
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], fixture.repo.path()),
+        "pack complete reachability before pinning the full pack",
+    );
+    let full_kept_pack = pack_files(fixture.repo.path())
+        .into_iter()
+        .find(|pack| pack != &fixture.unkept_pack && pack != &fixture.kept_pack)
+        .expect("full pack must differ from both split packs");
+    fs::write(
+        full_kept_pack.with_extension("keep"),
+        ISSUE1266_KEEP_SENTINEL,
+    )
+    .expect("pin the full reachable pack");
+    let kept_pack_bytes = fs::read(&full_kept_pack).expect("read full kept pack");
+    let kept_idx_bytes =
+        fs::read(full_kept_pack.with_extension("idx")).expect("read full kept index");
+
+    let output = run_libra_command(&["repack", "-a", "-d"], fixture.repo.path());
+    assert_cli_success(
+        &output,
+        "empty -a -d replacement still removes old packs covered by a kept pack",
+    );
+    for old_pack in [&fixture.unkept_pack, &fixture.kept_pack] {
+        assert!(!old_pack.exists(), "covered old pack must be removed");
+        assert!(
+            !old_pack.with_extension("idx").exists(),
+            "covered old index must be removed"
+        );
+    }
+    assert_eq!(
+        pack_files(fixture.repo.path()),
+        vec![full_kept_pack.clone()],
+        "only the full kept pack remains; no replacement is necessary"
+    );
+    assert_eq!(
+        fs::read(&full_kept_pack).expect("read retained full pack"),
+        kept_pack_bytes
+    );
+    assert_eq!(
+        fs::read(full_kept_pack.with_extension("idx")).expect("read retained full index"),
+        kept_idx_bytes
+    );
+    assert_eq!(
+        fs::read(full_kept_pack.with_extension("keep")).expect("read retained full sentinel"),
+        ISSUE1266_KEEP_SENTINEL
+    );
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &full_kept_pack,
+        &fixture.fresh_oid,
+    ));
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &full_kept_pack,
+        &fixture.kept_oid,
+    ));
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-p", &fixture.kept_oid], fixture.repo.path()),
+        "kept object remains readable after empty-replacement deletion",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], fixture.repo.path()),
+        "object store remains consistent after empty-replacement deletion",
+    );
+}
+
+#[test]
+fn issue1266_repack_all_delete_unpinned_provider_is_not_deleted() {
+    let fixture = issue1266_split_keep_repo_with_kept_object_in_unkept_pack();
+    let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+    let kept_idx_bytes =
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read original kept index");
+
+    let output = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        fixture.repo.path(),
+        &[("LIBRA_TEST_REPACK_UNPIN_KEPT_PROVIDERS", "1")],
+    );
+    assert_cli_success(
+        &output,
+        "provider remains protected when its sentinel is released after selection",
+    );
+    assert!(!fixture.kept_pack.with_extension("keep").exists());
+    assert_eq!(
+        fs::read(&fixture.kept_pack).expect("read retained provider pack"),
+        kept_pack_bytes
+    );
+    assert_eq!(
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read retained provider index"),
+        kept_idx_bytes
+    );
+    assert!(!fixture.unkept_pack.exists());
+    assert!(!fixture.unkept_pack.with_extension("idx").exists());
+
+    let packs = pack_files(fixture.repo.path());
+    assert_eq!(packs.len(), 2, "provider and replacement packs must remain");
+    let replacement = packs
+        .iter()
+        .find(|pack| pack.as_path() != fixture.kept_pack.as_path())
+        .expect("replacement pack exists");
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        replacement,
+        &fixture.fresh_oid,
+    ));
+    assert!(issue1266_pack_contains(
+        fixture.repo.path(),
+        &fixture.kept_pack,
+        &fixture.kept_oid,
+    ));
+    assert!(!issue1266_pack_contains(
+        fixture.repo.path(),
+        replacement,
+        &fixture.kept_oid,
+    ));
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-p", &fixture.kept_oid], fixture.repo.path()),
+        "provider object remains readable after the unpin race",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], fixture.repo.path()),
+        "object store remains consistent after the unpin race",
+    );
+}
+
+#[test]
+fn issue1266_uppercase_all_delete_does_not_loosen_retained_kept_object() {
+    let fixture = issue1266_split_keep_repo_with_kept_object_in_unkept_pack();
+    let kept_loose = fixture
+        .repo
+        .path()
+        .join(".libra/objects")
+        .join(&fixture.kept_oid[..2])
+        .join(&fixture.kept_oid[2..]);
+    fs::remove_file(&kept_loose).expect("remove pre-existing loose kept object");
+    let kept_pack_bytes = fs::read(&fixture.kept_pack).expect("read original kept pack");
+    let kept_idx_bytes =
+        fs::read(fixture.kept_pack.with_extension("idx")).expect("read original kept index");
+
+    let output = run_libra_command(&["repack", "-A", "-d", "-l"], fixture.repo.path());
+    issue1266_assert_split_keep_result(
+        &fixture,
+        &output,
+        "issue1266 repack -A -d -l with kept object duplicated in old pack",
+        &kept_pack_bytes,
+        &kept_idx_bytes,
+    );
+    assert!(
+        !kept_loose.exists(),
+        "an object retained by the kept pack must not be materialized as loose"
+    );
+}
+
+#[test]
+fn issue1266_uppercase_all_delete_empty_replacement_still_processes_old_packs() {
+    let (repo, orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], repo.path()),
+        "pack all reachable objects before pinning them",
+    );
+    let packs = pack_files(repo.path());
+    assert_eq!(packs.len(), 2, "reachable and orphan packs must exist");
+    let kept_pack = packs
+        .iter()
+        .find(|pack| pack.as_path() != old_pack.as_path())
+        .expect("reachable pack exists")
+        .to_path_buf();
+    fs::write(kept_pack.with_extension("keep"), ISSUE1266_KEEP_SENTINEL)
+        .expect("pin every reachable object");
+    let kept_pack_bytes = fs::read(&kept_pack).expect("read reachable kept pack");
+    let kept_idx_bytes =
+        fs::read(kept_pack.with_extension("idx")).expect("read reachable kept index");
+    assert!(!loose_object_exists(repo.path(), &orphan_oid));
+
+    let output = run_libra_command(&["repack", "-A", "-d"], repo.path());
+    assert_cli_success(
+        &output,
+        "issue1266 repack -A -d with empty replacement input",
+    );
+    assert!(
+        loose_object_exists(repo.path(), &orphan_oid),
+        "unreachable old-pack work must still be loosened without a replacement"
+    );
+    assert!(!old_pack.exists(), "processed old pack must be removed");
+    assert!(
+        !old_pack.with_extension("idx").exists(),
+        "processed old index must be removed"
+    );
+    assert_eq!(pack_files(repo.path()), vec![kept_pack.clone()]);
+    assert_eq!(
+        fs::read(&kept_pack).expect("read retained reachable pack"),
+        kept_pack_bytes
+    );
+    assert_eq!(
+        fs::read(kept_pack.with_extension("idx")).expect("read retained reachable index"),
+        kept_idx_bytes
     );
 }
 

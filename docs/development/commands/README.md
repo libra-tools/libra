@@ -118,6 +118,7 @@
 | [`open`](open.md) | `supported` | 见命令文档。 |
 | [`pack-objects`](pack-objects.md) | `partial` | hidden plumbing sharing `repack`'s writer; reads object ids from stdin (tolerant of `rev-list --objects`' `<id> <path>`) and writes one pack into `objects/pack` (prints its `pack-<checksum>`) or streams raw bytes with `--stdout`; `--index-version=1\|2\|2,<offset>` and `<base>` prefix supported; no `--revs` walk / always undeltified |
 | [`pack-refs`](pack-refs.md) | `partial` | packs loose refs atomically into `.libra/packed-refs` under `MaintenanceLock::shared` (`--all`/`--no-all`, `--prune`/`--no-prune`, `--auto`/`--no-auto`, repeatable `--include`/`--exclude`, `--json`/`--machine`); preserves DB-backed and symbolic refs (`CSR2-03` / `#676`) |
+| [`prune`](prune.md) | `partial` | standalone unreachable loose-object pruning with dry-run, verbose, expiration, additional roots and structured output; real deletion revalidates reachability and live traces under the exclusive maintenance lock |
 | [`multi-pack-index`](multi-pack-index.md) | `partial` | hidden plumbing `multi-pack-index [--object-dir <dir>] write` creating a Git v1 SHA-1 `objects/pack/multi-pack-index` from verified v1/v2 `.idx` files; SHA-256 / verify / expire / repack subcommands deferred |
 | [`receive-pack`](receive-pack.md) | `partial` | hidden Git wire v0/v1 stdio plumbing command (`--namespace` / `GIT_NAMESPACE`); advertises `report-status delete-refs object-format=<kind>` (omits `atomic`, rejects unadvertised capabilities), independent per-ref CAS to `namespace_reference` (SQLite) or default refs (SQLite/Redb), read-only EOF after advertisement (`I1048-06`/`16`/`18`/`19`) |
 | [`upload-pack`](upload-pack.md) | `partial` | hidden read-only Git wire v0/v1 stdio plumbing server (`--namespace` / `GIT_NAMESPACE`); SQLite `namespace_reference` + default SQLite/Redb, bounded negotiation, server `uploadpack.allowfilter` / `uploadpackfilter.*` / `uploadpackfilter.tree.maxDepth` enforcement (`R261209-02`), streaming raw & `side-band`/`side-band-64k` pack output (`I1048-08`) |
@@ -157,7 +158,6 @@
 以下命令曾有开发设计资料，但已明确决定不接入公开 CLI；它们降级为内部历史资料，不承诺用户可见兼容面：
 
 - `package`：内部设计资料保留（见 `docs/development/internal/package.md`）
-- `prune`：2026-12-09 明确确认为不支持，内部设计资料保留（见 `docs/development/internal/prune.md` 与 `docs/commands/prune.md`；不可达对象清理由 `libra gc` / `libra repack` / `libra maintenance run --task gc` 承担，专项修剪由 `libra remote prune` / `libra worktree prune` / `libra notes prune` 承担）
 - `fetch-pack`：2026-12-09 明确确认为不支持（无对应独立命令模块，由 `libra fetch` / `libra clone` 内嵌 wire 协议协商替代；见 `COMPATIBILITY.md` 与 `docs/development/gap/grit-gap.md`）
 - `stats`：内部设计资料保留（见 `docs/development/internal/stats.md`）
 - [`send-email`](send-email.md)：P2-04 / D19 明确不接入 SMTP 传输；使用 `format-patch` 产物交给 stock Git 或其他 mailer

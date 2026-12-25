@@ -41,6 +41,8 @@ LFS 跟踪文件会在 HTTP 推送期间透明上传，不需要单独执行 `lf
 
 只给仓库的推送（`libra push <remote>`）会按配置写入顺序使用全部 `remote.<name>.push` 值，并与命令行 refspec 走同一引擎（支持通配符与负向 refspec）。命令行给出 refspec（或 `--tags`/`--mirror`）时完全忽略该配置；两者都没有时按 `push.default`（默认 `simple`，支持 `nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）回退，并在启用 `push.autoSetupRemote=true` 时自动建立上游跟踪（`CFP-03`）。
 
+仅在这一配置路径中，若 `:`／`+:` matching refspec 与负向 refspec 组合后，所有同名共有分支候选都被排除，则推送作为已最新 no-op 成功，不写任何 ref。负向过滤前必须至少存在一个共有分支候选；一开始就没有共有分支时仍然失败。显式命令行 refspec 无候选（包括被负向 refspec 全部排除）仍保留 Git 的 `No refs in common` 错误和退出码 1。
+
 ### `--prune` / 通配符 / 负向 refspec
 
 refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的本地分支推到同名远端引用，`refs/heads/ours/*:refs/heads/theirs/*` 把每个匹配映射到目标模式。负向 refspec（`^refs/heads/feature/wip`，精确或通配）在源侧与映射后的目标侧排除匹配项。
@@ -52,7 +54,7 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 | 标志 / 参数 | 说明 | 示例 |
 |-------------|------|------|
 | `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `--all`/`--branches` 时可省略（回落到 `branch.<当前分支>.remote`）；使用 `<refspec>`、`--tags` 或 `--mirror` 时省略仓库会报 `repository is required when specifying refspecs, --tags, or --mirror`（`LBR-CLI-002`）。 | `libra push origin main` |
-| `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
+| `<refspec>...` | 本地 ref、`<src>:<dst>` 映射、`:`/`+:` 同名分支匹配，或 `:<dst>` 删除；`^<pattern>` 排除匹配的正向 refspec 选中的 ref，与参数顺序无关。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | 推送成功后设置上游跟踪分支。与 `--all`/`--branches` 同用时为每个分支设置上游（含已最新分支）且可省略 `<repository>`；目标须为已配置远端；全部上游在一个事务内写入，失败则全部不写（Git 逐个写入、失败继续）。全部已最新时在 `Everything up-to-date` 之后仍逐行报告上游，`-q` 时不报告。 | `libra push -u --all` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
 | `-d`, `--delete` | 删除命名的远程 ref（每个 `<refspec>` 改写为 `:<ref>` 删除）。至少需要一个 ref；与 `--set-upstream`/`--tags`/`--mirror` 互斥。 | `libra push -d origin feature-x` |
@@ -62,6 +64,7 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 | `--mirror` | 将本地 `refs/heads/*` 和 `refs/tags/*` 镜像到远程，删除远程独有分支/标签 refs。配合 `--dry-run` 预览。 | `libra push --mirror --dry-run origin` |
 | `--signed` | 用**仓库签名 key**（生成或导入）构造 GPG 签名的推送证书；远程未宣告 `push-cert` 能力或缺签名 key 时报错。 | `libra push --signed origin main` |
 | `--no-verify` | 绕过 `pre-push` hook。为兼容而接受的 **no-op**：Libra 的 push 不运行客户端 `pre-push` hook，故无可绕过。 | `libra push --no-verify origin main` |
+| `-v`, `--verbose` | 为 Git 兼容而接受；当前为 **no-op**，不产生额外输出，不宣称完整对齐 Git 的 verbose 输出。 | `libra push -v origin main` |
 | `--progress` | 在 stderr 强制输出 Git 风格进度行（编码对象非空时输出 `Writing objects: 100% (<n>/<n>), done.`），即使 stderr 非终端或给定 `-q` 亦然；可重复且与 `--no-progress` 按最后出现者生效；`--json`/`--machine` 与 `--progress=json` 下不输出文本行。若 `--progress` 后紧跟全局模式词（`json`/`text`/`none`/`auto`），仍按全局 `--progress <MODE>` 解析；要对名为这些词的远端强制进度须写 `libra push --progress -- text main`（`--progress=<MODE>` 只选全局模式，不强制进度行）。 | `libra push --progress origin main` |
 | `--no-progress` | 在 stderr 抑制进度条（“Compressing objects” / “Writing objects” reporters）及强制进度行，对齐 `git push --no-progress`；可重复且与 `--progress` 按最后出现者生效。 | `libra push --no-progress origin main` |
 | `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra push --json` |
@@ -329,6 +332,9 @@ Dry-run：
 | `libra push origin main` | 将本地 `refs/heads/main` 推送到远程 `refs/heads/main` |
 | `libra push origin local:release` | 将本地 `refs/heads/local` 推送到远程 `refs/heads/release` |
 | `libra push origin main feature:release` | 一起校验并发送多个 ref 更新 |
+| `libra push origin :` | 推送本地和远端都存在的同名分支，不创建仅本地存在的分支 |
+| `libra push origin +:` | 同名分支匹配，并允许非快进更新 |
+| `libra push origin : ^refs/heads/main` | 在规划同名分支更新前排除 `main`；若没有剩余 ref，按 Git 的无候选语义失败 |
 | `libra push origin :feature` | 删除远程 `refs/heads/feature` |
 | `libra push -d origin feature` | 删除远程 `refs/heads/feature`（短形式） |
 | `libra push origin refs/tags/v1.0:refs/tags/v1.0` | 推送标签 ref |

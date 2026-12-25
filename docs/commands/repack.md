@@ -23,7 +23,16 @@ objects already stored in an existing pack are left where they are. `--all`
 widens the set to every reachable object, producing a single consolidated pack,
 except that objects in local packs pinned by a `.keep` sentinel are excluded.
 `-A` uses the same selection, so those kept objects are not duplicated into the
-replacement pack. With -d, -A loosens unreachable objects from old packs before removing those packs. A loose-write, durability, or borrower failure keeps the old pack and index and exits non-zero. A .keep file still retains that pack; repack does not rewrite its `.keep`, `.pack`, or `.idx` files.
+replacement pack. With `-d`, `-A` loosens each old-pack object not covered by the replacement or retained kept packs before removing those packs. A loose-write, durability, or borrower failure keeps the old pack and index and exits non-zero. A `.keep` file still retains that pack; repack does not rewrite its `.keep`, `.pack`, or `.idx` files.
+
+Before `-d` removes any loose object or old pack, Libra revalidates each selected
+kept provider under the exclusive deletion lock. Its `.pack` and `.idx` must be
+readable, the index must match the repository hash kind and pack contents, and
+the complete pack must decode successfully. The index must also still contain
+every object ID selected from that provider; even a valid replacement pair that
+drops a selected object is rejected. Validation uses the captured repository
+hash kind throughout. A missing, unreadable, corrupt or mismatched provider
+aborts before those deletions.
 
 Reachability is computed from refs, reflogs and the index — exactly like
 `libra maintenance run --task gc` — so an object referenced only by a reflog is
@@ -43,7 +52,7 @@ dependency, ER-MX-03), so any accepted depth value yields a valid pack.
 |--------|-------------|
 | `-a`, `--all` | Pack all reachable objects, including those already stored in a pack, into a single fresh pack, except objects in local `.keep` packs. |
 | `-A` | Use `-a` selection (including the `.keep` exclusion); loosen unreachable objects from old packs when combined with `-d`. |
-| `-d`, `--delete` | After packing, remove the loose objects that now live in the new pack. Only files whose object id is in the new pack are removed. Combined with `-a`, old packs whose objects are ALL covered by the new pack are deleted too — never before the new pack and its index are written and made durable, and only after a final per-pack coverage re-check (any uncovered object keeps that pack). Deletion refuses while another repository borrows this object store (`LBR-CONFLICT-002`). |
+| `-d`, `--delete` | After packing, remove the loose objects that now live in the new pack. Only files whose object id is in the new pack are removed. Combined with `-a`, old packs whose objects are ALL covered by the replacement pack or retained kept packs are deleted too. Any required replacement pack and index are written and made durable first; no replacement is required when retained kept packs provide complete coverage. A final per-pack coverage re-check retains any pack with an uncovered object. Deletion refuses while another repository borrows this object store (`LBR-CONFLICT-002`). |
 | `-l`, `--local` | Skip objects that exist only in an alternate object store (`pack-objects --local` semantics); alternate-only objects stay where they are. |
 | `-q`, `--quiet` | Suppress the informational summary. |
 | `--window <N>` | Delta-compression window size (default: `pack.window`, then 10; `0` disables deltas). |
