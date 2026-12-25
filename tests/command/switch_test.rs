@@ -3934,3 +3934,47 @@ fn cfp04_switch_ambiguous_remote_branch_hint_uses_switch() {
         "switch must not suggest 'checkout --track':\n{stderr}"
     );
 }
+
+#[test]
+fn switch_force_create_preserves_destination_policy_1257() {
+    for (key, description) in [("protect", "protected"), ("archive", "archived")] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "target"], p),
+            "create switch target",
+        );
+        let old = run_libra_command(&["rev-parse", "target"], p);
+        assert_cli_success(&old, "original target tip");
+        std::fs::write(p.join("tracked.txt"), "new tip\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "tracked.txt"], p),
+            "stage new tip",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "new tip", "--no-verify"], p),
+            "advance main",
+        );
+        assert_cli_success(
+            &run_libra_command(&["metadata", "set", key, "true", "--branch", "target"], p),
+            "set policy",
+        );
+        let before = std::fs::read(p.join(".libra/index")).unwrap();
+        let result = run_libra_command(&["switch", "-C", "target", "main"], p);
+        assert!(!result.status.success(), "reset {description} target");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(description),
+            "{result:?}"
+        );
+        assert_eq!(
+            run_libra_command(&["rev-parse", "target"], p).stdout,
+            old.stdout
+        );
+        assert_eq!(
+            run_libra_command(&["branch", "--show-current"], p).stdout,
+            b"main\n"
+        );
+        assert_eq!(std::fs::read(p.join(".libra/index")).unwrap(), before);
+        assert_eq!(std::fs::read(p.join("tracked.txt")).unwrap(), b"new tip\n");
+    }
+}

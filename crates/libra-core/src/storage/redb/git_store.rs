@@ -38,14 +38,15 @@ use crate::{
         codec::{decode_versioned, encode_versioned},
         error::{StorageBackendError, StorageResult},
         git_store::{
-            BatchRefState, BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
-            FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
-            MAX_BATCH_SYMREF_DEPTH, NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome,
-            ObjectHashKind, ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest,
-            ObliterationState, REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp,
-            RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
-            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
-            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            BatchRefState, BranchPolicy, BranchWriteOutcome, BridgePublicationPhase,
+            BridgePublicationRecord, FencedCommitOutcome, FencedCommitRequest,
+            FencedExpectedHeadRef, FencedExpectedParent, GitStore, MAX_BATCH_SYMREF_DEPTH,
+            NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
+            ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
+            REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp, RefCasOutcome, RefKey,
+            RefRecord, RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome,
+            RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
+            UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
             UpdateRefCommandOutcome, UpdateRefExpected, UpdateRefNoteOp, UpdateRefNotesSync,
             UpdateRefSymrefExpected, head_symbolic_display_target, head_symbolic_stored_target,
@@ -72,8 +73,8 @@ use crate::{
         },
         redb::{
             config_store::{
-                delete_metadata_target_in_wtx, read_config_value_in_wtx, read_metadata_in_rtx,
-                read_metadata_in_wtx,
+                METADATA_KV_TABLE, delete_metadata_target_in_wtx, read_config_value_in_wtx,
+                read_metadata_in_rtx, read_metadata_in_wtx,
             },
             map_redb_commit_err, map_redb_storage_err, map_redb_table_err,
         },
@@ -920,27 +921,79 @@ fn check_branch_policy_in_rtx(
     Ok(())
 }
 
+fn branch_policy_in_wtx(
+    wtx: &WriteTransaction,
+    branch: &str,
+) -> StorageResult<Option<BranchPolicy>> {
+    for (key, policy) in [
+        ("protect", BranchPolicy::Protected),
+        ("archive", BranchPolicy::Archived),
+    ] {
+        if read_metadata_in_wtx(wtx, "branch", branch, key)?
+            .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value))
+        {
+            return Ok(Some(policy));
+        }
+    }
+    Ok(None)
+}
+
 fn check_branch_policy_in_wtx(
     wtx: &WriteTransaction,
     branch_name: &str,
 ) -> Result<(), UpdateRefBatchRejection> {
-    let protected = read_metadata_in_wtx(wtx, "branch", branch_name, "protect")
+    if let Some(block) = branch_policy_in_wtx(wtx, branch_name)
         .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
-        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
-    if protected {
+    {
         return Err(UpdateRefBatchRejection::PolicyBlocked {
-            branch: branch_name.to_string(),
-            policy: "protected".to_string(),
+            branch: branch_name.to_owned(),
+            policy: match block {
+                BranchPolicy::Protected => "protected",
+                BranchPolicy::Archived => "archived",
+            }
+            .to_owned(),
         });
     }
-    let archived = read_metadata_in_wtx(wtx, "branch", branch_name, "archive")
-        .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
-        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
-    if archived {
-        return Err(UpdateRefBatchRejection::PolicyBlocked {
-            branch: branch_name.to_string(),
-            policy: "archived".to_string(),
-        });
+    Ok(())
+}
+
+fn rename_branch_metadata_in_wtx(
+    wtx: &WriteTransaction,
+    source: &str,
+    destination: &str,
+) -> StorageResult<()> {
+    if source == destination {
+        return Ok(());
+    }
+    delete_metadata_target_in_wtx(wtx, "branch", destination)?;
+    let mut table = wtx
+        .open_table(METADATA_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open branch metadata for rename"))?;
+    let mut keys = Vec::new();
+    for row in table
+        .range(("branch", source, "")..)
+        .map_err(|err| map_redb_storage_err(err, "scan branch metadata for rename"))?
+    {
+        let (key, _) = row.map_err(|err| map_redb_storage_err(err, "read branch metadata key"))?;
+        let (scope, target, name) = key.value();
+        if scope != "branch" || target != source {
+            break;
+        }
+        keys.push(name.to_owned());
+    }
+    for key in keys {
+        // The encoded value contains only the value, type and timestamps.
+        let row = table
+            .remove(("branch", source, key.as_str()))
+            .map_err(|err| map_redb_storage_err(err, "remove source branch metadata"))?
+            .ok_or_else(|| StorageBackendError::BackendInternal {
+                detail: format!("missing metadata '{key}' while renaming branch '{source}'"),
+            })?
+            .value()
+            .to_vec();
+        table
+            .insert(("branch", destination, key.as_str()), row.as_slice())
+            .map_err(|err| map_redb_storage_err(err, "write renamed branch metadata"))?;
     }
     Ok(())
 }
@@ -4176,6 +4229,49 @@ impl GitStore for RedbGitStore {
         .await
     }
 
+    async fn write_local_branch_checked(
+        &self,
+        name: &str,
+        expected: Option<&RefTarget>,
+        new_target: &RefTarget,
+        reflogs: &[ReflogWrite],
+    ) -> StorageResult<BranchWriteOutcome> {
+        let name = name.to_owned();
+        let expected = expected.cloned();
+        let new_target = new_target.clone();
+        let reflogs = reflogs.to_vec();
+        self.run_write_conditional(move |wtx| {
+            if expected.is_some()
+                && let Some(policy) = branch_policy_in_wtx(wtx, &name)?
+            {
+                return Ok((false, BranchWriteOutcome::Blocked(policy)));
+            }
+            let key = RefKey::LocalBranch { name };
+            let (applied, outcome, reflog_ids, generation) =
+                Self::apply_ref_cas_with_reflog_ops_in_wtx(
+                    wtx,
+                    &key,
+                    expected.as_ref(),
+                    None,
+                    Some(&new_target),
+                    None,
+                    &reflogs,
+                    None,
+                )?;
+            let result = match outcome {
+                RefCasOutcome::Applied { .. } => BranchWriteOutcome::Applied {
+                    reflog_ids,
+                    generation: generation.ok_or_else(|| StorageBackendError::BackendInternal {
+                        detail: "missing generation after updating local branch".into(),
+                    })?,
+                },
+                RefCasOutcome::CasConflict { .. } => BranchWriteOutcome::CasConflict,
+            };
+            Ok((applied, result))
+        })
+        .await
+    }
+
     async fn update_ref_cas_with_bridge_publication(
         &self,
         key: &RefKey,
@@ -4367,6 +4463,7 @@ impl GitStore for RedbGitStore {
             // WriteTransaction.
             let dst_symref_full = format!("refs/heads/{}", req_owned.new_name);
             let mut replace_dst_symref = false;
+            let mut live_destination = destination_existed;
             if !destination_existed && has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
                 let sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
                     map_redb_table_err(err, "open symbolic_reference table for branch rename")
@@ -4399,6 +4496,7 @@ impl GitStore for RedbGitStore {
                     if is_live && !req_owned.force {
                         return Ok((false, RenameBranchOutcome::DestinationExists));
                     }
+                    live_destination = is_live;
                     replace_dst_symref = true;
                 }
             }
@@ -4407,6 +4505,13 @@ impl GitStore for RedbGitStore {
             }
             if destination_existed && !req_owned.force {
                 return Ok((false, RenameBranchOutcome::DestinationExists));
+            }
+            if live_destination
+                && let Some(policy) = req_owned
+                    .destination_policy
+                    .or(branch_policy_in_wtx(wtx, &req_owned.new_name)?)
+            {
+                return Ok((false, RenameBranchOutcome::DestinationPolicy(policy)));
             }
 
             // Enforce D/F namespace exclusivity excluding `old_name` inside the
@@ -4490,6 +4595,8 @@ impl GitStore for RedbGitStore {
                     }
                 }
             }
+
+            rename_branch_metadata_in_wtx(wtx, &req_owned.old_name, &req_owned.new_name)?;
 
             // Atomically write new branch ref, delete old branch ref, and
             // re-point current worktree HEAD if attached to old_name.
