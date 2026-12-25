@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 15:02:11 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-03，最终远端验收待执行。
+> 2026-12-25 15:21:47 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-04，最终远端验收待执行。
 
 ## 使用规则
 
@@ -106,7 +106,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | LTS-01 | 冻结旧布局与成本基线 | FIX-LTS-01,FIX-LTS-02 | in-progress / locally-accepted |
 | LTS-02 | 实现行边界分片策略 | LTS-01 | in-progress / locally-accepted |
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | in-progress / locally-accepted |
-| FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | pending / 空 |
+| FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | in-progress / locally-accepted |
 | LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
@@ -438,7 +438,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 读取会话详情时，只要当前快照在读取上限内有正文分片无法读取，就放弃该快照的正文，沿用现有的历史快照和生命周期事件回退路径。
 
@@ -448,13 +448,13 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 合成旧协议三位置归档中间对象缺失时，正文读取返回空结果。
-- [ ] 恢复中间对象后，按原顺序读取全部三条记录，首尾重复对象保留两次。
-- [ ] 恢复后的完整正文未标记截断。
+- [x] 合成旧协议三位置归档中间对象缺失时，正文读取返回空结果。
+- [x] 恢复中间对象后，按原顺序读取全部三条记录，首尾重复对象保留两次。
+- [x] 恢复后的完整正文未标记截断。
 
 **Verification:**
 
-- [ ] `cargo test -p libra-gui --lib data::session_detail::tests`
+- [x] `cargo test -p libra-gui --lib data::session_detail::tests`
 
 **Full-suite trigger:** none，改动仅涉及 GUI 私有读取函数及同模块测试。
 
@@ -799,6 +799,9 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 12:32:34 UTC · LTS-02 · review · Codex 独立复核与本机 Claude PASS，清单 4b35bc702e4f1c206cdf0f908c04f1e42d3da97e4f91eac979ba9cbb8ede3413，Claude 回执 50da9688a78f1d96c96e7d60c1de0e79ea5d04a9c13b504075da2c443a9ebb42。Codex 接受 P2 并核算 256 KiB 为达标方案中唯一对象最少者，2.2696 倍与 95.5057% 降幅均达标。清单超限回退可重切前缀，不承诺跨目标保留 OID。共享错误构造与实际序列化在 LTS-03 核对。
 - 2026-12-25 12:32:34 UTC · LTS-02 · signed · 4619245a1bdb0571303cf736a4b526055cac0efa，父 4c1119d0，树 a36e4a5bfabc7aca70160086be8223874c199ef2。验签、DCO、4 文件逐项核对与工作区清洁通过。
 - 2026-12-25 15:02:11 UTC · FIX-LTS-03 · local · 父 4619245。Rust 1.101 下 doctor 绑定与角色单测各 1 项、集成 47 项通过。版本、安装及安装 Nextest 均 2/2，格式与严格 Clippy 通过。摘要 45c98b136a17a9f47760b745245010daa76867f04fa469c1bc7a450446d6767f。ER-06 的 COMPATIBILITY.md、agent 命令英中两页和 tracing/agent.md 各与已审中间稿一致，cf 同源页的本地验收摘要 7abf35e2306353a7b80e289b8884bab371cb44f248e8225e52b8570e5b96c52b，网站远端另验。Linux arm64 Rust 1.99.1 T-5 双环境 17dd8ebc-189d-4e21-afc2-9a75a3476a55，6,762.119 秒，22,533 项全过，35 慢、无重试，另 53 项配置跳过。仅对临时 git-src 夹具关闭自动维护。首次测试启动前输入重定向失败，第二轮 2,743 文件与首次相同，复用同源 CLI 后重编测试。外层重复编译提示检查未命中，已逐项核实源摘要和目标用例。全量摘要 52d69071dcac84ef064e6b37e02fb2afddb2aa8063a3b142b0cedc3aecb0277c。
+- 2026-12-25 15:05:06 UTC · FIX-LTS-03 · review · Codex 独立复核与本机 Claude PASS，清单 42d2c29614c273d23176002e17dea18e85539533e10c56da6e39c7f392ab6d77，Claude 回执 a54cf4ab6f3cce042ba1debc3503caafe7dc2f62f2112488250525726c909cce。Codex 核实 history.rs:3794 和 traces.rs:891–912 中的写入器按 .001 起编，分片声明 chunked 与 parts 且不写顶层 oid。checkpoint_writer_chunks_transcript_with_task_scoped_test_threshold 和 snapshot_doctor_repairs_shared_transcript_parts_once 实测通过。专项前后检查同一已应用切片，应用前另核前态。ER-06 为强制门不计独立 AC。仅含 #1403 的构建适用。
+- 2026-12-25 15:05:06 UTC · FIX-LTS-03 · signed · e81cf180ffe59fe81f62e8bf617d751c9bab581a，父 4619245a，树 88df10b0bda4d484c22b9ee722d129eed99764ac。验签、DCO、9 文件逐项核对与工作区清洁通过。
+- 2026-12-25 15:21:47 UTC · FIX-LTS-04 · local · 父 e81cf18。Rust 1.101 的 data::session_detail::tests 5/5，含 snapshot_gui_rejects_unreadable_middle_part。已有树条目对应的对象不可读时放弃整份候选，恢复后按 A/B/A 原序读取。版本、安装及安装 Nextest 各 2/2，格式和严格 Clippy 通过。仅改 GUI 私有读取逻辑、同模块测试和计划，无新增 CLI 表面。摘要 527d86fda8cf86af4fe56007a9b3bb64fbb8ad8305090e371412207f06b902b1。
 
 ### v0.8 及此前的历史回执
 
