@@ -13052,6 +13052,7 @@ mod tests {
         let old = append_test_checkpoint(&manager, id, &data, None)
             .await
             .unwrap();
+        let shared = git_object_hash("blob", data.bytes());
         let tail = b"appended\n";
         let new = RedactedBytes::new_unchecked([data.bytes(), tail].concat());
         manager.fail_once_before_checkpoint_ref_cas();
@@ -13063,6 +13064,24 @@ mod tests {
         assert_eq!(
             manager.resolve_history_head().await.unwrap(),
             Some(old.commit_hash)
+        );
+        let manifest = read_checkpoint_manifest_value(&manager, &old, id).await;
+        assert_eq!(manifest["entries"]["transcript"]["oid"], shared.to_string());
+        assert_eq!(
+            read_git_object(&manager.repo_path, &shared).unwrap(),
+            data.bytes()
+        );
+        let rejected = list_all_traces_inflight_markers(manager.db_conn.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.attempt_id == second)
+            .unwrap();
+        assert!(!rejected.created_oids.contains(&shared.to_string()));
+        assert!(
+            rejected
+                .created_oids
+                .contains(&git_object_hash("blob", tail).to_string())
         );
     }
 

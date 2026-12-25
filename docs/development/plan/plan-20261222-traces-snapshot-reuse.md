@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 18:02:18 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-03，最终远端验收待执行。
+> 2026-12-25 18:19:54 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-04，最终远端验收待执行。
 
 ## 使用规则
 
@@ -108,7 +108,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | in-progress / locally-accepted |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | in-progress / locally-accepted |
 | LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | in-progress / locally-accepted |
-| LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
+| LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | in-progress / locally-accepted |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
 
 ## 任务卡
@@ -561,7 +561,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 在原读取路径增加双向兼容和共享对象回归用例。
 
@@ -575,20 +575,20 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 新读者导出 v1 黄金样本与预期逐字节一致
-- [ ] 新读者导出旧单片黄金样本与预期逐字节一致
-- [ ] 新读者导出旧多片黄金样本与预期逐字节一致
-- [ ] 基线读者可读取新布局
-- [ ] 损坏分片不会返回成功的完整正文
-- [ ] 清理一个引用后仍可导出另一存活快照
-- [ ] 重试不会重复发布同一历史
-- [ ] 同一测试库混写新旧布局可继续追加
+- [x] 新读者导出 v1 黄金样本与预期逐字节一致
+- [x] 新读者导出旧单片黄金样本与预期逐字节一致
+- [x] 新读者导出旧多片黄金样本与预期逐字节一致
+- [x] 基线读者可读取新布局
+- [x] 损坏分片不会返回成功的完整正文
+- [x] 清理一个引用后仍可导出另一存活快照
+- [x] 重试不会重复发布同一历史
+- [x] 同一测试库混写新旧布局可继续追加
 
 **Verification:**
 
-- [ ] `cargo test -p libra-ai --lib snapshot_compat`
-- [ ] `cargo test --test command_test agent_checkpoint_export_test`
-- [ ] 用固定基线二进制在独立副本读取候选写出的全部快照，比较逻辑字节摘要
+- [x] `cargo test -p libra-ai --lib snapshot_compat`
+- [x] `cargo test --test command_test agent_checkpoint_export_test`
+- [x] 用固定基线二进制在独立副本读取候选写出的全部快照，比较逻辑字节摘要
 
 **Full-suite trigger:** none
 
@@ -805,6 +805,10 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 15:23:03 UTC · FIX-LTS-04 · review · Codex 独立复核与本机 Claude PASS，清单 e120ae3024c7adadef498d78b5e2586288c74835db64182364eae5f1891c8d30，Claude 回执 ff86c24ff65a24f9b7901382883bea1f76fa83aa2f292cfcb295dc0a52ada7a5。Codex 接受 P2。调用者在 session_detail.rs:515–565 依次查找较早快照并可回退到生命周期事件。该分支按代码核查，无新增端到端来源标签断言或诊断日志，范围限已有树条目读取失败。
 - 2026-12-25 15:23:03 UTC · FIX-LTS-04 · signed · bc46b9248016ae62512a46d4fc5afa183d0a9b58，父 e81cf180，树 62444fd5d282de419b433bc3a393bb0a2080266e。验签、DCO、3 文件逐项核对与工作区清洁通过。
 - 2026-12-25 18:02:18 UTC · LTS-03 · local · 父 bc46b92。Rust 1.101 的 CLI、snapshot_writer 3/3、版本及安装各 2/2、安装 Nextest 2/2、格式、严格 Clippy 和优化构建通过。摘要 8d8c10049f61bf19245f0e2e192f1c1c56af63225e61b83399b884ebd0b0008c。16 MiB 子代理写入 20/20，P95 2,693 ms，最大 2,747 ms。真实并发读取 20/20，P95 3.962 秒，最大 3.981 秒，均导出 1,024 条且摘要一致。ER-06 逐项比对 COMPATIBILITY.md、agent 英中命令页和 tracing/agent.md，与 R6b 终稿相同。网站同源稿摘要 03ee796e85165f98ac5e8f915ff18d0ff30d9e2019681e1d56e4251fa48ba69c，远端单独核验。Linux arm64 Rust 1.99.1 T-5 双环境 fba56ee3-a484-4022-be62-369c76a2bb67 执行 8,552.526 秒，22,537 项全过、46 慢、1 项重试通过，53 项配置跳过。仅临时 git-src 夹具停用自动维护。重试另见 DEFER-LTS-03。日志摘要 cee4f48ef358edd76d2c83ffd53534589ebfb165949909136f221c902c13068a。
+- 2026-12-25 18:07:59 UTC · LTS-03 · review · Codex 独立复核与本机 Claude PASS，清单 32b27897a61909697c6eff6ceeac90fff1d4bf43c2d14ff49cf47e21bcd9fd23，Claude 回执 837542648f1e621b65b588e6a3ccd12afcc91023580d6e7d76bf82b734167d21。Codex 接受 P2。traces.rs:704–709 在包括空输入的所有成功路径上测量清单，写入后复核实际长度。旧清理标记上限 768 未改，提高采集上限前须复核。现有 chunked_show_keeps_safe_summary_json_contract 通过。另由 LTS-04、LTS-05 验证导出与推送，未单列 review、investigate 与 MCP 的大文件专项。
+- 2026-12-25 18:07:59 UTC · LTS-03 · signed · 13bd3baf2a3cae7d3dc66ed0fb9bcbb221adcb0f，父 bc46b924，树 fde008e2616866b36c7b0e016881d6ebcb50c4b1。验签、DCO、8 文件逐项核对与工作区清洁通过。
+- 2026-12-25 18:15:53 UTC · LTS-04 · local · 父 13bd3ba。Rust 1.101 的 snapshot_compat 1/1，agent_checkpoint_export_test 17/17，当前卡新写入样本由固定旧版 0.30.810 读取。另独立回放历史候选四组 408/408，不代替本次新归档。版本、安装及安装 Nextest 各 2/2，格式、严格 Clippy 通过。摘要 1b3a8bb329e34be04bb5a54bfad6231d636fe78dfe2c5262ddaf78690b2ed54c。
+- 2026-12-25 18:19:54 UTC · LTS-04 · note · 补验清单 63f03cd2b9301a9c6c8111a108059228b741f360985b21b5471456b30a02188f。当前 CLI 47a70300 对 v1_claude_code 固定树 188c5b17 逐字节 450 B 一致，旧 51bededc 驱动的单片 4/4、50 MiB+27 B 双片 1/1 一致。在同库经真实 hook 依次 .810→.811→.810→.811 追加四次，两版每轮回读全部历史一致。显式设置 LTS_BASELINE_READER=0.30.810 对应二进制路径，snapshot_compat_export_shared_parts 通过。另 ref_cas_head_changed_rebuilds_commit_before_retry 与 scoped_checkpoint_retry_indexes_only_winning_attempt_objects 均通过。清理断言限 prune 后存活快照导出。
 
 ### v0.8 及此前的历史回执
 

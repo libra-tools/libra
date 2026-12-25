@@ -275,10 +275,19 @@ async fn drain_and_reconcile_seeded_object_index(repo: &Path) {
 /// Seed a stopped session plus a real E4-libra checkpoint whose transcript
 /// embeds `SECRET`, and return the checkpoint id.
 async fn seed_checkpoint_with_secret(repo: &Path) -> String {
+    seed_checkpoint_body(
+        repo,
+        format!("transcript with key {SECRET} inside").as_bytes(),
+        "aabbccddeeff00112233445566778899",
+    )
+    .await
+}
+
+async fn seed_checkpoint_body(repo: &Path, body: &[u8], id: &str) -> String {
     let conn = connect_catalog_db(repo).await;
     conn.execute_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
-        "INSERT INTO agent_session (
+        "INSERT OR IGNORE INTO agent_session (
             session_id, agent_kind, provider_session_id, state, working_dir,
             metadata_json, redaction_report, started_at, last_event_at, stopped_at
          ) VALUES ('sess-x', 'claude_code', 'p-x', 'stopped', '/tmp/x', '{}', '{}', 1, 2, 3)",
@@ -292,11 +301,11 @@ async fn seed_checkpoint_with_secret(repo: &Path) -> String {
     let history =
         HistoryManager::new_with_ref(storage, repo_path, Arc::new(conn.clone()), TRACES_BRANCH);
     let redactor = Redactor::new_default();
-    let (redacted, _) = redactor.redact(format!("transcript with key {SECRET} inside").as_bytes());
+    let (redacted, _) = redactor.redact(body);
     let (meta_redacted, _) = redactor.redact(br#"{"checkpoint_id":"x"}"#);
     let (events_redacted, _) = redactor.redact(b"{}\n");
     let (report_redacted, _) = redactor.redact(b"{}");
-    let checkpoint_id = "aabbccddeeff00112233445566778899".to_string();
+    let checkpoint_id = id.to_string();
     let marker = TracesInflightMarker::new(
         "sess-x",
         &checkpoint_id,
@@ -352,6 +361,124 @@ async fn seed_checkpoint_with_secret(repo: &Path) -> String {
     conn.close().await.expect("close seed conn");
     drain_and_reconcile_seeded_object_index(repo).await;
     checkpoint_id
+}
+
+#[tokio::test]
+async fn snapshot_compat_export_shared_parts() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let block = b"{\"i\":1}\n".repeat(32768);
+    let old =
+        seed_checkpoint_body(repo.path(), &block, "aabbccdd-0000-4000-8000-000000000001").await;
+    let full = [block.as_slice(), block.as_slice(), b"{\"i\":2}\n"].concat();
+    let current =
+        seed_checkpoint_body(repo.path(), &full, "aabbccdd-0000-4000-8000-000000000002").await;
+    let copy = tempfile::tempdir().unwrap();
+    let baseline_reader = std::env::var_os("LTS_BASELINE_READER");
+    if baseline_reader.is_some() {
+        fn copy_tree(source: &Path, target: &Path) {
+            std::fs::create_dir_all(target).unwrap();
+            for file in std::fs::read_dir(source).unwrap() {
+                let file = file.unwrap();
+                let destination = target.join(file.file_name());
+                if file.file_type().unwrap().is_dir() {
+                    copy_tree(&file.path(), &destination);
+                } else {
+                    assert!(file.file_type().unwrap().is_file());
+                    std::fs::copy(file.path(), destination).unwrap();
+                }
+            }
+        }
+        copy_tree(&repo.path().join(".libra"), &copy.path().join(".libra"));
+    }
+    for (id, expected) in [(&old, &block), (&current, &full)] {
+        let args = ["agent", "checkpoint", "export", id.as_str()];
+        let out = run_libra_command(&args, repo.path());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(Sha256::digest(&out.stdout), Sha256::digest(expected));
+        if let Some(reader) = &baseline_reader {
+            let home = copy.path().join("reader-home");
+            std::fs::create_dir_all(home.join(".config")).unwrap();
+            let mut command = std::process::Command::new(reader);
+            command.current_dir(copy.path()).env_clear();
+            super::apply_windows_runtime_env(&mut command);
+            let baseline = command
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+                .env(
+                    "LIBRA_CONFIG_SYSTEM_DB",
+                    home.join(".libra/system-config.db"),
+                )
+                .env("LIBRA_TEST", "1")
+                .env("LIBRA_NO_AUTO_MAINTENANCE", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                baseline.status.success(),
+                "{}",
+                String::from_utf8_lossy(&baseline.stderr)
+            );
+            assert_eq!(Sha256::digest(&baseline.stdout), Sha256::digest(expected));
+        }
+    }
+    let db = connect_catalog_db(repo.path()).await;
+    let storage = repo.path().join(".libra");
+    let history = HistoryManager::new_with_ref(
+        Arc::new(ClientStorage::try_init(storage.join("objects")).unwrap()),
+        storage,
+        Arc::new(db.clone()),
+        TRACES_BRANCH,
+    );
+    assert_eq!(
+        history
+            .prune_checkpoint_commits(&[old])
+            .await
+            .unwrap()
+            .removed_checkpoints,
+        1
+    );
+    drop(history);
+    db.close().await.unwrap();
+    let args = ["agent", "checkpoint", "export", current.as_str()];
+    let out = run_libra_command(&args, repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(Sha256::digest(&out.stdout), Sha256::digest(&full));
+    let shared = libra::utils::object::git_object_hash("blob", &block);
+    let shared_path = artifact_object_path(repo.path(), &shared.to_string());
+    // A valid, same-size loose blob under the wrong OID must fail even when
+    // zlib, the Git header and the declared part length all remain valid.
+    let tampered = write_git_object(
+        &repo.path().join(".libra"),
+        "blob",
+        &b"{\"i\":9}\n".repeat(32768),
+    )
+    .unwrap();
+    assert_ne!(tampered, shared);
+    std::fs::remove_file(&shared_path).unwrap();
+    std::fs::copy(
+        artifact_object_path(repo.path(), &tampered.to_string()),
+        &shared_path,
+    )
+    .unwrap();
+    let out = run_libra_command(&args, repo.path());
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    std::fs::remove_file(&shared_path).unwrap();
+    let out = run_libra_command(&args, repo.path());
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
 }
 
 async fn seed_og13_legacy_checkpoint(repo: &Path, transcript: &[u8]) -> String {
