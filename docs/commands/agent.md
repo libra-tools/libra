@@ -1432,8 +1432,12 @@ on them:
   If they ever ship, each will be wired onto both the canonical verb and its
   alias.
 - **Provider-specific transcript compaction / reassemble traits** are a future
-  parity item. The writer already stores large transcripts as manifest-relative
-  chunks, but there is no provider-specific compactor/reassembler yet.
+  parity item. Each checkpoint keeps an independently readable redacted snapshot.
+  The writer groups complete lines into parts targeting 256 KiB so unchanged
+  parts can share Git objects. A longer line stays intact up to the 50 MiB
+  hard limit. The writer increases the target if needed to stay within 999
+  parts and the 1 MiB manifest budget. Existing snapshots remain readable.
+  This layout does not increase provider capture limits.
 - **Optional capability traits** (`ProtectedFilesProvider`, `TranscriptCompactor`,
   `HookResponseWriter`, `RestoredSessionPathResolver`, …) beyond the landed
   `DeclaredAgentCaps` matrix have no public behavior yet.

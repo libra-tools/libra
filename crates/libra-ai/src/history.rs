@@ -91,6 +91,7 @@ use crate::{
             traces::{
                 ManifestArtifactRef, REASONING_ARTIFACT_MANIFEST_MAX_BYTES,
                 REASONING_ARTIFACT_MAX_ENTRIES, REASONING_ARTIFACT_TOTAL_MAX_BYTES,
+                SNAPSHOT_MANIFEST_LIMIT, SNAPSHOT_TARGET_BYTES, snapshot_parts,
             },
         },
         model::reference::{self, ConfigKind},
@@ -3727,6 +3728,59 @@ impl HistoryManager {
                 params.metadata_json,
             )?)
         };
+        // Manifest OIDs are fixed-width hex. Measure the final serializer
+        // before writing objects, including per-locator reasoning metadata.
+        let transcript_bytes = params.transcript_redacted.bytes();
+        let transcript_file_name = format!("{}.jsonl", params.agent_kind);
+        let placeholder = crate::utils::object::git_object_hash("blob", b"");
+        let projected_artifacts: Vec<_> = params
+            .reasoning_artifacts
+            .iter()
+            .zip(&artifact_digests)
+            .map(|(artifact, sha256)| ManifestArtifactRef {
+                path: format!("reasoning/encrypted/{sha256}"),
+                oid: placeholder,
+                sha256: sha256.clone(),
+                byte_len: artifact.bytes.len() as u64,
+                locator: artifact.locator.clone(),
+                provider: artifact.provider,
+                source_kind: artifact.source_kind,
+                availability: artifact.availability,
+                decrypt_capability: artifact.decrypt_capability.clone(),
+            })
+            .collect();
+        let mut projected_len = 0;
+        let chunks = snapshot_parts(
+            transcript_bytes,
+            SNAPSHOT_TARGET_BYTES,
+            transcript_chunk_threshold(),
+            |chunks| {
+                ensure_deadline()?;
+                let projected_parts: Vec<_> = chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, chunk)| TranscriptPartRef {
+                        name: format!("{}.{:03}", transcript_file_name, index + 1),
+                        oid: placeholder,
+                        byte_len: chunk.len(),
+                    })
+                    .collect();
+                let projected = build_checkpoint_manifest_json(
+                    params.checkpoint_id,
+                    &transcript_file_name,
+                    ManifestBlobRef::new(placeholder, params.metadata_json.len()),
+                    ManifestBlobRef::new(placeholder, params.lifecycle_events_jsonl.len()),
+                    &projected_parts,
+                    transcript_bytes.len(),
+                    ManifestBlobRef::new(placeholder, params.redaction_report_json.len()),
+                    ManifestBlobRef::new(placeholder, "sha256:".len() + 64),
+                    &projected_artifacts,
+                )?;
+                projected_len = projected.len();
+                Ok(projected_len)
+            },
+        )?;
+        ensure_deadline()?;
         let mut object_count: u64 = 0;
         let mut object_index_intents = Vec::new();
         let metadata_blob_oid = self
@@ -3775,40 +3829,38 @@ impl HistoryManager {
         object_count += 1;
         ensure_deadline()?;
 
-        // Transcript: E5 line-boundary-safe chunking above the threshold.
-        // Small transcripts stay a single `transcript/<agent_kind>.jsonl`
-        // file; larger ones split into `.jsonl.001`, `.jsonl.002`, … parts
-        // declared (in order) by the manifest's `transcript` role.
-        let transcript_bytes = params.transcript_redacted.bytes();
-        let threshold = transcript_chunk_threshold();
-        let transcript_file_name = format!("{}.jsonl", params.agent_kind);
-        let chunks: Vec<&[u8]> = if transcript_bytes.len() > threshold {
-            chunk_transcript_line_safe(transcript_bytes, threshold)?
-        } else {
-            vec![transcript_bytes]
-        };
         let chunked = chunks.len() > 1;
         let mut transcript_parts: Vec<TranscriptPartRef> = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
+        // Reuse only writes completed in this fenced attempt. The index alone
+        // cannot prove that an older loose object is still present, and a
+        // foreground existence probe would bypass the I/O helper deadline.
+        let mut written_parts: HashMap<&[u8], ObjectHash> = HashMap::new();
+        for (index, &chunk) in chunks.iter().enumerate() {
             let name = if chunked {
                 format!("{}.{:03}", transcript_file_name, index + 1)
             } else {
                 transcript_file_name.clone()
             };
-            let oid = self
-                .write_indexed_object_for_attempt(
-                    "blob",
-                    chunk,
-                    "agent_transcript",
-                    "transcript",
-                    writer_fence,
-                    params.capture_scope,
-                    params.deadline,
-                    newly_written,
-                    &mut object_index_intents,
-                )
-                .await?;
-            object_count += 1;
+            let oid = if let Some(&oid) = written_parts.get(chunk) {
+                oid
+            } else {
+                let oid = self
+                    .write_indexed_object_for_attempt(
+                        "blob",
+                        chunk,
+                        "agent_transcript",
+                        "transcript",
+                        writer_fence,
+                        params.capture_scope,
+                        params.deadline,
+                        newly_written,
+                        &mut object_index_intents,
+                    )
+                    .await?;
+                written_parts.insert(chunk, oid);
+                object_count += 1;
+                oid
+            };
             ensure_deadline()?;
             transcript_parts.push(TranscriptPartRef {
                 name,
@@ -3941,6 +3993,16 @@ impl HistoryManager {
             ManifestBlobRef::new(content_hash_blob_oid, content_hash.len()),
             &reasoning_artifacts_manifest,
         )?;
+        // INVARIANT: replacing same-width hexadecimal OIDs cannot affect
+        // the size projected by the exact serializer before any writes.
+        if manifest_bytes.len() != projected_len || manifest_bytes.len() > SNAPSHOT_MANIFEST_LIMIT {
+            bail!(
+                "checkpoint {} manifest is {} bytes, expected {projected_len} (limit {SNAPSHOT_MANIFEST_LIMIT}); report this layout inconsistency at {} before retrying",
+                params.checkpoint_id,
+                manifest_bytes.len(),
+                crate::utils::error::LIBRA_ISSUES_URL
+            );
+        }
         let manifest_blob_oid = self
             .write_indexed_object_for_attempt(
                 "blob",
@@ -9951,7 +10013,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::internal::ai::traces::{SNAPSHOT_TARGET_BYTES, snapshot_parts};
 
     async fn drain_rejected_cleanup_in_invocation_scope(manager: &HistoryManager) -> Result<()> {
         // Production cleanup runs under the CLI invocation-local object-index
@@ -12781,9 +12842,233 @@ mod tests {
         assert!(chunk_transcript_line_safe(b"x", 0).is_err());
     }
 
+    #[tokio::test]
+    async fn snapshot_writer_reuses_complete_parts_and_replaces_tail() {
+        use crate::internal::ai::observed_agents::Redactor;
+        let dir = tempdir().unwrap();
+        let conn = Arc::new(setup_test_db().await);
+        prepare_checkpoint_test_schema(&conn).await;
+        let manager = traces_manager(&dir, conn);
+        let line = b"{\"value\":0}\n";
+        let block = line.repeat(SNAPSHOT_TARGET_BYTES / line.len());
+        let mut body = block.repeat(2);
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        assert!(body.len() + 4 < 2 * SNAPSHOT_TARGET_BYTES);
+        assert!(body.len() + 4 + secret.len() > 2 * SNAPSHOT_TARGET_BYTES);
+        body.extend_from_slice(format!("key={secret}\n").as_bytes());
+        let (redacted, _) = Redactor::new_default().redact(&body);
+        assert!(
+            !redacted
+                .bytes()
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes())
+        );
+        let mut snapshots = Vec::new();
+        for (index, input) in [
+            redacted.bytes().to_vec(),
+            [block.as_slice(), b"edited\n"].concat(),
+            b"short\n".to_vec(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("ef000000-0000-4000-8000-{index:012}");
+            let data = RedactedBytes::new_unchecked(input.clone());
+            let metadata = RedactedBytes::new_unchecked(br#"{"version":2}"#.to_vec());
+            let events = RedactedBytes::new_unchecked(b"{}\n".to_vec());
+            let report = RedactedBytes::new_unchecked(br#"{"count":1}"#.to_vec());
+            let marker = TracesInflightMarker::new(
+                "claude_code__s1",
+                &id,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            write_traces_inflight_marker(manager.db_conn.as_ref(), &marker)
+                .await
+                .unwrap();
+            let commit = manager
+                .append_checkpoint_commit(CheckpointCommitParams {
+                    metadata_json: &metadata,
+                    lifecycle_events_jsonl: &events,
+                    redaction_report_json: &report,
+                    ..checkpoint_params(&id, marker.generation.as_deref().unwrap(), &data, None)
+                })
+                .await
+                .unwrap();
+            clear_traces_inflight_marker_if_generation(
+                manager.db_conn.as_ref(),
+                "claude_code__s1",
+                &id,
+                &commit.marker_generation,
+            )
+            .await
+            .unwrap();
+            let root = manager.load_commit_tree(&commit.commit_hash).unwrap();
+            let leaf_oid = manager
+                .checkpoint_inner_tree_from_root(&root, &id)
+                .unwrap()
+                .unwrap();
+            let leaf = manager.load_tree(&leaf_oid).unwrap();
+            let hash_oid = leaf
+                .iter()
+                .find(|item| item.name == "content_hash.txt")
+                .unwrap()
+                .id;
+            let expected = checkpoint_content_hash(&[
+                metadata.bytes(),
+                events.bytes(),
+                &input,
+                report.bytes(),
+            ]);
+            assert_eq!(
+                read_git_object(&manager.repo_path, &hash_oid).unwrap(),
+                expected.as_bytes()
+            );
+            let manifest = read_checkpoint_manifest_value(&manager, &commit, &id).await;
+            let entry = &manifest["entries"]["transcript"];
+            let mut recovered = Vec::new();
+            let pieces = entry["parts"]
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(entry), Vec::as_slice);
+            for (ordinal, part) in pieces.iter().enumerate() {
+                if pieces.len() > 1 {
+                    assert_eq!(
+                        part["path"],
+                        format!("transcript/claude_code.jsonl.{:03}", ordinal + 1)
+                    );
+                }
+                let oid =
+                    crate::internal::object_format::parse_repo_oid(part["oid"].as_str().unwrap())
+                        .unwrap();
+                let bytes = read_git_object(&manager.repo_path, &oid).unwrap();
+                assert_eq!(part["byte_len"], bytes.len());
+                assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+                recovered.extend_from_slice(&bytes);
+            }
+            assert_eq!(recovered, input);
+            assert_eq!(entry["byte_len"], input.len());
+            snapshots.push(entry.clone());
+        }
+        let first = &snapshots[0]["parts"];
+        assert_eq!(first.as_array().unwrap().len(), 3);
+        assert_eq!(first[0]["oid"], first[1]["oid"]);
+        assert_eq!(first[0]["oid"], snapshots[1]["parts"][0]["oid"]);
+        assert!(snapshots[2]["oid"].is_string());
+        assert!(snapshots[2].get("parts").is_none());
+    }
+
+    // Build the CLI first for focused unit runs. The registered helper owns
+    // deadline-bounded object IO, including the opaque artifact sidecar.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(hash_kind)]
+    async fn snapshot_writer_scoped_sha256_deadline_with_repeated_parts() {
+        let _kind =
+            git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha256);
+        let id = "ee000000-0000-4000-8000-000000000003";
+        let (_dir, conn, manager, fence, scope) = scoped_artifact_fixture(id).await;
+        let metadata = artifact_test_metadata();
+        let events = RedactedBytes::new_unchecked(b"{}\n".to_vec());
+        let artifacts = [test_artifact(
+            "claude_code:msg=0/part=0/metadata=signature",
+            b"opaque-snapshot-sidecar",
+        )];
+        // The normal replay case has one repeated record. The explicit
+        // qualification run uses 16 MiB of distinct records and the shorter
+        // child boundary budget from capture/live_pipeline.rs.
+        let child = std::env::var_os("LTS_CHILD_DEADLINE").is_some();
+        let count = if child { 64 } else { 32 };
+        let mut bytes = Vec::new();
+        for index in (!child).then_some(0).into_iter().chain(0..count) {
+            let start = bytes.len();
+            bytes.extend_from_slice(format!(r#"{{"i":{index},"text":""#).as_bytes());
+            bytes.resize(start + SNAPSHOT_TARGET_BYTES - 3, b'x');
+            bytes.extend_from_slice(b"\"}\n");
+        }
+        let body = RedactedBytes::new_unchecked(bytes);
+        let catalog = ArtifactCatalogExtra(id);
+        let helper = crate::utils::test::real_libra_helper_binary();
+        let start = Instant::now();
+        let deadline =
+            CaptureCommitDeadline::from_budget(Duration::from_secs(if child { 8 } else { 30 }))
+                .unwrap();
+        let params = CheckpointCommitParams {
+            scope: if child {
+                CheckpointScope::Subagent
+            } else {
+                CheckpointScope::Committed
+            },
+            transcript_redacted: &body,
+            txn_extra: Some(&catalog),
+            deadline: Some(deadline),
+            ..artifact_params(
+                &metadata,
+                &scope,
+                id,
+                &fence.generation,
+                &events,
+                &artifacts,
+            )
+        };
+        let commit = crate::internal::ai::authorized_read::with_test_helper_program(
+            helper,
+            manager.append_checkpoint_commit(params),
+        )
+        .await
+        .unwrap();
+        assert!(Instant::now() < deadline.monotonic());
+        eprintln!("LTS scoped_ms={}", start.elapsed().as_millis());
+        assert_eq!(test_table_row_count(&conn, "agent_checkpoint").await, 1);
+        let manifest = read_checkpoint_manifest_value(&manager, &commit, id).await;
+        let parts = manifest["entries"]["transcript"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), count + usize::from(!child));
+        if !child {
+            assert_eq!(parts[0]["oid"], parts[1]["oid"]);
+        }
+        let mut unique = HashSet::new();
+        for (part, expected) in parts.iter().zip(body.bytes().chunks(SNAPSHOT_TARGET_BYTES)) {
+            let oid = git_object_hash("blob", expected);
+            assert_eq!(oid.to_string().len(), 64);
+            assert_eq!(part["oid"], oid.to_string());
+            assert_eq!(read_git_object(&manager.repo_path, &oid).unwrap(), expected);
+            unique.insert(oid);
+        }
+        assert_eq!(unique.len(), count);
+        assert!(manifest.get("reasoning_artifacts").is_some());
+        // Six non-transcript role writes, five inner trees, three ancestor
+        // trees and the commit, plus exactly one write per distinct part.
+        assert_eq!(commit.object_count, 15 + unique.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn snapshot_writer_snapshot_compat_rejected_write_keeps_prior_head() {
+        let dir = tempdir().unwrap();
+        let conn = Arc::new(setup_test_db().await);
+        prepare_checkpoint_test_schema(&conn).await;
+        let mut manager = traces_manager(&dir, conn);
+        let data = RedactedBytes::new_unchecked(b"{}\n".repeat(SNAPSHOT_TARGET_BYTES / 3));
+        let id = "ee000000-0000-4000-8000-000000000001";
+        let old = append_test_checkpoint(&manager, id, &data, None)
+            .await
+            .unwrap();
+        let tail = b"appended\n";
+        let new = RedactedBytes::new_unchecked([data.bytes(), tail].concat());
+        manager.fail_once_before_checkpoint_ref_cas();
+        let second = "ee000000-0000-4000-8000-000000000002";
+        let error = append_test_checkpoint(&manager, second, &new, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected checkpoint object-store failure"));
+        assert_eq!(
+            manager.resolve_history_head().await.unwrap(),
+            Some(old.commit_hash)
+        );
+    }
+
     /// The durable writer, not only the pure splitter, honors the in-process
     /// test threshold and emits the manifest/tree E5 layout. Production keeps
-    /// the fixed 50 MiB threshold; this scoped override cannot leak into a
+    /// the fixed 50 MiB hard limit; this scoped override cannot leak into a
     /// hook binary or another test task.
     #[tokio::test]
     async fn checkpoint_writer_chunks_transcript_with_task_scoped_test_threshold() {

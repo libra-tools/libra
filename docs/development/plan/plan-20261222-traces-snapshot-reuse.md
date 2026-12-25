@@ -1,6 +1,6 @@
 # Transcript 快照分片复用
 
-> 2026-12-25 15:21:47 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 FIX-LTS-04，最终远端验收待执行。
+> 2026-12-25 18:02:18 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-03，最终远端验收待执行。
 
 ## 使用规则
 
@@ -107,7 +107,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 | LTS-02 | 实现行边界分片策略 | LTS-01 | in-progress / locally-accepted |
 | FIX-LTS-03 | 修复共享分片的 doctor 核验 | LTS-02 | in-progress / locally-accepted |
 | FIX-LTS-04 | 拒绝在 GUI 中拼接缺片正文 | FIX-LTS-03 | in-progress / locally-accepted |
-| LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | pending / 空 |
+| LTS-03 | 切换新写入的物理布局 | LTS-02,FIX-LTS-03,FIX-LTS-04 | in-progress / locally-accepted |
 | LTS-04 | 验证旧读者与共享对象生命周期 | LTS-03 | pending / 空 |
 | LTS-05 | 验证 Mega2 归档成本与恢复 | LTS-04,DEP-LTS-01 | pending / 空 |
 
@@ -494,7 +494,7 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 将已验证策略接入普通脱敏快照 writer，仍从每次完整输入独立构树。
 
@@ -508,20 +508,20 @@ Mega2 src/ceres/traces/manifest.rs:172 要求 .001 到 .999。超出时从头倍
 
 **Acceptance criteria:**
 
-- [ ] 单片使用 oid
-- [ ] 多片声明与按原顺序生成的 (path, oid, byte_len) 元组序列逐项相等
-- [ ] 逻辑内容哈希与旧策略逐字节一致
-- [ ] 中间改写后不引用过期尾部
-- [ ] 截短后不引用过期尾部
-- [ ] 重复 OID 保留所有逻辑位置
-- [ ] 注入写失败后无半成品 ref
-- [ ] 敏感标记跨分片边界仍不落盘
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 单片使用 oid
+- [x] 多片声明与按原顺序生成的 (path, oid, byte_len) 元组序列逐项相等
+- [x] 逻辑内容哈希与旧策略逐字节一致
+- [x] 中间改写后不引用过期尾部
+- [x] 截短后不引用过期尾部
+- [x] 重复 OID 保留所有逻辑位置
+- [x] 注入写失败后无半成品 ref
+- [x] 敏感标记跨分片边界仍不落盘
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `cargo build --bin libra`
-- [ ] `cargo test -p libra-ai --lib snapshot_writer`
+- [x] `cargo build --bin libra`
+- [x] `cargo test -p libra-ai --lib snapshot_writer`
 
 **Full-suite trigger:** T-5 存储及读取路径显式全量
 
@@ -802,6 +802,9 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 - 2026-12-25 15:05:06 UTC · FIX-LTS-03 · review · Codex 独立复核与本机 Claude PASS，清单 42d2c29614c273d23176002e17dea18e85539533e10c56da6e39c7f392ab6d77，Claude 回执 a54cf4ab6f3cce042ba1debc3503caafe7dc2f62f2112488250525726c909cce。Codex 核实 history.rs:3794 和 traces.rs:891–912 中的写入器按 .001 起编，分片声明 chunked 与 parts 且不写顶层 oid。checkpoint_writer_chunks_transcript_with_task_scoped_test_threshold 和 snapshot_doctor_repairs_shared_transcript_parts_once 实测通过。专项前后检查同一已应用切片，应用前另核前态。ER-06 为强制门不计独立 AC。仅含 #1403 的构建适用。
 - 2026-12-25 15:05:06 UTC · FIX-LTS-03 · signed · e81cf180ffe59fe81f62e8bf617d751c9bab581a，父 4619245a，树 88df10b0bda4d484c22b9ee722d129eed99764ac。验签、DCO、9 文件逐项核对与工作区清洁通过。
 - 2026-12-25 15:21:47 UTC · FIX-LTS-04 · local · 父 e81cf18。Rust 1.101 的 data::session_detail::tests 5/5，含 snapshot_gui_rejects_unreadable_middle_part。已有树条目对应的对象不可读时放弃整份候选，恢复后按 A/B/A 原序读取。版本、安装及安装 Nextest 各 2/2，格式和严格 Clippy 通过。仅改 GUI 私有读取逻辑、同模块测试和计划，无新增 CLI 表面。摘要 527d86fda8cf86af4fe56007a9b3bb64fbb8ad8305090e371412207f06b902b1。
+- 2026-12-25 15:23:03 UTC · FIX-LTS-04 · review · Codex 独立复核与本机 Claude PASS，清单 e120ae3024c7adadef498d78b5e2586288c74835db64182364eae5f1891c8d30，Claude 回执 ff86c24ff65a24f9b7901382883bea1f76fa83aa2f292cfcb295dc0a52ada7a5。Codex 接受 P2。调用者在 session_detail.rs:515–565 依次查找较早快照并可回退到生命周期事件。该分支按代码核查，无新增端到端来源标签断言或诊断日志，范围限已有树条目读取失败。
+- 2026-12-25 15:23:03 UTC · FIX-LTS-04 · signed · bc46b9248016ae62512a46d4fc5afa183d0a9b58，父 e81cf180，树 62444fd5d282de419b433bc3a393bb0a2080266e。验签、DCO、3 文件逐项核对与工作区清洁通过。
+- 2026-12-25 18:02:18 UTC · LTS-03 · local · 父 bc46b92。Rust 1.101 的 CLI、snapshot_writer 3/3、版本及安装各 2/2、安装 Nextest 2/2、格式、严格 Clippy 和优化构建通过。摘要 8d8c10049f61bf19245f0e2e192f1c1c56af63225e61b83399b884ebd0b0008c。16 MiB 子代理写入 20/20，P95 2,693 ms，最大 2,747 ms。真实并发读取 20/20，P95 3.962 秒，最大 3.981 秒，均导出 1,024 条且摘要一致。ER-06 逐项比对 COMPATIBILITY.md、agent 英中命令页和 tracing/agent.md，与 R6b 终稿相同。网站同源稿摘要 03ee796e85165f98ac5e8f915ff18d0ff30d9e2019681e1d56e4251fa48ba69c，远端单独核验。Linux arm64 Rust 1.99.1 T-5 双环境 fba56ee3-a484-4022-be62-369c76a2bb67 执行 8,552.526 秒，22,537 项全过、46 慢、1 项重试通过，53 项配置跳过。仅临时 git-src 夹具停用自动维护。重试另见 DEFER-LTS-03。日志摘要 cee4f48ef358edd76d2c83ffd53534589ebfb165949909136f221c902c13068a。
 
 ### v0.8 及此前的历史回执
 
@@ -1029,6 +1032,9 @@ R1 · 2026-12-22 08:22:03 UTC · 三位独立审阅者分别核对容量与恢�
 | DEFER-LTS-02 | 合成 Git 转换夹具的目录快照 | 基线 `command_test` 的 `init_from_git_rejects_blake3_object_format`、`init_from_git_rejects_sha256_source_git`、`init_from_git_rejects_unknown_source_format` 分别在 25 轮内失败 8、13、12 次。33 次均涉及 Git 自身的 `objects/maintenance.lock`。只对临时 git-src 夹具停用自动维护后 75/75 通过。转换代码与测试不在本组写集。 | 独立修正夹具时复测三项，或全量超过重试上限时立即处理 | [Git 转换](issues/487.md) |
 
 复现记录 SHA-256 分别为 `1f1f1af9b7bd3c7da5a290ddc2a3d046226a3c1d62e60d90c338fc370f4238a8`、`a81b18b577327eef16f7eeea8338a822a3cbf3993c591950f89aa5f622b0953f`，Git 条件配置对照为 `36d683fdbf14c16baa3c60d62a30367085def70f4c5cf731329c2d2bf39cfa6d`。
+
+
+**DEFER-LTS-03** · 2026-12-25 18:01:55 UTC，LTS-03 的 T-5 中，`subagent_content::tests::bounded_discovery_outer_cancellation_kills_pipe_holding_descendant` 首次在 `crates/libra-ai/src/subagent_content.rs:8787` 观察到发现助手早于外层取消结束，第二次通过。单独诊断 10 轮有 1 次复现。未改该模块。用上方 0b0f98b33 纯基线原测试重编，35 轮中第 1 轮同一行复现，第 3、27 轮触发同一用例的第 8799 行断言，其余 32 轮通过。日志摘要 `be16878766cb8875eed4f092647841a59e887b00f3b5d8628446530c6bb9eb65`。此项归属子代理发现助手的进程取消与测试夹具，独立核查其进程组和管道时重启。未判定根因。后续全量仍保留原用例，重试耗尽即阻塞。
 
 ## 完成判据
 

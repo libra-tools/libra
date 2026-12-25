@@ -1148,8 +1148,8 @@ checkpoint/<checkpoint_id[0..2]>/<checkpoint_id[2..]>/
 
 ### E5：Transcript chunking
 
-- 阈值 `50 * 1024 * 1024`；chunk suffix `.%03d`。
-- JSONL 按行边界切，单行超阈值报错；OpenCode/Codex 若使用 whole-JSON 或非 JSONL transcript，必须通过 trim 后 JSON object + agent-specific root key 判断并写 fixture 固定。
+- 对已脱敏的完整正文按整行贪心分片，软目标 256 KiB。长行独占一片，单行与单片硬上限均为 50 MiB。单片沿用 oid，多片在 parts 中按 .001 至 .999 声明有序路径。超过 999 片或序列化清单超过 1 MiB 时，将软目标倍增至多 50 MiB 后重算。仍超限则拒绝发布。保留 CRLF、末尾无换行和重复位置。逻辑内容哈希独立于物理布局，历史快照不重写。
+- JSONL 按行边界切，单行超硬上限报错；OpenCode/Codex 若使用 whole-JSON 或非 JSONL transcript，必须通过 trim 后 JSON object + agent-specific root key 判断并写 fixture 固定。
 - Libra 已有 `TranscriptChunker` trait（无 impl）；AG-20/AG-21 必须补 line-safe chunk/reassemble、manifest 相对路径声明、可选压缩和 lazy detail。
 - **manifest-relative chunk paths**：分片 OID/路径必须在 `manifest.json` 中列出 logical role（如 `transcript/claude_code.jsonl.001`），`doctor`/export/`--transcript` 只通过 manifest 解析，不得硬编码 entire 式 `N/full.jsonl.%03d` 路径。chunk 文件名的 `<agent_kind>` 段与 E4-libra 相同，必须取 `AgentKind::as_db_str()` 的 snake_case 形态（`claude_code`），不得写 CLI slug（`claude-code`）。
 

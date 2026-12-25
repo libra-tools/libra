@@ -538,9 +538,7 @@ pub enum CheckpointPruneGuardError {
 // AG-20 E4-libra checkpoint layout: chunking, content hash, manifest
 // ---------------------------------------------------------------------------
 
-/// E5 transcript chunking threshold: transcripts strictly larger than this
-/// split into line-boundary-safe `.jsonl.%03d` parts. Frozen wire value —
-/// matches the entire.io archive envelope (`50 * 1024 * 1024`).
+/// E5 hard limit per complete line and per part, independent of the soft target.
 pub const TRANSCRIPT_CHUNK_THRESHOLD_BYTES: usize = 50 * 1024 * 1024;
 
 /// File name of the canonical lifecycle event stream inside a checkpoint
@@ -660,15 +658,11 @@ pub fn transcript_chunk_threshold() -> usize {
     TRANSCRIPT_CHUNK_THRESHOLD_BYTES
 }
 
-#[cfg(test)]
 /// Soft layout target. The existing E5 maximum remains a hard per-line limit.
 pub(crate) const SNAPSHOT_TARGET_BYTES: usize = 256 * 1024;
-#[cfg(test)]
 pub(crate) const SNAPSHOT_MANIFEST_LIMIT: usize = 1024 * 1024;
-#[cfg(test)]
 const SNAPSHOT_MAX_PARTS: usize = 999;
 
-#[cfg(test)]
 fn oversized_transcript_line(line_len: usize, max_size: usize) -> anyhow::Error {
     anyhow!(
         "transcript line of {line_len} bytes exceeds the {max_size}-byte chunk \
@@ -677,7 +671,6 @@ fn oversized_transcript_line(line_len: usize, max_size: usize) -> anyhow::Error 
     )
 }
 
-#[cfg(test)]
 /// Preserve every byte of each complete line, including a CR before LF.
 /// Re-plan before any write if the ordered manifest would exceed a wire bound.
 pub(crate) fn snapshot_parts(
@@ -759,11 +752,7 @@ pub fn chunk_transcript_line_safe(content: &[u8], max_size: usize) -> Result<Vec
         };
         let line_len = line_end - line_start;
         if line_len > max_size {
-            return Err(anyhow!(
-                "transcript line of {line_len} bytes exceeds the {max_size}-byte chunk \
-                 threshold; refusing to split mid-line (E5). Raise the threshold or fix \
-                 the producer emitting the oversized line"
-            ));
+            return Err(oversized_transcript_line(line_len, max_size));
         }
         if line_end - chunk_start > max_size {
             chunks.push(&content[chunk_start..line_start]);
@@ -1127,10 +1116,10 @@ pub const TRACES_INFLIGHT_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
 pub(crate) const TRACES_INFLIGHT_REJECTED_CLEANUP_MARKER_MAX_BYTES: usize = 64 * 1024;
 
 /// Aggregate `oids` plus `created_oids` entries the rejected-append recovery
-/// path will validate and sort under its fixed grace. Current checkpoint
-/// writers create only a small, bounded set of sidecars and trees; 768 keeps
-/// substantial backward-compatible headroom without allowing a corrupt row
-/// to turn a 250ms recovery transaction into unbounded CPU/allocation work.
+/// path will validate and sort under its fixed grace. A legitimate large
+/// transcript (up to 999 parts) or many artifacts can exceed this bound.
+/// Preserve the marker for doctor/GC in that case instead of expanding the
+/// CPU/allocation budget of a 250ms recovery transaction.
 /// It also keeps a SHA-256 marker vector below the serialized-byte bound.
 #[doc(hidden)]
 pub const TRACES_INFLIGHT_REJECTED_CLEANUP_MARKER_MAX_OID_ENTRIES: usize = 768;
