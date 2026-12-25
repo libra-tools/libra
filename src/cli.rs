@@ -8776,6 +8776,11 @@ async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintena
         cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
     }
 
+    // Otherwise the intermediate process can forward the original commit
+    // pipes to its detached worker even though its own stdio is null.
+    #[cfg(windows)]
+    let _stdio_guard = detach.then(command::maintenance::NonInheritableStdioGuard::new);
+
     if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
         tracing::debug!(
             program = %program.display(),
