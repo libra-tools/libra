@@ -1902,23 +1902,27 @@ fn gic15_shell_alias_execution_and_git_layout_fallback() {
     // 1. `!<shell>` alias with arg forwarding, exit code propagation, and GIT_PREFIX from subdir.
     let sub = repo.join("a").join("b");
     std::fs::create_dir_all(&sub).expect("mkdir sub");
-    let out = run_libra(
-        &[
-            "-c",
-            "alias.shdemo=!f() { printf 'cwd=%s|prefix=%s|args=%s,%s' \"$(pwd)\" \"$GIT_PREFIX\" \"$1\" \"$2\"; }; f",
-            "shdemo",
-            "one",
-            "two",
-        ],
-        &sub,
-    );
+    #[cfg(windows)]
+    let alias = {
+        std::fs::write(
+            repo.join("alias.ps1"),
+            r#""cwd=$((Get-Location).Path)|prefix=$env:GIT_PREFIX|args=$($args -join ',')""#,
+        )
+        .expect("write alias script");
+        "alias.shdemo=!pwsh -NoProfile -NonInteractive -File alias.ps1"
+    };
+    #[cfg(not(windows))]
+    let alias = "alias.shdemo=!f() { printf 'cwd=%s|prefix=%s|args=%s,%s' \"$(pwd)\" \"$GIT_PREFIX\" \"$1\" \"$2\"; }; f";
+    let out = run_libra(&["-c", alias, "shdemo", "one", "two"], &sub);
     assert!(
         out.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let canon_repo = std::fs::canonicalize(&repo).expect("canon repo");
+    let canon_repo = libra::utils::util::normalize_canonical_path(
+        std::fs::canonicalize(&repo).expect("canon repo"),
+    );
     assert!(
         stdout.contains(&format!("cwd={}", canon_repo.display()))
             && stdout.contains("|prefix=a/b/|args=one,two"),

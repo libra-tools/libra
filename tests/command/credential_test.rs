@@ -502,16 +502,26 @@ fn credential_git_helper_fill_approve_reject() {
         stderr(&stored)
     );
     let libra = env!("CARGO_BIN_EXE_libra");
-    let helper = format!("!{libra} credential");
+    let executable = if cfg!(windows) {
+        libra.replace('\\', "/")
+    } else {
+        libra.to_owned()
+    };
+    let helper = format!("!'{}' credential", executable.replace('\'', "'\\''"));
     let run = |action: &str, input: &str| {
         let mut child = Command::new("git")
+            .current_dir(outside.path())
             .args([
+                "-c",
+                "credential.helper=",
                 "-c",
                 &format!("credential.helper={helper}"),
                 "credential",
                 action,
             ])
             .envs(envs)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -71,6 +71,50 @@ pub(crate) struct CliErrorReport {
 #[cfg(unix)]
 pub(crate) const SSH_PUBLICKEY_AUTH_OUTPUT_MODES: [&str; 4] = ["human", "json", "machine", "debug"];
 
+/// A valid file name whose glob also matches x.txt. Windows forbids a literal asterisk.
+const LITERAL_GLOB_NAME: &str = if cfg!(windows) { "[x].txt" } else { "*.txt" };
+
+/// Create an empty directory where the case variants in an icase pathspec
+/// test can coexist. Only change the newly created test directory.
+fn case_sensitive_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create case-sensitive test directory");
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            FileCaseSensitiveInfo, SetFileInformationByHandle,
+        };
+
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.path())
+            .expect("open new directory for case sensitivity");
+        const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+        let info = FILE_CASE_SENSITIVE_INFO {
+            Flags: FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+        };
+        // SAFETY: the directory handle and the typed, correctly sized buffer live through the call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "enable case-sensitive test directory: {}",
+            io::Error::last_os_error()
+        );
+    }
+    dir
+}
+
 /// Returns the primary repository metadata database file name for the compiled
 /// default storage backend (`git.redb` when `storage-redb` is compiled,
 /// `libra.db` for pure `storage-sqlite` builds).
@@ -385,6 +429,23 @@ impl DerefMut for LimitedChild {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
+pub(crate) fn sqlite_python_command() -> Command {
+    Command::new(if cfg!(windows) { "python" } else { "python3" })
+}
+
+#[cfg(windows)]
+fn answer_cursor_query(output: &[u8], writer: &mut dyn std::io::Write, answered: &mut bool) {
+    // ConPTY waits for the terminal's cursor position before starting the child.
+    if !*answered && output.windows(4).any(|part| part == b"\x1b[6n") {
+        writer
+            .write_all(b"\x1b[1;1R")
+            .expect("return cursor position");
+        writer.flush().expect("flush cursor position");
+        *answered = true;
+    }
+}
+
 /// Forward minimal Windows OS runtime variables after `Command::env_clear()`
 /// so Winsock, `GetTempPathW`, and `cmd.exe` work without leaking user config
 /// (`APPDATA`, `LOCALAPPDATA`, `USERPROFILE`, `HOME`, and proxy vars stay isolated).
@@ -398,6 +459,7 @@ pub(crate) fn apply_windows_runtime_env(command: &mut Command) {
             "WINDIR",
             "COMSPEC",
             "PATHEXT",
+            "PATH",
             "TEMP",
             "TMP",
         ] {
@@ -425,8 +487,9 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
     command.args(args).current_dir(cwd).env_clear();
     apply_windows_runtime_env(&mut command);
+    #[cfg(not(windows))]
+    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     command
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)

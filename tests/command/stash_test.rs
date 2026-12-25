@@ -1495,16 +1495,26 @@ async fn test_stash_push_pathspec_stashes_only_matched() {
 /// while a non-matching path is left untouched.
 #[test]
 fn test_stash_push_pathspec_glob_stashes_all_matches() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
 
-    fs::write(p.join("*.txt"), "S0\n").unwrap();
+    fs::write(p.join(literal_name), "S0\n").unwrap();
     fs::write(p.join("a.txt"), "A0\n").unwrap();
     fs::write(p.join("notes.md"), "N0\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["add", "*.txt", "a.txt", "notes.md"], p),
+        &run_libra_command(
+            &[
+                "--literal-pathspecs",
+                "add",
+                literal_name,
+                "a.txt",
+                "notes.md",
+            ],
+            p,
+        ),
         "add",
     );
     assert_cli_success(
@@ -1512,7 +1522,7 @@ fn test_stash_push_pathspec_glob_stashes_all_matches() {
         "commit",
     );
 
-    fs::write(p.join("*.txt"), "S1\n").unwrap();
+    fs::write(p.join(literal_name), "S1\n").unwrap();
     fs::write(p.join("a.txt"), "A1\n").unwrap();
     fs::write(p.join("notes.md"), "N1\n").unwrap();
 
@@ -1522,7 +1532,7 @@ fn test_stash_push_pathspec_glob_stashes_all_matches() {
         "stash push *.txt: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(fs::read_to_string(p.join("*.txt")).unwrap(), "S0\n");
+    assert_eq!(fs::read_to_string(p.join(literal_name)).unwrap(), "S0\n");
     assert_eq!(
         fs::read_to_string(p.join("a.txt")).unwrap(),
         "A0\n",
@@ -1864,27 +1874,37 @@ fn stash_branch_failed_apply_rolls_back_branch_and_head() {
 
 #[test]
 fn test_stash_push_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
     fs::write(p.join("x.txt"), "x\n").unwrap();
-    fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "add",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
         "commit",
     );
     fs::write(p.join("x.txt"), "x2\n").unwrap();
-    fs::write(p.join("*.txt"), "star2\n").unwrap();
+    fs::write(p.join(literal_name), "star2\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["--literal-pathspecs", "stash", "push", "--", "*.txt"], p),
+        &run_libra_command(
+            &["--literal-pathspecs", "stash", "push", "--", literal_name],
+            p,
+        ),
         "stash literal",
     );
     let status = run_libra_command(&["status", "--short"], p);
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("x.txt"), "x.txt left dirty: {text}");
-    assert!(!text.contains("*.txt"), "*.txt was stashed: {text}");
+    assert!(
+        !text.contains(literal_name),
+        "{literal_name} was stashed: {text}"
+    );
 }
 
 /// FM-02 (M-MAT2 U6): `stash pop` restores an executable file with its bit.

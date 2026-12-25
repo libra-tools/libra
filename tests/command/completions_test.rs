@@ -357,6 +357,19 @@ fn completions_static_grammar_cli_input_behavior_unchanged() {
     }
 }
 
+fn completion_bash() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        // Resolve the Git for Windows executable explicitly. System32 can
+        // otherwise select a shell that cannot open native drive paths.
+        let (shell, _) = libra_core::utils::shell_cmd::git_posix_shell_invocation("")
+            .expect("locate the Git shell");
+        std::process::Command::new(std::path::Path::new(&shell).with_file_name("bash.exe"))
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("bash")
+}
+
 #[test]
 fn completions_static_grammar_shell_fixtures() {
     use std::process::Command;
@@ -364,7 +377,7 @@ fn completions_static_grammar_shell_fixtures() {
     let dir = tempdir().unwrap();
 
     // Bash behavioral fixture (isolated --noprofile --norc).
-    if Command::new("bash").arg("--version").output().is_ok() {
+    if completion_bash().arg("--version").output().is_ok() {
         let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
         assert_eq!(bash_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra.bash");
@@ -387,9 +400,9 @@ COMP_CWORD=2
 _libra libra "a" "worktree"
 printf 'WORKTREE:%s\n' "${{COMPREPLY[*]}}"
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
-        let res = Command::new("bash")
+        let res = completion_bash()
             .args(["--noprofile", "--norc", "-c", &probe])
             .current_dir(dir.path())
             .env("HOME", dir.path())
@@ -423,7 +436,7 @@ Write-Output ("TOP:" + (($r1.CompletionMatches | ForEach-Object {{ $_.Completion
 $r2 = TabExpansion2 -inputScript 'libra restore --p' -cursorColumn 17
 Write-Output ("RESTORE:" + (($r2.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
         let res = Command::new("pwsh")
             .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
@@ -682,7 +695,7 @@ fn completions_static_values_shell_fixtures() {
     let dir = tempdir().unwrap();
 
     // Bash behavioral fixture (isolated --noprofile --norc).
-    if Command::new("bash").arg("--version").output().is_ok() {
+    if completion_bash().arg("--version").output().is_ok() {
         let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
         assert_eq!(bash_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra-values.bash");
@@ -717,9 +730,9 @@ COMP_CWORD=4
 _libra libra "" "--profile"
 printf 'CLOUDPROF:%s\n' "${{COMPREPLY[*]}}"
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
-        let res = Command::new("bash")
+        let res = completion_bash()
             .args(["--noprofile", "--norc", "-c", &probe])
             .current_dir(dir.path())
             .env("HOME", dir.path())
@@ -793,7 +806,7 @@ Write-Output ("SESSSTATE:" + (($r3.CompletionMatches | ForEach-Object {{ $_.Comp
 $r4 = TabExpansion2 -inputScript 'libra cloud snapshot --pro' -cursorColumn 26
 Write-Output ("CLOUDPROF:" + (($r4.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
         let res = Command::new("pwsh")
             .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
@@ -1055,7 +1068,7 @@ fn completions_static_paths_quoted_paths_survive_shell_insertion() {
 
     // Bash behavioral fixture: FilePath options preserve spaces as single unsplit
     // COMPREPLY entries via IFS=$'\n' and `compopt -o filenames`.
-    if Command::new("bash").arg("--version").output().is_ok() {
+    if completion_bash().arg("--version").output().is_ok() {
         let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
         assert_eq!(bash_script_out.status.code(), Some(0));
         let script_path = dir.path().join("libra-paths.bash");
@@ -1091,9 +1104,9 @@ _libra libra "my" "--output-directory"
 printf 'DIR_COUNT:%d\n' "${{#COMPREPLY[@]}}"
 printf 'COMPOPT:%s\n' "$COMPOPT_LOG"
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
-        let res = Command::new("bash")
+        let res = completion_bash()
             .args(["--noprofile", "--norc", "-c", &probe])
             .current_dir(dir.path())
             .env("HOME", dir.path())
@@ -1142,7 +1155,7 @@ Write-Output ("FP_OUTDIR:" + (($r2.CompletionMatches | ForEach-Object {{ $_.Comp
 $r3 = TabExpansion2 -inputScript 'libra apply --dir' -cursorColumn 17
 Write-Output ("APPLY_DIR:" + (($r3.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
         let res = Command::new("pwsh")
             .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
@@ -1239,7 +1252,7 @@ _libra libra "my" "--"
 printf 'AFTER_DDASH_COUNT:%d\n' "${{#COMPREPLY[@]}}"
 printf 'AFTER_DDASH_ITEMS:%s\n' "${{COMPREPLY[*]}}"
 "#,
-            script_path.display()
+            script_path.to_string_lossy().replace('\\', "/")
         );
         let res = Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &probe])
@@ -3211,10 +3224,11 @@ fn completions_dynamic_worktrees_scope_filters_and_whitespace_paths() {
     if Command::new("bash").arg("--version").output().is_ok() {
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
-        #[cfg(unix)]
         let libra_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_libra"));
         #[cfg(unix)]
         std::os::unix::fs::symlink(&libra_bin, bin_dir.join("libra")).expect("symlink libra");
+        #[cfg(windows)]
+        std::fs::copy(&libra_bin, bin_dir.join("libra.exe")).expect("copy libra");
         let path_env = {
             let existing = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![bin_dir];

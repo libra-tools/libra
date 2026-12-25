@@ -5222,15 +5222,26 @@ fn run_libra_in_pty_with_stdout_file_and_env(
             pixel_height: 0,
         })
         .expect("open pty");
-    let mut cmd = CommandBuilder::new("sh");
+    let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
     let quoted = args
         .iter()
-        .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+        .map(|arg| quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    cmd.arg("-c");
-    cmd.arg(format!("{quoted} >'{}'", stdout_path.display()));
+    let output = quote(&stdout_path.to_string_lossy());
+    let script = format!("{quoted} >{output}");
+    // ConPTY needs the full path of the Git for Windows shell.
+    let (program, shell_args) = libra_core::utils::shell_cmd::git_posix_shell_invocation(&script)
+        .expect("resolve shell for PTY redirection");
+    let mut cmd = CommandBuilder::new(program);
+    for arg in shell_args {
+        cmd.arg(arg);
+    }
     cmd.cwd(cwd);
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
     cmd.env("HOME", &home);
     cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
@@ -5240,10 +5251,41 @@ fn run_libra_in_pty_with_stdout_file_and_env(
     let mut child = pair.slave.spawn_command(cmd).expect("spawn on the pty");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().expect("pty reader");
-    let mut terminal = String::new();
-    let _ = reader.read_to_string(&mut terminal);
-    let status = child.wait().expect("wait for the child");
-    (status.success(), terminal)
+    #[cfg(windows)]
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    let drain = std::thread::spawn(move || {
+        let mut terminal = Vec::new();
+        let mut buf = [0; 4096];
+        #[cfg(windows)]
+        let mut answered = false;
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            terminal.extend_from_slice(&buf[..n]);
+            #[cfg(windows)]
+            super::answer_cursor_query(&terminal, &mut writer, &mut answered);
+        }
+        terminal
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let status = loop {
+        match child.try_wait().expect("poll the PTY child") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                child.kill().expect("terminate unresponsive PTY child");
+                child.wait().expect("reap PTY child");
+                panic!("PTY child did not exit within 90 seconds");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    drop(pair.master);
+    let output = drain.join().expect("collect pty output");
+    (
+        status.success(),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
 }
 
 #[test]
@@ -12883,7 +12925,9 @@ fn cfp07_clone_reference_gitfile_pointer_resolves_objects() {
     );
     let alternates =
         std::fs::read_to_string(n_dir.join(".libra/objects/info/alternates")).expect("alternates");
-    let expected = std::fs::canonicalize(l_dir.join("objects")).expect("canonical L/objects");
+    let expected = libra::utils::util::normalize_canonical_path(
+        std::fs::canonicalize(l_dir.join("objects")).expect("canonical L/objects"),
+    );
     assert_eq!(
         alternates.trim(),
         expected.to_string_lossy(),
@@ -13348,10 +13392,11 @@ fn cfp14_clone_reference_no_local_borrow_and_dissociate_tc0650() {
         .expect("R must have alternates");
     assert_eq!(
         alts_r.trim(),
-        fs::canonicalize(repo_p.join(".libra/objects"))
-            .unwrap()
-            .display()
-            .to_string()
+        libra::utils::util::normalize_canonical_path(
+            fs::canonicalize(repo_p.join(".libra/objects")).unwrap()
+        )
+        .display()
+        .to_string()
     );
     assert_eq!(
         String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_r).stdout).trim(),
@@ -13387,10 +13432,11 @@ fn cfp14_clone_reference_no_local_borrow_and_dissociate_tc0650() {
         .expect("bare clone must write objects/info/alternates");
     assert_eq!(
         alts_rbare.trim(),
-        fs::canonicalize(repo_p.join(".libra/objects"))
-            .unwrap()
-            .display()
-            .to_string()
+        libra::utils::util::normalize_canonical_path(
+            fs::canonicalize(repo_p.join(".libra/objects")).unwrap()
+        )
+        .display()
+        .to_string()
     );
 
     // 3. Baseline full clone without `--reference`, then `clone --no-local --reference=P --dissociate Q S`
@@ -13548,14 +13594,16 @@ fn cfp14_clone_shared_multiple_dedup_references_and_gitfile_tc0663_tc0669() {
     let alts_dups =
         fs::read_to_string(work.join("dups/.libra/objects/info/alternates")).expect("dups alts");
     let lines: Vec<&str> = alts_dups.lines().collect();
-    let expected_b = fs::canonicalize(repo_b.join(".libra/objects"))
-        .unwrap()
-        .display()
-        .to_string();
-    let expected_a = fs::canonicalize(repo_a.join(".libra/objects"))
-        .unwrap()
-        .display()
-        .to_string();
+    let expected_b = libra::utils::util::normalize_canonical_path(
+        fs::canonicalize(repo_b.join(".libra/objects")).unwrap(),
+    )
+    .display()
+    .to_string();
+    let expected_a = libra::utils::util::normalize_canonical_path(
+        fs::canonicalize(repo_a.join(".libra/objects")).unwrap(),
+    )
+    .display()
+    .to_string();
     assert_eq!(
         lines,
         vec![expected_b.as_str(), expected_a.as_str()],
@@ -13580,10 +13628,11 @@ fn cfp14_clone_shared_multiple_dedup_references_and_gitfile_tc0663_tc0669() {
         "TC-0669 clone --reference=M/.git A O",
     );
     let alts_o = fs::read_to_string(work.join("O/.libra/objects/info/alternates")).expect("O alts");
-    let expected_l = fs::canonicalize(repo_l.join("objects"))
-        .unwrap()
-        .display()
-        .to_string();
+    let expected_l = libra::utils::util::normalize_canonical_path(
+        fs::canonicalize(repo_l.join("objects")).unwrap(),
+    )
+    .display()
+    .to_string();
     assert_eq!(
         alts_o.trim(),
         expected_l,

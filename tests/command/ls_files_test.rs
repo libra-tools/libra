@@ -1102,14 +1102,15 @@ fn test_ls_files_eol_classifies_line_endings() {
 
 #[test]
 fn test_literal_pathspecs_disables_magic() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().expect("tempdir");
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
     fs::write(p.join("x.txt"), "x\n").unwrap();
-    fs::write(p.join("*.txt"), "star\n").unwrap();
+    fs::write(p.join(literal_name), "star\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["add", "x.txt", "*.txt"], p),
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
         "add both",
     );
     assert_cli_success(

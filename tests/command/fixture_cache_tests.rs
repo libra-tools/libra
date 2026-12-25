@@ -15,7 +15,14 @@ fn test_cache() -> (TempDir, Cache) {
     };
     #[cfg(not(unix))]
     let parent = private_tempdir().unwrap();
-    let cache = Cache::open(parent.path().canonicalize().unwrap().join("cache")).unwrap();
+    let cache_parent = parent.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let cache_parent = {
+        let private = cache_parent.join("private");
+        libra_core::utils::windows_fs::create_private_directory(&private).unwrap();
+        private
+    };
+    let cache = Cache::open(cache_parent.join("cache")).unwrap();
     (parent, cache)
 }
 

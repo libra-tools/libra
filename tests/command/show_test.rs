@@ -1430,11 +1430,15 @@ fn test_show_raw_diff_format() {
 
 #[test]
 fn test_show_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "add",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "paths", "--no-verify"], p),
         "commit",
@@ -1446,27 +1450,37 @@ fn test_show_literal_pathspecs_global() {
             "--stat",
             "HEAD",
             "--",
-            "*.txt",
+            literal_name,
         ],
         p,
     );
     assert_cli_success(&out, "show literal");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("*.txt"), "{text}");
+    assert!(text.contains(literal_name), "{text}");
     assert!(!text.contains("x.txt"), "{text}");
 }
 
 /// FIX-AD-01: `show -- <pathspec>` filters through the shared pathspec engine,
-/// so a glob covers `x.txt` as well as the literal `*.txt` (Git parity).
+/// so a glob covers `x.txt` as well as the literal glob name (Git parity).
 #[test]
 fn test_show_pathspec_glob_filters_stat() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
     std::fs::write(p.join("notes.md"), "md\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["add", "x.txt", "*.txt", "notes.md"], p),
+        &run_libra_command(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "x.txt",
+                literal_name,
+                "notes.md",
+            ],
+            p,
+        ),
         "add",
     );
     assert_cli_success(
@@ -1474,12 +1488,15 @@ fn test_show_pathspec_glob_filters_stat() {
         "commit",
     );
 
-    // Glob: the stat covers both `*.txt` and `x.txt`, never `notes.md`.
+    // Glob: the stat covers the literal glob name and `x.txt`, never `notes.md`.
     let glob = run_libra_command(&["show", "--stat", "HEAD", "--", "*.txt"], p);
     assert_cli_success(&glob, "show glob");
     let text = String::from_utf8_lossy(&glob.stdout);
     assert!(text.contains("x.txt"), "x.txt matched by the glob: {text}");
-    assert!(text.contains("*.txt"), "*.txt matched: {text}");
+    assert!(
+        text.contains(literal_name),
+        "{literal_name} matched: {text}"
+    );
     assert!(!text.contains("notes.md"), "notes.md excluded: {text}");
 
     // A spec matching nothing renders no diffstat at all.
@@ -1494,11 +1511,15 @@ fn test_show_pathspec_glob_filters_stat() {
 /// revision.
 #[test]
 fn test_show_separator_pathspec_implies_head() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "add",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "paths", "--no-verify"], p),
         "commit",
@@ -1508,7 +1529,10 @@ fn test_show_separator_pathspec_implies_head() {
     let out = run_libra_command(&["show", "--stat", "--", "*.txt"], p);
     assert_cli_success(&out, "show -- pathspec");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("x.txt") && text.contains("*.txt"), "{text}");
+    assert!(
+        text.contains("x.txt") && text.contains(literal_name),
+        "{text}"
+    );
     assert!(text.contains("files changed"), "{text}");
 
     // Without `--`, an unresolvable token stays a bad revision.

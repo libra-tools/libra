@@ -4442,7 +4442,7 @@ fn sequencer_state_rows_are_gc_roots_across_scopes() {
     // had therefore never run at all.
     let sqlite = |sql: &str| {
         let db = main.join(".libra/libra.db");
-        let out = std::process::Command::new("python3")
+        let out = crate::command::sqlite_python_command()
             .arg("-c")
             .arg(format!(
                 "import sqlite3, sys\nc = sqlite3.connect({db:?})\nc.executescript({sql:?})\nc.commit()\n"
@@ -4608,7 +4608,7 @@ fn rebase_stopped_sha_survives_incremental_repack() {
 
     let sqlite = |sql: &str| {
         let db = main.join(".libra/libra.db");
-        let out = std::process::Command::new("python3")
+        let out = crate::command::sqlite_python_command()
             .arg("-c")
             .arg(format!(
                 "import sqlite3\nc = sqlite3.connect({db:?})\nc.executescript({sql:?})\nc.commit()\n"
@@ -4778,7 +4778,7 @@ fn concurrent_control_slots_are_held_per_worktree() {
 /// returning the first column of each row.
 #[cfg(feature = "storage-sqlite")]
 fn sqlite_query(db: &std::path::Path, sql: &str) -> Vec<String> {
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc = sqlite3.connect({db:?})\n\
@@ -4799,7 +4799,7 @@ fn sqlite_query(db: &std::path::Path, sql: &str) -> Vec<String> {
 /// Query without waiting on a concurrent writer so polling stays bounded.
 #[cfg(feature = "storage-sqlite")]
 fn sqlite_query_no_wait(db: &std::path::Path, sql: &str) -> Result<Vec<String>, String> {
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc = sqlite3.connect({db:?}, timeout=0.0)\n\
@@ -5335,7 +5335,7 @@ fn orphan_commit(main: &std::path::Path, label: &str) -> String {
 fn repo_sqlite(main: &std::path::Path) -> impl Fn(&str) + '_ {
     move |sql: &str| {
         let db = main.join(".libra/libra.db");
-        let out = std::process::Command::new("python3")
+        let out = crate::command::sqlite_python_command()
             .arg("-c")
             .arg(format!(
                 "import sqlite3\nc = sqlite3.connect({db:?})\nc.executescript({sql:?})\nc.commit()\n"
@@ -10019,7 +10019,7 @@ async fn worktree_doctor_does_not_upgrade_a_behind_schema_repository() {
 /// compares against to decide what is pending.
 #[cfg(feature = "storage-sqlite")]
 fn sqlite_max_schema_version(db: &std::path::Path) -> i64 {
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc=sqlite3.connect({db:?})\n\
@@ -10043,7 +10043,7 @@ fn sqlite_exec(db: &std::path::Path, statements: &[&str]) -> bool {
         .map(|sql| format!("c.execute({sql:?})"))
         .collect::<Vec<_>>()
         .join("\n");
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc=sqlite3.connect({db:?})\n{script}\nc.commit()\n"
@@ -10362,7 +10362,7 @@ fn two_linked_rebases_keep_independent_todo_and_abort() {
     // its own tip, not the other's. A single shared row could only name one.
     let state_rows = {
         let db = main.join(".libra/libra.db");
-        let out = std::process::Command::new("python3")
+        let out = crate::command::sqlite_python_command()
             .arg("-c")
             .arg(format!(
                 "import sqlite3\nc = sqlite3.connect({db:?})\nrows = list(c.execute('SELECT worktree_id, head_name, stopped_sha FROM rebase_state ORDER BY worktree_id'))\nprint(len(rows))\nfor r in rows: print('|'.join(str(x) for x in r))\n"
@@ -10924,7 +10924,7 @@ fn a_converged_bisect_still_blocks_a_sequence_until_reset() {
     // know which kind of row it is looking at.
     let bisect_row = {
         let db = main.join(".libra/libra.db");
-        let out = std::process::Command::new("python3")
+        let out = crate::command::sqlite_python_command()
             .arg("-c")
             .arg(format!(
                 "import sqlite3\nc = sqlite3.connect({db:?})\nprint(list(c.execute('SELECT completed FROM bisect_state')))\n"

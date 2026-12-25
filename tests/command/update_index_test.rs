@@ -671,24 +671,53 @@ fn update_index_stdin_add_matrix_adds_new_paths() {
 #[test]
 fn update_index_stdin_z_handles_newline_paths() {
     let repo = init_repo();
-    fs::write(repo.path().join("we\nird.txt"), "odd\n").expect("write newline path");
+    #[cfg(windows)]
+    {
+        use super::assert_cli_success;
 
-    let output = run_libra_command_with_stdin(
-        &["update-index", "-z", "--add", "--stdin"],
-        repo.path(),
-        "we\nird.txt\0",
-    );
-    assert!(
-        output.status.success(),
-        "-z --stdin failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ls = run_libra_command(&["ls-files"], repo.path());
-    assert!(
-        String::from_utf8_lossy(&ls.stdout).contains("we\nird.txt"),
-        "the newline path must be staged: {}",
-        String::from_utf8_lossy(&ls.stdout)
-    );
+        // Win32 forbids line feeds in filenames. Stage the exact bytes through
+        // the index, then pass the same NUL-delimited path to the stdin parser.
+        let oid = "1111111111111111111111111111111111111111";
+        let stage = run_libra_command_with_stdin(
+            &["update-index", "-z", "--index-info"],
+            repo.path(),
+            &format!("100644 {oid} 0\twe\nird.txt\0"),
+        );
+        assert_cli_success(&stage, "stage newline path");
+        let before = run_libra_command(&["ls-files", "-z"], repo.path());
+        assert_cli_success(&before, "list staged newline path");
+        assert_eq!(before.stdout, b"we\nird.txt\0");
+        let remove = run_libra_command_with_stdin(
+            &["update-index", "-z", "--force-remove", "--stdin"],
+            repo.path(),
+            "we\nird.txt\0",
+        );
+        assert_cli_success(&remove, "remove newline path from stdin");
+        let after = run_libra_command(&["ls-files", "-z"], repo.path());
+        assert_cli_success(&after, "list remaining entries");
+        assert!(after.stdout.is_empty());
+    }
+    #[cfg(not(windows))]
+    {
+        fs::write(repo.path().join("we\nird.txt"), "odd\n").expect("write newline path");
+
+        let output = run_libra_command_with_stdin(
+            &["update-index", "-z", "--add", "--stdin"],
+            repo.path(),
+            "we\nird.txt\0",
+        );
+        assert!(
+            output.status.success(),
+            "-z --stdin failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert!(
+            String::from_utf8_lossy(&ls.stdout).contains("we\nird.txt"),
+            "the newline path must be staged: {}",
+            String::from_utf8_lossy(&ls.stdout)
+        );
+    }
 }
 
 /// UI-01 N4: all three `--index-info` line formats register the entry.

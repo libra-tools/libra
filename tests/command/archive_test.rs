@@ -882,13 +882,17 @@ fn archive_mtime_rejects_invalid_value() {
 
 #[test]
 fn test_archive_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
     fs::write(p.join("x.txt"), "x\n").unwrap();
-    fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "add",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
         "commit",
@@ -902,12 +906,19 @@ fn test_archive_literal_pathspecs_global() {
             "-o",
             tar.to_str().unwrap(),
             "HEAD",
-            "*.txt",
+            literal_name,
         ],
         p,
     );
     assert_cli_success(&out, "archive literal");
-    assert!(tar.exists(), "archive written");
+    let entries = parse_tar_entries(fs::File::open(tar).expect("open literal archive"));
+    let payload = match entries.as_slice() {
+        [header, file] if header.path == std::path::Path::new("pax_global_header") => file,
+        [file] => file,
+        _ => panic!("expected one archived file, got {entries:?}"),
+    };
+    assert_eq!(payload.path, PathBuf::from(literal_name));
+    assert_eq!(payload.content, b"star\n");
 }
 
 /// MX-10 (issues/481, ADR-MX-10): an omitted `--format` is inferred from the
