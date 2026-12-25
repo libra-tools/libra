@@ -3655,652 +3655,169 @@ fn rs_run_argv(
     }
 }
 
+fn rs_collect_plain_refusal(
+    fx: &RsFixture,
+    argv: &[&str],
+    envs: &[(&str, &str)],
+    message: Option<&str>,
+    code: &str,
+    exit: i32,
+    hint: Option<&str>,
+) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    // Capture each resource before the same CLI invocation.
+    macro_rules! run_with_snapshots {
+        ($($before:ident = $read:expr),+ $(,)?) => {{
+            $(let $before = $read;)+
+            let output = rs_run_argv(&fx.root, argv, envs);
+            $(
+                let after = $read;
+                if $before != after {
+                    failures.push(format!("{} changed: {:?} -> {after:?}", stringify!($before), $before));
+                }
+            )+
+            output
+        }};
+    }
+    let root = &fx.root;
+    let bare = fx.bare;
+    let out = run_with_snapshots!(
+        head = rs_read_head(root),
+        refs = rs_read_refs(root),
+        reflog = rs_read_reflog(root),
+        index = rs_read_index(root, bare),
+        merge_state = rs_read_merge_state(root, bare),
+        revert_state = rs_read_revert_state(root, bare),
+        sequence = rs_read_sequence(root, bare),
+        tree = rs_read_tree(root, bare),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let code_line = format!("Error-Code: {code}");
+    if let Some(message) = message {
+        if stderr.lines().next() != Some(message) {
+            failures.push(format!("expected first stderr line {message:?}: {stderr}"));
+        }
+        if stderr.lines().nth(1) != Some(code_line.as_str()) {
+            failures.push(format!(
+                "expected second stderr line {code_line:?}: {stderr}"
+            ));
+        }
+    } else if stderr.lines().filter(|line| *line == code_line).count() != 1 {
+        failures.push(format!("expected exactly one {code_line:?} line: {stderr}"));
+    }
+    if out.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {stderr}",
+            out.status.code()
+        ));
+    }
+    if !out.stdout.is_empty() {
+        failures.push(format!(
+            "expected empty stdout, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        ));
+    }
+    if let Some(hint) = hint {
+        let hint_line = format!("Hint: {hint}");
+        if stderr.lines().filter(|line| *line == hint_line).count() != 1 {
+            failures.push(format!("expected exactly one {hint_line:?} line: {stderr}"));
+        }
+    }
+    failures
+}
+
+fn rs_collect_structured_refusal(
+    setup: impl Fn() -> RsFixture,
+    argv: &[&str],
+    expected: &serde_json::Value,
+    failures: &mut Vec<String>,
+) {
+    for mode in ["--json", "--machine"] {
+        let fx = setup();
+        let mut args = vec![mode];
+        args.extend_from_slice(argv);
+        let out = rs_run_argv(&fx.root, &args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let json = if mode == "--machine" {
+            if stderr.lines().count() != 1 {
+                failures.push(format!("expected one {mode} stderr line: {stderr}"));
+            }
+            stderr.lines().next().unwrap_or("")
+        } else {
+            &stderr
+        };
+        match serde_json::from_str::<serde_json::Value>(json) {
+            Ok(actual) if actual == *expected => {}
+            Ok(actual) => failures.push(format!("{mode}: expected {expected}, got {actual}")),
+            Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+        }
+    }
+}
+
 macro_rules! reset_refusal_gates {
-    (
-        @common_prefix
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        fixture = $fixture:expr,
-        argv = $argv:expr,
-        envs = $envs:expr,
-        prefix = $prefix:expr,
-        msg = $msg:expr,
-        code = $code:expr,
-        exit = $exit:expr
-    ) => {
+    ($class:ident $test:ident; fixture = $setup:expr, argv = $argv:expr, msg = $msg:expr $(, hint = $hint:expr)?) => {
+        reset_refusal_gates!(@class $class, $test, $setup, $argv, $msg $(, $hint)?);
+    };
+    (F $test:ident; fixture = $setup:expr, argv = $argv:expr, envs = $envs:expr, msg = $msg:expr) => {
+        reset_refusal_gates!(@plain $test, $setup, $argv, $envs, Some(&format!("fatal: {}", $msg)), "LBR-IO-001", 128);
+    };
+    (I $test:ident; fixture = $setup:expr, argv = $argv:expr) => {
+        reset_refusal_gates!(@plain $test, $setup, $argv, &[], None, "LBR-REPO-002", 128);
+    };
+    (@plain $test:ident, $setup:expr, $argv:expr, $envs:expr, $message:expr, $code:expr, $exit:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $f_msg() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, $envs);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first_line = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first_line,
-                format!("{}: {}", $prefix, $msg),
-                "stderr={stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_code() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, $envs);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second_line = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second_line,
-                format!("Error-Code: {}", $code),
-                "stderr={stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_exit() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, $envs);
-            assert_eq!(
-                out.status.code(),
-                Some($exit),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_stdout() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, $envs);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_head() {
-            let fx = $fixture();
-            let before = rs_read_head(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_head(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_refs() {
-            let fx = $fixture();
-            let before = rs_read_refs(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_refs(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_reflog() {
-            let fx = $fixture();
-            let before = rs_read_reflog(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_reflog(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_index() {
-            let fx = $fixture();
-            let before = rs_read_index(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_index(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_merge() {
-            let fx = $fixture();
-            let before = rs_read_merge_state(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_merge_state(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_revert() {
-            let fx = $fixture();
-            let before = rs_read_revert_state(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_revert_state(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_seq() {
-            let fx = $fixture();
-            let before = rs_read_sequence(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_sequence(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_tree() {
-            let fx = $fixture();
-            let before = rs_read_tree(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, $envs);
-            let after = rs_read_tree(&fx.root, fx.bare);
-            assert_eq!(before, after);
+        fn $test() {
+            let failures = rs_collect_plain_refusal(&$setup(), $argv, $envs, $message, $code, $exit, None);
+            if !failures.is_empty() {
+                panic!("reset refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
-    (
-        @common
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        fixture = $fixture:expr,
-        argv = $argv:expr,
-        envs = $envs:expr,
-        msg = $msg:expr,
-        code = $code:expr,
-        exit = $exit:expr
-    ) => {
-        reset_refusal_gates!(
-            @common_prefix
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = $envs,
-            prefix = "fatal",
-            msg = $msg,
-            code = $code,
-            exit = $exit
-        );
-    };
-    (
-        @structured
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident,
-        fixture = $fixture:expr,
-        argv = $argv:expr,
-        envs = $envs:expr,
-        msg = $msg:expr,
-        code = $code:expr,
-        category = $category:expr,
-        exit = $exit:expr
-    ) => {
-        reset_refusal_gates!(
-            @common
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = $envs,
-            msg = $msg,
-            code = $code,
-            exit = $exit
-        );
-
+    (@structured $test:ident, $setup:expr, $argv:expr, $msg:expr, $code:expr, $category:expr $(, $hint:expr)?) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $f_json() {
-            let fx = $fixture();
-            let mut argv = vec!["--json"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, $envs);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(&stderr).expect("parse --json stderr");
+        fn $test() {
+            let mut failures = rs_collect_plain_refusal(
+                &$setup(), $argv, &[], Some(&format!("fatal: {}", $msg)), $code, 128,
+                None $(.or(Some($hint)))?,
+            );
             let expected = serde_json::json!({
                 "ok": false,
                 "error_code": $code,
                 "category": $category,
-                "exit_code": $exit,
-                "severity": "fatal",
-                "message": $msg,
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_mlines() {
-            let fx = $fixture();
-            let mut argv = vec!["--machine"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, $envs);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_mjson() {
-            let fx = $fixture();
-            let mut argv = vec!["--machine"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, $envs);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let actual: serde_json::Value =
-                serde_json::from_str(line).expect("parse --machine stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $category,
-                "exit_code": $exit,
-                "severity": "fatal",
-                "message": $msg,
-            });
-            assert_eq!(actual, expected);
-        }
-    };
-    (
-        R
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @structured
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            $f_json, $f_mlines, $f_mjson,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-REPO-003",
-            category = "repo",
-            exit = 128
-        );
-    };
-    (
-        Q
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @structured
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            $f_json, $f_mlines, $f_mjson,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-IO-001",
-            category = "io",
-            exit = 128
-        );
-    };
-    (
-        P
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @structured
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            $f_json, $f_mlines, $f_mjson,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-CLI-003",
-            category = "cli",
-            exit = 128
-        );
-    };
-    (
-        U
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @structured
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            $f_json, $f_mlines, $f_mjson,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-CLI-002",
-            category = "cli",
-            exit = 128
-        );
-    };
-    (
-        UH
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident, $f_hint:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr, hint = $hint:expr
-    ) => {
-        reset_refusal_gates!(
-            @common
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-CLI-002",
-            exit = 128
-        );
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_hint() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {}", $hint);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(matches, 1, "expected exactly one `{expected}` line in stderr={stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_json() {
-            let fx = $fixture();
-            let mut argv = vec!["--json"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(&stderr).expect("parse --json stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
                 "exit_code": 128,
                 "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint],
+                "message": $msg
+                $(, "hints": [$hint])?
             });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_mlines() {
-            let fx = $fixture();
-            let mut argv = vec!["--machine"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_mjson() {
-            let fx = $fixture();
-            let mut argv = vec!["--machine"];
-            argv.extend_from_slice($argv);
-            let out = rs_run_argv(&fx.root, &argv, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let actual: serde_json::Value =
-                serde_json::from_str(line).expect("parse --machine stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(actual, expected);
+            rs_collect_structured_refusal($setup, $argv, &expected, &mut failures);
+            if !failures.is_empty() {
+                panic!("reset refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
-    (
-        V
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
-        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @structured
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            $f_json, $f_mlines, $f_mjson,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            msg = $msg,
-            code = "LBR-CLI-002",
-            category = "cli",
-            exit = 128
-        );
+    (@class A, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@plain $test, $setup, $argv, &[], Some(&format!("error: {}", $msg)), "LBR-CLI-002", 129);
     };
-    (
-        F
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
-        fixture = $fixture:expr, argv = $argv:expr, envs = $envs:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @common
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = $envs,
-            msg = $msg,
-            code = "LBR-IO-001",
-            exit = 128
-        );
+    (@class E, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@plain $test, $setup, $argv, &[], Some(&format!("fatal: {}", $msg)), "LBR-CLI-003", 128);
     };
-    (
-        A
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @common_prefix
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            prefix = "error",
-            msg = $msg,
-            code = "LBR-CLI-002",
-            exit = 129
-        );
+    (@class R, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-REPO-003", "repo");
     };
-    (
-        E
-        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
-        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
-    ) => {
-        reset_refusal_gates!(
-            @common_prefix
-            $f_msg, $f_code, $f_exit, $f_stdout,
-            $f_head, $f_refs, $f_reflog, $f_index,
-            $f_merge, $f_revert, $f_seq, $f_tree,
-            fixture = $fixture,
-            argv = $argv,
-            envs = &[],
-            prefix = "fatal",
-            msg = $msg,
-            code = "LBR-CLI-003",
-            exit = 128
-        );
+    (@class Q, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-IO-001", "io");
     };
-    (
-        I
-        $f_code:ident, $f_exit:ident, $f_stdout:ident,
-        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
-        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
-        fixture = $fixture:expr, argv = $argv:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_code() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let matches = stderr
-                .lines()
-                .filter(|line| *line == "Error-Code: LBR-REPO-002")
-                .count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one 'Error-Code: LBR-REPO-002' line in stderr:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_exit() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, &[]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_stdout() {
-            let fx = $fixture();
-            let out = rs_run_argv(&fx.root, $argv, &[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got: {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_head() {
-            let fx = $fixture();
-            let before = rs_read_head(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_head(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_refs() {
-            let fx = $fixture();
-            let before = rs_read_refs(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_refs(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_reflog() {
-            let fx = $fixture();
-            let before = rs_read_reflog(&fx.root);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_reflog(&fx.root);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_index() {
-            let fx = $fixture();
-            let before = rs_read_index(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_index(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_merge() {
-            let fx = $fixture();
-            let before = rs_read_merge_state(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_merge_state(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_revert() {
-            let fx = $fixture();
-            let before = rs_read_revert_state(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_revert_state(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_seq() {
-            let fx = $fixture();
-            let before = rs_read_sequence(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_sequence(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $f_tree() {
-            let fx = $fixture();
-            let before = rs_read_tree(&fx.root, fx.bare);
-            let _ = rs_run_argv(&fx.root, $argv, &[]);
-            let after = rs_read_tree(&fx.root, fx.bare);
-            assert_eq!(before, after);
-        }
+    (@class P, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-CLI-003", "cli");
+    };
+    (@class V, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-CLI-002", "cli");
+    };
+    (@class U, $test:ident, $setup:expr, $argv:expr, $msg:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-CLI-002", "cli");
+    };
+    (@class UH, $test:ident, $setup:expr, $argv:expr, $msg:expr, $hint:expr) => {
+        reset_refusal_gates!(@structured $test, $setup, $argv, $msg, "LBR-CLI-002", "cli", $hint);
     };
 }
 
@@ -4312,72 +3829,49 @@ const RS02_MSG_CORE_BARE_READ: &str =
     "cannot read core.bare to classify this repository: test-injected core.bare read failure";
 
 reset_refusal_gates!(
-    R rs02_bare_hard__msg, rs02_bare_hard__code, rs02_bare_hard__exit, rs02_bare_hard__stdout,
-      rs02_bare_hard__head, rs02_bare_hard__refs, rs02_bare_hard__reflog, rs02_bare_hard__index,
-      rs02_bare_hard__merge_state, rs02_bare_hard__revert_state, rs02_bare_hard__sequence, rs02_bare_hard__tree,
-      rs02_bare_hard__json, rs02_bare_hard__machine_lines, rs02_bare_hard__machine_json;
+    R rs02_bare_hard_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "--hard", "HEAD^"],
     msg = RS02_MSG_WORKTREE
 );
 reset_refusal_gates!(
-    R rs02_bare_merge__msg, rs02_bare_merge__code, rs02_bare_merge__exit, rs02_bare_merge__stdout,
-      rs02_bare_merge__head, rs02_bare_merge__refs, rs02_bare_merge__reflog, rs02_bare_merge__index,
-      rs02_bare_merge__merge_state, rs02_bare_merge__revert_state, rs02_bare_merge__sequence, rs02_bare_merge__tree,
-      rs02_bare_merge__json, rs02_bare_merge__machine_lines, rs02_bare_merge__machine_json;
+    R rs02_bare_merge_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "--merge", "HEAD^"],
     msg = RS02_MSG_WORKTREE
 );
 reset_refusal_gates!(
-    R rs02_bare_keep__msg, rs02_bare_keep__code, rs02_bare_keep__exit, rs02_bare_keep__stdout,
-      rs02_bare_keep__head, rs02_bare_keep__refs, rs02_bare_keep__reflog, rs02_bare_keep__index,
-      rs02_bare_keep__merge_state, rs02_bare_keep__revert_state, rs02_bare_keep__sequence, rs02_bare_keep__tree,
-      rs02_bare_keep__json, rs02_bare_keep__machine_lines, rs02_bare_keep__machine_json;
+    R rs02_bare_keep_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "--keep", "HEAD^"],
     msg = RS02_MSG_WORKTREE
 );
 reset_refusal_gates!(
-    R rs02_bare_mixed__msg, rs02_bare_mixed__code, rs02_bare_mixed__exit, rs02_bare_mixed__stdout,
-      rs02_bare_mixed__head, rs02_bare_mixed__refs, rs02_bare_mixed__reflog, rs02_bare_mixed__index,
-      rs02_bare_mixed__merge_state, rs02_bare_mixed__revert_state, rs02_bare_mixed__sequence, rs02_bare_mixed__tree,
-      rs02_bare_mixed__json, rs02_bare_mixed__machine_lines, rs02_bare_mixed__machine_json;
+    R rs02_bare_mixed_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "--mixed", "HEAD^"],
     msg = RS02_MSG_MIXED_BARE
 );
 reset_refusal_gates!(
-    R rs02_bare_default__msg, rs02_bare_default__code, rs02_bare_default__exit, rs02_bare_default__stdout,
-      rs02_bare_default__head, rs02_bare_default__refs, rs02_bare_default__reflog, rs02_bare_default__index,
-      rs02_bare_default__merge_state, rs02_bare_default__revert_state, rs02_bare_default__sequence, rs02_bare_default__tree,
-      rs02_bare_default__json, rs02_bare_default__machine_lines, rs02_bare_default__machine_json;
+    R rs02_bare_default_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "HEAD^"],
     msg = RS02_MSG_MIXED_BARE
 );
 reset_refusal_gates!(
-    R rs02_bare_pathspec__msg, rs02_bare_pathspec__code, rs02_bare_pathspec__exit, rs02_bare_pathspec__stdout,
-      rs02_bare_pathspec__head, rs02_bare_pathspec__refs, rs02_bare_pathspec__reflog, rs02_bare_pathspec__index,
-      rs02_bare_pathspec__merge_state, rs02_bare_pathspec__revert_state, rs02_bare_pathspec__sequence, rs02_bare_pathspec__tree,
-      rs02_bare_pathspec__json, rs02_bare_pathspec__machine_lines, rs02_bare_pathspec__machine_json;
+    R rs02_bare_pathspec_refusal;
     fixture = rs_f_bare,
     argv = &["reset", "HEAD", "--", "file1"],
     msg = RS02_MSG_MIXED_BARE
 );
 reset_refusal_gates!(
-    V rs02_bad_core_bare__msg, rs02_bad_core_bare__code, rs02_bad_core_bare__exit, rs02_bad_core_bare__stdout,
-      rs02_bad_core_bare__head, rs02_bad_core_bare__refs, rs02_bad_core_bare__reflog, rs02_bad_core_bare__index,
-      rs02_bad_core_bare__merge_state, rs02_bad_core_bare__revert_state, rs02_bad_core_bare__sequence, rs02_bad_core_bare__tree,
-      rs02_bad_core_bare__json, rs02_bad_core_bare__machine_lines, rs02_bad_core_bare__machine_json;
+    V rs02_bad_core_bare_refusal;
     fixture = rs_f_bad_core_bare,
     argv = &["reset", "--hard", "HEAD^"],
     msg = RS02_MSG_BAD_CORE_BARE
 );
 reset_refusal_gates!(
-    F rs02_core_bare_read_fails__msg, rs02_core_bare_read_fails__code, rs02_core_bare_read_fails__exit, rs02_core_bare_read_fails__stdout,
-      rs02_core_bare_read_fails__head, rs02_core_bare_read_fails__refs, rs02_core_bare_read_fails__reflog, rs02_core_bare_read_fails__index,
-      rs02_core_bare_read_fails__merge_state, rs02_core_bare_read_fails__revert_state, rs02_core_bare_read_fails__sequence, rs02_core_bare_read_fails__tree;
+    F rs02_core_bare_read_fails_refusal;
     fixture = rs_f_lin,
     argv = &["reset", "--hard", "HEAD^"],
     envs = &[("LIBRA_TEST_RESET_FAIL_CORE_BARE_READ", "1")],
@@ -4995,117 +4489,78 @@ const RS03_MSG_MERGE_PROBE: &str =
     "failed to read working tree: test-injected merge-state probe failure";
 
 reset_refusal_gates!(
-    R rs03_conflict_soft__msg, rs03_conflict_soft__code, rs03_conflict_soft__exit, rs03_conflict_soft__stdout,
-      rs03_conflict_soft__head, rs03_conflict_soft__refs, rs03_conflict_soft__reflog, rs03_conflict_soft__index,
-      rs03_conflict_soft__merge_state, rs03_conflict_soft__revert_state, rs03_conflict_soft__sequence, rs03_conflict_soft__tree,
-      rs03_conflict_soft__json, rs03_conflict_soft__machine_lines, rs03_conflict_soft__machine_json;
+    R rs03_conflict_soft_refusal;
     fixture = rs_f_conflict,
     argv = &["reset", "--soft"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_conflict_keep__msg, rs03_conflict_keep__code, rs03_conflict_keep__exit, rs03_conflict_keep__stdout,
-      rs03_conflict_keep__head, rs03_conflict_keep__refs, rs03_conflict_keep__reflog, rs03_conflict_keep__index,
-      rs03_conflict_keep__merge_state, rs03_conflict_keep__revert_state, rs03_conflict_keep__sequence, rs03_conflict_keep__tree,
-      rs03_conflict_keep__json, rs03_conflict_keep__machine_lines, rs03_conflict_keep__machine_json;
+    R rs03_conflict_keep_refusal;
     fixture = rs_f_conflict,
     argv = &["reset", "--keep", "HEAD"],
     msg = RS03_MSG_KEEP
 );
 reset_refusal_gates!(
-    R rs03_clean_merge_soft__msg, rs03_clean_merge_soft__code, rs03_clean_merge_soft__exit, rs03_clean_merge_soft__stdout,
-      rs03_clean_merge_soft__head, rs03_clean_merge_soft__refs, rs03_clean_merge_soft__reflog, rs03_clean_merge_soft__index,
-      rs03_clean_merge_soft__merge_state, rs03_clean_merge_soft__revert_state, rs03_clean_merge_soft__sequence, rs03_clean_merge_soft__tree,
-      rs03_clean_merge_soft__json, rs03_clean_merge_soft__machine_lines, rs03_clean_merge_soft__machine_json;
+    R rs03_clean_merge_soft_refusal;
     fixture = rs_f_clean_merge,
     argv = &["reset", "--soft", "HEAD"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_clean_merge_keep__msg, rs03_clean_merge_keep__code, rs03_clean_merge_keep__exit, rs03_clean_merge_keep__stdout,
-      rs03_clean_merge_keep__head, rs03_clean_merge_keep__refs, rs03_clean_merge_keep__reflog, rs03_clean_merge_keep__index,
-      rs03_clean_merge_keep__merge_state, rs03_clean_merge_keep__revert_state, rs03_clean_merge_keep__sequence, rs03_clean_merge_keep__tree,
-      rs03_clean_merge_keep__json, rs03_clean_merge_keep__machine_lines, rs03_clean_merge_keep__machine_json;
+    R rs03_clean_merge_keep_refusal;
     fixture = rs_f_clean_merge,
     argv = &["reset", "--keep", "HEAD"],
     msg = RS03_MSG_KEEP
 );
 reset_refusal_gates!(
-    R rs03_pick_soft__msg, rs03_pick_soft__code, rs03_pick_soft__exit, rs03_pick_soft__stdout,
-      rs03_pick_soft__head, rs03_pick_soft__refs, rs03_pick_soft__reflog, rs03_pick_soft__index,
-      rs03_pick_soft__merge_state, rs03_pick_soft__revert_state, rs03_pick_soft__sequence, rs03_pick_soft__tree,
-      rs03_pick_soft__json, rs03_pick_soft__machine_lines, rs03_pick_soft__machine_json;
+    R rs03_pick_soft_refusal;
     fixture = rs_f_pick,
     argv = &["reset", "--soft", "HEAD~1"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_pick_keep__msg, rs03_pick_keep__code, rs03_pick_keep__exit, rs03_pick_keep__stdout,
-      rs03_pick_keep__head, rs03_pick_keep__refs, rs03_pick_keep__reflog, rs03_pick_keep__index,
-      rs03_pick_keep__merge_state, rs03_pick_keep__revert_state, rs03_pick_keep__sequence, rs03_pick_keep__tree,
-      rs03_pick_keep__json, rs03_pick_keep__machine_lines, rs03_pick_keep__machine_json;
+    R rs03_pick_keep_refusal;
     fixture = rs_f_pick,
     argv = &["reset", "--keep", "HEAD"],
     msg = RS03_MSG_KEEP
 );
 reset_refusal_gates!(
-    R rs03_multi_pick_soft__msg, rs03_multi_pick_soft__code, rs03_multi_pick_soft__exit, rs03_multi_pick_soft__stdout,
-      rs03_multi_pick_soft__head, rs03_multi_pick_soft__refs, rs03_multi_pick_soft__reflog, rs03_multi_pick_soft__index,
-      rs03_multi_pick_soft__merge_state, rs03_multi_pick_soft__revert_state, rs03_multi_pick_soft__sequence, rs03_multi_pick_soft__tree,
-      rs03_multi_pick_soft__json, rs03_multi_pick_soft__machine_lines, rs03_multi_pick_soft__machine_json;
+    R rs03_multi_pick_soft_refusal;
     fixture = rs_f_multi_pick,
     argv = &["reset", "--soft", "HEAD~1"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_revert_soft__msg, rs03_revert_soft__code, rs03_revert_soft__exit, rs03_revert_soft__stdout,
-      rs03_revert_soft__head, rs03_revert_soft__refs, rs03_revert_soft__reflog, rs03_revert_soft__index,
-      rs03_revert_soft__merge_state, rs03_revert_soft__revert_state, rs03_revert_soft__sequence, rs03_revert_soft__tree,
-      rs03_revert_soft__json, rs03_revert_soft__machine_lines, rs03_revert_soft__machine_json;
+    R rs03_revert_soft_refusal;
     fixture = rs_f_revert_unmerged,
     argv = &["reset", "--soft", "HEAD~1"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_multi_revert_soft__msg, rs03_multi_revert_soft__code, rs03_multi_revert_soft__exit, rs03_multi_revert_soft__stdout,
-      rs03_multi_revert_soft__head, rs03_multi_revert_soft__refs, rs03_multi_revert_soft__reflog, rs03_multi_revert_soft__index,
-      rs03_multi_revert_soft__merge_state, rs03_multi_revert_soft__revert_state, rs03_multi_revert_soft__sequence, rs03_multi_revert_soft__tree,
-      rs03_multi_revert_soft__json, rs03_multi_revert_soft__machine_lines, rs03_multi_revert_soft__machine_json;
+    R rs03_multi_revert_soft_refusal;
     fixture = rs_f_multi_revert_unmerged,
     argv = &["reset", "--soft", "HEAD~1"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_unowned_soft__msg, rs03_unowned_soft__code, rs03_unowned_soft__exit, rs03_unowned_soft__stdout,
-      rs03_unowned_soft__head, rs03_unowned_soft__refs, rs03_unowned_soft__reflog, rs03_unowned_soft__index,
-      rs03_unowned_soft__merge_state, rs03_unowned_soft__revert_state, rs03_unowned_soft__sequence, rs03_unowned_soft__tree,
-      rs03_unowned_soft__json, rs03_unowned_soft__machine_lines, rs03_unowned_soft__machine_json;
+    R rs03_unowned_soft_refusal;
     fixture = rs_f_unowned,
     argv = &["reset", "--soft", "HEAD"],
     msg = RS03_MSG_SOFT
 );
 reset_refusal_gates!(
-    R rs03_unowned_keep__msg, rs03_unowned_keep__code, rs03_unowned_keep__exit, rs03_unowned_keep__stdout,
-      rs03_unowned_keep__head, rs03_unowned_keep__refs, rs03_unowned_keep__reflog, rs03_unowned_keep__index,
-      rs03_unowned_keep__merge_state, rs03_unowned_keep__revert_state, rs03_unowned_keep__sequence, rs03_unowned_keep__tree,
-      rs03_unowned_keep__json, rs03_unowned_keep__machine_lines, rs03_unowned_keep__machine_json;
+    R rs03_unowned_keep_refusal;
     fixture = rs_f_unowned,
     argv = &["reset", "--keep", "HEAD"],
     msg = RS03_MSG_KEEP
 );
 reset_refusal_gates!(
-    I rs03_corrupt_index_soft__code, rs03_corrupt_index_soft__exit, rs03_corrupt_index_soft__stdout,
-      rs03_corrupt_index_soft__head, rs03_corrupt_index_soft__refs, rs03_corrupt_index_soft__reflog,
-      rs03_corrupt_index_soft__index, rs03_corrupt_index_soft__merge_state, rs03_corrupt_index_soft__revert_state,
-      rs03_corrupt_index_soft__sequence, rs03_corrupt_index_soft__tree;
+    I rs03_corrupt_index_soft_refusal;
     fixture = rs_f_corrupt_index_pick,
     argv = &["reset", "--soft", "HEAD~1"]
 );
 reset_refusal_gates!(
-    F rs03_merge_probe_fails__msg, rs03_merge_probe_fails__code, rs03_merge_probe_fails__exit, rs03_merge_probe_fails__stdout,
-      rs03_merge_probe_fails__head, rs03_merge_probe_fails__refs, rs03_merge_probe_fails__reflog,
-      rs03_merge_probe_fails__index, rs03_merge_probe_fails__merge_state, rs03_merge_probe_fails__revert_state,
-      rs03_merge_probe_fails__sequence, rs03_merge_probe_fails__tree;
+    F rs03_merge_probe_fails_refusal;
     fixture = rs_f_conflict,
     argv = &["reset", "--soft"],
     envs = &[("LIBRA_TEST_RESET_FAIL_MERGE_STATE_PROBE", "1")],
@@ -7730,18 +7185,7 @@ fn rs05_whole_tree_target_exit() {
 
 reset_refusal_gates!(
     A
-    rs05_tree_path_ambiguous__msg,
-    rs05_tree_path_ambiguous__code,
-    rs05_tree_path_ambiguous__exit,
-    rs05_tree_path_ambiguous__stdout,
-    rs05_tree_path_ambiguous__head,
-    rs05_tree_path_ambiguous__refs,
-    rs05_tree_path_ambiguous__reflog,
-    rs05_tree_path_ambiguous__index,
-    rs05_tree_path_ambiguous__merge_state,
-    rs05_tree_path_ambiguous__revert_state,
-    rs05_tree_path_ambiguous__sequence,
-    rs05_tree_path_ambiguous__tree;
+    rs05_tree_path_ambiguous_refusal;
     fixture = rs_f_treepath,
     argv = &["reset", "HEAD^{tree}", "file2"],
     msg = "ambiguous argument 'HEAD^{tree}': both revision and filename"
@@ -8260,31 +7704,19 @@ fn rs07_literal_path_after_separator() {
 }
 
 reset_refusal_gates!(
-    E rs07_hard_as_revision__msg, rs07_hard_as_revision__code, rs07_hard_as_revision__exit,
-      rs07_hard_as_revision__stdout, rs07_hard_as_revision__head, rs07_hard_as_revision__refs,
-      rs07_hard_as_revision__reflog, rs07_hard_as_revision__index,
-      rs07_hard_as_revision__merge_state, rs07_hard_as_revision__revert_state,
-      rs07_hard_as_revision__sequence, rs07_hard_as_revision__tree;
+    E rs07_hard_as_revision_refusal;
     fixture = rs_f_lin,
     argv = &["reset", "--end-of-options", "--hard"],
     msg = "invalid reference: --hard"
 );
 reset_refusal_gates!(
-    E rs07_json_as_revision__msg, rs07_json_as_revision__code, rs07_json_as_revision__exit,
-      rs07_json_as_revision__stdout, rs07_json_as_revision__head, rs07_json_as_revision__refs,
-      rs07_json_as_revision__reflog, rs07_json_as_revision__index,
-      rs07_json_as_revision__merge_state, rs07_json_as_revision__revert_state,
-      rs07_json_as_revision__sequence, rs07_json_as_revision__tree;
+    E rs07_json_as_revision_refusal;
     fixture = rs_f_lin,
     argv = &["reset", "--end-of-options", "--json"],
     msg = "invalid reference: --json"
 );
 reset_refusal_gates!(
-    E rs07_machine_as_revision__msg, rs07_machine_as_revision__code, rs07_machine_as_revision__exit,
-      rs07_machine_as_revision__stdout, rs07_machine_as_revision__head, rs07_machine_as_revision__refs,
-      rs07_machine_as_revision__reflog, rs07_machine_as_revision__index,
-      rs07_machine_as_revision__merge_state, rs07_machine_as_revision__revert_state,
-      rs07_machine_as_revision__sequence, rs07_machine_as_revision__tree;
+    E rs07_machine_as_revision_refusal;
     fixture = rs_f_lin,
     argv = &["reset", "--end-of-options", "--machine"],
     msg = "invalid reference: --machine"
@@ -8638,36 +8070,21 @@ const RS09_MSG_EMPTY: &str =
     "empty string is not a valid pathspec. please use . instead if you meant to match all paths";
 
 reset_refusal_gates!(
-    Q rs09_badly_quoted__msg, rs09_badly_quoted__code, rs09_badly_quoted__exit,
-      rs09_badly_quoted__stdout, rs09_badly_quoted__head, rs09_badly_quoted__refs,
-      rs09_badly_quoted__reflog, rs09_badly_quoted__index,
-      rs09_badly_quoted__merge_state, rs09_badly_quoted__revert_state,
-      rs09_badly_quoted__sequence, rs09_badly_quoted__tree,
-      rs09_badly_quoted__json, rs09_badly_quoted__machine_lines, rs09_badly_quoted__machine_json;
+    Q rs09_badly_quoted_refusal;
     fixture = rs_f_pff_badly_quoted,
     argv = &["reset", "--pathspec-from-file=list"],
     msg = RS09_MSG_BADLY_QUOTED
 );
 
 reset_refusal_gates!(
-    P rs09_empty_only__msg, rs09_empty_only__code, rs09_empty_only__exit,
-      rs09_empty_only__stdout, rs09_empty_only__head, rs09_empty_only__refs,
-      rs09_empty_only__reflog, rs09_empty_only__index,
-      rs09_empty_only__merge_state, rs09_empty_only__revert_state,
-      rs09_empty_only__sequence, rs09_empty_only__tree,
-      rs09_empty_only__json, rs09_empty_only__machine_lines, rs09_empty_only__machine_json;
+    P rs09_empty_only_refusal;
     fixture = rs_f_pff_empty_only,
     argv = &["reset", "HEAD~1", "--pathspec-from-file=list"],
     msg = RS09_MSG_EMPTY
 );
 
 reset_refusal_gates!(
-    P rs09_empty_mixed__msg, rs09_empty_mixed__code, rs09_empty_mixed__exit,
-      rs09_empty_mixed__stdout, rs09_empty_mixed__head, rs09_empty_mixed__refs,
-      rs09_empty_mixed__reflog, rs09_empty_mixed__index,
-      rs09_empty_mixed__merge_state, rs09_empty_mixed__revert_state,
-      rs09_empty_mixed__sequence, rs09_empty_mixed__tree,
-      rs09_empty_mixed__json, rs09_empty_mixed__machine_lines, rs09_empty_mixed__machine_json;
+    P rs09_empty_mixed_refusal;
     fixture = rs_f_pff_empty_mixed,
     argv = &["reset", "HEAD~1", "--pathspec-from-file=list"],
     msg = RS09_MSG_EMPTY
@@ -8678,37 +8095,21 @@ reset_refusal_gates!(
 // ---------------------------------------------------------------------------
 
 reset_refusal_gates!(
-    U rs10_pff_with_patch__msg, rs10_pff_with_patch__code, rs10_pff_with_patch__exit,
-      rs10_pff_with_patch__stdout, rs10_pff_with_patch__head, rs10_pff_with_patch__refs,
-      rs10_pff_with_patch__reflog, rs10_pff_with_patch__index,
-      rs10_pff_with_patch__merge_state, rs10_pff_with_patch__revert_state,
-      rs10_pff_with_patch__sequence, rs10_pff_with_patch__tree,
-      rs10_pff_with_patch__json, rs10_pff_with_patch__machine_lines, rs10_pff_with_patch__machine_json;
+    U rs10_pff_with_patch_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--pathspec-from-file=list", "--patch"],
     msg = "options '--pathspec-from-file' and '--patch' cannot be used together"
 );
 
 reset_refusal_gates!(
-    U rs10_nul_without_pff__msg, rs10_nul_without_pff__code, rs10_nul_without_pff__exit,
-      rs10_nul_without_pff__stdout, rs10_nul_without_pff__head, rs10_nul_without_pff__refs,
-      rs10_nul_without_pff__reflog, rs10_nul_without_pff__index,
-      rs10_nul_without_pff__merge_state, rs10_nul_without_pff__revert_state,
-      rs10_nul_without_pff__sequence, rs10_nul_without_pff__tree,
-      rs10_nul_without_pff__json, rs10_nul_without_pff__machine_lines, rs10_nul_without_pff__machine_json;
+    U rs10_nul_without_pff_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--pathspec-file-nul"],
     msg = "the option '--pathspec-file-nul' requires '--pathspec-from-file'"
 );
 
 reset_refusal_gates!(
-    UH rs10_pff_with_pathspec__msg, rs10_pff_with_pathspec__code, rs10_pff_with_pathspec__exit,
-       rs10_pff_with_pathspec__stdout, rs10_pff_with_pathspec__head, rs10_pff_with_pathspec__refs,
-       rs10_pff_with_pathspec__reflog, rs10_pff_with_pathspec__index,
-       rs10_pff_with_pathspec__merge_state, rs10_pff_with_pathspec__revert_state,
-       rs10_pff_with_pathspec__sequence, rs10_pff_with_pathspec__tree,
-       rs10_pff_with_pathspec__json, rs10_pff_with_pathspec__machine_lines,
-       rs10_pff_with_pathspec__machine_json, rs10_pff_with_pathspec__hint;
+    UH rs10_pff_with_pathspec_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--pathspec-from-file=list", "--", "fileA.t"],
     msg = "'--pathspec-from-file' and pathspec arguments cannot be used together",
@@ -8716,13 +8117,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_soft_with_paths__msg, rs10_soft_with_paths__code, rs10_soft_with_paths__exit,
-       rs10_soft_with_paths__stdout, rs10_soft_with_paths__head, rs10_soft_with_paths__refs,
-       rs10_soft_with_paths__reflog, rs10_soft_with_paths__index,
-       rs10_soft_with_paths__merge_state, rs10_soft_with_paths__revert_state,
-       rs10_soft_with_paths__sequence, rs10_soft_with_paths__tree,
-       rs10_soft_with_paths__json, rs10_soft_with_paths__machine_lines,
-       rs10_soft_with_paths__machine_json, rs10_soft_with_paths__hint;
+    UH rs10_soft_with_paths_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--soft", "--pathspec-from-file=list"],
     msg = "Cannot do soft reset with paths.",
@@ -8730,13 +8125,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_hard_with_paths__msg, rs10_hard_with_paths__code, rs10_hard_with_paths__exit,
-       rs10_hard_with_paths__stdout, rs10_hard_with_paths__head, rs10_hard_with_paths__refs,
-       rs10_hard_with_paths__reflog, rs10_hard_with_paths__index,
-       rs10_hard_with_paths__merge_state, rs10_hard_with_paths__revert_state,
-       rs10_hard_with_paths__sequence, rs10_hard_with_paths__tree,
-       rs10_hard_with_paths__json, rs10_hard_with_paths__machine_lines,
-       rs10_hard_with_paths__machine_json, rs10_hard_with_paths__hint;
+    UH rs10_hard_with_paths_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--hard", "--pathspec-from-file=list"],
     msg = "Cannot do hard reset with paths.",
@@ -8744,13 +8133,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_soft_with_cli_path__msg, rs10_soft_with_cli_path__code, rs10_soft_with_cli_path__exit,
-       rs10_soft_with_cli_path__stdout, rs10_soft_with_cli_path__head, rs10_soft_with_cli_path__refs,
-       rs10_soft_with_cli_path__reflog, rs10_soft_with_cli_path__index,
-       rs10_soft_with_cli_path__merge_state, rs10_soft_with_cli_path__revert_state,
-       rs10_soft_with_cli_path__sequence, rs10_soft_with_cli_path__tree,
-       rs10_soft_with_cli_path__json, rs10_soft_with_cli_path__machine_lines,
-       rs10_soft_with_cli_path__machine_json, rs10_soft_with_cli_path__hint;
+    UH rs10_soft_with_cli_path_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--soft", "HEAD", "--", "fileB.t"],
     msg = "Cannot do soft reset with paths.",
@@ -8758,13 +8141,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_hard_with_cli_path__msg, rs10_hard_with_cli_path__code, rs10_hard_with_cli_path__exit,
-       rs10_hard_with_cli_path__stdout, rs10_hard_with_cli_path__head, rs10_hard_with_cli_path__refs,
-       rs10_hard_with_cli_path__reflog, rs10_hard_with_cli_path__index,
-       rs10_hard_with_cli_path__merge_state, rs10_hard_with_cli_path__revert_state,
-       rs10_hard_with_cli_path__sequence, rs10_hard_with_cli_path__tree,
-       rs10_hard_with_cli_path__json, rs10_hard_with_cli_path__machine_lines,
-       rs10_hard_with_cli_path__machine_json, rs10_hard_with_cli_path__hint;
+    UH rs10_hard_with_cli_path_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--hard", "HEAD", "--", "fileB.t"],
     msg = "Cannot do hard reset with paths.",
@@ -8772,13 +8149,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_merge_with_paths__msg, rs10_merge_with_paths__code, rs10_merge_with_paths__exit,
-       rs10_merge_with_paths__stdout, rs10_merge_with_paths__head, rs10_merge_with_paths__refs,
-       rs10_merge_with_paths__reflog, rs10_merge_with_paths__index,
-       rs10_merge_with_paths__merge_state, rs10_merge_with_paths__revert_state,
-       rs10_merge_with_paths__sequence, rs10_merge_with_paths__tree,
-       rs10_merge_with_paths__json, rs10_merge_with_paths__machine_lines,
-       rs10_merge_with_paths__machine_json, rs10_merge_with_paths__hint;
+    UH rs10_merge_with_paths_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--merge", "HEAD", "--", "fileA.t"],
     msg = "Cannot do merge reset with paths.",
@@ -8786,13 +8157,7 @@ reset_refusal_gates!(
 );
 
 reset_refusal_gates!(
-    UH rs10_keep_with_paths__msg, rs10_keep_with_paths__code, rs10_keep_with_paths__exit,
-       rs10_keep_with_paths__stdout, rs10_keep_with_paths__head, rs10_keep_with_paths__refs,
-       rs10_keep_with_paths__reflog, rs10_keep_with_paths__index,
-       rs10_keep_with_paths__merge_state, rs10_keep_with_paths__revert_state,
-       rs10_keep_with_paths__sequence, rs10_keep_with_paths__tree,
-       rs10_keep_with_paths__json, rs10_keep_with_paths__machine_lines,
-       rs10_keep_with_paths__machine_json, rs10_keep_with_paths__hint;
+    UH rs10_keep_with_paths_refusal;
     fixture = rs_f_pff,
     argv = &["reset", "--keep", "HEAD", "--", "fileA.t"],
     msg = "Cannot do keep reset with paths.",

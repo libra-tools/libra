@@ -5482,387 +5482,135 @@ fn ps01_stderr_lines(output: &std::process::Output) -> Vec<String> {
         .collect()
 }
 
-macro_rules! refusal_gates {
-    (
-        V {
-            msg_fn: $msg_fn:ident,
-            code_fn: $code_fn:ident,
-            exit_fn: $exit_fn:ident,
-            stdout_fn: $stdout_fn:ident,
-            state_fn: $state_fn:ident,
-            json_envelope_fn: $json_env_fn:ident,
-            json_message_fn: $json_msg_fn:ident,
-            machine_lines_fn: $machine_lines_fn:ident,
-            machine_envelope_fn: $machine_env_fn:ident,
-            machine_message_fn: $machine_msg_fn:ident,
-            hint_fn: $hint_fn:ident,
-            setup: |$fx:ident| $setup:block,
-            argv: $argv:expr,
-            env: $env:expr,
-            snapshot: |$sfx:ident| $snap:expr,
-            msg_prefix: $prefix:expr,
-            code: $code:expr,
-            exit: $exit:expr,
-            hint: $hint:expr,
-            envelope: $envelope:expr,
-        }
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            let lines = ps01_stderr_lines(&out);
-            let want = format!("error: {}", $prefix);
-            assert!(
-                lines.first().is_some_and(|l| l.starts_with(&want)),
-                "expected line 1 to start with {want:?}, got: {lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            let lines = ps01_stderr_lines(&out);
-            assert_eq!(
-                lines.get(1).map(String::as_str),
-                Some(concat!("Error-Code: ", $code)),
-                "stderr={lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            assert_eq!(
-                out.status.code(),
-                Some($exit),
-                "stderr={:?}",
-                ps01_stderr_lines(&out)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                out.stdout
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let before = {
-                let $sfx = &$fx;
-                $snap
-            };
-            let _out = $fx.run_libra($argv, &$fx.src, $env);
-            let after = {
-                let $sfx = &$fx;
-                $snap
-            };
-            assert_eq!(before, after, "refusal must not mutate any state");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_env_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--json"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let mut val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            val.as_object_mut().expect("json object").remove("message");
-            assert_eq!(val, $envelope);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_msg_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--json"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!(
-                    "invalid json stderr ({e}): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
-            let msg = val["message"].as_str().expect("message string");
-            assert!(
-                msg.starts_with($prefix),
-                "expected message starting with {:?}, got {msg:?}",
-                $prefix
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--machine"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected 1 machine line, got: {stderr:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_env_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--machine"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let mut val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid machine json ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            val.as_object_mut().expect("json object").remove("message");
-            assert_eq!(val, $envelope);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_msg_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--machine"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!(
-                    "invalid machine json ({e}): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
-            let msg = val["message"].as_str().expect("message string");
-            assert!(
-                msg.starts_with($prefix),
-                "expected machine message starting with {:?}, got {msg:?}",
-                $prefix
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            let hints: Vec<String> = ps01_stderr_lines(&out)
-                .into_iter()
-                .filter(|l| l.starts_with("Hint: "))
-                .collect();
-            assert_eq!(hints, vec![format!("Hint: {}", $hint)]);
-        }
+fn ps_check_plain_refusal(
+    out: &std::process::Output,
+    message: &str,
+    prefix_match: bool,
+    code: &str,
+    exit: i32,
+    hints: &[&str],
+    failures: &mut Vec<String>,
+) {
+    let lines = ps01_stderr_lines(out);
+    let first = lines.first().map(String::as_str);
+    let matches = if prefix_match {
+        first.is_some_and(|line| line.starts_with(message))
+    } else {
+        first == Some(message)
     };
-    (
-        F {
-            msg_fn: $msg_fn:ident,
-            code_fn: $code_fn:ident,
-            exit_fn: $exit_fn:ident,
-            stdout_fn: $stdout_fn:ident,
-            state_fn: $state_fn:ident,
-            json_fn: $json_fn:ident,
-            machine_lines_fn: $machine_lines_fn:ident,
-            machine_json_fn: $machine_json_fn:ident,
-            hint_fn: $hint_fn:ident,
-            setup: |$fx:ident| $setup:block,
-            argv: $argv:expr,
-            env: $env:expr,
-            snapshot: |$sfx:ident| $snap:expr,
-            msg: $msg:expr,
-            code: $code:expr,
-            exit: $exit:expr,
-            hint: $hint:expr,
-            json: $json:expr,
+    if !matches {
+        failures.push(format!("expected message {message:?}: {lines:?}"));
+    }
+    if lines.get(1).map(String::as_str) != Some(format!("Error-Code: {code}").as_str()) {
+        failures.push(format!("expected error code {code}: {lines:?}"));
+    }
+    if out.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {lines:?}",
+            out.status.code()
+        ));
+    }
+    if !out.stdout.is_empty() {
+        failures.push(format!("expected empty stdout, got {:?}", out.stdout));
+    }
+    if !hints.is_empty() {
+        let actual: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("Hint: "))
+            .collect();
+        if actual != hints {
+            failures.push(format!(
+                "expected hints {hints:?}, got {actual:?}: {lines:?}"
+            ));
         }
-    ) => {
+    }
+}
+
+fn ps_check_structured_refusal(
+    mode: &str,
+    out: &std::process::Output,
+    expected: &serde_json::Value,
+    message_prefix: Option<&str>,
+    machine_first_line: bool,
+    failures: &mut Vec<String>,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if mode == "--machine" && stderr.lines().count() != 1 {
+        failures.push(format!("expected one {mode} stderr line: {stderr}"));
+    }
+    let actual = if mode == "--machine" && machine_first_line {
+        serde_json::from_str::<serde_json::Value>(stderr.lines().next().unwrap_or(""))
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&out.stderr)
+    };
+    match actual {
+        Ok(mut value) => {
+            if let Some(prefix) = message_prefix {
+                if !value["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(prefix))
+                {
+                    failures.push(format!(
+                        "{mode}: expected message prefix {prefix:?}, got {value}"
+                    ));
+                }
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("message");
+                }
+            }
+            if value != *expected {
+                failures.push(format!("{mode}: expected {expected}, got {value}"));
+            }
+        }
+        Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+    }
+}
+
+macro_rules! refusal_gates {
+    (V { test: $test:ident, setup: |$fx:ident| $setup:block, argv: $argv:expr, env: $env:expr,
+        snapshot: |$snapshot_fx:ident| $snapshot:expr, msg_prefix: $prefix:expr, code: $code:expr,
+        exit: $exit:expr, hint: $hint:expr, envelope: $json:expr, }) => {
+        refusal_gates!(@test $test, |$fx| $setup, $argv, $env, |$snapshot_fx| $snapshot,
+            format!("error: {}", $prefix), true, $code, $exit, $hint, $json, Some($prefix));
+    };
+    (F { test: $test:ident, setup: |$fx:ident| $setup:block, argv: $argv:expr, env: $env:expr,
+        snapshot: |$snapshot_fx:ident| $snapshot:expr, msg: $msg:expr, code: $code:expr,
+        exit: $exit:expr, hint: $hint:expr, json: $json:expr, }) => {
+        refusal_gates!(@test $test, |$fx| $setup, $argv, $env, |$snapshot_fx| $snapshot,
+            format!("fatal: {}", $msg), false, $code, $exit, $hint, $json, None);
+    };
+    (@test $test:ident, |$fx:ident| $setup:block, $argv:expr, $env:expr,
+        |$snapshot_fx:ident| $snapshot:expr, $message:expr, $prefix_match:expr,
+        $code:expr, $exit:expr, $hint:expr, $json:expr, $json_prefix:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
             let $fx = Ps01Fixture::new();
             $setup
+            let before = { let $snapshot_fx = &$fx; $snapshot };
             let out = $fx.run_libra($argv, &$fx.src, $env);
-            let lines = ps01_stderr_lines(&out);
-            assert_eq!(
-                lines.first().map(String::as_str),
-                Some(concat!("fatal: ", $msg)),
-                "stderr={lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            let lines = ps01_stderr_lines(&out);
-            assert_eq!(
-                lines.get(1).map(String::as_str),
-                Some(concat!("Error-Code: ", $code)),
-                "stderr={lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            assert_eq!(
-                out.status.code(),
-                Some($exit),
-                "stderr={:?}",
-                ps01_stderr_lines(&out)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                out.stdout
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let before = {
-                let $sfx = &$fx;
-                $snap
-            };
-            let _out = $fx.run_libra($argv, &$fx.src, $env);
-            let after = {
-                let $sfx = &$fx;
-                $snap
-            };
-            assert_eq!(before, after, "refusal must not mutate any state");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--json"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!(
-                    "invalid json stderr ({e}): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
-            assert_eq!(val, $json);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--machine"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected 1 machine line, got: {stderr:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let mut full_argv = vec!["--machine"];
-            full_argv.extend_from_slice($argv);
-            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!(
-                    "invalid machine json ({e}): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
-            assert_eq!(val, $json);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let $fx = Ps01Fixture::new();
-            $setup
-            let out = $fx.run_libra($argv, &$fx.src, $env);
-            let hints: Vec<String> = ps01_stderr_lines(&out)
-                .into_iter()
-                .filter(|l| l.starts_with("Hint: "))
-                .collect();
-            assert_eq!(hints, vec![format!("Hint: {}", $hint)]);
+            let after = { let $snapshot_fx = &$fx; $snapshot };
+            if before != after {
+                failures.push(format!("push state changed: {before:?} -> {after:?}"));
+            }
+            ps_check_plain_refusal(&out, &$message, $prefix_match, $code, $exit, &[$hint], &mut failures);
+            for mode in ["--json", "--machine"] {
+                let $fx = Ps01Fixture::new();
+                $setup
+                let mut args = vec![mode];
+                args.extend_from_slice($argv);
+                let out = $fx.run_libra(&args, &$fx.src, $env);
+                ps_check_structured_refusal(mode, &out, &$json, $json_prefix, false, &mut failures);
+            }
+            if !failures.is_empty() {
+                panic!("push refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
 
 refusal_gates!(V {
-    msg_fn: ps01_non_repo_dir__msg,
-    code_fn: ps01_non_repo_dir__code,
-    exit_fn: ps01_non_repo_dir__exit,
-    stdout_fn: ps01_non_repo_dir__stdout,
-    state_fn: ps01_non_repo_dir__state,
-    json_envelope_fn: ps01_non_repo_dir__json_envelope,
-    json_message_fn: ps01_non_repo_dir__json_message,
-    machine_lines_fn: ps01_non_repo_dir__machine_lines,
-    machine_envelope_fn: ps01_non_repo_dir__machine_envelope,
-    machine_message_fn: ps01_non_repo_dir__machine_message,
-    hint_fn: ps01_non_repo_dir__hint,
+    test: ps01_non_repo_dir_refusal,
     setup: |_fx| {},
     argv: &["push", "plaindir", "main"],
     env: &[],
@@ -5882,15 +5630,7 @@ refusal_gates!(V {
 });
 
 refusal_gates!(F {
-    msg_fn: ps01_config_read_fails__msg,
-    code_fn: ps01_config_read_fails__code,
-    exit_fn: ps01_config_read_fails__exit,
-    stdout_fn: ps01_config_read_fails__stdout,
-    state_fn: ps01_config_read_fails__state,
-    json_fn: ps01_config_read_fails__json,
-    machine_lines_fn: ps01_config_read_fails__machine_lines,
-    machine_json_fn: ps01_config_read_fails__machine_json,
-    hint_fn: ps01_config_read_fails__hint,
+    test: ps01_config_read_fails_refusal,
     setup: |fx| {
         assert_cli_success(
             &fx.run_libra(&["remote", "add", "dst", "../other"], &fx.src, &[]),
@@ -6502,138 +6242,38 @@ impl Ps02Fixture {
 }
 
 macro_rules! ps02_refusal_gates {
-    (
-        U {
-            msg_fn: $msg_fn:ident,
-            code_fn: $code_fn:ident,
-            exit_fn: $exit_fn:ident,
-            stdout_fn: $stdout_fn:ident,
-            state_fn: $state_fn:ident,
-            json_fn: $json_fn:ident,
-            machine_lines_fn: $machine_lines_fn:ident,
-            machine_json_fn: $machine_json_fn:ident,
-            argv: $argv:expr,
-            severity: $severity:expr,
-            prefix: $prefix:expr,
-            msg: $msg:expr,
-        }
-    ) => {
+    (U { test: $test:ident, argv: $argv:expr, severity: $severity:expr, prefix: $prefix:expr, msg: $msg:expr, }) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let fx = Ps02Fixture::new();
-            let out = fx.run_libra($argv, &fx.src, &[]);
-            let lines = ps01_stderr_lines(&out);
-            assert_eq!(
-                lines.first().map(String::as_str),
-                Some(concat!($prefix, $msg)),
-                "stderr={lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let fx = Ps02Fixture::new();
-            let out = fx.run_libra($argv, &fx.src, &[]);
-            let lines = ps01_stderr_lines(&out);
-            assert_eq!(
-                lines.get(1).map(String::as_str),
-                Some("Error-Code: LBR-CLI-002"),
-                "stderr={lines:?}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let fx = Ps02Fixture::new();
-            let out = fx.run_libra($argv, &fx.src, &[]);
-            assert_eq!(out.status.code(), Some(129), "stderr={:?}", ps01_stderr_lines(&out));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let fx = Ps02Fixture::new();
-            let out = fx.run_libra($argv, &fx.src, &[]);
-            assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
             let fx = Ps02Fixture::new();
             let before = fx.snapshot(&[fx.dst.as_path()]);
-            let _out = fx.run_libra($argv, &fx.src, &[]);
+            let out = fx.run_libra($argv, &fx.src, &[]);
             let after = fx.snapshot(&[fx.dst.as_path()]);
-            assert_eq!(before, after, "refusal must not mutate state");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let fx = Ps02Fixture::new();
-            let mut full = vec!["--json"];
-            full.extend_from_slice($argv);
-            let out = fx.run_libra(&full, &fx.src, &[]);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!("invalid json ({e}): {}", String::from_utf8_lossy(&out.stderr))
+            if before != after {
+                failures.push(format!("push state changed: {before:?} -> {after:?}"));
+            }
+            ps_check_plain_refusal(&out, concat!($prefix, $msg), false, "LBR-CLI-002", 129, &[], &mut failures);
+            let expected = serde_json::json!({
+                "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
+                "exit_code": 129, "severity": $severity, "message": $msg,
             });
-            let want = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": $severity,
-                "message": $msg,
-            });
-            assert_eq!(val, want);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let fx = Ps02Fixture::new();
-            let mut full = vec!["--machine"];
-            full.extend_from_slice($argv);
-            let out = fx.run_libra(&full, &fx.src, &[]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let fx = Ps02Fixture::new();
-            let mut full = vec!["--machine"];
-            full.extend_from_slice($argv);
-            let out = fx.run_libra(&full, &fx.src, &[]);
-            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-                panic!("invalid machine json ({e}): {}", String::from_utf8_lossy(&out.stderr))
-            });
-            let want = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": $severity,
-                "message": $msg,
-            });
-            assert_eq!(val, want);
+            for mode in ["--json", "--machine"] {
+                let fx = Ps02Fixture::new();
+                let mut args = vec![mode];
+                args.extend_from_slice($argv);
+                let out = fx.run_libra(&args, &fx.src, &[]);
+                ps_check_structured_refusal(mode, &out, &expected, None, false, &mut failures);
+            }
+            if !failures.is_empty() {
+                panic!("push refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_all_mirror__msg,
-    code_fn: ps02_all_mirror__code,
-    exit_fn: ps02_all_mirror__exit,
-    stdout_fn: ps02_all_mirror__stdout,
-    state_fn: ps02_all_mirror__state,
-    json_fn: ps02_all_mirror__json,
-    machine_lines_fn: ps02_all_mirror__machine_lines,
-    machine_json_fn: ps02_all_mirror__machine_json,
+    test: ps02_all_mirror_refusal,
     argv: &["push", "--all", "--mirror", "../dst"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6641,14 +6281,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_all_tags__msg,
-    code_fn: ps02_all_tags__code,
-    exit_fn: ps02_all_tags__exit,
-    stdout_fn: ps02_all_tags__stdout,
-    state_fn: ps02_all_tags__state,
-    json_fn: ps02_all_tags__json,
-    machine_lines_fn: ps02_all_tags__machine_lines,
-    machine_json_fn: ps02_all_tags__machine_json,
+    test: ps02_all_tags_refusal,
     argv: &["push", "--all", "--tags", "../dst"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6656,14 +6289,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_all_delete_noref__msg,
-    code_fn: ps02_all_delete_noref__code,
-    exit_fn: ps02_all_delete_noref__exit,
-    stdout_fn: ps02_all_delete_noref__stdout,
-    state_fn: ps02_all_delete_noref__state,
-    json_fn: ps02_all_delete_noref__json,
-    machine_lines_fn: ps02_all_delete_noref__machine_lines,
-    machine_json_fn: ps02_all_delete_noref__machine_json,
+    test: ps02_all_delete_noref_refusal,
     argv: &["push", "--all", "--delete", "../dst"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6671,14 +6297,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_all_delete_ref__msg,
-    code_fn: ps02_all_delete_ref__code,
-    exit_fn: ps02_all_delete_ref__exit,
-    stdout_fn: ps02_all_delete_ref__stdout,
-    state_fn: ps02_all_delete_ref__state,
-    json_fn: ps02_all_delete_ref__json,
-    machine_lines_fn: ps02_all_delete_ref__machine_lines,
-    machine_json_fn: ps02_all_delete_ref__machine_json,
+    test: ps02_all_delete_ref_refusal,
     argv: &["push", "--all", "--delete", "../dst", "main"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6686,14 +6305,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_three_way__msg,
-    code_fn: ps02_three_way__code,
-    exit_fn: ps02_three_way__exit,
-    stdout_fn: ps02_three_way__stdout,
-    state_fn: ps02_three_way__state,
-    json_fn: ps02_three_way__json,
-    machine_lines_fn: ps02_three_way__machine_lines,
-    machine_json_fn: ps02_three_way__machine_json,
+    test: ps02_three_way_refusal,
     argv: &["push", "--tags", "--all", "--mirror", "../dst"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6701,14 +6313,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_four_way__msg,
-    code_fn: ps02_four_way__code,
-    exit_fn: ps02_four_way__exit,
-    stdout_fn: ps02_four_way__stdout,
-    state_fn: ps02_four_way__state,
-    json_fn: ps02_four_way__json,
-    machine_lines_fn: ps02_four_way__machine_lines,
-    machine_json_fn: ps02_four_way__machine_json,
+    test: ps02_four_way_refusal,
     argv: &["push", "--delete", "--all", "--tags", "--mirror", "../dst"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6716,14 +6321,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_all_refspec__msg,
-    code_fn: ps02_all_refspec__code,
-    exit_fn: ps02_all_refspec__exit,
-    stdout_fn: ps02_all_refspec__stdout,
-    state_fn: ps02_all_refspec__state,
-    json_fn: ps02_all_refspec__json,
-    machine_lines_fn: ps02_all_refspec__machine_lines,
-    machine_json_fn: ps02_all_refspec__machine_json,
+    test: ps02_all_refspec_refusal,
     argv: &["push", "--all", "../dst", "main"],
     severity: "fatal",
     prefix: "fatal: ",
@@ -6731,14 +6329,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_tags_no_repo__msg,
-    code_fn: ps02_tags_no_repo__code,
-    exit_fn: ps02_tags_no_repo__exit,
-    stdout_fn: ps02_tags_no_repo__stdout,
-    state_fn: ps02_tags_no_repo__state,
-    json_fn: ps02_tags_no_repo__json,
-    machine_lines_fn: ps02_tags_no_repo__machine_lines,
-    machine_json_fn: ps02_tags_no_repo__machine_json,
+    test: ps02_tags_no_repo_refusal,
     argv: &["push", "--tags"],
     severity: "error",
     prefix: "error: ",
@@ -6746,14 +6337,7 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_mirror_no_repo__msg,
-    code_fn: ps02_mirror_no_repo__code,
-    exit_fn: ps02_mirror_no_repo__exit,
-    stdout_fn: ps02_mirror_no_repo__stdout,
-    state_fn: ps02_mirror_no_repo__state,
-    json_fn: ps02_mirror_no_repo__json,
-    machine_lines_fn: ps02_mirror_no_repo__machine_lines,
-    machine_json_fn: ps02_mirror_no_repo__machine_json,
+    test: ps02_mirror_no_repo_refusal,
     argv: &["push", "--mirror"],
     severity: "error",
     prefix: "error: ",
@@ -6779,129 +6363,45 @@ fn ps02_non_ff_json() -> serde_json::Value {
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__msg() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some("fatal: cannot push to 'refs/heads/b2': non-fast-forward update"),
-        "stderr={lines:?}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__code() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.get(1).map(String::as_str),
-        Some("Error-Code: LBR-CONFLICT-002"),
-        "stderr={lines:?}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__exit() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stderr={:?}",
-        ps01_stderr_lines(&out)
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__stdout() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
-    assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__state() {
+fn ps02_all_non_ff_refusal() {
+    let argv = ["push", "--atomic", "--all", "../clean2"];
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
     let before = fx.snapshot(&[fx.clean2.as_path()]);
-    let _out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&argv, &fx.src, &[]);
     let after = fx.snapshot(&[fx.clean2.as_path()]);
-    assert_eq!(
-        before, after,
-        "atomic non-ff refusal must not write b1 or mutate state"
+    let mut failures: Vec<String> = Vec::new();
+    if before != after {
+        failures.push(format!(
+            "atomic non-fast-forward refusal changed state: {before:?} -> {after:?}"
+        ));
+    }
+    ps_check_plain_refusal(
+        &out,
+        "fatal: cannot push to 'refs/heads/b2': non-fast-forward update",
+        false,
+        "LBR-CONFLICT-002",
+        1,
+        &[
+            "pull and integrate remote changes first: 'libra pull'",
+            "or use --force to overwrite (data loss risk)",
+        ],
+        &mut failures,
     );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__json() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(
-        &["--json", "push", "--atomic", "--all", "../clean2"],
-        &fx.src,
-        &[],
-    );
-    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
-    assert_eq!(val, ps02_non_ff_json());
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__machine_lines() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(
-        &["--machine", "push", "--atomic", "--all", "../clean2"],
-        &fx.src,
-        &[],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__machine_json() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(
-        &["--machine", "push", "--atomic", "--all", "../clean2"],
-        &fx.src,
-        &[],
-    );
-    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
-    assert_eq!(val, ps02_non_ff_json());
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps02_all_non_ff__hint() {
-    let fx = Ps02Fixture::new();
-    fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
-    let hints: Vec<String> = ps01_stderr_lines(&out)
-        .into_iter()
-        .filter(|l| l.starts_with("Hint: "))
-        .collect();
-    assert_eq!(
-        hints,
-        vec![
-            "Hint: pull and integrate remote changes first: 'libra pull'".to_string(),
-            "Hint: or use --force to overwrite (data loss risk)".to_string(),
-        ]
-    );
+    for mode in ["--json", "--machine"] {
+        let fx = Ps02Fixture::new();
+        fx.setup_non_ff();
+        let mut args = vec![mode];
+        args.extend(argv);
+        let out = fx.run_libra(&args, &fx.src, &[]);
+        ps_check_structured_refusal(mode, &out, &ps02_non_ff_json(), None, false, &mut failures);
+    }
+    if !failures.is_empty() {
+        panic!(
+            "push non-fast-forward refusal gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 // 28 other integration gates for PS-02
@@ -7479,110 +6979,55 @@ fn ps03_expected_all_branch_config_lines() -> std::collections::BTreeSet<String>
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__msg() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
+fn ps03_upstream_txn_fails() {
+    let argv = ["push", "-u", "--all"];
     let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some(format!("fatal: {PS03_UPSTREAM_TXN_FAIL_MSG}").as_str()),
-        "stderr={lines:?}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__code() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.get(1).map(String::as_str),
-        Some("Error-Code: LBR-IO-002"),
-        "stderr={lines:?}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__exit() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "stderr={:?}",
-        ps01_stderr_lines(&out)
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__stdout() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
-    assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__state() {
     let fx = Ps02Fixture::new();
     fx.setup_up();
     let before = fx.run_libra(&["config", "--list"], &fx.src, &[]);
     assert_cli_success(&before, "config --list before");
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
-    assert_eq!(out.status.code(), Some(128));
+    let out = fx.run_libra(&argv, &fx.src, &env);
     let after = fx.run_libra(&["config", "--list"], &fx.src, &[]);
-    assert_cli_success(&after, "config --list after");
-    assert_eq!(
-        before.stdout, after.stdout,
-        "failed upstream transaction must roll back all branch upstream keys"
+    let mut failures: Vec<String> = Vec::new();
+    if !after.status.success() {
+        failures.push(format!(
+            "config --list after push failed: {:?}",
+            ps01_stderr_lines(&after)
+        ));
+    }
+    if before.stdout != after.stdout {
+        failures.push("failed upstream transaction changed branch upstream configuration".into());
+    }
+    ps_check_plain_refusal(
+        &out,
+        &format!("fatal: {PS03_UPSTREAM_TXN_FAIL_MSG}"),
+        false,
+        "LBR-IO-002",
+        128,
+        &[],
+        &mut failures,
     );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__json() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["--json", "push", "-u", "--all"], &fx.src, &env);
-    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json stderr");
-    assert_eq!(val, ps03_upstream_txn_fail_json());
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__machine_lines() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["--machine", "push", "-u", "--all"], &fx.src, &env);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {lines:?}");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn ps03_upstream_txn_fails__machine_json() {
-    let fx = Ps02Fixture::new();
-    fx.setup_up();
-    let env = ps03_upstream_txn_fail_env();
-    let out = fx.run_libra(&["--machine", "push", "-u", "--all"], &fx.src, &env);
-    let lines = ps01_stderr_lines(&out);
-    let val: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid machine json");
-    assert_eq!(val, ps03_upstream_txn_fail_json());
+    for mode in ["--json", "--machine"] {
+        let fx = Ps02Fixture::new();
+        fx.setup_up();
+        let mut args = vec![mode];
+        args.extend(argv);
+        let out = fx.run_libra(&args, &fx.src, &env);
+        ps_check_structured_refusal(
+            mode,
+            &out,
+            &ps03_upstream_txn_fail_json(),
+            None,
+            true,
+            &mut failures,
+        );
+    }
+    if !failures.is_empty() {
+        panic!(
+            "push upstream rollback gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 #[test]

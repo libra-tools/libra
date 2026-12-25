@@ -227,338 +227,155 @@ fn lo_f2_repo() -> tempfile::TempDir {
 const LO01_REFUSAL_MESSAGE: &str =
     "options '--name-only', '--name-status', '--check', and '-s' cannot be used together";
 
+const LO02_REFUSAL_MESSAGE: &str =
+    "unexpected value '5' for '--no-abbrev' found; no more were expected";
+const LO03_ALL_MATCH_WITH_VALUE_MESSAGE: &str =
+    "unexpected value '1' for '--all-match' found; no more were expected";
+const LO03_INVALID_PATTERN_MESSAGE: &str = "invalid --grep pattern 'a\\(': regex parse error:";
+
 #[derive(Clone, Copy)]
-enum Lo01RefusalPredicate {
-    Message,
-    Code,
-    Exit,
-    Stdout,
-    Json,
-    MachineLines,
-    MachineJson,
+enum LogRefusal {
+    IncompatibleFlags,
+    NoAbbrevValue,
+    AllMatchValue,
+    InvalidRegex,
 }
 
-fn lo01_assert_refusal_gate(args: &[&str], predicate: Lo01RefusalPredicate) {
-    let repo = lo_f1_repo();
-    let mut command_args = match predicate {
-        Lo01RefusalPredicate::Json => vec!["--json"],
-        Lo01RefusalPredicate::MachineLines | Lo01RefusalPredicate::MachineJson => {
-            vec!["--machine"]
-        }
-        _ => Vec::new(),
+fn log_check_refusal(args: &[&str], message: &str, kind: LogRefusal) {
+    let mut failures: Vec<String> = Vec::new();
+    let severity = match kind {
+        LogRefusal::IncompatibleFlags | LogRefusal::InvalidRegex => "fatal",
+        LogRefusal::NoAbbrevValue | LogRefusal::AllMatchValue => "error",
     };
-    command_args.extend_from_slice(args);
-    let output = run_libra_command(&command_args, repo.path());
+    for mode in [None, Some("--json"), Some("--machine")] {
+        let repo = lo_f1_repo();
+        let mut argv = Vec::from(mode.as_slice());
+        argv.extend_from_slice(args);
+        let out = run_libra_command(&argv, repo.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(mode) = mode {
+            let actual = if mode == "--machine" {
+                if stderr.lines().count() != 1 {
+                    failures.push(format!("expected one {mode} stderr line: {stderr}"));
+                }
+                serde_json::from_str::<serde_json::Value>(stderr.lines().next().unwrap_or(""))
+            } else {
+                serde_json::from_slice::<serde_json::Value>(&out.stderr)
+            };
+            match actual {
+                Ok(value) => {
+                    log_check_refusal_json(&value, mode, message, severity, kind, &mut failures)
+                }
+                Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+            }
+        } else {
+            let first = format!("{severity}: {message}");
+            if stderr.lines().next() != Some(first.as_str()) {
+                failures.push(format!("expected first stderr line {first:?}: {stderr}"));
+            }
+            let code = "Error-Code: LBR-CLI-002";
+            let code_matches = match kind {
+                LogRefusal::IncompatibleFlags | LogRefusal::NoAbbrevValue => {
+                    stderr.lines().nth(1) == Some(code)
+                }
+                LogRefusal::AllMatchValue | LogRefusal::InvalidRegex => stderr.contains(code),
+            };
+            if !code_matches {
+                failures.push(format!("missing expected error code LBR-CLI-002: {stderr}"));
+            }
+            if out.status.code() != Some(129) {
+                failures.push(format!(
+                    "expected exit 129, got {:?}: {stderr}",
+                    out.status.code()
+                ));
+            }
+            if !out.stdout.is_empty() {
+                failures.push(format!(
+                    "expected empty stdout, got {:?}",
+                    String::from_utf8_lossy(&out.stdout)
+                ));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        panic!("log refusal gates failed:\n{}", failures.join("\n"));
+    }
+}
 
-    match predicate {
-        Lo01RefusalPredicate::Message => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let expected = format!("fatal: {LO01_REFUSAL_MESSAGE}");
-            assert_eq!(stderr.lines().next(), Some(expected.as_str()));
+fn log_check_refusal_json(
+    value: &serde_json::Value,
+    mode: &str,
+    message: &str,
+    severity: &str,
+    kind: LogRefusal,
+    failures: &mut Vec<String>,
+) {
+    let expected = serde_json::json!({
+        "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
+        "exit_code": 129, "severity": severity, "message": message,
+    });
+    if matches!(kind, LogRefusal::IncompatibleFlags) {
+        if *value != expected {
+            failures.push(format!("{mode}: expected {expected}, got {value}"));
         }
-        Lo01RefusalPredicate::Code => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002"));
+        return;
+    }
+    let keys: &[&str] = match (kind, mode) {
+        (LogRefusal::NoAbbrevValue, "--json") => &[
+            "ok",
+            "error_code",
+            "category",
+            "exit_code",
+            "severity",
+            "message",
+        ],
+        (LogRefusal::NoAbbrevValue, _) => &["error_code", "severity", "message"],
+        (_, "--json") => &["ok", "error_code", "exit_code"],
+        (_, _) => &["error_code"],
+    };
+    for &key in keys {
+        if value[key] != expected[key] {
+            failures.push(format!(
+                "{mode}: expected {key}={}, got {}",
+                expected[key], value[key]
+            ));
         }
-        Lo01RefusalPredicate::Exit => assert_eq!(output.status.code(), Some(129)),
-        Lo01RefusalPredicate::Stdout => assert!(output.stdout.is_empty()),
-        Lo01RefusalPredicate::Json => {
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("expected JSON error on stderr");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": "LBR-CLI-002",
-                    "category": "cli",
-                    "exit_code": 129,
-                    "severity": "fatal",
-                    "message": LO01_REFUSAL_MESSAGE,
-                })
-            );
-        }
-        Lo01RefusalPredicate::MachineLines => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().count(), 1);
-        }
-        Lo01RefusalPredicate::MachineJson => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(stderr.lines().next().expect("expected machine error line"))
-                    .expect("expected machine error JSON");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": "LBR-CLI-002",
-                    "category": "cli",
-                    "exit_code": 129,
-                    "severity": "fatal",
-                    "message": LO01_REFUSAL_MESSAGE,
-                })
-            );
-        }
+    }
+    if matches!(kind, LogRefusal::NoAbbrevValue) && value["usage"].as_str().is_none() {
+        failures.push(format!("{mode}: expected string usage field: {value}"));
+    }
+    let check_prefix = matches!(kind, LogRefusal::InvalidRegex)
+        || matches!(kind, LogRefusal::AllMatchValue) && mode == "--machine";
+    if check_prefix
+        && !value["message"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(message))
+    {
+        failures.push(format!(
+            "{mode}: expected message prefix {message:?}: {value}"
+        ));
     }
 }
 
 macro_rules! log_refusal_gates {
-    ($(($name:ident, [$($arg:expr),+ $(,)?], $predicate:ident)),+ $(,)?) => {
+    ($(($test:ident, $args:expr, $message:expr, $kind:ident)),+ $(,)?) => {
         $(
-            #[allow(non_snake_case)]
             #[test]
-            fn $name() {
-                lo01_assert_refusal_gate(
-                    &[$($arg),+],
-                    Lo01RefusalPredicate::$predicate,
-                );
+            fn $test() {
+                log_check_refusal(&$args, $message, LogRefusal::$kind);
             }
         )+
     };
 }
 
 log_refusal_gates! {
-    (lo01_s_then_name_only__msg, ["log", "-1", "--format=%s", "-s", "--name-only"], Message),
-    (lo01_s_then_name_only__code, ["log", "-1", "--format=%s", "-s", "--name-only"], Code),
-    (lo01_s_then_name_only__exit, ["log", "-1", "--format=%s", "-s", "--name-only"], Exit),
-    (lo01_s_then_name_only__stdout, ["log", "-1", "--format=%s", "-s", "--name-only"], Stdout),
-    (lo01_s_then_name_only__json, ["log", "-1", "--format=%s", "-s", "--name-only"], Json),
-    (lo01_s_then_name_only__machine_lines, ["log", "-1", "--format=%s", "-s", "--name-only"], MachineLines),
-    (lo01_s_then_name_only__machine_json, ["log", "-1", "--format=%s", "-s", "--name-only"], MachineJson),
-
-    (lo01_no_patch_then_name_status__msg, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], Message),
-    (lo01_no_patch_then_name_status__code, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], Code),
-    (lo01_no_patch_then_name_status__exit, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], Exit),
-    (lo01_no_patch_then_name_status__stdout, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], Stdout),
-    (lo01_no_patch_then_name_status__json, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], Json),
-    (lo01_no_patch_then_name_status__machine_lines, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], MachineLines),
-    (lo01_no_patch_then_name_status__machine_json, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], MachineJson),
-
-    (lo01_name_only_and_name_status__msg, ["log", "-1", "--format=%s", "--name-only", "--name-status"], Message),
-    (lo01_name_only_and_name_status__code, ["log", "-1", "--format=%s", "--name-only", "--name-status"], Code),
-    (lo01_name_only_and_name_status__exit, ["log", "-1", "--format=%s", "--name-only", "--name-status"], Exit),
-    (lo01_name_only_and_name_status__stdout, ["log", "-1", "--format=%s", "--name-only", "--name-status"], Stdout),
-    (lo01_name_only_and_name_status__json, ["log", "-1", "--format=%s", "--name-only", "--name-status"], Json),
-    (lo01_name_only_and_name_status__machine_lines, ["log", "-1", "--format=%s", "--name-only", "--name-status"], MachineLines),
-    (lo01_name_only_and_name_status__machine_json, ["log", "-1", "--format=%s", "--name-only", "--name-status"], MachineJson),
-}
-
-const LO02_REFUSAL_MESSAGE: &str =
-    "unexpected value '5' for '--no-abbrev' found; no more were expected";
-
-#[derive(Clone, Copy)]
-enum Lo02RefusalPredicate {
-    Message,
-    Code,
-    Exit,
-    Stdout,
-    Json,
-    MachineLines,
-    MachineJson,
-}
-
-fn lo02_assert_refusal_gate(args: &[&str], predicate: Lo02RefusalPredicate) {
-    let repo = lo_f1_repo();
-    let mut command_args = match predicate {
-        Lo02RefusalPredicate::Json => vec!["--json"],
-        Lo02RefusalPredicate::MachineLines | Lo02RefusalPredicate::MachineJson => {
-            vec!["--machine"]
-        }
-        _ => Vec::new(),
-    };
-    command_args.extend_from_slice(args);
-    let output = run_libra_command(&command_args, repo.path());
-
-    match predicate {
-        Lo02RefusalPredicate::Message => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let expected = format!("error: {LO02_REFUSAL_MESSAGE}");
-            assert_eq!(stderr.lines().next(), Some(expected.as_str()));
-        }
-        Lo02RefusalPredicate::Code => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002"));
-        }
-        Lo02RefusalPredicate::Exit => assert_eq!(output.status.code(), Some(129)),
-        Lo02RefusalPredicate::Stdout => assert!(output.stdout.is_empty()),
-        Lo02RefusalPredicate::Json => {
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("expected JSON error on stderr");
-            assert_eq!(actual["ok"], false);
-            assert_eq!(actual["error_code"], "LBR-CLI-002");
-            assert_eq!(actual["category"], "cli");
-            assert_eq!(actual["exit_code"], 129);
-            assert_eq!(actual["severity"], "error");
-            assert_eq!(actual["message"], LO02_REFUSAL_MESSAGE);
-            assert!(actual["usage"].as_str().is_some());
-        }
-        Lo02RefusalPredicate::MachineLines => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().count(), 1);
-        }
-        Lo02RefusalPredicate::MachineJson => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(stderr.lines().next().expect("expected machine error line"))
-                    .expect("expected machine error JSON");
-            assert_eq!(actual["error_code"], "LBR-CLI-002");
-            assert_eq!(actual["severity"], "error");
-            assert_eq!(actual["message"], LO02_REFUSAL_MESSAGE);
-            assert!(actual["usage"].as_str().is_some());
-        }
-    }
-}
-
-macro_rules! log_no_abbrev_refusal_gates {
-    ($(($name:ident, $predicate:ident)),+ $(,)?) => {
-        $(
-            #[allow(non_snake_case)]
-            #[test]
-            fn $name() {
-                lo02_assert_refusal_gate(
-                    &["log", "--no-abbrev=5", "--oneline", "-1"],
-                    Lo02RefusalPredicate::$predicate,
-                );
-            }
-        )+
-    };
-}
-
-log_no_abbrev_refusal_gates! {
-    (lo02_no_abbrev_with_value__msg, Message),
-    (lo02_no_abbrev_with_value__code, Code),
-    (lo02_no_abbrev_with_value__exit, Exit),
-    (lo02_no_abbrev_with_value__stdout, Stdout),
-    (lo02_no_abbrev_with_value__json, Json),
-    (lo02_no_abbrev_with_value__machine_lines, MachineLines),
-    (lo02_no_abbrev_with_value__machine_json, MachineJson),
-}
-
-const LO03_ALL_MATCH_WITH_VALUE_MESSAGE: &str =
-    "unexpected value '1' for '--all-match' found; no more were expected";
-const LO03_INVALID_PATTERN_MESSAGE: &str = "invalid --grep pattern 'a\\(': regex parse error:";
-
-#[derive(Clone, Copy)]
-enum Lo03RefusalPredicate {
-    Message,
-    Code,
-    Exit,
-    Stdout,
-    Json,
-    JsonMessage,
-    MachineLines,
-    MachineJson,
-}
-
-fn lo03_assert_refusal_gate(
-    args: &[&str],
-    expected_message: &str,
-    predicate: Lo03RefusalPredicate,
-) {
-    let repo = lo_f1_repo();
-    let mut command_args = match predicate {
-        Lo03RefusalPredicate::Json | Lo03RefusalPredicate::JsonMessage => vec!["--json"],
-        Lo03RefusalPredicate::MachineLines | Lo03RefusalPredicate::MachineJson => {
-            vec!["--machine"]
-        }
-        _ => Vec::new(),
-    };
-    command_args.extend_from_slice(args);
-    let output = run_libra_command(&command_args, repo.path());
-
-    match predicate {
-        Lo03RefusalPredicate::Message => {
-            let prefix = if expected_message.starts_with("unexpected value") {
-                "error: "
-            } else {
-                "fatal: "
-            };
-            let expected = format!("{prefix}{expected_message}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().next(), Some(expected.as_str()));
-        }
-        Lo03RefusalPredicate::Code => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("Error-Code: LBR-CLI-002"));
-        }
-        Lo03RefusalPredicate::Exit => assert_eq!(output.status.code(), Some(129)),
-        Lo03RefusalPredicate::Stdout => assert!(output.stdout.is_empty()),
-        Lo03RefusalPredicate::Json => {
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("expected JSON error on stderr");
-            assert_eq!(actual["ok"], false);
-            assert_eq!(actual["error_code"], "LBR-CLI-002");
-            assert_eq!(actual["exit_code"], 129);
-        }
-        Lo03RefusalPredicate::JsonMessage => {
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("expected JSON error on stderr");
-            assert!(
-                actual["message"]
-                    .as_str()
-                    .is_some_and(|message| message.starts_with(expected_message))
-            );
-        }
-        Lo03RefusalPredicate::MachineLines => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(stderr.lines().count(), 1);
-        }
-        Lo03RefusalPredicate::MachineJson => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(stderr.lines().next().expect("expected machine error line"))
-                    .expect("expected machine error JSON");
-            assert_eq!(actual["error_code"], "LBR-CLI-002");
-            assert!(
-                actual["message"]
-                    .as_str()
-                    .is_some_and(|message| message.starts_with(expected_message))
-            );
-        }
-    }
-}
-
-macro_rules! log_lo03_refusal_gates {
-    ($(($name:ident, $args:expr, $message:expr, $predicate:ident)),+ $(,)?) => {
-        $(
-            #[allow(non_snake_case)]
-            #[test]
-            fn $name() {
-                lo03_assert_refusal_gate(
-                    &$args,
-                    $message,
-                    Lo03RefusalPredicate::$predicate,
-                );
-            }
-        )+
-    };
-}
-
-log_lo03_refusal_gates! {
-    (lo03_all_match_with_value__msg, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, Message),
-    (lo03_all_match_with_value__code, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, Code),
-    (lo03_all_match_with_value__exit, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, Exit),
-    (lo03_all_match_with_value__stdout, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, Stdout),
-    (lo03_all_match_with_value__json, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, Json),
-    (lo03_all_match_with_value__machine_lines, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, MachineLines),
-    (lo03_all_match_with_value__machine_json, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, MachineJson),
-
-    (lo03_invalid_later_pattern__msg, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, Message),
-    (lo03_invalid_later_pattern__code, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, Code),
-    (lo03_invalid_later_pattern__exit, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, Exit),
-    (lo03_invalid_later_pattern__stdout, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, Stdout),
-    (lo03_invalid_later_pattern__json, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, Json),
-    (lo03_invalid_later_pattern__json_msg, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, JsonMessage),
-    (lo03_invalid_later_pattern__machine_lines, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, MachineLines),
-    (lo03_invalid_later_pattern__machine_json, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, MachineJson),
-
-    (lo03_first_invalid_pattern_reported__msg, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, Message),
-    (lo03_first_invalid_pattern_reported__code, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, Code),
-    (lo03_first_invalid_pattern_reported__exit, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, Exit),
-    (lo03_first_invalid_pattern_reported__stdout, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, Stdout),
-    (lo03_first_invalid_pattern_reported__json, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, Json),
-    (lo03_first_invalid_pattern_reported__json_msg, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, JsonMessage),
-    (lo03_first_invalid_pattern_reported__machine_lines, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, MachineLines),
-    (lo03_first_invalid_pattern_reported__machine_json, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, MachineJson),
+    (lo01_s_then_name_only_refusal, ["log", "-1", "--format=%s", "-s", "--name-only"], LO01_REFUSAL_MESSAGE, IncompatibleFlags),
+    (lo01_no_patch_then_name_status_refusal, ["log", "-1", "--format=%s", "--name-status", "--no-patch", "--name-status"], LO01_REFUSAL_MESSAGE, IncompatibleFlags),
+    (lo01_name_only_and_name_status_refusal, ["log", "-1", "--format=%s", "--name-only", "--name-status"], LO01_REFUSAL_MESSAGE, IncompatibleFlags),
+    (lo03_all_match_with_value_refusal, ["log", "--all-match=1", "-1"], LO03_ALL_MATCH_WITH_VALUE_MESSAGE, AllMatchValue),
+    (lo03_invalid_later_pattern_refusal, ["log", "--format=%s", "--grep=", "--grep=a\\("], LO03_INVALID_PATTERN_MESSAGE, InvalidRegex),
+    (lo03_first_invalid_pattern_reported_refusal, ["log", "--format=%s", "--grep=a\\(", "--grep=b\\{"], LO03_INVALID_PATTERN_MESSAGE, InvalidRegex),
+    (lo02_no_abbrev_with_value_refusal, ["log", "--no-abbrev=5", "--oneline", "-1"], LO02_REFUSAL_MESSAGE, NoAbbrevValue),
 }
 
 fn lo03_log_subjects(filters: &[&str]) -> Vec<String> {

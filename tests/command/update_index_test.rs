@@ -1522,41 +1522,103 @@ fn ux_file_snapshot(path: &std::path::Path) -> Option<String> {
     Some(hex::encode(digest))
 }
 
-fn ux_run_argv(repo: &std::path::Path, prefix: &[&str], argv: &[String]) -> std::process::Output {
-    let mut full: Vec<&str> = Vec::with_capacity(prefix.len() + argv.len());
-    full.extend_from_slice(prefix);
-    full.extend(argv.iter().map(String::as_str));
-    run_libra_command(&full, repo)
-}
-
 fn ux_assert_refusal_msg(stderr: &[u8], expected_first_line: &str) {
     let text = String::from_utf8_lossy(stderr);
     let first = text.lines().next().unwrap_or("");
     assert_eq!(first, expected_first_line, "full stderr:\n{text}");
 }
 
-fn ux_assert_refusal_code(stderr: &[u8], expected_code: &str) {
-    let text = String::from_utf8_lossy(stderr);
-    let second = text.lines().nth(1).unwrap_or("");
-    assert_eq!(
-        second,
-        format!("Error-Code: {expected_code}"),
-        "full stderr:\n{text}"
-    );
+fn ux_collect_plain_refusal(
+    run: impl FnOnce() -> std::process::Output,
+    indexes: &[std::path::PathBuf],
+    message: &str,
+    match_prefix: bool,
+    code: &str,
+    exit: i32,
+    hints: Option<&[String]>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let before: Vec<_> = indexes.iter().map(|path| ux_file_snapshot(path)).collect();
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stderr.lines().next().unwrap_or("");
+    let message_matches = if match_prefix {
+        first.starts_with(message)
+    } else {
+        first == message
+    };
+    if !message_matches {
+        failures.push(format!("expected message {message:?}, stderr: {stderr}"));
+    }
+    if stderr.lines().nth(1).unwrap_or("") != format!("Error-Code: {code}") {
+        failures.push(format!("expected error code {code}, stderr: {stderr}"));
+    }
+    if out.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {stderr}",
+            out.status.code()
+        ));
+    }
+    if !out.stdout.is_empty() {
+        failures.push(format!(
+            "expected empty stdout, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        ));
+    }
+    for (path, before) in indexes.iter().zip(before) {
+        let after = ux_file_snapshot(path);
+        if before != after {
+            failures.push(format!(
+                "index {} changed: {before:?} -> {after:?}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(hints) = hints {
+        let actual: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("Hint: "))
+            .collect();
+        if actual != hints {
+            failures.push(format!("expected hints {hints:?}, stderr: {stderr}"));
+        }
+    }
+    failures
 }
 
-fn ux_assert_refusal_hints(stderr: &[u8], expected_hints: &[String]) {
-    let text = String::from_utf8_lossy(stderr);
-    let actual: Vec<String> = text
-        .lines()
-        .filter(|line| line.starts_with("Hint: "))
-        .map(ToString::to_string)
-        .collect();
-    let expected: Vec<String> = expected_hints
-        .iter()
-        .map(|h| format!("Hint: {h}"))
-        .collect();
-    assert_eq!(actual, expected, "full stderr:\n{text}");
+fn ux_collect_structured_refusal(
+    mode: &str,
+    out: &std::process::Output,
+    expected: &serde_json::Value,
+    ignore_blank_lines: bool,
+    failures: &mut Vec<String>,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let actual = if ignore_blank_lines {
+        let json = if mode == "--machine" {
+            let mut lines = stderr.lines().filter(|line| !line.trim().is_empty());
+            let first = lines.next();
+            if first.is_none() || lines.next().is_some() {
+                failures.push(format!(
+                    "expected one nonblank {mode} stderr line: {stderr}"
+                ));
+            }
+            first.unwrap_or("")
+        } else {
+            stderr.trim()
+        };
+        serde_json::from_str::<serde_json::Value>(json)
+    } else {
+        if mode == "--machine" && stderr.lines().count() != 1 {
+            failures.push(format!("expected one {mode} stderr line: {stderr}"));
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stderr)
+    };
+    match actual {
+        Ok(actual) if actual == *expected => {}
+        Ok(actual) => failures.push(format!("{mode}: expected {expected}, got {actual}")),
+        Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+    }
 }
 
 fn ux_expected_json_u(msg: &str) -> serde_json::Value {
@@ -1588,360 +1650,58 @@ fn ux_expected_json_h(
 }
 
 macro_rules! ux_refusal_gates {
-    // U-type: 8 gates (msg, code, exit, stdout, index, json, machine_lines, machine_json)
-    (U, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], |$fx:ident| $argv:expr, $msg:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            ux_assert_refusal_msg(&out.stderr, &format!("error: {msg}"));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            ux_assert_refusal_code(&out.stderr, "LBR-CLI-002");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let idx = $fx.repo.path().join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
-            let after = ux_file_snapshot(&idx);
-            assert_eq!(before, after, "default index must remain unchanged");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let out = ux_run_argv($fx.repo.path(), &["--json"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_u(&msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            let actual: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_u(&msg));
-        }
+    (U, $test:ident, |$fx:ident| $argv:expr, $msg:expr) => {
+        ux_refusal_gates!(@usage $test, |$fx| $argv, $msg);
     };
-    // UA-type: U-type + __alt_index (9 gates)
-    (UA, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_alt:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], alt = $alt:expr, |$fx:ident| $argv:expr, $msg:expr) => {
-        ux_refusal_gates!(
-            U,
-            [
-                $f_msg, $f_code, $f_exit, $f_stdout, $f_index, $f_json, $f_mlines, $f_mjson
-            ],
-            |$fx| $argv,
-            $msg
-        );
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_alt() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let alt_path = $fx.repo.path().join($alt);
-            let before = ux_file_snapshot(&alt_path);
-            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
-            let after = ux_file_snapshot(&alt_path);
-            assert_eq!(before, after, "alt index '{}' must remain unchanged", $alt);
-        }
+    (UA, $test:ident, alt = $alt:expr, |$fx:ident| $argv:expr, $msg:expr) => {
+        ux_refusal_gates!(@usage $test, |$fx| $argv, $msg, $alt);
     };
-    // H-type: 9 gates (msg, code, exit, stdout, index, hint, json, machine_lines, machine_json)
-    (H, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, cat = $cat:expr, |$fx:ident| $argv:expr, $msg:expr, $hint:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {msg}"));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let idx = $fx.repo.path().join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
-            let after = ux_file_snapshot(&idx);
-            assert_eq!(before, after, "default index must remain unchanged");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_hint() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let hint: String = ($hint).into();
-            let out = ux_run_argv($fx.repo.path(), &[], &argv);
-            ux_assert_refusal_hints(&out.stderr, &[hint]);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let hint: String = ($hint).into();
-            let out = ux_run_argv($fx.repo.path(), &["--json"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let $fx = ux_fixture_base();
-            let argv: Vec<String> = $argv;
-            let msg: String = ($msg).into();
-            let hint: String = ($hint).into();
-            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            let actual: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
-        }
+    (H, $test:ident, code = $code:expr, cat = $cat:expr, |$fx:ident| $argv:expr, $msg:expr, $hint:expr) => {
+        ux_refusal_gates!(@hinted $test, ux_fixture_base(), $code, $cat, |$fx| ($argv, None), $msg, $hint);
     };
-    // H_FX-type: H-type with custom fixture & optional stdin (9 gates)
-    (H_FX, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], fixture = $fixture:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let msg: String = ($msg).into();
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {msg}"));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let idx = $fx.repo.path().join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            let after = ux_file_snapshot(&idx);
-            assert_eq!(before, after, "default index must remain unchanged");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_hint() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let hint: String = ($hint).into();
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            ux_assert_refusal_hints(&out.stderr, &[hint]);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let msg: String = ($msg).into();
-            let hint: String = ($hint).into();
-            let out = ux_run_argv_opt_stdin($fx.repo.path(), &["--json"], &argv, stdin.as_deref());
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let out =
-                ux_run_argv_opt_stdin($fx.repo.path(), &["--machine"], &argv, stdin.as_deref());
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
-            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let msg: String = ($msg).into();
-            let hint: String = ($hint).into();
-            let out =
-                ux_run_argv_opt_stdin($fx.repo.path(), &["--machine"], &argv, stdin.as_deref());
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            let actual: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
-            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
-        }
+    (H_FX, $test:ident, fixture = $fixture:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
+        ux_refusal_gates!(@hinted $test, $fixture, $code, $cat, |$fx| ($argv, $stdin), $msg, $hint);
     };
-    // HA_FX-type: H_FX + __alt_index (10 gates)
-    (HA_FX, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_alt:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], fixture = $fixture:expr, alt = $alt:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
-        ux_refusal_gates!(
-            H_FX,
-            [
-                $f_msg, $f_code, $f_exit, $f_stdout, $f_index, $f_hint, $f_json, $f_mlines,
-                $f_mjson
-            ],
-            fixture = $fixture,
-            code = $code,
-            cat = $cat,
-            |$fx| ($argv, $stdin),
-            $msg,
-            $hint
-        );
-        #[allow(non_snake_case)]
+    (HA_FX, $test:ident, fixture = $fixture:expr, alt = $alt:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
+        ux_refusal_gates!(@hinted $test, $fixture, $code, $cat, |$fx| ($argv, $stdin), $msg, $hint, $alt);
+    };
+    (@usage $test:ident, |$fx:ident| $argv:expr, $msg:expr $(, $alt:expr)?) => {
+        ux_refusal_gates!(@test $test, ux_fixture_base(), "error", "LBR-CLI-002", 129,
+            |$fx| ($argv, None), $msg, [],
+            |message, hints| ux_expected_json_u(message) $(, $alt)?);
+    };
+    (@hinted $test:ident, $fixture:expr, $code:expr, $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr $(, $alt:expr)?) => {
+        ux_refusal_gates!(@test $test, $fixture, "fatal", $code, 128,
+            |$fx| ($argv, $stdin), $msg, [String::from($hint)],
+            |message, hints| ux_expected_json_h($code, $cat, message, hints) $(, $alt)?);
+    };
+    (@test $test:ident, $fixture:expr, $severity:expr, $code:expr, $exit:expr,
+        |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $expected_hints:expr,
+        |$message_arg:ident, $hints_arg:ident| $expected:expr $(, $alt:expr)?) => {
         #[test]
-        fn $f_alt() {
-            let $fx = $fixture;
-            let argv: Vec<String> = $argv;
-            let stdin: Option<String> = $stdin;
-            let alt_path = $fx.repo.path().join($alt);
-            let before = ux_file_snapshot(&alt_path);
-            let _ = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
-            let after = ux_file_snapshot(&alt_path);
-            assert_eq!(before, after, "alt index '{}' must remain unchanged", $alt);
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            for mode in [None, Some("--json"), Some("--machine")] {
+                let $fx = $fixture;
+                let argv: Vec<String> = $argv;
+                let stdin: Option<String> = $stdin;
+                let $message_arg: &str = &String::from($msg);
+                let $hints_arg: &[String] = &$expected_hints;
+                let root = $fx.repo.path();
+                let run = || ux_run_argv_opt_stdin(root, mode.as_slice(), &argv, stdin.as_deref());
+                if let Some(mode) = mode {
+                    ux_collect_structured_refusal(mode, &run(), &$expected, true, &mut failures);
+                } else {
+                    let indexes = [root.join(".libra/index") $(, root.join($alt))?];
+                    failures.extend(ux_collect_plain_refusal(
+                        run, &indexes, &format!("{}: {}", $severity, $message_arg),
+                        false, $code, $exit, Some($hints_arg).filter(|hints| !hints.is_empty()),
+                    ));
+                }
+            }
+            if !failures.is_empty() {
+                panic!("update-index refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
@@ -1949,46 +1709,19 @@ macro_rules! ux_refusal_gates {
 // 6 U-type refusals (48 gates)
 ux_refusal_gates!(
     U,
-    [
-        ux01_missing_all__msg,
-        ux01_missing_all__code,
-        ux01_missing_all__exit,
-        ux01_missing_all__stdout,
-        ux01_missing_all__index,
-        ux01_missing_all__json,
-        ux01_missing_all__machine_lines,
-        ux01_missing_all__machine_json
-    ],
+    ux01_missing_all_refusal,
     |_fx| vec!["update-index".into(), "--cacheinfo".into()],
     "option 'cacheinfo' expects <mode>,<sha1>,<path>"
 );
 ux_refusal_gates!(
     U,
-    [
-        ux01_missing_two__msg,
-        ux01_missing_two__code,
-        ux01_missing_two__exit,
-        ux01_missing_two__stdout,
-        ux01_missing_two__index,
-        ux01_missing_two__json,
-        ux01_missing_two__machine_lines,
-        ux01_missing_two__machine_json
-    ],
+    ux01_missing_two_refusal,
     |_fx| vec!["update-index".into(), "--cacheinfo".into(), "100644".into()],
     "option 'cacheinfo' expects <mode>,<sha1>,<path>"
 );
 ux_refusal_gates!(
     U,
-    [
-        ux01_missing_one__msg,
-        ux01_missing_one__code,
-        ux01_missing_one__exit,
-        ux01_missing_one__stdout,
-        ux01_missing_one__index,
-        ux01_missing_one__json,
-        ux01_missing_one__machine_lines,
-        ux01_missing_one__machine_json
-    ],
+    ux01_missing_one_refusal,
     |fx| vec![
         "update-index".into(),
         "--cacheinfo".into(),
@@ -1999,16 +1732,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     U,
-    [
-        ux01_malformed_comma__msg,
-        ux01_malformed_comma__code,
-        ux01_malformed_comma__exit,
-        ux01_malformed_comma__stdout,
-        ux01_malformed_comma__index,
-        ux01_malformed_comma__json,
-        ux01_malformed_comma__machine_lines,
-        ux01_malformed_comma__machine_json
-    ],
+    ux01_malformed_comma_refusal,
     |fx| vec![
         "update-index".into(),
         "--cacheinfo".into(),
@@ -2018,16 +1742,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     U,
-    [
-        ux01_equals_form__msg,
-        ux01_equals_form__code,
-        ux01_equals_form__exit,
-        ux01_equals_form__stdout,
-        ux01_equals_form__index,
-        ux01_equals_form__json,
-        ux01_equals_form__machine_lines,
-        ux01_equals_form__machine_json
-    ],
+    ux01_equals_form_refusal,
     |fx| vec![
         "update-index".into(),
         "--add".into(),
@@ -2037,16 +1752,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     U,
-    [
-        ux01_legacy_operand_flag__msg,
-        ux01_legacy_operand_flag__code,
-        ux01_legacy_operand_flag__exit,
-        ux01_legacy_operand_flag__stdout,
-        ux01_legacy_operand_flag__index,
-        ux01_legacy_operand_flag__json,
-        ux01_legacy_operand_flag__machine_lines,
-        ux01_legacy_operand_flag__machine_json
-    ],
+    ux01_legacy_operand_flag_refusal,
     |fx| vec![
         "update-index".into(),
         "--add".into(),
@@ -2061,17 +1767,7 @@ ux_refusal_gates!(
 // 1 UA-type refusal (9 gates)
 ux_refusal_gates!(
     UA,
-    [
-        ux01_legacy_operand_index_file__msg,
-        ux01_legacy_operand_index_file__code,
-        ux01_legacy_operand_index_file__exit,
-        ux01_legacy_operand_index_file__stdout,
-        ux01_legacy_operand_index_file__index,
-        ux01_legacy_operand_index_file__alt_index,
-        ux01_legacy_operand_index_file__json,
-        ux01_legacy_operand_index_file__machine_lines,
-        ux01_legacy_operand_index_file__machine_json
-    ],
+    ux01_legacy_operand_index_file_refusal,
     alt = "scratch.idx",
     |fx| vec![
         "update-index".into(),
@@ -2087,17 +1783,7 @@ ux_refusal_gates!(
 // 8 H-type (C-class) refusals (72 gates)
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_mode_digit__msg,
-        ux01_bad_mode_digit__code,
-        ux01_bad_mode_digit__exit,
-        ux01_bad_mode_digit__stdout,
-        ux01_bad_mode_digit__index,
-        ux01_bad_mode_digit__hint,
-        ux01_bad_mode_digit__json,
-        ux01_bad_mode_digit__machine_lines,
-        ux01_bad_mode_digit__machine_json
-    ],
+    ux01_bad_mode_digit_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2113,17 +1799,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_mode_hyphen__msg,
-        ux01_bad_mode_hyphen__code,
-        ux01_bad_mode_hyphen__exit,
-        ux01_bad_mode_hyphen__stdout,
-        ux01_bad_mode_hyphen__index,
-        ux01_bad_mode_hyphen__hint,
-        ux01_bad_mode_hyphen__json,
-        ux01_bad_mode_hyphen__machine_lines,
-        ux01_bad_mode_hyphen__machine_json
-    ],
+    ux01_bad_mode_hyphen_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2139,17 +1815,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_mode_overflow__msg,
-        ux01_bad_mode_overflow__code,
-        ux01_bad_mode_overflow__exit,
-        ux01_bad_mode_overflow__stdout,
-        ux01_bad_mode_overflow__index,
-        ux01_bad_mode_overflow__hint,
-        ux01_bad_mode_overflow__json,
-        ux01_bad_mode_overflow__machine_lines,
-        ux01_bad_mode_overflow__machine_json
-    ],
+    ux01_bad_mode_overflow_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2165,17 +1831,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_oid_hex__msg,
-        ux01_bad_oid_hex__code,
-        ux01_bad_oid_hex__exit,
-        ux01_bad_oid_hex__stdout,
-        ux01_bad_oid_hex__index,
-        ux01_bad_oid_hex__hint,
-        ux01_bad_oid_hex__json,
-        ux01_bad_oid_hex__machine_lines,
-        ux01_bad_oid_hex__machine_json
-    ],
+    ux01_bad_oid_hex_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2194,17 +1850,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_oid_trailing__msg,
-        ux01_bad_oid_trailing__code,
-        ux01_bad_oid_trailing__exit,
-        ux01_bad_oid_trailing__stdout,
-        ux01_bad_oid_trailing__index,
-        ux01_bad_oid_trailing__hint,
-        ux01_bad_oid_trailing__json,
-        ux01_bad_oid_trailing__machine_lines,
-        ux01_bad_oid_trailing__machine_json
-    ],
+    ux01_bad_oid_trailing_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2223,17 +1869,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_path_legacy__msg,
-        ux01_bad_path_legacy__code,
-        ux01_bad_path_legacy__exit,
-        ux01_bad_path_legacy__stdout,
-        ux01_bad_path_legacy__index,
-        ux01_bad_path_legacy__hint,
-        ux01_bad_path_legacy__json,
-        ux01_bad_path_legacy__machine_lines,
-        ux01_bad_path_legacy__machine_json
-    ],
+    ux01_bad_path_legacy_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2249,17 +1885,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux01_bad_path_comma__msg,
-        ux01_bad_path_comma__code,
-        ux01_bad_path_comma__exit,
-        ux01_bad_path_comma__stdout,
-        ux01_bad_path_comma__index,
-        ux01_bad_path_comma__hint,
-        ux01_bad_path_comma__json,
-        ux01_bad_path_comma__machine_lines,
-        ux01_bad_path_comma__machine_json
-    ],
+    ux01_bad_path_comma_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2522,17 +2148,7 @@ fn ux01_no_add_still_accepted() {
 
 ux_refusal_gates!(
     H,
-    [
-        ux06_dir_mode__msg,
-        ux06_dir_mode__code,
-        ux06_dir_mode__exit,
-        ux06_dir_mode__stdout,
-        ux06_dir_mode__index,
-        ux06_dir_mode__hint,
-        ux06_dir_mode__json,
-        ux06_dir_mode__machine_lines,
-        ux06_dir_mode__machine_json
-    ],
+    ux06_dir_mode_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2548,17 +2164,7 @@ ux_refusal_gates!(
 );
 ux_refusal_gates!(
     H,
-    [
-        ux06_dir_mode_comma__msg,
-        ux06_dir_mode_comma__code,
-        ux06_dir_mode_comma__exit,
-        ux06_dir_mode_comma__stdout,
-        ux06_dir_mode_comma__index,
-        ux06_dir_mode_comma__hint,
-        ux06_dir_mode_comma__json,
-        ux06_dir_mode_comma__machine_lines,
-        ux06_dir_mode_comma__machine_json
-    ],
+    ux06_dir_mode_comma_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     |fx| vec![
@@ -2855,17 +2461,7 @@ const UX02_HINT_SPACED: &str = "remove them in one call: libra update-index '--i
 // 9 H-type refusals (81 gates)
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_comma_null__msg,
-        ux02_comma_null__code,
-        ux02_comma_null__exit,
-        ux02_comma_null__stdout,
-        ux02_comma_null__index,
-        ux02_comma_null__hint,
-        ux02_comma_null__json,
-        ux02_comma_null__machine_lines,
-        ux02_comma_null__machine_json
-    ],
+    ux02_comma_null_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -2883,17 +2479,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_legacy_null__msg,
-        ux02_legacy_null__code,
-        ux02_legacy_null__exit,
-        ux02_legacy_null__stdout,
-        ux02_legacy_null__index,
-        ux02_legacy_null__hint,
-        ux02_legacy_null__json,
-        ux02_legacy_null__machine_lines,
-        ux02_legacy_null__machine_json
-    ],
+    ux02_legacy_null_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -2913,17 +2499,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_index_info_null__msg,
-        ux02_index_info_null__code,
-        ux02_index_info_null__exit,
-        ux02_index_info_null__stdout,
-        ux02_index_info_null__index,
-        ux02_index_info_null__hint,
-        ux02_index_info_null__json,
-        ux02_index_info_null__machine_lines,
-        ux02_index_info_null__machine_json
-    ],
+    ux02_index_info_null_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -2937,17 +2513,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_stage2_null__msg,
-        ux02_stage2_null__code,
-        ux02_stage2_null__exit,
-        ux02_stage2_null__stdout,
-        ux02_stage2_null__index,
-        ux02_stage2_null__hint,
-        ux02_stage2_null__json,
-        ux02_stage2_null__machine_lines,
-        ux02_stage2_null__machine_json
-    ],
+    ux02_stage2_null_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -2961,17 +2527,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_two_nulls__msg,
-        ux02_two_nulls__code,
-        ux02_two_nulls__exit,
-        ux02_two_nulls__stdout,
-        ux02_two_nulls__index,
-        ux02_two_nulls__hint,
-        ux02_two_nulls__json,
-        ux02_two_nulls__machine_lines,
-        ux02_two_nulls__machine_json
-    ],
+    ux02_two_nulls_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -2985,17 +2541,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_gitlink_null__msg,
-        ux02_gitlink_null__code,
-        ux02_gitlink_null__exit,
-        ux02_gitlink_null__stdout,
-        ux02_gitlink_null__index,
-        ux02_gitlink_null__hint,
-        ux02_gitlink_null__json,
-        ux02_gitlink_null__machine_lines,
-        ux02_gitlink_null__machine_json
-    ],
+    ux02_gitlink_null_refusal,
     fixture = ux_fixture_base(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -3014,17 +2560,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_preexisting_null__msg,
-        ux02_preexisting_null__code,
-        ux02_preexisting_null__exit,
-        ux02_preexisting_null__stdout,
-        ux02_preexisting_null__index,
-        ux02_preexisting_null__hint,
-        ux02_preexisting_null__json,
-        ux02_preexisting_null__machine_lines,
-        ux02_preexisting_null__machine_json
-    ],
+    ux02_preexisting_null_refusal,
     fixture = ux_fixture_null_pre(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -3038,17 +2574,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_sha256_null__msg,
-        ux02_sha256_null__code,
-        ux02_sha256_null__exit,
-        ux02_sha256_null__stdout,
-        ux02_sha256_null__index,
-        ux02_sha256_null__hint,
-        ux02_sha256_null__json,
-        ux02_sha256_null__machine_lines,
-        ux02_sha256_null__machine_json
-    ],
+    ux02_sha256_null_refusal,
     fixture = ux_fixture_base_256(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -3066,17 +2592,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     H_FX,
-    [
-        ux02_dash_null__msg,
-        ux02_dash_null__code,
-        ux02_dash_null__exit,
-        ux02_dash_null__stdout,
-        ux02_dash_null__index,
-        ux02_dash_null__hint,
-        ux02_dash_null__json,
-        ux02_dash_null__machine_lines,
-        ux02_dash_null__machine_json
-    ],
+    ux02_dash_null_refusal,
     fixture = ux_fixture_null_dash(),
     code = "LBR-CLI-003",
     cat = "cli",
@@ -3091,18 +2607,7 @@ ux_refusal_gates!(
 // 4 HA-type refusals (40 gates)
 ux_refusal_gates!(
     HA_FX,
-    [
-        ux02_index_file_absent_null__msg,
-        ux02_index_file_absent_null__code,
-        ux02_index_file_absent_null__exit,
-        ux02_index_file_absent_null__stdout,
-        ux02_index_file_absent_null__index,
-        ux02_index_file_absent_null__alt_index,
-        ux02_index_file_absent_null__hint,
-        ux02_index_file_absent_null__json,
-        ux02_index_file_absent_null__machine_lines,
-        ux02_index_file_absent_null__machine_json
-    ],
+    ux02_index_file_absent_null_refusal,
     fixture = ux_fixture_base(),
     alt = "scratch.idx",
     code = "LBR-CLI-003",
@@ -3122,18 +2627,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     HA_FX,
-    [
-        ux02_index_file_existing_null__msg,
-        ux02_index_file_existing_null__code,
-        ux02_index_file_existing_null__exit,
-        ux02_index_file_existing_null__stdout,
-        ux02_index_file_existing_null__index,
-        ux02_index_file_existing_null__alt_index,
-        ux02_index_file_existing_null__hint,
-        ux02_index_file_existing_null__json,
-        ux02_index_file_existing_null__machine_lines,
-        ux02_index_file_existing_null__machine_json
-    ],
+    ux02_index_file_existing_null_refusal,
     fixture = ux_fixture_index_file_existing(),
     alt = "scratch.idx",
     code = "LBR-CLI-003",
@@ -3153,18 +2647,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     HA_FX,
-    [
-        ux02_index_file_preexisting_null__msg,
-        ux02_index_file_preexisting_null__code,
-        ux02_index_file_preexisting_null__exit,
-        ux02_index_file_preexisting_null__stdout,
-        ux02_index_file_preexisting_null__index,
-        ux02_index_file_preexisting_null__alt_index,
-        ux02_index_file_preexisting_null__hint,
-        ux02_index_file_preexisting_null__json,
-        ux02_index_file_preexisting_null__machine_lines,
-        ux02_index_file_preexisting_null__machine_json
-    ],
+    ux02_index_file_preexisting_null_refusal,
     fixture = ux_fixture_null_alt(),
     alt = "scratch.idx",
     code = "LBR-CLI-003",
@@ -3184,18 +2667,7 @@ ux_refusal_gates!(
 
 ux_refusal_gates!(
     HA_FX,
-    [
-        ux02_spaced_index_file_null__msg,
-        ux02_spaced_index_file_null__code,
-        ux02_spaced_index_file_null__exit,
-        ux02_spaced_index_file_null__stdout,
-        ux02_spaced_index_file_null__index,
-        ux02_spaced_index_file_null__alt_index,
-        ux02_spaced_index_file_null__hint,
-        ux02_spaced_index_file_null__json,
-        ux02_spaced_index_file_null__machine_lines,
-        ux02_spaced_index_file_null__machine_json
-    ],
+    ux02_spaced_index_file_null_refusal,
     fixture = ux_fixture_null_alt_sp(),
     alt = "scratch copy.idx",
     code = "LBR-CLI-003",
@@ -3676,389 +3148,65 @@ fn ux_expected_json_uf(code: &str, msg: &str) -> serde_json::Value {
 }
 
 macro_rules! ux04_refusal_gates {
-    // U-type (8 gates: exit 129, LBR-CLI-002, severity error)
-    (U, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], $setup:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_msg(&out.stderr, &format!("error: {}", case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_code(&out.stderr, "LBR-CLI-002");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let case: Ux04Case = $setup();
-            let idx = case.repo_root.join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = case.run(&[]);
-            assert_eq!(
-                before,
-                ux_file_snapshot(&idx),
-                "index must remain unchanged"
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--json"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
-            assert_eq!(actual, ux_expected_json_u(&case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let text = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
-            assert_eq!(actual, ux_expected_json_u(&case.expected_msg));
-        }
+    (U, $test:ident, $setup:expr) => {
+        ux04_refusal_gates!(@structured $test, $setup, "error", "LBR-CLI-002", 129,
+            |case| ux_expected_json_u(&case.expected_msg));
     };
-    // UF-type (8 gates: exit 128, fatal, no hints)
-    (UF, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, $setup:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let case: Ux04Case = $setup();
-            let idx = case.repo_root.join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = case.run(&[]);
-            assert_eq!(
-                before,
-                ux_file_snapshot(&idx),
-                "index must remain unchanged"
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--json"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
-            assert_eq!(actual, ux_expected_json_uf($code, &case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let text = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
-            assert_eq!(actual, ux_expected_json_uf($code, &case.expected_msg));
-        }
+    (UF, $test:ident, code = $code:expr, $setup:expr) => {
+        ux04_refusal_gates!(@structured $test, $setup, "fatal", $code, 128,
+            |case| ux_expected_json_uf($code, &case.expected_msg));
     };
-    // H-type (9 gates: exit 128, fatal, with hints)
-    (H, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, cat = $cat:expr, $setup:expr) => {
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_msg() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let case: Ux04Case = $setup();
-            let idx = case.repo_root.join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = case.run(&[]);
-            assert_eq!(
-                before,
-                ux_file_snapshot(&idx),
-                "index must remain unchanged"
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_hint() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_hints(&out.stderr, &case.expected_hints);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_json() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--json"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
-            assert_eq!(
-                actual,
-                ux_expected_json_h($code, $cat, &case.expected_msg, &case.expected_hints)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mlines() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let text = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_mjson() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&["--machine"]);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
-            assert_eq!(
-                actual,
-                ux_expected_json_h($code, $cat, &case.expected_msg, &case.expected_hints)
-            );
-        }
+    (H, $test:ident, code = $code:expr, cat = $cat:expr, $setup:expr) => {
+        ux04_refusal_gates!(@structured $test, $setup, "fatal", $code, 128,
+            |case| ux_expected_json_h($code, $cat, &case.expected_msg, &case.expected_hints), hints);
     };
-    // S-type prefix match (5 gates: N class)
-    (SPrefix, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident], code = $code:expr, $setup:expr) => {
-        #[allow(non_snake_case)]
+    (SPrefix, $test:ident, code = $code:expr, $setup:expr) => {
+        ux04_refusal_gates!(@plain $test, $setup, $code, |case| case.expected_msg.clone(), true);
+    };
+    (SExact, $test:ident, code = $code:expr, $setup:expr) => {
+        ux04_refusal_gates!(@plain $test, $setup, $code, |case| format!("fatal: {}", case.expected_msg), false);
+    };
+    (@plain $test:ident, $setup:expr, $code:expr, |$case:ident| $message:expr, $prefix:expr) => {
         #[test]
-        fn $f_msg() {
-            let case: Ux04Case = $setup();
-            if case.skip {
-                eprintln!("skipped (root)");
+        fn $test() {
+            let $case = $setup();
+            if $case.skip {
+                eprintln!("skipped (root or unsupported platform)");
                 return;
             }
-            let out = case.run(&[]);
-            let text = String::from_utf8_lossy(&out.stderr);
-            let first = text.lines().next().unwrap_or("");
-            assert!(
-                first.starts_with(&case.expected_msg),
-                "expected prefix {:?}, got {:?}\nfull stderr:\n{text}",
-                case.expected_msg,
-                first
+            let failures = ux_collect_plain_refusal(
+                || $case.run(&[]), &[$case.repo_root.join(".libra/index")],
+                &$message, $prefix, $code, 128, None,
             );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let case: Ux04Case = $setup();
-            if case.skip {
-                eprintln!("skipped (root)");
-                return;
+            if !failures.is_empty() {
+                panic!("update-index refusal gates failed:\n{}", failures.join("\n"));
             }
-            let out = case.run(&[]);
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let case: Ux04Case = $setup();
-            if case.skip {
-                eprintln!("skipped (root)");
-                return;
-            }
-            let out = case.run(&[]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let case: Ux04Case = $setup();
-            if case.skip {
-                eprintln!("skipped (root)");
-                return;
-            }
-            let out = case.run(&[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let case: Ux04Case = $setup();
-            if case.skip {
-                eprintln!("skipped (root)");
-                return;
-            }
-            let idx = case.repo_root.join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = case.run(&[]);
-            assert_eq!(
-                before,
-                ux_file_snapshot(&idx),
-                "index must remain unchanged"
-            );
         }
     };
-    // S-type exact match (5 gates: F class)
-    (SExact, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident], code = $code:expr, $setup:expr) => {
-        #[allow(non_snake_case)]
+    (@structured $test:ident, $setup:expr, $severity:expr, $code:expr, $exit:expr,
+        |$case:ident| $expected:expr $(, $hints:ident)?) => {
         #[test]
-        fn $f_msg() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_code() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            ux_assert_refusal_code(&out.stderr, $code);
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_exit() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_stdout() {
-            let case: Ux04Case = $setup();
-            let out = case.run(&[]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-        #[allow(non_snake_case)]
-        #[test]
-        fn $f_index() {
-            let case: Ux04Case = $setup();
-            let idx = case.repo_root.join(".libra/index");
-            let before = ux_file_snapshot(&idx);
-            let _ = case.run(&[]);
-            assert_eq!(
-                before,
-                ux_file_snapshot(&idx),
-                "index must remain unchanged"
-            );
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            for mode in [None, Some("--json"), Some("--machine")] {
+                let $case = $setup();
+                if let Some(mode) = mode {
+                    ux_collect_structured_refusal(mode, &$case.run(&[mode]), &$expected, false, &mut failures);
+                } else {
+                    failures.extend(ux_collect_plain_refusal(
+                        || $case.run(&[]), &[$case.repo_root.join(".libra/index")],
+                        &format!("{}: {}", $severity, $case.expected_msg), false,
+                        $code, $exit, ux04_refusal_gates!(@hints $case $(, $hints)?),
+                    ));
+                }
+            }
+            if !failures.is_empty() {
+                panic!("update-index refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
+    (@hints $case:ident) => { None };
+    (@hints $case:ident, hints) => { Some(&$case.expected_hints) };
 }
 
 fn ux04_case_again_equals() -> Ux04Case {
@@ -4411,47 +3559,16 @@ fn ux04_case_head_subtree_unreadable() -> Ux04Case {
 }
 
 // 3 U/UF families (24 gates)
-ux04_refusal_gates!(
-    U,
-    [
-        ux04_again_equals__msg,
-        ux04_again_equals__code,
-        ux04_again_equals__exit,
-        ux04_again_equals__stdout,
-        ux04_again_equals__index,
-        ux04_again_equals__json,
-        ux04_again_equals__machine_lines,
-        ux04_again_equals__machine_json
-    ],
-    ux04_case_again_equals
-);
+ux04_refusal_gates!(U, ux04_again_equals_refusal, ux04_case_again_equals);
 ux04_refusal_gates!(
     UF,
-    [
-        ux04_empty_pathspec_root__msg,
-        ux04_empty_pathspec_root__code,
-        ux04_empty_pathspec_root__exit,
-        ux04_empty_pathspec_root__stdout,
-        ux04_empty_pathspec_root__index,
-        ux04_empty_pathspec_root__json,
-        ux04_empty_pathspec_root__machine_lines,
-        ux04_empty_pathspec_root__machine_json
-    ],
+    ux04_empty_pathspec_root_refusal,
     code = "LBR-CLI-003",
     ux04_case_empty_pathspec_root
 );
 ux04_refusal_gates!(
     UF,
-    [
-        ux04_empty_pathspec_subdir__msg,
-        ux04_empty_pathspec_subdir__code,
-        ux04_empty_pathspec_subdir__exit,
-        ux04_empty_pathspec_subdir__stdout,
-        ux04_empty_pathspec_subdir__index,
-        ux04_empty_pathspec_subdir__json,
-        ux04_empty_pathspec_subdir__machine_lines,
-        ux04_empty_pathspec_subdir__machine_json
-    ],
+    ux04_empty_pathspec_subdir_refusal,
     code = "LBR-CLI-003",
     ux04_case_empty_pathspec_subdir
 );
@@ -4459,85 +3576,43 @@ ux04_refusal_gates!(
 // 7 S families (35 gates)
 ux04_refusal_gates!(
     SPrefix,
-    [
-        ux04_missing_without_remove__msg,
-        ux04_missing_without_remove__code,
-        ux04_missing_without_remove__exit,
-        ux04_missing_without_remove__stdout,
-        ux04_missing_without_remove__index
-    ],
+    ux04_missing_without_remove_refusal,
     code = "LBR-CLI-003",
     ux04_case_missing_without_remove
 );
 ux04_refusal_gates!(
     SPrefix,
-    [
-        ux04_remove_again_stat_error__msg,
-        ux04_remove_again_stat_error__code,
-        ux04_remove_again_stat_error__exit,
-        ux04_remove_again_stat_error__stdout,
-        ux04_remove_again_stat_error__index
-    ],
+    ux04_remove_again_stat_error_refusal,
     code = "LBR-IO-001",
     ux04_case_remove_again_stat_error
 );
 ux04_refusal_gates!(
     SPrefix,
-    [
-        ux04_partial_failure_atomic__msg,
-        ux04_partial_failure_atomic__code,
-        ux04_partial_failure_atomic__exit,
-        ux04_partial_failure_atomic__stdout,
-        ux04_partial_failure_atomic__index
-    ],
+    ux04_partial_failure_atomic_refusal,
     code = "LBR-CLI-003",
     ux04_case_partial_failure_atomic
 );
 ux04_refusal_gates!(
     SPrefix,
-    [
-        ux04_prior_op_then_failure__msg,
-        ux04_prior_op_then_failure__code,
-        ux04_prior_op_then_failure__exit,
-        ux04_prior_op_then_failure__stdout,
-        ux04_prior_op_then_failure__index
-    ],
+    ux04_prior_op_then_failure_refusal,
     code = "LBR-CLI-003",
     ux04_case_prior_op_then_failure
 );
 ux04_refusal_gates!(
     SExact,
-    [
-        ux04_head_resolve_failpoint__msg,
-        ux04_head_resolve_failpoint__code,
-        ux04_head_resolve_failpoint__exit,
-        ux04_head_resolve_failpoint__stdout,
-        ux04_head_resolve_failpoint__index
-    ],
+    ux04_head_resolve_failpoint_refusal,
     code = "LBR-REPO-002",
     ux04_case_head_resolve_failpoint
 );
 ux04_refusal_gates!(
     SExact,
-    [
-        ux04_persist_failure_keeps_index__msg,
-        ux04_persist_failure_keeps_index__code,
-        ux04_persist_failure_keeps_index__exit,
-        ux04_persist_failure_keeps_index__stdout,
-        ux04_persist_failure_keeps_index__index
-    ],
+    ux04_persist_failure_keeps_index_refusal,
     code = "LBR-IO-002",
     ux04_case_persist_failure_keeps_index
 );
 ux04_refusal_gates!(
     SExact,
-    [
-        ux04_positional_persist_failure_keeps_index__msg,
-        ux04_positional_persist_failure_keeps_index__code,
-        ux04_positional_persist_failure_keeps_index__exit,
-        ux04_positional_persist_failure_keeps_index__stdout,
-        ux04_positional_persist_failure_keeps_index__index
-    ],
+    ux04_positional_persist_failure_keeps_index_refusal,
     code = "LBR-IO-002",
     ux04_case_positional_persist_failure_keeps_index
 );
@@ -4545,102 +3620,42 @@ ux04_refusal_gates!(
 // 6 H families (54 gates)
 ux04_refusal_gates!(
     H,
-    [
-        ux04_pathspec_bad_magic__msg,
-        ux04_pathspec_bad_magic__code,
-        ux04_pathspec_bad_magic__exit,
-        ux04_pathspec_bad_magic__stdout,
-        ux04_pathspec_bad_magic__index,
-        ux04_pathspec_bad_magic__hint,
-        ux04_pathspec_bad_magic__json,
-        ux04_pathspec_bad_magic__machine_lines,
-        ux04_pathspec_bad_magic__machine_json
-    ],
+    ux04_pathspec_bad_magic_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     ux04_case_pathspec_bad_magic
 );
 ux04_refusal_gates!(
     H,
-    [
-        ux04_pathspec_outside__msg,
-        ux04_pathspec_outside__code,
-        ux04_pathspec_outside__exit,
-        ux04_pathspec_outside__stdout,
-        ux04_pathspec_outside__index,
-        ux04_pathspec_outside__hint,
-        ux04_pathspec_outside__json,
-        ux04_pathspec_outside__machine_lines,
-        ux04_pathspec_outside__machine_json
-    ],
+    ux04_pathspec_outside_refusal,
     code = "LBR-CLI-003",
     cat = "cli",
     ux04_case_pathspec_outside
 );
 ux04_refusal_gates!(
     H,
-    [
-        ux04_pathspec_invalid_pattern__msg,
-        ux04_pathspec_invalid_pattern__code,
-        ux04_pathspec_invalid_pattern__exit,
-        ux04_pathspec_invalid_pattern__stdout,
-        ux04_pathspec_invalid_pattern__index,
-        ux04_pathspec_invalid_pattern__hint,
-        ux04_pathspec_invalid_pattern__json,
-        ux04_pathspec_invalid_pattern__machine_lines,
-        ux04_pathspec_invalid_pattern__machine_json
-    ],
+    ux04_pathspec_invalid_pattern_refusal,
     code = "LBR-CLI-002",
     cat = "cli",
     ux04_case_pathspec_invalid_pattern
 );
 ux04_refusal_gates!(
     H,
-    [
-        ux04_head_commit_unreadable__msg,
-        ux04_head_commit_unreadable__code,
-        ux04_head_commit_unreadable__exit,
-        ux04_head_commit_unreadable__stdout,
-        ux04_head_commit_unreadable__index,
-        ux04_head_commit_unreadable__hint,
-        ux04_head_commit_unreadable__json,
-        ux04_head_commit_unreadable__machine_lines,
-        ux04_head_commit_unreadable__machine_json
-    ],
+    ux04_head_commit_unreadable_refusal,
     code = "LBR-REPO-002",
     cat = "repo",
     ux04_case_head_commit_unreadable
 );
 ux04_refusal_gates!(
     H,
-    [
-        ux04_head_tree_unreadable__msg,
-        ux04_head_tree_unreadable__code,
-        ux04_head_tree_unreadable__exit,
-        ux04_head_tree_unreadable__stdout,
-        ux04_head_tree_unreadable__index,
-        ux04_head_tree_unreadable__hint,
-        ux04_head_tree_unreadable__json,
-        ux04_head_tree_unreadable__machine_lines,
-        ux04_head_tree_unreadable__machine_json
-    ],
+    ux04_head_tree_unreadable_refusal,
     code = "LBR-REPO-002",
     cat = "repo",
     ux04_case_head_tree_unreadable
 );
 ux04_refusal_gates!(
     H,
-    [
-        ux04_head_subtree_unreadable__msg,
-        ux04_head_subtree_unreadable__code,
-        ux04_head_subtree_unreadable__exit,
-        ux04_head_subtree_unreadable__stdout,
-        ux04_head_subtree_unreadable__index,
-        ux04_head_subtree_unreadable__hint,
-        ux04_head_subtree_unreadable__json,
-        ux04_head_subtree_unreadable__machine_lines,
-        ux04_head_subtree_unreadable__machine_json
-    ],
+    ux04_head_subtree_unreadable_refusal,
     code = "LBR-REPO-002",
     cat = "repo",
     ux04_case_head_subtree_unreadable

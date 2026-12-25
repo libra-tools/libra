@@ -8703,17 +8703,15 @@ fn cln05_snapshot_tree(root: &Path) -> Vec<(String, String)> {
     items
 }
 
-fn cln05_parse_last_json_error(stderr: &[u8]) -> serde_json::Value {
-    let text = String::from_utf8_lossy(stderr);
-    let mut last_err = None;
-    let stream = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
-    for value in stream {
-        let val = value.unwrap_or_else(|e| panic!("invalid JSON in stderr ({e}): {text}"));
-        if val.get("ok") == Some(&serde_json::Value::Bool(false)) {
-            last_err = Some(val);
+fn cln05_parse_last_json_error(stderr: &str) -> Result<serde_json::Value, String> {
+    let mut last_error = None;
+    for value in serde_json::Deserializer::from_str(stderr).into_iter::<serde_json::Value>() {
+        let value = value.map_err(|err| format!("invalid JSON on stderr: {err}"))?;
+        if value.get("ok") == Some(&serde_json::Value::Bool(false)) {
+            last_error = Some(value);
         }
     }
-    last_err.unwrap_or_else(|| panic!("no ok=false JSON object in stderr: {text}"))
+    last_error.ok_or_else(|| "missing JSON error object with ok=false".to_string())
 }
 
 fn cln05_run_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> std::process::Output {
@@ -8725,114 +8723,73 @@ fn cln05_run_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> std::proce
 }
 
 macro_rules! cln05_u_refusal_gates {
-    (
-        msg_fn = $msg_fn:ident,
-        code_fn = $code_fn:ident,
-        exit_fn = $exit_fn:ident,
-        stdout_fn = $stdout_fn:ident,
-        fs_fn = $fs_fn:ident,
-        json_fn = $json_fn:ident,
-        machine_fn = $machine_fn:ident;
-        sentinel = $sentinel:expr,
-        build = $build:expr
-    ) => {
+    ($test:ident, $fs:ident; sentinel = $sentinel:expr, build = $build:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let fx = cln05_fx_b();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            let message = "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together";
+            for mode in [None, Some("--json"), Some("--machine")] {
+                let fx = cln05_fx_b();
+                if $sentinel {
+                    std::fs::create_dir_all(fx.work.join("d")).expect("create existing clone destination");
+                    std::fs::write(fx.work.join("d/keep"), "sentinel").expect("write clone destination sentinel");
+                }
+                let args: Vec<String> = ($build)(&fx);
+                let argv: Vec<_> = mode.into_iter().chain(args.iter().map(String::as_str)).collect();
+                let out = super::run_libra_command(&argv, &fx.work);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if let Some(mode) = mode {
+                    let expected = serde_json::json!({
+                        "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
+                        "exit_code": 129, "severity": "fatal", "message": message,
+                    });
+                    let actual = if mode == "--json" {
+                        cln05_parse_last_json_error(&stderr)
+                    } else {
+                        serde_json::from_str::<serde_json::Value>(stderr.lines().last().unwrap_or(""))
+                            .map_err(|err| err.to_string())
+                    };
+                    match actual {
+                        Ok(value) if value == expected => {}
+                        Ok(value) => failures.push(format!("{mode}: expected {expected}, got {value}")),
+                        Err(err) => failures.push(format!("{mode}: {err}: {stderr}")),
+                    }
+                } else {
+                    let mut lines = stderr.lines();
+                    let first = lines.find(|line| line.starts_with("fatal: ") || line.starts_with("error: "));
+                    let expected = format!("fatal: {message}");
+                    if first != Some(expected.as_str()) {
+                        failures.push(format!("expected {expected:?}: {stderr}"));
+                    }
+                    if lines.next() != Some("Error-Code: LBR-CLI-002") {
+                        failures.push(format!("expected error code LBR-CLI-002 after message: {stderr}"));
+                    }
+                    if out.status.code() != Some(129) {
+                        failures.push(format!("expected exit 129, got {:?}: {stderr}", out.status.code()));
+                    }
+                    if !out.stdout.is_empty() {
+                        failures.push(format!("expected empty stdout, got {:?}", String::from_utf8_lossy(&out.stdout)));
+                    }
+                }
             }
-            let argv: Vec<String> = ($build)(&fx);
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr
-                .lines()
-                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .unwrap_or("");
-            assert_eq!(
-                first,
-                "fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
-                "stderr={stderr}"
-            );
+            if !failures.is_empty() {
+                panic!("clone refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
 
         #[test]
         #[allow(non_snake_case)]
-        fn $code_fn() {
+        fn $fs() {
             let fx = cln05_fx_b();
             if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let argv: Vec<String> = ($build)(&fx);
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let idx = lines
-                .iter()
-                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .expect("fatal/error line");
-            assert_eq!(
-                lines.get(idx + 1).copied().unwrap_or(""),
-                "Error-Code: LBR-CLI-002",
-                "stderr={stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let fx = cln05_fx_b();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let argv: Vec<String> = ($build)(&fx);
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let fx = cln05_fx_b();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
-            }
-            let argv: Vec<String> = ($build)(&fx);
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $fs_fn() {
-            let fx = cln05_fx_b();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+                std::fs::create_dir_all(fx.work.join("d")).expect("create existing clone destination");
+                std::fs::write(fx.work.join("d/keep"), "sentinel").expect("write clone destination sentinel");
             }
             let before = cln05_snapshot_tree(&fx.work);
             let argv: Vec<String> = ($build)(&fx);
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            // This runner deliberately uses only the fixture's four config overrides.
             let _out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
-                .args(&refs)
+                .args(&argv)
                 .current_dir(&fx.work)
                 .env("HOME", &fx.home)
                 .env("XDG_CONFIG_HOME", fx.home.join(".config"))
@@ -8841,78 +8798,28 @@ macro_rules! cln05_u_refusal_gates {
                 .output()
                 .expect("run isolated libra");
             let after = cln05_snapshot_tree(&fx.work);
-            assert_eq!(after, before);
-            if $sentinel {
-                assert_eq!(
-                    std::fs::read_to_string(fx.work.join("d/keep")).unwrap(),
-                    "sentinel"
-                );
-            } else {
-                assert!(!fx.work.join("d").exists());
+            let mut failures: Vec<String> = Vec::new();
+            if after != before {
+                failures.push(format!("clone destination changed: {before:?} -> {after:?}"));
             }
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let fx = cln05_fx_b();
             if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+                match std::fs::read_to_string(fx.work.join("d/keep")) {
+                    Ok(text) if text == "sentinel" => {}
+                    Ok(text) => failures.push(format!("clone destination sentinel changed: {text:?}")),
+                    Err(err) => failures.push(format!("could not read clone destination sentinel: {err}")),
+                }
+            } else if fx.work.join("d").exists() {
+                failures.push("clone destination directory was created".into());
             }
-            let mut argv = vec!["--json".to_string()];
-            argv.extend(($build)(&fx));
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            let actual = cln05_parse_last_json_error(&out.stderr);
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": "fatal",
-                "message": "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_fn() {
-            let fx = cln05_fx_b();
-            if $sentinel {
-                std::fs::create_dir_all(fx.work.join("d")).unwrap();
-                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            if !failures.is_empty() {
+                panic!("isolated clone filesystem gates failed:\n{}", failures.join("\n"));
             }
-            let mut argv = vec!["--machine".to_string()];
-            argv.extend(($build)(&fx));
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let out = super::run_libra_command(&refs, &fx.work);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let last_line = stderr.lines().last().unwrap_or("");
-            let actual: serde_json::Value =
-                serde_json::from_str(last_line).expect("valid machine JSON line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": "fatal",
-                "message": "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
-            });
-            assert_eq!(actual, expected);
         }
     };
 }
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_depth__msg,
-    code_fn = cln05_with_depth__code,
-    exit_fn = cln05_with_depth__exit,
-    stdout_fn = cln05_with_depth__stdout,
-    fs_fn = cln05_with_depth__fs,
-    json_fn = cln05_with_depth__json,
-    machine_fn = cln05_with_depth__machine;
+    cln05_with_depth_refusal, cln05_with_depth__fs;
     sentinel = false,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -8924,13 +8831,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_depth_sentinel__msg,
-    code_fn = cln05_with_depth_sentinel__code,
-    exit_fn = cln05_with_depth_sentinel__exit,
-    stdout_fn = cln05_with_depth_sentinel__stdout,
-    fs_fn = cln05_with_depth_sentinel__fs,
-    json_fn = cln05_with_depth_sentinel__json,
-    machine_fn = cln05_with_depth_sentinel__machine;
+    cln05_with_depth_sentinel_refusal, cln05_with_depth_sentinel__fs;
     sentinel = true,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -8942,13 +8843,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_shallow_since__msg,
-    code_fn = cln05_with_shallow_since__code,
-    exit_fn = cln05_with_shallow_since__exit,
-    stdout_fn = cln05_with_shallow_since__stdout,
-    fs_fn = cln05_with_shallow_since__fs,
-    json_fn = cln05_with_shallow_since__json,
-    machine_fn = cln05_with_shallow_since__machine;
+    cln05_with_shallow_since_refusal, cln05_with_shallow_since__fs;
     sentinel = false,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -8960,13 +8855,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_shallow_since_sentinel__msg,
-    code_fn = cln05_with_shallow_since_sentinel__code,
-    exit_fn = cln05_with_shallow_since_sentinel__exit,
-    stdout_fn = cln05_with_shallow_since_sentinel__stdout,
-    fs_fn = cln05_with_shallow_since_sentinel__fs,
-    json_fn = cln05_with_shallow_since_sentinel__json,
-    machine_fn = cln05_with_shallow_since_sentinel__machine;
+    cln05_with_shallow_since_sentinel_refusal, cln05_with_shallow_since_sentinel__fs;
     sentinel = true,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -8978,13 +8867,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_shallow_exclude__msg,
-    code_fn = cln05_with_shallow_exclude__code,
-    exit_fn = cln05_with_shallow_exclude__exit,
-    stdout_fn = cln05_with_shallow_exclude__stdout,
-    fs_fn = cln05_with_shallow_exclude__fs,
-    json_fn = cln05_with_shallow_exclude__json,
-    machine_fn = cln05_with_shallow_exclude__machine;
+    cln05_with_shallow_exclude_refusal, cln05_with_shallow_exclude__fs;
     sentinel = false,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -8996,13 +8879,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_with_shallow_exclude_sentinel__msg,
-    code_fn = cln05_with_shallow_exclude_sentinel__code,
-    exit_fn = cln05_with_shallow_exclude_sentinel__exit,
-    stdout_fn = cln05_with_shallow_exclude_sentinel__stdout,
-    fs_fn = cln05_with_shallow_exclude_sentinel__fs,
-    json_fn = cln05_with_shallow_exclude_sentinel__json,
-    machine_fn = cln05_with_shallow_exclude_sentinel__machine;
+    cln05_with_shallow_exclude_sentinel_refusal, cln05_with_shallow_exclude_sentinel__fs;
     sentinel = true,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -9014,13 +8891,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_empty_with_depth__msg,
-    code_fn = cln05_empty_with_depth__code,
-    exit_fn = cln05_empty_with_depth__exit,
-    stdout_fn = cln05_empty_with_depth__stdout,
-    fs_fn = cln05_empty_with_depth__fs,
-    json_fn = cln05_empty_with_depth__json,
-    machine_fn = cln05_empty_with_depth__machine;
+    cln05_empty_with_depth_refusal, cln05_empty_with_depth__fs;
     sentinel = false,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
@@ -9032,13 +8903,7 @@ cln05_u_refusal_gates!(
 );
 
 cln05_u_refusal_gates!(
-    msg_fn = cln05_empty_with_depth_sentinel__msg,
-    code_fn = cln05_empty_with_depth_sentinel__code,
-    exit_fn = cln05_empty_with_depth_sentinel__exit,
-    stdout_fn = cln05_empty_with_depth_sentinel__stdout,
-    fs_fn = cln05_empty_with_depth_sentinel__fs,
-    json_fn = cln05_empty_with_depth_sentinel__json,
-    machine_fn = cln05_empty_with_depth_sentinel__machine;
+    cln05_empty_with_depth_sentinel_refusal, cln05_empty_with_depth_sentinel__fs;
     sentinel = true,
     build = |fx: &Cln05FxB| vec![
         "clone".into(),
