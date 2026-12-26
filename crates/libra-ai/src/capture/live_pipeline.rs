@@ -101,12 +101,11 @@ pub(super) mod test_support {
         static SUBAGENT_CAPTURE_WITHOUT_DEADLINE: Cell<bool> = const { Cell::new(false) };
         static LIVE_CAPTURE_WITHOUT_DEADLINE: Cell<bool> = const { Cell::new(false) };
         static FAIL_AFTER_SUBAGENT_CONTENT_BEFORE_PARENT_CHECKPOINT: Cell<bool> = const { Cell::new(false) };
-        static INGRESS_BEFORE_REDACTION_DELAY_MS: Cell<Option<u64>> = const { Cell::new(None) };
         static LIVE_COVERAGE_AFTER_RESERVATION_DELAY: Cell<Option<LiveCoverageAfterReservationDelaySpec>> = const { Cell::new(None) };
     }
 
     tokio::task_local! {
-        static TERMINAL_FINALIZER_AFTER_RESERVATION_DELAY: Option<Duration>;
+        static TERMINAL_EXPIRY: Cell<Option<TerminalExpiry>>;
     }
 
     /// Override the live child-discovery budget for one in-process runtime
@@ -201,52 +200,42 @@ pub(super) mod test_support {
         FAIL_AFTER_SUBAGENT_CONTENT_BEFORE_PARENT_CHECKPOINT.with(|armed| armed.replace(false))
     }
 
-    /// Deterministically advance a test hook past its initial deadline check
-    /// while leaving the terminal receipt path otherwise unchanged.
-    pub(crate) struct IngressBeforeRedactionDelay {
-        prior: Option<u64>,
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum TerminalExpiry {
+        AfterIngress,
+        AtReservation,
+        AfterReservation,
     }
 
-    pub(crate) fn delay_ingress_before_redaction(delay_ms: u64) -> IngressBeforeRedactionDelay {
-        let prior =
-            INGRESS_BEFORE_REDACTION_DELAY_MS.with(|delay| delay.replace(Some(delay_ms.max(1))));
-        IngressBeforeRedactionDelay { prior }
-    }
-
-    impl Drop for IngressBeforeRedactionDelay {
-        fn drop(&mut self) {
-            INGRESS_BEFORE_REDACTION_DELAY_MS.with(|delay| delay.set(self.prior));
-        }
-    }
-
-    pub(crate) fn delay_after_ingress_before_redaction() {
-        if let Some(delay_ms) = INGRESS_BEFORE_REDACTION_DELAY_MS.with(Cell::get) {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        }
-    }
-
-    /// Hold a terminal path after its primary-deadline catalog reservation
-    /// but before it can bind content-free finalizer evidence. This isolates
-    /// the handoff to the fixed settlement deadline from source/coverage
-    /// timing, so the regression cannot pass merely because a later branch
-    /// happens to recheck the clock.
-    pub(crate) async fn with_terminal_finalizer_after_reservation_delay<F>(
-        delay: Duration,
-        future: F,
-    ) -> F::Output
-    where
-        F: std::future::Future,
-    {
-        TERMINAL_FINALIZER_AFTER_RESERVATION_DELAY
-            .scope(Some(delay), future)
+    /// A slow setup must not silently exercise an earlier expiry path.
+    pub(crate) async fn with_terminal_expiry(
+        point: TerminalExpiry,
+        future: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        TERMINAL_EXPIRY
+            .scope(Cell::new(Some(point)), async {
+                future.await?;
+                assert!(
+                    TERMINAL_EXPIRY.with(Cell::get).is_none(),
+                    "terminal capture never reached {point:?}"
+                );
+                Ok(())
+            })
             .await
     }
 
-    pub(crate) fn delay_before_terminal_finalizer_after_reservation() {
-        if let Ok(Some(delay)) = TERMINAL_FINALIZER_AFTER_RESERVATION_DELAY.try_with(|delay| *delay)
-        {
-            std::thread::sleep(delay);
+    pub(super) async fn expire_terminal_at(
+        point: TerminalExpiry,
+        deadline: Option<super::CaptureCommitDeadline>,
+    ) {
+        if TERMINAL_EXPIRY.try_with(Cell::get).ok().flatten() != Some(point) {
+            return;
         }
+        let deadline = deadline.expect("paired terminal deadline").monotonic();
+        assert!(std::time::Instant::now() < deadline, "late at {point:?}");
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        assert!(std::time::Instant::now() >= deadline);
+        TERMINAL_EXPIRY.with(|armed| armed.set(None));
     }
 
     /// Hold a test hook after a successful live-coverage transaction but
@@ -1378,7 +1367,8 @@ async fn ingest_agent_traces_payload_with_scope(
     ingest_span.record("partial", false);
 
     #[cfg(test)]
-    test_support::delay_after_ingress_before_redaction();
+    test_support::expire_terminal_at(test_support::TerminalExpiry::AfterIngress, capture_deadline)
+        .await;
 
     // Redact every permitted free-form text field before it gets anywhere
     // near durable storage. A spool replay already redacted the event and
@@ -1600,13 +1590,28 @@ async fn ingest_agent_traces_payload_with_scope(
     // snapshot/coverage work. The returned reservation is later handed back
     // to its opaque coordinator token, which owns checkpoint write + receipt
     // completion; runtime cannot call the catalog mutation port directly.
-    let catalog_reservation = match reserve_capture_catalog_until(
-        conn.clone(),
-        &catalog_request,
+    #[cfg(test)]
+    test_support::expire_terminal_at(
+        test_support::TerminalExpiry::AtReservation,
         capture_deadline,
     )
-    .await
-    .map_err(|error| {
+    .await;
+    let reservation =
+        reserve_capture_catalog_until(conn.clone(), &catalog_request, capture_deadline).await;
+    // The primary deadline can expire inside catalog apply, after our last
+    // check. Only a rejected deadline authorization permits content-free
+    // recovery under the original grace pair. Never retry a commit failure.
+    if matches!(
+        reservation,
+        Err(CaptureCoordinatorError::CatalogApply(
+            CaptureCatalogError::DeadlineExceeded
+        ))
+    ) && event.kind == LifecycleEventKind::SessionEnd
+        && let Some(deadline) = deadline
+    {
+        return persist_expired_terminal_pending(&expired_terminal_context, deadline).await;
+    }
+    let catalog_reservation = match reservation.map_err(|error| {
         // Keep the previous top-level diagnostic as well as its typed cause.
         let message = format!("reserve scope-fenced capture catalog mutation: {error}");
         anyhow::Error::new(error).context(message)
@@ -1772,7 +1777,11 @@ async fn ingest_agent_traces_payload_with_scope(
         // test seam exercises the remaining race where the finalizer's own
         // database authorization observes expiry after that check.
         #[cfg(test)]
-        test_support::delay_before_terminal_finalizer_after_reservation();
+        test_support::expire_terminal_at(
+            test_support::TerminalExpiry::AfterReservation,
+            capture_deadline,
+        )
+        .await;
         let policy = CaptureFinalizePolicy::new(
             capture_finalizer_deadline_millis,
             CaptureFinalizeMode::Deferrable,
