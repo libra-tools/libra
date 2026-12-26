@@ -538,9 +538,7 @@ pub enum CheckpointPruneGuardError {
 // AG-20 E4-libra checkpoint layout: chunking, content hash, manifest
 // ---------------------------------------------------------------------------
 
-/// E5 transcript chunking threshold: transcripts strictly larger than this
-/// split into line-boundary-safe `.jsonl.%03d` parts. Frozen wire value —
-/// matches the entire.io archive envelope (`50 * 1024 * 1024`).
+/// E5 hard limit per complete line and per part, independent of the soft target.
 pub const TRANSCRIPT_CHUNK_THRESHOLD_BYTES: usize = 50 * 1024 * 1024;
 
 /// File name of the canonical lifecycle event stream inside a checkpoint
@@ -660,6 +658,74 @@ pub fn transcript_chunk_threshold() -> usize {
     TRANSCRIPT_CHUNK_THRESHOLD_BYTES
 }
 
+/// Soft layout target. The existing E5 maximum remains a hard per-line limit.
+pub(crate) const SNAPSHOT_TARGET_BYTES: usize = 256 * 1024;
+pub(crate) const SNAPSHOT_MANIFEST_LIMIT: usize = 1024 * 1024;
+const SNAPSHOT_MAX_PARTS: usize = 999;
+
+fn oversized_transcript_line(line_len: usize, max_size: usize) -> anyhow::Error {
+    anyhow!(
+        "transcript line of {line_len} bytes exceeds the {max_size}-byte chunk \
+         threshold; refusing to split mid-line (E5). Raise the threshold or fix \
+         the producer emitting the oversized line"
+    )
+}
+
+/// Preserve every byte of each complete line, including a CR before LF.
+/// Re-plan before any write if the ordered manifest would exceed a wire bound.
+pub(crate) fn snapshot_parts(
+    bytes: &[u8],
+    target: usize,
+    hard: usize,
+    mut manifest_size: impl FnMut(&[&[u8]]) -> Result<usize>,
+) -> Result<Vec<&[u8]>> {
+    if target == 0 || hard == 0 {
+        bail!("transcript chunk size must be greater than zero");
+    }
+    let mut size = target.min(hard);
+    loop {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut offset = 0;
+        if bytes.len() > size {
+            for line in bytes.split_inclusive(|&b| b == b'\n') {
+                if line.len() > hard {
+                    return Err(oversized_transcript_line(line.len(), hard));
+                }
+                if offset > start && offset - start + line.len() > size {
+                    parts.push(&bytes[start..offset]);
+                    start = offset;
+                    if parts.len() == SNAPSHOT_MAX_PARTS {
+                        break;
+                    }
+                }
+                offset += line.len();
+            }
+        }
+        if parts.len() < SNAPSHOT_MAX_PARTS {
+            parts.push(&bytes[start..]);
+            let manifest_bytes = manifest_size(&parts)?;
+            if manifest_bytes <= SNAPSHOT_MANIFEST_LIMIT {
+                return Ok(parts);
+            }
+            if size == hard {
+                bail!(
+                    "E5 transcript manifest is {manifest_bytes} bytes (limit {SNAPSHOT_MANIFEST_LIMIT} bytes), part count {}; reduce transcript or artifact volume before retrying",
+                    parts.len()
+                );
+            }
+        } else if size == hard {
+            // The last line that forced a split still needs a part. We stopped
+            // counting at the cap, so report a lower bound, not an exact total.
+            bail!(
+                "E5 transcript of {} bytes needs more than {SNAPSHOT_MAX_PARTS} parts at the {hard}-byte limit; reduce transcript volume before retrying",
+                bytes.len()
+            );
+        }
+        size = size.saturating_mul(2).min(hard);
+    }
+}
+
 /// Split JSONL bytes into chunks of at most `max_size` bytes, cutting only
 /// at line boundaries (`\n` stays with the line it terminates). E5 contract:
 /// a single line whose bytes (including its terminator) exceed `max_size`
@@ -686,11 +752,7 @@ pub fn chunk_transcript_line_safe(content: &[u8], max_size: usize) -> Result<Vec
         };
         let line_len = line_end - line_start;
         if line_len > max_size {
-            return Err(anyhow!(
-                "transcript line of {line_len} bytes exceeds the {max_size}-byte chunk \
-                 threshold; refusing to split mid-line (E5). Raise the threshold or fix \
-                 the producer emitting the oversized line"
-            ));
+            return Err(oversized_transcript_line(line_len, max_size));
         }
         if line_end - chunk_start > max_size {
             chunks.push(&content[chunk_start..line_start]);
@@ -1054,10 +1116,10 @@ pub const TRACES_INFLIGHT_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
 pub(crate) const TRACES_INFLIGHT_REJECTED_CLEANUP_MARKER_MAX_BYTES: usize = 64 * 1024;
 
 /// Aggregate `oids` plus `created_oids` entries the rejected-append recovery
-/// path will validate and sort under its fixed grace. Current checkpoint
-/// writers create only a small, bounded set of sidecars and trees; 768 keeps
-/// substantial backward-compatible headroom without allowing a corrupt row
-/// to turn a 250ms recovery transaction into unbounded CPU/allocation work.
+/// path will validate and sort under its fixed grace. A legitimate large
+/// transcript (up to 999 parts) or many artifacts can exceed this bound.
+/// Preserve the marker for doctor/GC in that case instead of expanding the
+/// CPU/allocation budget of a 250ms recovery transaction.
 /// It also keeps a SHA-256 marker vector below the serialized-byte bound.
 #[doc(hidden)]
 pub const TRACES_INFLIGHT_REJECTED_CLEANUP_MARKER_MAX_OID_ENTRIES: usize = 768;

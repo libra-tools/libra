@@ -915,11 +915,10 @@ fn read_checkpoint_transcript_text(
             truncated = true;
             break;
         }
-        let Ok((bytes, was_truncated)) =
-            read_blob_bytes(storage, &item.id.to_string(), remaining as u64)
-        else {
-            continue;
-        };
+        // Never splice across an unreadable part. Let the caller fall back to
+        // an older checkpoint or lifecycle events instead.
+        let (bytes, was_truncated) =
+            read_blob_bytes(storage, &item.id.to_string(), remaining as u64).ok()?;
         if was_truncated {
             truncated = true;
         }
@@ -1514,6 +1513,67 @@ mod tests {
         parse_transcript_jsonl, short_session_id, synthesize_turns_from_lifecycle,
     };
     use crate::internal::ai::observed_agents::redaction::Redactor;
+
+    #[test]
+    fn snapshot_gui_rejects_unreadable_middle_part() {
+        use git_internal::internal::object::{
+            ObjectTrait,
+            blob::Blob,
+            tree::{Tree, TreeItem, TreeItemMode},
+            types::ObjectType,
+        };
+        use libra_core::utils::client_storage::ClientStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let objects = dir.path().join("objects");
+        std::fs::create_dir(&objects).unwrap();
+        let client = ClientStorage::init_local_existing(objects);
+        let outer = Blob::from_content("{\"turn\":1}\n");
+        let middle = Blob::from_content("{\"turn\":2}\n");
+        client
+            .put(&outer.id, &outer.data, ObjectType::Blob)
+            .unwrap();
+        let entries = [outer.id, middle.id, outer.id]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                TreeItem::new(
+                    TreeItemMode::Blob,
+                    id,
+                    format!("claude_code.jsonl.{:03}", index + 1),
+                )
+            })
+            .collect();
+        let save_tree = |items| {
+            let tree = Tree::from_tree_items(items).unwrap();
+            client
+                .put(&tree.id, &tree.to_data().unwrap(), ObjectType::Tree)
+                .unwrap();
+            tree.id
+        };
+        let mut root = save_tree(entries);
+        for name in ["transcript", "cd", "ab", "checkpoint"] {
+            root = save_tree(vec![TreeItem::new(
+                TreeItemMode::Tree,
+                root,
+                name.to_owned(),
+            )]);
+        }
+        let read = || super::read_checkpoint_transcript_text(dir.path(), &root.to_string(), "abcd");
+        assert_eq!(
+            read(),
+            None,
+            "a missing part must invalidate this checkpoint"
+        );
+
+        client
+            .put(&middle.id, &middle.data, ObjectType::Blob)
+            .unwrap();
+        assert_eq!(
+            read(),
+            Some(("{\"turn\":1}\n{\"turn\":2}\n{\"turn\":1}\n".into(), false))
+        );
+    }
 
     #[test]
     fn short_session_id_strips_agent_prefix() {

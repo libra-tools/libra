@@ -72,6 +72,18 @@ libra commit-graph verify --shallow            # 仅校验结构与校验和而�
 libra --json commit-graph verify               # 输出结构化 JSON 校验摘要
 ```
 
+### 跨平台使用路径过滤器
+
+v1 Bloom 过滤器对非 ASCII 路径的编码取决于平台上 C 语言的 `char` 是否有符号。Libra 能校验两种编码。将仓库移到 `char` 符号规则不同的平台后，原生 Git 按路径查询历史时可能漏掉提交。请先在目标平台重新生成提交图。在 `char` 无符号的平台上，旧版 Libra 生成的提交图也需要重新生成。单独执行校验会保留原有过滤器。
+
+在 Libra 仓库中，执行 `libra commit-graph write --reachable --changed-paths` 重建 `.libra/objects` 中的提交图，再执行 `libra commit-graph verify` 校验。
+
+如果使用独立的 Git 对象目录，`--reachable` 仍会读取 Libra 仓库的引用。请改用 `libra commit-graph write --object-dir .git/objects --stdin-commits --changed-paths`，从标准输入逐行传入要包含的 Git 引用所指向的完整提交 ID。然后执行 `libra commit-graph verify --object-dir .git/objects`。两条命令都应使用实际的对象目录。
+
+重建分层链时，在写入命令中加上 `--split=replace`。重建不会改变提交或引用。
+
+混用版本或回滚时，仅按有符号编码校验 v1 过滤器的旧版 Libra 可能对无符号 `char` 平台生成的有效提交图报出 `LBR-REPO-002`。请使用当前版本的 Libra 校验。用旧版重建可能导致该平台上的原生 Git 再次漏掉提交。
+
 ## 结构化输出
 
 启用 `--json` 或 `--machine` 时：

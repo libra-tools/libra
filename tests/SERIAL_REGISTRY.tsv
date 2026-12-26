@@ -320,6 +320,7 @@ service_reports_identity_read_failure_as_server_error	lane:service	holds a long-
 service_restarts_over_its_own_legacy_record_in_a_linked_repository	lane:service	holds a long-lived service child under the process-local CLI spawn limiter while issuing follow-up CLI calls
 service_startup_refuses_a_foreign_stale_control_file	lane:service	holds a long-lived service child under the process-local CLI spawn limiter while issuing follow-up CLI calls
 signoff_identity_failures	lane:cwd+env	classifier-derived cwd/env lane for serial test
+snapshot_roundtrip	lane:hash_kind+cwd+env	reads isolated fixture settings and working directory and selects the archive hash format
 spawn_clears_parent_env_and_injects_allowlist	lane:env	mutates process-wide HOME and probe variables via set_var/remove_var (composable env lane)
 stash_show_merge_autostash	lane:cwd	classifier-derived cwd lane for serial test
 status_corrupt_head_reference_returns_repo_corrupt	lane:cwd	changes the process working directory (ChangeDirGuard/set_current_dir)

@@ -1029,7 +1029,7 @@ libra agent --json status
 以下 external-agent parity 表面在本波次**有意不**公开。它们连同处理方式与重启条件一并记录在 Agent tracing 契约（[`../../development/tracing/agent.md`](../../development/tracing/agent.md) 的「还未实现的功能」表）中，在此点名以免脚本或用户产生依赖：
 
 - **`agent add`/`remove` 的 `--local-dev` / `--force` 标志**未发布——只使用规范的 `enable` / `disable`（及其 `add` / `remove` 别名）。若未来发布，会同时接到规范动词及其别名上。
-- **Provider 专属 transcript compaction / reassemble trait** 是未来 parity 项。writer 已把大 transcript 存为 manifest 相对 chunk，但尚无 provider 专属 compactor/reassembler。
+- **Provider 专属 transcript compaction / reassemble trait** 是未来 parity 项。每个检查点保留可独立读取的脱敏快照。写入时按整行分片，目标为 256 KiB，内容不变的分片可复用 Git 对象。长行单独保存，硬上限为 50 MiB。为保证分片数不超过 999 且清单不超过 1 MiB，写入器会按需增大分片目标。旧快照仍可读取，提供方的采集上限保持不变。
 - **可选 capability trait**（`ProtectedFilesProvider`、`TranscriptCompactor`、`HookResponseWriter`、`RestoredSessionPathResolver` 等）在已落地的 `DeclaredAgentCaps` 矩阵之外尚无公开行为。
 - **v2 `info` / capability gate 之外的 external-RPC method family** 未实现；未声明某项 capability 的代理继续 fail-closed。
 - **非首批 roster 不受支持。** 仅 `claude-code`、`codex` 与 `opencode` 为 supported、hook-installable 且可用于 review/investigate 启动，另加上文的 `grok`、`hermes` 与 `pi`。`gemini`（仅 uninstall，见上文说明）、`cursor`、`copilot` 与 `factory-ai` 均为 `supported=false`，不出现在 `agent list`，`add`/`enable` 返回可操作的 unsupported 错误；它们不可启动。`hermes` 与 `pi` 可以本地采集，但不能启动 review 或 investigate。
@@ -1072,6 +1072,8 @@ OpenCode 的 JSON hook 状态新增 `provider_hooks[].events[]`，每项包含 `
 计算，`--repair` 不改它；移除此诊断不需要数据迁移。此诊断随包含 OG-06 的版本首次
 发布，源码交付本身不代表已发稳定版。
 
+
+同一快照内相同的分片可以复用同一对象。`agent doctor` 按顺序逐片核对分片路径和树条目，每个对象只修复一次索引。旧版 `agent doctor` 可能对含重复分片的正常快照误报 `missing_objects`。请先升级 Libra，重新执行 `libra agent doctor` 后再决定是否修复。导出仍会依次读取每个声明位置。
 
 | `inconsistency_type` | 含义 | `--repair` 动作 |
 |----------------------|------|----------------|

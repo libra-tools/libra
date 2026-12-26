@@ -2240,16 +2240,15 @@ struct E4Object {
     label: String,
     oid: String,
     o_type: &'static str,
-    /// The fixed checkpoint-tree role that may be corroborated by a manifest
-    /// entry. `None` means a structural tree/foreign entry that must never
-    /// receive a manifest-provided size.
-    manifest_role: Option<ManifestRole>,
 }
 
 /// Result of sweeping one E4 checkpoint's full object set (class 1
 /// detection input; the `present` list doubles as the class-3 target set).
 #[derive(Debug, Default)]
 struct E4Sweep {
+    /// Keep proof of each tree role separately from the unique index targets.
+    /// For example, lifecycle events and a transcript can both be empty.
+    tree_backed: BTreeSet<(String, ManifestRole, &'static str)>,
     /// Objects verified present (existence via read for trees, store
     /// probe for blobs), with writer-matching o_type.
     present: Vec<E4Object>,
@@ -2295,15 +2294,15 @@ impl E4Sweep {
         if self.entry_limit_hit {
             return;
         }
+        if exists && let Some(role) = manifest_role {
+            self.tree_backed.insert((oid.to_owned(), role, o_type));
+        }
         if !seen.insert(oid.to_string()) {
             if exists && o_type.starts_with("agent_") {
                 for existing in &mut self.present {
                     if existing.oid == oid && !existing.o_type.starts_with("agent_") {
                         existing.o_type = o_type;
                         existing.label = label.to_string();
-                        if manifest_role.is_some() {
-                            existing.manifest_role = manifest_role;
-                        }
                     }
                 }
             }
@@ -2318,7 +2317,6 @@ impl E4Sweep {
                 label: label.to_string(),
                 oid: oid.to_string(),
                 o_type,
-                manifest_role,
             });
         } else {
             self.missing
@@ -2574,6 +2572,9 @@ fn checkpoint_manifest_role_for_subtree_entry(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManifestDeclaredBlob {
+    // E5 positions are distinct even when their content and OID are identical.
+    // Never include this untrusted path in diagnostics.
+    part_path: Option<String>,
     label: String,
     role: Option<ManifestRole>,
     oid: Option<String>,
@@ -2582,6 +2583,7 @@ struct ManifestDeclaredBlob {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ManifestDeclarations {
+    invalid_parts: bool,
     declarations: Vec<ManifestDeclaredBlob>,
     over_limit: bool,
 }
@@ -2606,6 +2608,7 @@ fn manifest_declared_blob(
     oid: &str,
 ) -> ManifestDeclaredBlob {
     ManifestDeclaredBlob {
+        part_path: None,
         label: manifest_declared_label(role, part_index),
         role: manifest_role_from_key(role),
         oid: crate::internal::object_format::parse_repo_oid(oid)
@@ -2721,6 +2724,7 @@ fn sweep_e4_checkpoint_objects(
         sweep.record_manifest_declaration_limit();
     }
 
+    let mut transcript_parts = BTreeMap::new();
     // Inner tree enumeration (the primary probe): sidecar blobs at the top
     // level and exactly the two writer-owned subtrees (`events/` and
     // `transcript/`). Do not recursively inspect arbitrary foreign subtrees:
@@ -2759,6 +2763,18 @@ fn sweep_e4_checkpoint_objects(
                             break;
                         }
                         let leaf_oid = leaf.id.to_string();
+                        // The reader requires all entries to match regular blobs.
+                        // Keep other modes visible even when no part names them.
+                        if item.name == "transcript"
+                            && transcript_parts
+                                .insert(
+                                    leaf.name.clone(),
+                                    (leaf.mode == TreeItemMode::Blob).then(|| leaf_oid.clone()),
+                                )
+                                .is_some()
+                        {
+                            sweep.record_manifest_tree_mismatch();
+                        }
                         let leaf_label = match item.name.as_str() {
                             "transcript" => "transcript entry",
                             "events" => "lifecycle event entry",
@@ -2802,31 +2818,56 @@ fn sweep_e4_checkpoint_objects(
     // checkpoint tree. Extra/mislabelled declarations are corruption
     // findings, not reachability evidence: otherwise `--repair` could place
     // an attacker-selected existing blob into object_index for cloud sync.
-    // The map keeps this O(tree entries + declarations), rather than scanning
-    // the complete reachability set once per untrusted declaration.
-    let mut tree_backed: BTreeMap<(String, ManifestRole, &'static str), usize> = BTreeMap::new();
-    for (index, object) in sweep.present.iter().enumerate() {
-        if let Some(role) = object.manifest_role {
-            tree_backed.insert((object.oid.clone(), role, object.o_type), index);
-        }
+    if !transcript_parts_match_tree(&declared, transcript_parts) {
+        sweep.record_invalid_manifest_declaration();
     }
-    let mut seen_declarations: BTreeSet<(String, ManifestRole)> = BTreeSet::new();
     for declaration in declared.declarations {
         let (Some(declared_oid), Some(role)) = (declaration.oid.as_deref(), declaration.role)
         else {
             sweep.record_invalid_manifest_object();
             continue;
         };
-        if !seen_declarations.insert((declared_oid.to_string(), role)) {
-            sweep.record_invalid_manifest_declaration();
-            continue;
-        }
-        if !tree_backed.contains_key(&(declared_oid.to_string(), role, declaration.o_type)) {
+        if !sweep
+            .tree_backed
+            .contains(&(declared_oid.to_string(), role, declaration.o_type))
+        {
             sweep.record_manifest_tree_mismatch();
         }
     }
 
     sweep
+}
+
+/// The object index deduplicates OIDs, but an E5 manifest must bind each
+/// position to its own tree leaf. Consume names exactly once, before any
+/// repair, without treating a repeated OID as a duplicate declaration.
+fn transcript_parts_match_tree(
+    declared: &ManifestDeclarations,
+    mut leaves: BTreeMap<String, Option<String>>,
+) -> bool {
+    if declared.invalid_parts {
+        return false;
+    }
+    let mut chunked = false;
+    for declaration in &declared.declarations {
+        let Some(path) = declaration.part_path.as_deref() else {
+            continue;
+        };
+        chunked = true;
+        let Some(name) = path.strip_prefix("transcript/") else {
+            return false;
+        };
+        if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':']) {
+            return false;
+        }
+        let Some(Some(oid)) = leaves.remove(name) else {
+            return false;
+        };
+        if declaration.oid.as_ref() != Some(&oid) {
+            return false;
+        }
+    }
+    !chunked || leaves.is_empty()
 }
 
 /// Extract checkpoint manifest declarations using only the writer's fixed
@@ -2843,6 +2884,7 @@ fn manifest_declared_blobs(manifest: &serde_json::Value) -> ManifestDeclarations
         return ManifestDeclarations::default();
     };
     let mut out = ManifestDeclarations {
+        invalid_parts: false,
         declarations: Vec::new(),
         over_limit: entries.len() > 5,
     };
@@ -2869,7 +2911,15 @@ fn manifest_declared_blobs(manifest: &serde_json::Value) -> ManifestDeclarations
         if role != "transcript" {
             continue;
         }
-        let Some(parts) = entry.get("parts").and_then(|value| value.as_array()) else {
+        let parts = entry.get("parts").and_then(serde_json::Value::as_array);
+        if entry.get("parts").is_some()
+            || entry.get("chunked") == Some(&serde_json::Value::Bool(true))
+        {
+            out.invalid_parts = entry.get("chunked") != Some(&serde_json::Value::Bool(true))
+                || entry.get("oid").is_some()
+                || parts.is_none_or(Vec::is_empty);
+        }
+        let Some(parts) = parts else {
             continue;
         };
         if parts.len() > DOCTOR_E4_MANIFEST_DECLARATION_CAP {
@@ -2880,15 +2930,27 @@ fn manifest_declared_blobs(manifest: &serde_json::Value) -> ManifestDeclarations
             .take(DOCTOR_E4_MANIFEST_DECLARATION_CAP)
             .enumerate()
         {
-            let Some(oid) = part.get("oid").and_then(|value| value.as_str()) else {
-                continue;
-            };
+            let oid = part
+                .get("oid")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
             if out.declarations.len() == DOCTOR_E4_MANIFEST_DECLARATION_CAP {
                 out.over_limit = true;
                 return out;
             }
-            out.declarations
-                .push(manifest_declared_blob(role, Some(part_index), oid));
+            let mut declaration = manifest_declared_blob(role, Some(part_index), oid);
+            let path = part
+                .get("path")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            // Compare against the declared logical path without repeatedly
+            // allocating a potentially large manifest-controlled prefix.
+            let prefix = entry.get("path").and_then(serde_json::Value::as_str);
+            out.invalid_parts |= path.rsplit_once('.').is_none_or(|(base, suffix)| {
+                Some(base) != prefix || suffix != format!("{:03}", part_index + 1)
+            });
+            declaration.part_path = Some(path.to_owned());
+            out.declarations.push(declaration);
         }
     }
     out
@@ -9496,7 +9558,9 @@ mod tests {
         assert_eq!(
             manifest_declared_blobs(&single),
             ManifestDeclarations {
+                invalid_parts: false,
                 declarations: vec![ManifestDeclaredBlob {
+                    part_path: None,
                     label: "manifest-declared transcript".to_string(),
                     role: Some(ManifestRole::Transcript),
                     oid: Some("c".repeat(40)),
@@ -9517,7 +9581,9 @@ mod tests {
         assert_eq!(
             manifest_declared_blobs(&no_len),
             ManifestDeclarations {
+                invalid_parts: false,
                 declarations: vec![ManifestDeclaredBlob {
+                    part_path: None,
                     label: "manifest-declared metadata".to_string(),
                     role: Some(ManifestRole::Metadata),
                     oid: Some("a".repeat(40)),
@@ -9538,7 +9604,9 @@ mod tests {
         assert_eq!(
             manifest_declared_blobs(&damaged),
             ManifestDeclarations {
+                invalid_parts: false,
                 declarations: vec![ManifestDeclaredBlob {
+                    part_path: None,
                     label: "manifest-declared transcript".to_string(),
                     role: Some(ManifestRole::Transcript),
                     oid: None,
@@ -9547,6 +9615,65 @@ mod tests {
                 over_limit: false,
             }
         );
+    }
+
+    #[test]
+    fn snapshot_doctor_binds_each_shared_part_to_one_tree_leaf() {
+        let shared = "a".repeat(40);
+        let tail = "b".repeat(40);
+        let tree = BTreeMap::from([
+            ("body.001".to_string(), Some(shared.clone())),
+            ("body.002".to_string(), Some(shared.clone())),
+            ("body.003".to_string(), Some(tail.clone())),
+        ]);
+        let valid = serde_json::json!({
+            "entries": {"transcript": {"path":"transcript/body", "chunked": true, "parts": [
+                {"path":"transcript/body.001","oid":shared},
+                {"path":"transcript/body.002","oid":shared},
+                {"path":"transcript/body.003","oid":tail}
+            ]}}
+        });
+        let matches = |manifest: &serde_json::Value| {
+            transcript_parts_match_tree(&manifest_declared_blobs(manifest), tree.clone())
+        };
+        assert!(matches(&valid));
+        for name in ["extra-subtree", "body.002"] {
+            let mut non_blob = tree.clone();
+            non_blob.insert(name.to_string(), None);
+            assert!(!transcript_parts_match_tree(
+                &manifest_declared_blobs(&valid),
+                non_blob
+            ));
+        }
+        for (field, value) in [
+            ("path", "transcript/body.001"),
+            ("path", "transcript/../body.002"),
+            ("path", "transcript/body.004"),
+            ("path", ""),
+            ("oid", tail.as_str()),
+        ] {
+            let mut damaged = valid.clone();
+            damaged["entries"]["transcript"]["parts"][1][field] = value.into();
+            assert!(!matches(&damaged));
+        }
+        let mut reordered = valid.clone();
+        reordered["entries"]["transcript"]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(!matches(&reordered));
+        let mut mixed = valid.clone();
+        mixed["entries"]["transcript"]["oid"] = shared.into();
+        assert!(!matches(&mixed));
+        let mut empty = valid.clone();
+        empty["entries"]["transcript"]["parts"] = serde_json::json!([]);
+        assert!(!matches(&empty));
+        let mut omitted = valid;
+        omitted["entries"]["transcript"]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(!matches(&omitted));
     }
 
     #[test]
@@ -10624,6 +10751,17 @@ mod tests {
         );
         assert_eq!(sweep.present.len(), 1);
         assert_eq!(sweep.present[0].o_type, "agent_transcript");
+        assert_eq!(sweep.tree_backed.len(), 2);
+        assert!(sweep.tree_backed.contains(&(
+            empty_oid.into(),
+            ManifestRole::LifecycleEvents,
+            "blob"
+        )));
+        assert!(sweep.tree_backed.contains(&(
+            empty_oid.into(),
+            ManifestRole::Transcript,
+            "agent_transcript"
+        )));
 
         assert!(object_index_type_is_sticky_compatible(
             "agent_transcript",

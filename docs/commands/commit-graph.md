@@ -72,6 +72,18 @@ libra commit-graph verify --shallow            # Verify structure and checksums 
 libra --json commit-graph verify               # Emit structured JSON verification summary
 ```
 
+### Moving changed-path filters between platforms
+
+Version 1 Bloom filters encode non-ASCII paths according to the platform's C `char` signedness. Libra can verify both encodings. Native Git on a different platform may miss commits when filtering history by path. Before using native Git after moving a repository between platforms with different `char` signedness, regenerate the graph on the destination. Do the same for older Libra graphs on platforms where `char` is unsigned. Verification alone leaves existing filters unchanged.
+
+For a Libra repository, run `libra commit-graph write --reachable --changed-paths` to rebuild the graph in `.libra/objects`, then run `libra commit-graph verify`.
+
+For a separate Git object directory, `--reachable` still reads the Libra repository's refs. Instead, pass the full commit IDs of the Git tips to include, one per line, to `libra commit-graph write --object-dir .git/objects --stdin-commits --changed-paths`. Verify with `libra commit-graph verify --object-dir .git/objects`. Substitute the actual object directory in both commands.
+
+For a split chain, add `--split=replace` to the write command. Rebuilding leaves commits and refs intact.
+
+When mixing versions or rolling back, older Libra versions that only check signed v1 filters may report `LBR-REPO-002` for a valid graph written on an unsigned-`char` platform. Verify with the current Libra version. Rebuilding with the older writer can cause native Git to miss commits on that platform again.
+
 ## Structured Output
 
 With `--json` or `--machine`:
