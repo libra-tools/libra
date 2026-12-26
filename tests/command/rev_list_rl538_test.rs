@@ -270,584 +270,125 @@ fn expected_e_json(msg: &str) -> serde_json::Value {
     })
 }
 
-/// GC-RL-05 refusal gate family generator.
-/// - U / T / I expand into 7 independent single-predicate test functions
-///   (`__msg`, `__code`, `__exit`, `__stdout`, `__json`, `__machine_lines`, `__machine_json`).
-/// - Th expands into 8 functions (adding `__hint`).
+fn rl_collect_refusal_gates(
+    run: impl Fn(&[&str]) -> Output,
+    args: &[&str],
+    first_line: &str,
+    code: &str,
+    exit: i32,
+    expected_json: serde_json::Value,
+    hint: Option<&str>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let plain = run(args);
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    if stderr.lines().next().unwrap_or("") != first_line {
+        failures.push(format!(
+            "plain message: expected {first_line:?}, stderr={stderr}"
+        ));
+    }
+    if stderr.lines().nth(1).unwrap_or("") != format!("Error-Code: {code}") {
+        failures.push(format!("plain code: expected {code}, stderr={stderr}"));
+    }
+    if plain.status.code() != Some(exit) {
+        failures.push(format!(
+            "plain exit: expected {exit}, got {:?}",
+            plain.status.code()
+        ));
+    }
+    if !plain.stdout.is_empty() {
+        failures.push(format!(
+            "plain stdout was not empty: {:?}",
+            String::from_utf8_lossy(&plain.stdout)
+        ));
+    }
+    if let Some(hint) = hint {
+        let expected = format!("Hint: {hint}");
+        if stderr.lines().filter(|line| *line == expected).count() != 1 {
+            failures.push(format!(
+                "expected exactly one {expected:?} line, stderr={stderr}"
+            ));
+        }
+    }
+
+    let mut json_args = vec!["--json"];
+    json_args.extend_from_slice(args);
+    let json_out = run(&json_args);
+    match serde_json::from_str::<serde_json::Value>(
+        String::from_utf8_lossy(&json_out.stderr).trim(),
+    ) {
+        Ok(actual) if actual == expected_json => {}
+        Ok(actual) => failures.push(format!(
+            "--json mismatch: expected {expected_json}, got {actual}"
+        )),
+        Err(err) => failures.push(format!(
+            "invalid --json stderr ({err}): {}",
+            String::from_utf8_lossy(&json_out.stderr)
+        )),
+    }
+
+    let mut machine_args = vec!["--machine"];
+    machine_args.extend_from_slice(args);
+    let machine_out = run(&machine_args);
+    let machine_stderr = String::from_utf8_lossy(&machine_out.stderr);
+    if machine_stderr.lines().count() != 1 {
+        failures.push(format!(
+            "expected one --machine stderr line, got: {machine_stderr}"
+        ));
+    }
+    match serde_json::from_str::<serde_json::Value>(machine_stderr.lines().next().unwrap_or("")) {
+        Ok(actual) if actual == expected_json => {}
+        Ok(actual) => failures.push(format!(
+            "--machine mismatch: expected {expected_json}, got {actual}"
+        )),
+        Err(err) => failures.push(format!(
+            "invalid --machine stderr ({err}): {machine_stderr}"
+        )),
+    }
+    failures
+}
+
+/// Keep all assertions for a refusal family in one test and report every
+/// failed output gate after plain, JSON, and machine executions have finished.
 macro_rules! rl_refusal_gates {
-    (
-        U,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-CLI-002", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_u_json($msg));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_u_json($msg));
-        }
+    (U, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "fatal", $msg, "LBR-CLI-002", 129, expected_u_json($msg), None);
     };
-    (
-        T,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_t_json($msg));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_t_json($msg));
-        }
+    (T, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "fatal", $msg, "LBR-CLI-003", 129, expected_t_json($msg), None);
     };
-    (
-        Th,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident, $fn_hint:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr,
-        $hint:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_th_json($msg, $hint));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_th_json($msg, $hint));
-        }
-
-        #[test]
-        fn $fn_hint() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {}", $hint);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one '{expected}' line, stderr was:\n{stderr}"
-            );
-        }
+    (Th, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr, $hint:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "fatal", $msg, "LBR-CLI-003", 129, expected_th_json($msg, $hint), Some($hint));
     };
-    (
-        I,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        [$($env:expr),* $(,)?],
-        $msg:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-IO-001", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&["--json", $($arg),+], &[$($env),*]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_i_json($msg));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&["--machine", $($arg),+], &[$($env),*]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run_with_extra_env(&["--machine", $($arg),+], &[$($env),*]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_i_json($msg));
-        }
+    (I, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], [$($env:expr),* $(,)?], $msg:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run_with_extra_env(args, &[$($env),*]),
+            [$($arg),+], "fatal", $msg, "LBR-IO-001", 128, expected_i_json($msg), None);
     };
-    (
-        C,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-CLI-002", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_c_json($msg));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_c_json($msg));
-        }
+    (C, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "error", $msg, "LBR-CLI-002", 129, expected_c_json($msg), None);
     };
-    (
-        X,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident, $fn_hint:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr,
-        $hint:expr
-    ) => {
-        #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-UNSUPPORTED-001", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_x_json($msg, $hint));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_x_json($msg, $hint));
-        }
-
-        #[test]
-        fn $fn_hint() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {}", $hint);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one '{expected}' line, stderr was:\n{stderr}"
-            );
-        }
+    (X, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr, $hint:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "error", $msg, "LBR-UNSUPPORTED-001", 128, expected_x_json($msg, $hint), Some($hint));
     };
-    (
-        E,
-        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
-        $fixture:expr,
-        [$($arg:expr),+ $(,)?],
-        $msg:expr
-    ) => {
+    (E, $test:ident, $fixture:expr, [$($arg:expr),+ $(,)?], $msg:expr) => {
+        rl_refusal_gates!(@test $test, |args| ($fixture).run(args),
+            [$($arg),+], "error", $msg, "LBR-CLI-003", 129, expected_e_json($msg), None);
+    };
+    (@test $test:ident, $run:expr, $args:expr, $prefix:expr, $msg:expr,
+        $code:expr, $exit:expr, $expected:expr, $hint:expr) => {
         #[test]
-        fn $fn_msg() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_code() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_exit() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "stderr was:\n{}",
-                String::from_utf8_lossy(&out.stderr)
+        fn $test() {
+            let failures = rl_collect_refusal_gates(
+                $run, &$args, &format!("{}: {}", $prefix, $msg), $code, $exit, $expected, $hint,
             );
-        }
-
-        #[test]
-        fn $fn_stdout() {
-            let fx = $fixture;
-            let out = fx.run(&[$($arg),+]);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        fn $fn_json() {
-            let fx = $fixture;
-            let out = fx.run(&["--json", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_e_json($msg));
-        }
-
-        #[test]
-        fn $fn_mlines() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
-        }
-
-        #[test]
-        fn $fn_mjson() {
-            let fx = $fixture;
-            let out = fx.run(&["--machine", $($arg),+]);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
-            assert_eq!(parsed, expected_e_json($msg));
+            if !failures.is_empty() {
+                panic!("rev-list refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
@@ -856,210 +397,98 @@ macro_rules! rl_refusal_gates {
 
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_count_1q__msg,
-        rl01_max_count_1q__code,
-        rl01_max_count_1q__exit,
-        rl01_max_count_1q__stdout,
-        rl01_max_count_1q__json,
-        rl01_max_count_1q__machine_lines,
-        rl01_max_count_1q__machine_json
-    ),
+    rl01_max_count_1q_refusal,
     rl_f1(),
     ["rev-list", "--max-count=1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_dash_1q__msg,
-        rl01_dash_1q__code,
-        rl01_dash_1q__exit,
-        rl01_dash_1q__stdout,
-        rl01_dash_1q__json,
-        rl01_dash_1q__machine_lines,
-        rl01_dash_1q__machine_json
-    ),
+    rl01_dash_1q_refusal,
     rl_f1(),
     ["rev-list", "-1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_n_sep_1q__msg,
-        rl01_n_sep_1q__code,
-        rl01_n_sep_1q__exit,
-        rl01_n_sep_1q__stdout,
-        rl01_n_sep_1q__json,
-        rl01_n_sep_1q__machine_lines,
-        rl01_n_sep_1q__machine_json
-    ),
+    rl01_n_sep_1q_refusal,
     rl_f1(),
     ["rev-list", "-n", "1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_n_attached_2x__msg,
-        rl01_n_attached_2x__code,
-        rl01_n_attached_2x__exit,
-        rl01_n_attached_2x__stdout,
-        rl01_n_attached_2x__json,
-        rl01_n_attached_2x__machine_lines,
-        rl01_n_attached_2x__machine_json
-    ),
+    rl01_n_attached_2x_refusal,
     rl_f1(),
     ["rev-list", "-n2x", "HEAD"],
     "'2x': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_skip_1q__msg,
-        rl01_skip_1q__code,
-        rl01_skip_1q__exit,
-        rl01_skip_1q__stdout,
-        rl01_skip_1q__json,
-        rl01_skip_1q__machine_lines,
-        rl01_skip_1q__machine_json
-    ),
+    rl01_skip_1q_refusal,
     rl_f1(),
     ["rev-list", "--skip", "1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_parents_1q__msg,
-        rl01_max_parents_1q__code,
-        rl01_max_parents_1q__exit,
-        rl01_max_parents_1q__stdout,
-        rl01_max_parents_1q__json,
-        rl01_max_parents_1q__machine_lines,
-        rl01_max_parents_1q__machine_json
-    ),
+    rl01_max_parents_1q_refusal,
     rl_f1(),
     ["rev-list", "--max-parents=1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_min_parents_1q__msg,
-        rl01_min_parents_1q__code,
-        rl01_min_parents_1q__exit,
-        rl01_min_parents_1q__stdout,
-        rl01_min_parents_1q__json,
-        rl01_min_parents_1q__machine_lines,
-        rl01_min_parents_1q__machine_json
-    ),
+    rl01_min_parents_1q_refusal,
     rl_f1(),
     ["rev-list", "--min-parents=1q", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_count_empty__msg,
-        rl01_max_count_empty__code,
-        rl01_max_count_empty__exit,
-        rl01_max_count_empty__stdout,
-        rl01_max_count_empty__json,
-        rl01_max_count_empty__machine_lines,
-        rl01_max_count_empty__machine_json
-    ),
+    rl01_max_count_empty_refusal,
     rl_f1(),
     ["rev-list", "--max-count=", "HEAD"],
     "'': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_count_overflow__msg,
-        rl01_max_count_overflow__code,
-        rl01_max_count_overflow__exit,
-        rl01_max_count_overflow__stdout,
-        rl01_max_count_overflow__json,
-        rl01_max_count_overflow__machine_lines,
-        rl01_max_count_overflow__machine_json
-    ),
+    rl01_max_count_overflow_refusal,
     rl_f1(),
     ["rev-list", "--max-count=99999999999999999999", "HEAD"],
     "'99999999999999999999': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_count_invalid_then_valid__msg,
-        rl01_max_count_invalid_then_valid__code,
-        rl01_max_count_invalid_then_valid__exit,
-        rl01_max_count_invalid_then_valid__stdout,
-        rl01_max_count_invalid_then_valid__json,
-        rl01_max_count_invalid_then_valid__machine_lines,
-        rl01_max_count_invalid_then_valid__machine_json
-    ),
+    rl01_max_count_invalid_then_valid_refusal,
     rl_f1(),
     ["rev-list", "--max-count=1q", "--max-count=1", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_skip_invalid_then_valid__msg,
-        rl01_skip_invalid_then_valid__code,
-        rl01_skip_invalid_then_valid__exit,
-        rl01_skip_invalid_then_valid__stdout,
-        rl01_skip_invalid_then_valid__json,
-        rl01_skip_invalid_then_valid__machine_lines,
-        rl01_skip_invalid_then_valid__machine_json
-    ),
+    rl01_skip_invalid_then_valid_refusal,
     rl_f1(),
     ["rev-list", "--skip=1q", "--skip=1", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_max_parents_invalid_then_valid__msg,
-        rl01_max_parents_invalid_then_valid__code,
-        rl01_max_parents_invalid_then_valid__exit,
-        rl01_max_parents_invalid_then_valid__stdout,
-        rl01_max_parents_invalid_then_valid__json,
-        rl01_max_parents_invalid_then_valid__machine_lines,
-        rl01_max_parents_invalid_then_valid__machine_json
-    ),
+    rl01_max_parents_invalid_then_valid_refusal,
     rl_f1(),
     ["rev-list", "--max-parents=1q", "--max-parents=1", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_min_parents_invalid_then_valid__msg,
-        rl01_min_parents_invalid_then_valid__code,
-        rl01_min_parents_invalid_then_valid__exit,
-        rl01_min_parents_invalid_then_valid__stdout,
-        rl01_min_parents_invalid_then_valid__json,
-        rl01_min_parents_invalid_then_valid__machine_lines,
-        rl01_min_parents_invalid_then_valid__machine_json
-    ),
+    rl01_min_parents_invalid_then_valid_refusal,
     rl_f1(),
     ["rev-list", "--min-parents=1q", "--min-parents=1", "HEAD"],
     "'1q': not an integer"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl01_trailing_space__msg,
-        rl01_trailing_space__code,
-        rl01_trailing_space__exit,
-        rl01_trailing_space__stdout,
-        rl01_trailing_space__json,
-        rl01_trailing_space__machine_lines,
-        rl01_trailing_space__machine_json
-    ),
+    rl01_trailing_space_refusal,
     rl_f1(),
     ["rev-list", "--max-count=1 ", "HEAD"],
     "'1 ': not an integer"
@@ -1176,15 +605,7 @@ fn rl01_dashdash_literal() {
 
 rl_refusal_gates!(
     U,
-    (
-        rl19_disk_usage_typo__msg,
-        rl19_disk_usage_typo__code,
-        rl19_disk_usage_typo__exit,
-        rl19_disk_usage_typo__stdout,
-        rl19_disk_usage_typo__json,
-        rl19_disk_usage_typo__machine_lines,
-        rl19_disk_usage_typo__machine_json
-    ),
+    rl19_disk_usage_typo_refusal,
     rl_f1(),
     ["rev-list", "--objects", "HEAD", "--disk-usage=typo"],
     "invalid value for '--disk-usage=<format>': 'typo', the only allowed format is 'human'"
@@ -1603,75 +1024,35 @@ fn rl03_json_unchanged() {
 
 rl_refusal_gates!(
     U,
-    (
-        rl04_timestamp__msg,
-        rl04_timestamp__code,
-        rl04_timestamp__exit,
-        rl04_timestamp__stdout,
-        rl04_timestamp__json,
-        rl04_timestamp__machine_lines,
-        rl04_timestamp__machine_json
-    ),
+    rl04_timestamp_refusal,
     rl_f2(),
     ["rev-list", "-z", "--timestamp", "HEAD"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_header__msg,
-        rl04_header__code,
-        rl04_header__exit,
-        rl04_header__stdout,
-        rl04_header__json,
-        rl04_header__machine_lines,
-        rl04_header__machine_json
-    ),
+    rl04_header_refusal,
     rl_f2(),
     ["rev-list", "-z", "--header", "HEAD"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_disk_usage__msg,
-        rl04_disk_usage__code,
-        rl04_disk_usage__exit,
-        rl04_disk_usage__stdout,
-        rl04_disk_usage__json,
-        rl04_disk_usage__machine_lines,
-        rl04_disk_usage__machine_json
-    ),
+    rl04_disk_usage_refusal,
     rl_f2(),
     ["rev-list", "-z", "--disk-usage", "HEAD"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_objects_edge__msg,
-        rl04_objects_edge__code,
-        rl04_objects_edge__exit,
-        rl04_objects_edge__stdout,
-        rl04_objects_edge__json,
-        rl04_objects_edge__machine_lines,
-        rl04_objects_edge__machine_json
-    ),
+    rl04_objects_edge_refusal,
     rl_f2(),
     ["rev-list", "-z", "--objects-edge", "HEAD~1..HEAD"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_objects_edge_aggressive__msg,
-        rl04_objects_edge_aggressive__code,
-        rl04_objects_edge_aggressive__exit,
-        rl04_objects_edge_aggressive__stdout,
-        rl04_objects_edge_aggressive__json,
-        rl04_objects_edge_aggressive__machine_lines,
-        rl04_objects_edge_aggressive__machine_json
-    ),
+    rl04_objects_edge_aggressive_refusal,
     rl_f2(),
     [
         "rev-list",
@@ -1683,45 +1064,21 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_left_right__msg,
-        rl04_left_right__code,
-        rl04_left_right__exit,
-        rl04_left_right__stdout,
-        rl04_left_right__json,
-        rl04_left_right__machine_lines,
-        rl04_left_right__machine_json
-    ),
+    rl04_left_right_refusal,
     rl_f2(),
     ["rev-list", "-z", "--left-right", "HEAD...HEAD~1"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_cherry_mark__msg,
-        rl04_cherry_mark__code,
-        rl04_cherry_mark__exit,
-        rl04_cherry_mark__stdout,
-        rl04_cherry_mark__json,
-        rl04_cherry_mark__machine_lines,
-        rl04_cherry_mark__machine_json
-    ),
+    rl04_cherry_mark_refusal,
     rl_f2(),
     ["rev-list", "-z", "--cherry-mark", "HEAD...HEAD~1"],
     "-z option used with unsupported option"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl04_cherry__msg,
-        rl04_cherry__code,
-        rl04_cherry__exit,
-        rl04_cherry__stdout,
-        rl04_cherry__json,
-        rl04_cherry__machine_lines,
-        rl04_cherry__machine_json
-    ),
+    rl04_cherry_refusal,
     rl_f2(),
     ["rev-list", "-z", "--cherry", "HEAD...HEAD~1"],
     "-z option used with unsupported option"
@@ -1842,16 +1199,7 @@ fn rl_f2_with_untracked_dir() -> RlFixture {
 // 5 Th-type refusal families (40 gates)
 rl_refusal_gates!(
     Th,
-    (
-        rl05_unknown__msg,
-        rl05_unknown__code,
-        rl05_unknown__exit,
-        rl05_unknown__stdout,
-        rl05_unknown__json,
-        rl05_unknown__machine_lines,
-        rl05_unknown__machine_json,
-        rl05_unknown__hint
-    ),
+    rl05_unknown_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "nosuch"],
     "ambiguous argument 'nosuch': unknown revision or path not in the working tree.",
@@ -1859,16 +1207,7 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     Th,
-    (
-        rl05_unknown_first__msg,
-        rl05_unknown_first__code,
-        rl05_unknown_first__exit,
-        rl05_unknown_first__stdout,
-        rl05_unknown_first__json,
-        rl05_unknown_first__machine_lines,
-        rl05_unknown_first__machine_json,
-        rl05_unknown_first__hint
-    ),
+    rl05_unknown_first_refusal,
     rl_f2(),
     ["rev-list", "nosuch", "wanted_file"],
     "ambiguous argument 'nosuch': unknown revision or path not in the working tree.",
@@ -1876,16 +1215,7 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     Th,
-    (
-        rl05_range_unknown__msg,
-        rl05_range_unknown__code,
-        rl05_range_unknown__exit,
-        rl05_range_unknown__stdout,
-        rl05_range_unknown__json,
-        rl05_range_unknown__machine_lines,
-        rl05_range_unknown__machine_json,
-        rl05_range_unknown__hint
-    ),
+    rl05_range_unknown_refusal,
     rl_f2(),
     ["rev-list", "badref..HEAD"],
     "ambiguous argument 'badref..HEAD': unknown revision or path not in the working tree.",
@@ -1893,16 +1223,7 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     Th,
-    (
-        rl05_both__msg,
-        rl05_both__code,
-        rl05_both__exit,
-        rl05_both__stdout,
-        rl05_both__json,
-        rl05_both__machine_lines,
-        rl05_both__machine_json,
-        rl05_both__hint
-    ),
+    rl05_both_refusal,
     rl_f2_with_main_file(),
     ["rev-list", "main"],
     "ambiguous argument 'main': both revision and filename",
@@ -1910,16 +1231,7 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     Th,
-    (
-        rl05_rev_after_path__msg,
-        rl05_rev_after_path__code,
-        rl05_rev_after_path__exit,
-        rl05_rev_after_path__stdout,
-        rl05_rev_after_path__json,
-        rl05_rev_after_path__machine_lines,
-        rl05_rev_after_path__machine_json,
-        rl05_rev_after_path__hint
-    ),
+    rl05_rev_after_path_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "HEAD~1"],
     "HEAD~1: no such path in the working tree.",
@@ -1929,30 +1241,14 @@ rl_refusal_gates!(
 // 2 T-type refusal families (14 gates)
 rl_refusal_gates!(
     T,
-    (
-        rl05_bad_before_dashdash__msg,
-        rl05_bad_before_dashdash__code,
-        rl05_bad_before_dashdash__exit,
-        rl05_bad_before_dashdash__stdout,
-        rl05_bad_before_dashdash__json,
-        rl05_bad_before_dashdash__machine_lines,
-        rl05_bad_before_dashdash__machine_json
-    ),
+    rl05_bad_before_dashdash_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "--", "foo"],
     "bad revision 'wanted_file'"
 );
 rl_refusal_gates!(
     T,
-    (
-        rl05_bad_exclusion__msg,
-        rl05_bad_exclusion__code,
-        rl05_bad_exclusion__exit,
-        rl05_bad_exclusion__stdout,
-        rl05_bad_exclusion__json,
-        rl05_bad_exclusion__machine_lines,
-        rl05_bad_exclusion__machine_json
-    ),
+    rl05_bad_exclusion_refusal,
     rl_f2(),
     ["rev-list", "^badref", "HEAD"],
     "bad revision '^badref'"
@@ -1961,60 +1257,28 @@ rl_refusal_gates!(
 // 4 U-type refusal families: option after implicit path (28 gates)
 rl_refusal_gates!(
     U,
-    (
-        rl05_option_after_path_all__msg,
-        rl05_option_after_path_all__code,
-        rl05_option_after_path_all__exit,
-        rl05_option_after_path_all__stdout,
-        rl05_option_after_path_all__json,
-        rl05_option_after_path_all__machine_lines,
-        rl05_option_after_path_all__machine_json
-    ),
+    rl05_option_after_path_all_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "--all"],
     "option '--all' must come before non-option arguments"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl05_option_after_path_not__msg,
-        rl05_option_after_path_not__code,
-        rl05_option_after_path_not__exit,
-        rl05_option_after_path_not__stdout,
-        rl05_option_after_path_not__json,
-        rl05_option_after_path_not__machine_lines,
-        rl05_option_after_path_not__machine_json
-    ),
+    rl05_option_after_path_not_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "--not"],
     "option '--not' must come before non-option arguments"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl05_option_after_path_value__msg,
-        rl05_option_after_path_value__code,
-        rl05_option_after_path_value__exit,
-        rl05_option_after_path_value__stdout,
-        rl05_option_after_path_value__json,
-        rl05_option_after_path_value__machine_lines,
-        rl05_option_after_path_value__machine_json
-    ),
+    rl05_option_after_path_value_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "--max-count=1"],
     "option '--max-count=1' must come before non-option arguments"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl05_option_after_path_separated__msg,
-        rl05_option_after_path_separated__code,
-        rl05_option_after_path_separated__exit,
-        rl05_option_after_path_separated__stdout,
-        rl05_option_after_path_separated__json,
-        rl05_option_after_path_separated__machine_lines,
-        rl05_option_after_path_separated__machine_json
-    ),
+    rl05_option_after_path_separated_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file", "-n", "1"],
     "option '-n' must come before non-option arguments"
@@ -2023,15 +1287,7 @@ rl_refusal_gates!(
 // 1 I-type refusal family: stat failure fault injection (7 gates)
 rl_refusal_gates!(
     I,
-    (
-        rl05_stat_failure__msg,
-        rl05_stat_failure__code,
-        rl05_stat_failure__exit,
-        rl05_stat_failure__stdout,
-        rl05_stat_failure__json,
-        rl05_stat_failure__machine_lines,
-        rl05_stat_failure__machine_json
-    ),
+    rl05_stat_failure_refusal,
     rl_f2(),
     ["rev-list", "HEAD", "wanted_file"],
     [
@@ -3444,15 +2700,7 @@ fn rl_f6_with_future_global_schema() -> RlFixture {
 // 2 U-type refusal families (14 gates)
 rl_refusal_gates!(
     U,
-    (
-        rl08_bad_section__msg,
-        rl08_bad_section__code,
-        rl08_bad_section__exit,
-        rl08_bad_section__stdout,
-        rl08_bad_section__json,
-        rl08_bad_section__machine_lines,
-        rl08_bad_section__machine_json
-    ),
+    rl08_bad_section_refusal,
     rl_f6(),
     ["rev-list", "--exclude-hidden=bogus", "--all"],
     "unsupported section for hidden refs: bogus"
@@ -3460,15 +2708,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     U,
-    (
-        rl08_twice__msg,
-        rl08_twice__code,
-        rl08_twice__exit,
-        rl08_twice__stdout,
-        rl08_twice__json,
-        rl08_twice__machine_lines,
-        rl08_twice__machine_json
-    ),
+    rl08_twice_refusal,
     rl_f6(),
     [
         "rev-list",
@@ -3482,15 +2722,7 @@ rl_refusal_gates!(
 // 3 C-type refusal families (21 gates)
 rl_refusal_gates!(
     C,
-    (
-        rl08_then_branches__msg,
-        rl08_then_branches__code,
-        rl08_then_branches__exit,
-        rl08_then_branches__stdout,
-        rl08_then_branches__json,
-        rl08_then_branches__machine_lines,
-        rl08_then_branches__machine_json
-    ),
+    rl08_then_branches_refusal,
     rl_f6(),
     ["rev-list", "--exclude-hidden=fetch", "--branches"],
     "options '--exclude-hidden' and '--branches' cannot be used together"
@@ -3498,15 +2730,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     C,
-    (
-        rl08_then_tags__msg,
-        rl08_then_tags__code,
-        rl08_then_tags__exit,
-        rl08_then_tags__stdout,
-        rl08_then_tags__json,
-        rl08_then_tags__machine_lines,
-        rl08_then_tags__machine_json
-    ),
+    rl08_then_tags_refusal,
     rl_f6(),
     ["rev-list", "--exclude-hidden=fetch", "--tags"],
     "options '--exclude-hidden' and '--tags' cannot be used together"
@@ -3514,15 +2738,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     C,
-    (
-        rl08_then_remotes__msg,
-        rl08_then_remotes__code,
-        rl08_then_remotes__exit,
-        rl08_then_remotes__stdout,
-        rl08_then_remotes__json,
-        rl08_then_remotes__machine_lines,
-        rl08_then_remotes__machine_json
-    ),
+    rl08_then_remotes_refusal,
     rl_f6(),
     ["rev-list", "--exclude-hidden=fetch", "--remotes"],
     "options '--exclude-hidden' and '--remotes' cannot be used together"
@@ -3531,15 +2747,7 @@ rl_refusal_gates!(
 // 3 I-type refusal families (21 gates)
 rl_refusal_gates!(
     I,
-    (
-        rl08_system_config_unreadable__msg,
-        rl08_system_config_unreadable__code,
-        rl08_system_config_unreadable__exit,
-        rl08_system_config_unreadable__stdout,
-        rl08_system_config_unreadable__json,
-        rl08_system_config_unreadable__machine_lines,
-        rl08_system_config_unreadable__machine_json
-    ),
+    rl08_system_config_unreadable_refusal,
     rl_f6_with_garbage_system_config(),
     ["rev-list", "--exclude-hidden=fetch", "--all"],
     [],
@@ -3548,15 +2756,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     I,
-    (
-        rl08_global_config_unreadable__msg,
-        rl08_global_config_unreadable__code,
-        rl08_global_config_unreadable__exit,
-        rl08_global_config_unreadable__stdout,
-        rl08_global_config_unreadable__json,
-        rl08_global_config_unreadable__machine_lines,
-        rl08_global_config_unreadable__machine_json
-    ),
+    rl08_global_config_unreadable_refusal,
     rl_f6_with_garbage_global_config(),
     ["rev-list", "--exclude-hidden=fetch", "--all"],
     [],
@@ -3565,15 +2765,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     I,
-    (
-        rl08_global_config_newer_schema__msg,
-        rl08_global_config_newer_schema__code,
-        rl08_global_config_newer_schema__exit,
-        rl08_global_config_newer_schema__stdout,
-        rl08_global_config_newer_schema__json,
-        rl08_global_config_newer_schema__machine_lines,
-        rl08_global_config_newer_schema__machine_json
-    ),
+    rl08_global_config_newer_schema_refusal,
     rl_f6_with_future_global_schema(),
     ["rev-list", "--exclude-hidden=fetch", "--all"],
     [],
@@ -4287,75 +3479,35 @@ fn rl11_count() {
 
 rl_refusal_gates!(
     U,
-    (
-        rl12_bogus__msg,
-        rl12_bogus__code,
-        rl12_bogus__exit,
-        rl12_bogus__stdout,
-        rl12_bogus__json,
-        rl12_bogus__machine_lines,
-        rl12_bogus__machine_json
-    ),
+    rl12_bogus_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=bogus", "HEAD"],
     "invalid filter-spec 'bogus'"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_limit_bad__msg,
-        rl12_limit_bad__code,
-        rl12_limit_bad__exit,
-        rl12_limit_bad__stdout,
-        rl12_limit_bad__json,
-        rl12_limit_bad__machine_lines,
-        rl12_limit_bad__machine_json
-    ),
+    rl12_limit_bad_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=blob:limit=x", "HEAD"],
     "invalid filter-spec 'blob:limit=x'"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_limit_negative__msg,
-        rl12_limit_negative__code,
-        rl12_limit_negative__exit,
-        rl12_limit_negative__stdout,
-        rl12_limit_negative__json,
-        rl12_limit_negative__machine_lines,
-        rl12_limit_negative__machine_json
-    ),
+    rl12_limit_negative_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=blob:limit=-1", "HEAD"],
     "invalid filter-spec 'blob:limit=-1'"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_empty__msg,
-        rl12_empty__code,
-        rl12_empty__exit,
-        rl12_empty__stdout,
-        rl12_empty__json,
-        rl12_empty__machine_lines,
-        rl12_empty__machine_json
-    ),
+    rl12_empty_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=", "HEAD"],
     "invalid filter-spec ''"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_plus_without_combine__msg,
-        rl12_plus_without_combine__code,
-        rl12_plus_without_combine__exit,
-        rl12_plus_without_combine__stdout,
-        rl12_plus_without_combine__json,
-        rl12_plus_without_combine__machine_lines,
-        rl12_plus_without_combine__machine_json
-    ),
+    rl12_plus_without_combine_refusal,
     rl_f2(),
     [
         "rev-list",
@@ -4367,45 +3519,21 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_tree_bad__msg,
-        rl12_tree_bad__code,
-        rl12_tree_bad__exit,
-        rl12_tree_bad__stdout,
-        rl12_tree_bad__json,
-        rl12_tree_bad__machine_lines,
-        rl12_tree_bad__machine_json
-    ),
+    rl12_tree_bad_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=tree:x", "HEAD"],
     "expected 'tree:<depth>'"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_tree_negative__msg,
-        rl12_tree_negative__code,
-        rl12_tree_negative__exit,
-        rl12_tree_negative__stdout,
-        rl12_tree_negative__json,
-        rl12_tree_negative__machine_lines,
-        rl12_tree_negative__machine_json
-    ),
+    rl12_tree_negative_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=tree:-1", "HEAD"],
     "expected 'tree:<depth>'"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_type_bad__msg,
-        rl12_type_bad__code,
-        rl12_type_bad__exit,
-        rl12_type_bad__stdout,
-        rl12_type_bad__json,
-        rl12_type_bad__machine_lines,
-        rl12_type_bad__machine_json
-    ),
+    rl12_type_bad_refusal,
     rl_f2(),
     [
         "rev-list",
@@ -4417,45 +3545,21 @@ rl_refusal_gates!(
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_combine_empty__msg,
-        rl12_combine_empty__code,
-        rl12_combine_empty__exit,
-        rl12_combine_empty__stdout,
-        rl12_combine_empty__json,
-        rl12_combine_empty__machine_lines,
-        rl12_combine_empty__machine_json
-    ),
+    rl12_combine_empty_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=combine:", "HEAD"],
     "expected something after combine:"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_sparse_path__msg,
-        rl12_sparse_path__code,
-        rl12_sparse_path__exit,
-        rl12_sparse_path__stdout,
-        rl12_sparse_path__json,
-        rl12_sparse_path__machine_lines,
-        rl12_sparse_path__machine_json
-    ),
+    rl12_sparse_path_refusal,
     rl_f2(),
     ["rev-list", "--objects", "--filter=sparse:path=x", "HEAD"],
     "sparse:path filters support has been dropped"
 );
 rl_refusal_gates!(
     U,
-    (
-        rl12_requires_objects__msg,
-        rl12_requires_objects__code,
-        rl12_requires_objects__exit,
-        rl12_requires_objects__stdout,
-        rl12_requires_objects__json,
-        rl12_requires_objects__machine_lines,
-        rl12_requires_objects__machine_json
-    ),
+    rl12_requires_objects_refusal,
     rl_f2(),
     ["rev-list", "--filter=blob:none", "HEAD"],
     "object filtering requires --objects"
@@ -5456,16 +4560,7 @@ fn rl_f4n() -> RlFixture {
 
 rl_refusal_gates!(
     X,
-    (
-        rl15_children__msg,
-        rl15_children__code,
-        rl15_children__exit,
-        rl15_children__stdout,
-        rl15_children__json,
-        rl15_children__machine_lines,
-        rl15_children__machine_json,
-        rl15_children__hint
-    ),
+    rl15_children_refusal,
     rl_f4(),
     [
         "rev-list",
@@ -5481,16 +4576,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     X,
-    (
-        rl15_first_parent__msg,
-        rl15_first_parent__code,
-        rl15_first_parent__exit,
-        rl15_first_parent__stdout,
-        rl15_first_parent__json,
-        rl15_first_parent__machine_lines,
-        rl15_first_parent__machine_json,
-        rl15_first_parent__hint
-    ),
+    rl15_first_parent_refusal,
     rl_f4(),
     [
         "rev-list",
@@ -5943,15 +5029,7 @@ fn rl_f5() -> RlFixture {
 
 rl_refusal_gates!(
     U,
-    (
-        rl16_no_bottom__msg,
-        rl16_no_bottom__code,
-        rl16_no_bottom__exit,
-        rl16_no_bottom__stdout,
-        rl16_no_bottom__json,
-        rl16_no_bottom__machine_lines,
-        rl16_no_bottom__machine_json
-    ),
+    rl16_no_bottom_refusal,
     rl_f5(),
     ["rev-list", "--ancestry-path", "xbc"],
     "--ancestry-path given but there are no bottom commits"
@@ -5959,15 +5037,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     E,
-    (
-        rl16_bad_commit__msg,
-        rl16_bad_commit__code,
-        rl16_bad_commit__exit,
-        rl16_bad_commit__stdout,
-        rl16_bad_commit__json,
-        rl16_bad_commit__machine_lines,
-        rl16_bad_commit__machine_json
-    ),
+    rl16_bad_commit_refusal,
     rl_f5(),
     ["rev-list", "--ancestry-path=nosuch", "A..xbc"],
     "could not get commit for --ancestry-path argument nosuch"
@@ -5975,16 +5045,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     X,
-    (
-        rl16_children_pathspec__msg,
-        rl16_children_pathspec__code,
-        rl16_children_pathspec__exit,
-        rl16_children_pathspec__stdout,
-        rl16_children_pathspec__json,
-        rl16_children_pathspec__machine_lines,
-        rl16_children_pathspec__machine_json,
-        rl16_children_pathspec__hint
-    ),
+    rl16_children_pathspec_refusal,
     rl_f4(),
     [
         "rev-list",
@@ -6000,16 +5061,7 @@ rl_refusal_gates!(
 
 rl_refusal_gates!(
     X,
-    (
-        rl16_first_parent_pathspec__msg,
-        rl16_first_parent_pathspec__code,
-        rl16_first_parent_pathspec__exit,
-        rl16_first_parent_pathspec__stdout,
-        rl16_first_parent_pathspec__json,
-        rl16_first_parent_pathspec__machine_lines,
-        rl16_first_parent_pathspec__machine_json,
-        rl16_first_parent_pathspec__hint
-    ),
+    rl16_first_parent_pathspec_refusal,
     rl_f4(),
     [
         "rev-list",
@@ -6243,15 +5295,7 @@ fn rl16_mixed_forms() {
 
 rl_refusal_gates!(
     U,
-    (
-        rl17_bitmap_z__msg,
-        rl17_bitmap_z__code,
-        rl17_bitmap_z__exit,
-        rl17_bitmap_z__stdout,
-        rl17_bitmap_z__json,
-        rl17_bitmap_z__machine_lines,
-        rl17_bitmap_z__machine_json
-    ),
+    rl17_bitmap_z_refusal,
     rl_f2(),
     ["rev-list", "-z", "--use-bitmap-index", "HEAD"],
     "-z option used with unsupported option"

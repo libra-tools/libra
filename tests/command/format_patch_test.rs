@@ -2434,18 +2434,22 @@ fn unsupported_git_options_are_classified() {
     );
 }
 
-// Each refusal gate is independently selectable; the plan also checks the
-// complete selector set so accidentally omitted assertions cannot pass a card.
 #[derive(Clone, Copy)]
-enum RefusalGate {
-    Message,
-    Code,
-    Exit,
-    Stdout,
-    Files,
-    Json,
-    Machine,
+struct FormatPatchRefusal<'a> {
+    code: &'a str,
+    category: &'a str,
+    exit: i32,
+    severity: &'a str,
+    hint: Option<&'a str>,
 }
+
+const FP_USAGE_REFUSAL: FormatPatchRefusal<'static> = FormatPatchRefusal {
+    code: "LBR-CLI-002",
+    category: "cli",
+    exit: 128,
+    severity: "fatal",
+    hint: None,
+};
 
 fn format_patch_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     use sha2::{Digest, Sha256};
@@ -2495,163 +2499,158 @@ fn format_patch_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec
     snapshot
 }
 
-fn assert_format_patch_refusal_with_exit(
-    argv: &[&str],
-    message: &str,
-    expected_exit: i32,
-    gate: RefusalGate,
+fn fp_check_no_extra_files(
+    before: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    root: &Path,
+    failures: &mut Vec<String>,
 ) {
-    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
-    let mut args = argv.to_vec();
-    match gate {
-        RefusalGate::Json => args.push("--json"),
-        RefusalGate::Machine => args.push("--machine"),
-        _ => {}
+    let after = format_patch_snapshot(root);
+    let changed: std::collections::BTreeSet<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    if !changed.is_empty() {
+        failures.push(format!("refusal changed paths: {changed:?}"));
     }
-    let output = run_libra_command(&args, repo.path());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match gate {
-        RefusalGate::Message => assert_eq!(
-            stderr.lines().next(),
-            Some(format!("fatal: {message}").as_str())
-        ),
-        RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
-        RefusalGate::Exit => assert_eq!(output.status.code(), Some(expected_exit), "{stderr}"),
-        RefusalGate::Stdout => assert!(
-            output.stdout.is_empty(),
-            "unexpected stdout: {:?}",
-            output.stdout
-        ),
-        RefusalGate::Files => {
-            let before = before.expect("captured snapshot");
-            let after = format_patch_snapshot(repo.path());
-            let changed: std::collections::BTreeSet<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|path| before.get(*path) != after.get(*path))
-                .collect();
-            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+}
+
+fn fp_collect_refusal_gates(
+    argv: &[&str],
+    setup: impl Fn() -> (tempfile::TempDir, String),
+    run: impl Fn(&[&str], &Path) -> std::process::Output,
+    expected: FormatPatchRefusal<'_>,
+    check_sentinels: impl Fn(&Path, &mut Vec<String>),
+    failures: &mut Vec<String>,
+) {
+    let (repo, message) = setup();
+    let before = format_patch_snapshot(repo.path());
+    let out = run(argv, repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = format!("{}: {message}", expected.severity);
+    if stderr.lines().next() != Some(first.as_str()) {
+        failures.push(format!("expected first stderr line {first:?}: {stderr}"));
+    }
+    if stderr.lines().nth(1).unwrap_or("") != format!("Error-Code: {}", expected.code) {
+        failures.push(format!("expected error code {}: {stderr}", expected.code));
+    }
+    if out.status.code() != Some(expected.exit) {
+        failures.push(format!(
+            "expected exit {}, got {:?}: {stderr}",
+            expected.exit,
+            out.status.code()
+        ));
+    }
+    if !out.stdout.is_empty() {
+        failures.push(format!("expected empty stdout, got {:?}", out.stdout));
+    }
+    if let Some(hint) = expected.hint {
+        let expected_line = format!("Hint: {hint}");
+        if stderr.lines().filter(|line| *line == expected_line).count() != 1 {
+            failures.push(format!("expected one {expected_line:?} line: {stderr}"));
         }
-        RefusalGate::Json | RefusalGate::Machine => {
-            if matches!(gate, RefusalGate::Machine) {
-                assert_eq!(
-                    stderr.lines().count(),
-                    1,
-                    "machine error must be one JSON line"
-                );
-            }
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("structured error");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
-                    "exit_code": expected_exit, "severity": "fatal", "message": message,
-                })
-            );
+    }
+    fp_check_no_extra_files(&before, repo.path(), failures);
+    check_sentinels(repo.path(), failures);
+    for mode in ["--json", "--machine"] {
+        let (repo, message) = setup();
+        let mut args = argv.to_vec();
+        args.push(mode);
+        let out = run(&args, repo.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if mode == "--machine" && stderr.lines().count() != 1 {
+            failures.push(format!("expected one {mode} stderr line: {stderr}"));
+        }
+        let mut expected_json = serde_json::json!({
+            "ok": false, "error_code": expected.code, "category": expected.category,
+            "exit_code": expected.exit, "severity": expected.severity, "message": message,
+        });
+        if let Some(hint) = expected.hint {
+            expected_json["hints"] = serde_json::json!([hint]);
+        }
+        match serde_json::from_slice::<serde_json::Value>(&out.stderr) {
+            Ok(value) if value == expected_json => {}
+            Ok(value) => failures.push(format!("{mode}: expected {expected_json}, got {value}")),
+            Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
         }
     }
 }
 
-fn assert_format_patch_refusal(argv: &[&str], message: &str, gate: RefusalGate) {
-    assert_format_patch_refusal_with_exit(argv, message, 128, gate);
+fn assert_format_patch_refusal_with_exit(argv: &[&str], message: &str, expected_exit: i32) {
+    let mut failures: Vec<String> = Vec::new();
+    fp_collect_refusal_gates(
+        argv,
+        || {
+            (
+                repo_with_patch_subjects(&["3", "4", "rename"]),
+                message.to_owned(),
+            )
+        },
+        run_libra_command,
+        FormatPatchRefusal {
+            exit: expected_exit,
+            ..FP_USAGE_REFUSAL
+        },
+        |_, _| {},
+        &mut failures,
+    );
+    if !failures.is_empty() {
+        panic!(
+            "format-patch refusal gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 macro_rules! refusal_gates_with_exit {
-    ($args:expr, $message:expr, $exit:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_format_patch_refusal_with_exit($args, $message, $exit, RefusalGate::$gate);
-            }
-        )+
+    ($args:expr, $message:expr, $exit:expr; $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_format_patch_refusal_with_exit($args, $message, $exit);
+        }
     };
 }
 
 macro_rules! refusal_gates {
-    ($args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_format_patch_refusal($args, $message, RefusalGate::$gate);
-            }
-        )+
+    ($args:expr, $message:expr; $test:ident $(,)?) => {
+        refusal_gates_with_exit!($args, $message, 128; $test);
     };
 }
 
 refusal_gates!(
     &["format-patch", "--rfc", "-k", "-1", "--stdout"],
     "options '--subject-prefix/--rfc' and '-k' cannot be used together";
-    fp03_rfc_k__msg => Message,
-    fp03_rfc_k__code => Code,
-    fp03_rfc_k__exit => Exit,
-    fp03_rfc_k__stdout => Stdout,
-    fp03_rfc_k__fs => Files,
-    fp03_rfc_k__json => Json,
-    fp03_rfc_k__machine => Machine,
+    fp03_rfc_k_refusal,
 );
 
 refusal_gates!(
     &["format-patch", "-k", "--rfc=WIP", "-1", "--stdout"],
     "options '--subject-prefix/--rfc' and '-k' cannot be used together";
-    fp03_k_rfc_wip__msg => Message,
-    fp03_k_rfc_wip__code => Code,
-    fp03_k_rfc_wip__exit => Exit,
-    fp03_k_rfc_wip__stdout => Stdout,
-    fp03_k_rfc_wip__fs => Files,
-    fp03_k_rfc_wip__json => Json,
-    fp03_k_rfc_wip__machine => Machine,
+    fp03_k_rfc_wip_refusal,
 );
 
 refusal_gates!(
     &["format-patch", "--rfc=-(WIP)", "-k", "-1", "--stdout"],
     "options '--subject-prefix/--rfc' and '-k' cannot be used together";
-    fp03_dash_rfc_k__msg => Message,
-    fp03_dash_rfc_k__code => Code,
-    fp03_dash_rfc_k__exit => Exit,
-    fp03_dash_rfc_k__stdout => Stdout,
-    fp03_dash_rfc_k__fs => Files,
-    fp03_dash_rfc_k__json => Json,
-    fp03_dash_rfc_k__machine => Machine,
+    fp03_dash_rfc_k_refusal,
 );
 
 refusal_gates!(
     &["format-patch", "--subject-prefix=X", "-k", "-1", "--stdout"],
     "options '--subject-prefix/--rfc' and '-k' cannot be used together";
-    fp03_prefix_k__msg => Message,
-    fp03_prefix_k__code => Code,
-    fp03_prefix_k__exit => Exit,
-    fp03_prefix_k__stdout => Stdout,
-    fp03_prefix_k__fs => Files,
-    fp03_prefix_k__json => Json,
-    fp03_prefix_k__machine => Machine,
+    fp03_prefix_k_refusal,
 );
 
 refusal_gates!(
     &["format-patch", "--subject-prefix=", "-k", "-1", "--stdout"],
     "options '--subject-prefix/--rfc' and '-k' cannot be used together";
-    fp03_empty_prefix_k__msg => Message,
-    fp03_empty_prefix_k__code => Code,
-    fp03_empty_prefix_k__exit => Exit,
-    fp03_empty_prefix_k__stdout => Stdout,
-    fp03_empty_prefix_k__fs => Files,
-    fp03_empty_prefix_k__json => Json,
-    fp03_empty_prefix_k__machine => Machine,
+    fp03_empty_prefix_k_refusal,
 );
 
 refusal_gates!(
     &["format-patch", "-n", "-k", "-1", "--stdout"],
     "options '-n' and '-k' cannot be used together";
-    fp03_numbered_k__msg => Message,
-    fp03_numbered_k__code => Code,
-    fp03_numbered_k__exit => Exit,
-    fp03_numbered_k__stdout => Stdout,
-    fp03_numbered_k__fs => Files,
-    fp03_numbered_k__json => Json,
-    fp03_numbered_k__machine => Machine,
+    fp03_numbered_k_refusal,
 );
 
 #[test]
@@ -2973,13 +2972,7 @@ refusal_gates_with_exit!(
     &["format-patch", "-Mfoo", "-1", "--stdout"],
     "invalid argument to find-renames: 'foo'",
     129;
-    fp06_bad_threshold__msg => Message,
-    fp06_bad_threshold__code => Code,
-    fp06_bad_threshold__exit => Exit,
-    fp06_bad_threshold__stdout => Stdout,
-    fp06_bad_threshold__fs => Files,
-    fp06_bad_threshold__json => Json,
-    fp06_bad_threshold__machine => Machine,
+    fp06_bad_threshold_refusal,
 );
 
 // ---------------------------------------------------------------------------
@@ -9189,65 +9182,37 @@ fn fp13_cover_flag_after_no() {
 }
 
 // issues/529 FP-09: --stdout and -o are mutually exclusive; --stdout is silent.
-fn assert_fp09_refusal(argv: &[&str], sentinel: bool, gate: RefusalGate, message: &str) {
-    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-    if sentinel {
-        fs::create_dir_all(repo.path().join("d")).unwrap();
-        fs::write(repo.path().join("d/keep"), "keep\n").unwrap();
-    }
-    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
-    let mut args = argv.to_vec();
-    match gate {
-        RefusalGate::Json => args.push("--json"),
-        RefusalGate::Machine => args.push("--machine"),
-        _ => {}
-    }
-    let output = run_libra_command(&args, repo.path());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match gate {
-        RefusalGate::Message => assert_eq!(
-            stderr.lines().next(),
-            Some(format!("fatal: {message}").as_str())
-        ),
-        RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
-        RefusalGate::Exit => assert_eq!(output.status.code(), Some(128), "{stderr}"),
-        RefusalGate::Stdout => assert!(output.stdout.is_empty()),
-        RefusalGate::Files => {
-            let before = before.expect("snapshot");
-            let after = format_patch_snapshot(repo.path());
-            let changed: std::collections::BTreeSet<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|path| before.get(*path) != after.get(*path))
-                .collect();
-            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
-        }
-        RefusalGate::Json | RefusalGate::Machine => {
-            if matches!(gate, RefusalGate::Machine) {
-                assert_eq!(stderr.lines().count(), 1);
+fn assert_fp09_refusal(argv: &[&str], sentinel: bool, message: &str) {
+    let mut failures: Vec<String> = Vec::new();
+    fp_collect_refusal_gates(
+        argv,
+        || {
+            let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+            if sentinel {
+                fs::create_dir_all(repo.path().join("d")).expect("seed output directory");
+                fs::write(repo.path().join("d/keep"), "keep\n").expect("seed output sentinel");
             }
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("structured error");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
-                    "exit_code": 128, "severity": "fatal", "message": message,
-                })
-            );
-        }
+            (repo, message.to_owned())
+        },
+        run_libra_command,
+        FP_USAGE_REFUSAL,
+        |_, _| {},
+        &mut failures,
+    );
+    if !failures.is_empty() {
+        panic!(
+            "format-patch output directory refusal gates failed:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
 macro_rules! fp09_refusal_gates {
-    ($sentinel:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_fp09_refusal($args, $sentinel, RefusalGate::$gate, $message);
-            }
-        )+
+    ($sentinel:expr, $args:expr, $message:expr; $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_fp09_refusal($args, $sentinel, $message);
+        }
     };
 }
 
@@ -9255,49 +9220,25 @@ fp09_refusal_gates!(
     false,
     &["format-patch", "--stdout", "-o", "d", "-1"],
     "options '--stdout' and '--output-directory' cannot be used together";
-    fp09_stdout_then_dir_absent__msg => Message,
-    fp09_stdout_then_dir_absent__code => Code,
-    fp09_stdout_then_dir_absent__exit => Exit,
-    fp09_stdout_then_dir_absent__stdout => Stdout,
-    fp09_stdout_then_dir_absent__fs => Files,
-    fp09_stdout_then_dir_absent__json => Json,
-    fp09_stdout_then_dir_absent__machine => Machine,
+    fp09_stdout_then_dir_absent_refusal,
 );
 fp09_refusal_gates!(
     true,
     &["format-patch", "--stdout", "-o", "d", "-1"],
     "options '--stdout' and '--output-directory' cannot be used together";
-    fp09_stdout_then_dir_sentinel__msg => Message,
-    fp09_stdout_then_dir_sentinel__code => Code,
-    fp09_stdout_then_dir_sentinel__exit => Exit,
-    fp09_stdout_then_dir_sentinel__stdout => Stdout,
-    fp09_stdout_then_dir_sentinel__fs => Files,
-    fp09_stdout_then_dir_sentinel__json => Json,
-    fp09_stdout_then_dir_sentinel__machine => Machine,
+    fp09_stdout_then_dir_sentinel_refusal,
 );
 fp09_refusal_gates!(
     false,
     &["format-patch", "-o", "d", "--stdout", "-1"],
     "options '--stdout' and '--output-directory' cannot be used together";
-    fp09_dir_then_stdout_absent__msg => Message,
-    fp09_dir_then_stdout_absent__code => Code,
-    fp09_dir_then_stdout_absent__exit => Exit,
-    fp09_dir_then_stdout_absent__stdout => Stdout,
-    fp09_dir_then_stdout_absent__fs => Files,
-    fp09_dir_then_stdout_absent__json => Json,
-    fp09_dir_then_stdout_absent__machine => Machine,
+    fp09_dir_then_stdout_absent_refusal,
 );
 fp09_refusal_gates!(
     true,
     &["format-patch", "-o", "d", "--stdout", "-1"],
     "options '--stdout' and '--output-directory' cannot be used together";
-    fp09_dir_then_stdout_sentinel__msg => Message,
-    fp09_dir_then_stdout_sentinel__code => Code,
-    fp09_dir_then_stdout_sentinel__exit => Exit,
-    fp09_dir_then_stdout_sentinel__stdout => Stdout,
-    fp09_dir_then_stdout_sentinel__fs => Files,
-    fp09_dir_then_stdout_sentinel__json => Json,
-    fp09_dir_then_stdout_sentinel__machine => Machine,
+    fp09_dir_then_stdout_sentinel_refusal,
 );
 
 #[test]
@@ -9447,157 +9388,105 @@ enum Fp08ErrorKind {
     Io,
 }
 
-fn assert_fp08_refusal(
-    argv: &[&str],
-    fixture: Fp08Fixture,
-    kind: Fp08ErrorKind,
-    gate: RefusalGate,
-    message: &str,
-) {
-    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-    let expected_message = match fixture {
-        Fp08Fixture::Absent => message.to_string(),
-        Fp08Fixture::SentinelFile => {
-            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
-            message.to_string()
-        }
-        Fp08Fixture::SentinelFileAndDir => {
-            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
-            fs::create_dir_all(repo.path().join("d")).expect("seed sentinel d");
-            fs::write(repo.path().join("d/keep"), "sentinel").expect("seed d/keep");
-            message.to_string()
-        }
-        Fp08Fixture::SentinelDir => {
-            fs::create_dir_all(repo.path().join("f")).expect("seed sentinel-dir f");
-            fs::write(repo.path().join("f/keep"), "sentinel").expect("seed f/keep");
-            message.to_string()
-        }
-        Fp08Fixture::FailBeforeReplace => {
-            let stdout_probe = run_libra_command(&["format-patch", "-1", "--stdout"], repo.path());
-            assert_cli_success(&stdout_probe, "probe staged byte length");
-            let expected_len = stdout_probe.stdout.len();
-            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
-            format!(
-                "could not write 'f': LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE failpoint after staging {expected_len} bytes"
-            )
-        }
-    };
-
-    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
-    let mut args = argv.to_vec();
-    match gate {
-        RefusalGate::Json => args.push("--json"),
-        RefusalGate::Machine => args.push("--machine"),
-        _ => {}
+fn fp_check_sentinel(path: &Path, failures: &mut Vec<String>) {
+    match fs::read_to_string(path) {
+        Ok(value) if value == "sentinel" => {}
+        Ok(value) => failures.push(format!("sentinel {} changed: {value:?}", path.display())),
+        Err(err) => failures.push(format!("could not read sentinel {}: {err}", path.display())),
     }
+}
 
-    let output = if matches!(fixture, Fp08Fixture::FailBeforeReplace) {
-        run_libra_command_with_env(
-            &args,
-            repo.path(),
-            &[
-                ("LIBRA_TEST", "1"),
-                ("LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE", "1"),
-            ],
-        )
-    } else {
-        run_libra_command(&args, repo.path())
+fn assert_fp08_refusal(argv: &[&str], fixture: Fp08Fixture, kind: Fp08ErrorKind, message: &str) {
+    let mut failures: Vec<String> = Vec::new();
+    let expected = match kind {
+        Fp08ErrorKind::Usage => FP_USAGE_REFUSAL,
+        Fp08ErrorKind::Io => FormatPatchRefusal {
+            code: "LBR-IO-002",
+            category: "io",
+            ..FP_USAGE_REFUSAL
+        },
     };
-
-    let (expected_code, expected_category, expected_exit) = match kind {
-        Fp08ErrorKind::Usage => ("LBR-CLI-002", "cli", 128),
-        Fp08ErrorKind::Io => ("LBR-IO-002", "io", 128),
-    };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match gate {
-        RefusalGate::Message => assert_eq!(
-            stderr.lines().next(),
-            Some(format!("fatal: {expected_message}").as_str()),
-            "stderr: {stderr}"
-        ),
-        RefusalGate::Code => assert_eq!(
-            stderr.lines().nth(1),
-            Some(format!("Error-Code: {expected_code}").as_str()),
-            "stderr: {stderr}"
-        ),
-        RefusalGate::Exit => {
-            assert_eq!(output.status.code(), Some(expected_exit), "{stderr}");
-        }
-        RefusalGate::Stdout => assert!(
-            output.stdout.is_empty(),
-            "unexpected stdout: {:?}",
-            output.stdout
-        ),
-        RefusalGate::Files => {
-            let before = before.expect("captured snapshot");
-            let after = format_patch_snapshot(repo.path());
-            let changed: std::collections::BTreeSet<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|path| before.get(*path) != after.get(*path))
-                .collect();
-            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
-            match fixture {
-                Fp08Fixture::SentinelDir => {
-                    assert!(repo.path().join("f").is_dir());
-                    assert_eq!(
-                        fs::read_to_string(repo.path().join("f/keep")).unwrap(),
-                        "sentinel"
-                    );
-                }
-                Fp08Fixture::SentinelFile | Fp08Fixture::FailBeforeReplace => {
-                    assert_eq!(
-                        fs::read_to_string(repo.path().join("f")).unwrap(),
-                        "sentinel"
-                    );
+    fp_collect_refusal_gates(
+        argv,
+        || {
+            let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+            let expected_message = match fixture {
+                Fp08Fixture::Absent => message.to_string(),
+                Fp08Fixture::SentinelFile => {
+                    fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+                    message.to_string()
                 }
                 Fp08Fixture::SentinelFileAndDir => {
-                    assert_eq!(
-                        fs::read_to_string(repo.path().join("f")).unwrap(),
-                        "sentinel"
-                    );
-                    assert_eq!(
-                        fs::read_to_string(repo.path().join("d/keep")).unwrap(),
-                        "sentinel"
-                    );
+                    fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+                    fs::create_dir_all(repo.path().join("d")).expect("seed sentinel d");
+                    fs::write(repo.path().join("d/keep"), "sentinel").expect("seed d/keep");
+                    message.to_string()
                 }
-                Fp08Fixture::Absent => {}
+                Fp08Fixture::SentinelDir => {
+                    fs::create_dir_all(repo.path().join("f")).expect("seed sentinel-dir f");
+                    fs::write(repo.path().join("f/keep"), "sentinel").expect("seed f/keep");
+                    message.to_string()
+                }
+                Fp08Fixture::FailBeforeReplace => {
+                    let stdout_probe =
+                        run_libra_command(&["format-patch", "-1", "--stdout"], repo.path());
+                    assert_cli_success(&stdout_probe, "probe staged byte length");
+                    let expected_len = stdout_probe.stdout.len();
+                    fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+                    format!(
+                        "could not write 'f': LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE failpoint after staging {expected_len} bytes"
+                    )
+                }
+            };
+            (repo, expected_message)
+        },
+        |args, root| {
+            if matches!(fixture, Fp08Fixture::FailBeforeReplace) {
+                run_libra_command_with_env(
+                    args,
+                    root,
+                    &[
+                        ("LIBRA_TEST", "1"),
+                        ("LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE", "1"),
+                    ],
+                )
+            } else {
+                run_libra_command(args, root)
             }
-        }
-        RefusalGate::Json | RefusalGate::Machine => {
-            if matches!(gate, RefusalGate::Machine) {
-                assert_eq!(
-                    stderr.lines().count(),
-                    1,
-                    "machine error must be one JSON line: {stderr}"
-                );
+        },
+        expected,
+        |root, failures| match fixture {
+            Fp08Fixture::SentinelDir => {
+                if !root.join("f").is_dir() {
+                    failures.push("sentinel f is no longer a directory".into());
+                }
+                fp_check_sentinel(&root.join("f/keep"), failures);
             }
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("structured error");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": expected_code,
-                    "category": expected_category,
-                    "exit_code": expected_exit,
-                    "severity": "fatal",
-                    "message": expected_message,
-                })
-            );
-        }
+            Fp08Fixture::SentinelFile | Fp08Fixture::FailBeforeReplace => {
+                fp_check_sentinel(&root.join("f"), failures);
+            }
+            Fp08Fixture::SentinelFileAndDir => {
+                fp_check_sentinel(&root.join("f"), failures);
+                fp_check_sentinel(&root.join("d/keep"), failures);
+            }
+            Fp08Fixture::Absent => {}
+        },
+        &mut failures,
+    );
+    if !failures.is_empty() {
+        panic!(
+            "format-patch output refusal gates failed:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
 macro_rules! fp08_refusal_gates {
-    ($fixture:expr, $kind:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_fp08_refusal($args, $fixture, $kind, RefusalGate::$gate, $message);
-            }
-        )+
+    ($fixture:expr, $kind:expr, $args:expr, $message:expr; $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_fp08_refusal($args, $fixture, $kind, $message);
+        }
     };
 }
 
@@ -9606,13 +9495,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Io,
     &["format-patch", "--output=sub/f", "-1"],
     "could not open 'sub/f' for writing: No such file or directory";
-    fp08_output_missing_parent__msg => Message,
-    fp08_output_missing_parent__code => Code,
-    fp08_output_missing_parent__exit => Exit,
-    fp08_output_missing_parent__stdout => Stdout,
-    fp08_output_missing_parent__fs => Files,
-    fp08_output_missing_parent__json => Json,
-    fp08_output_missing_parent__machine => Machine,
+    fp08_output_missing_parent_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9620,13 +9503,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--stdout", "--output=f", "-1"],
     "options '--stdout' and '--output' cannot be used together";
-    fp08_stdout_then_output_absent__msg => Message,
-    fp08_stdout_then_output_absent__code => Code,
-    fp08_stdout_then_output_absent__exit => Exit,
-    fp08_stdout_then_output_absent__stdout => Stdout,
-    fp08_stdout_then_output_absent__fs => Files,
-    fp08_stdout_then_output_absent__json => Json,
-    fp08_stdout_then_output_absent__machine => Machine,
+    fp08_stdout_then_output_absent_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9634,13 +9511,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--stdout", "--output=f", "-1"],
     "options '--stdout' and '--output' cannot be used together";
-    fp08_stdout_then_output_sentinel__msg => Message,
-    fp08_stdout_then_output_sentinel__code => Code,
-    fp08_stdout_then_output_sentinel__exit => Exit,
-    fp08_stdout_then_output_sentinel__stdout => Stdout,
-    fp08_stdout_then_output_sentinel__fs => Files,
-    fp08_stdout_then_output_sentinel__json => Json,
-    fp08_stdout_then_output_sentinel__machine => Machine,
+    fp08_stdout_then_output_sentinel_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9648,13 +9519,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--output=f", "--stdout", "-1"],
     "options '--stdout' and '--output' cannot be used together";
-    fp08_output_then_stdout_absent__msg => Message,
-    fp08_output_then_stdout_absent__code => Code,
-    fp08_output_then_stdout_absent__exit => Exit,
-    fp08_output_then_stdout_absent__stdout => Stdout,
-    fp08_output_then_stdout_absent__fs => Files,
-    fp08_output_then_stdout_absent__json => Json,
-    fp08_output_then_stdout_absent__machine => Machine,
+    fp08_output_then_stdout_absent_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9662,13 +9527,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--output=f", "--stdout", "-1"],
     "options '--stdout' and '--output' cannot be used together";
-    fp08_output_then_stdout_sentinel__msg => Message,
-    fp08_output_then_stdout_sentinel__code => Code,
-    fp08_output_then_stdout_sentinel__exit => Exit,
-    fp08_output_then_stdout_sentinel__stdout => Stdout,
-    fp08_output_then_stdout_sentinel__fs => Files,
-    fp08_output_then_stdout_sentinel__json => Json,
-    fp08_output_then_stdout_sentinel__machine => Machine,
+    fp08_output_then_stdout_sentinel_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9676,13 +9535,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--output=f", "-o", "d", "-1"],
     "options '--output' and '--output-directory' cannot be used together";
-    fp08_output_then_dir_absent__msg => Message,
-    fp08_output_then_dir_absent__code => Code,
-    fp08_output_then_dir_absent__exit => Exit,
-    fp08_output_then_dir_absent__stdout => Stdout,
-    fp08_output_then_dir_absent__fs => Files,
-    fp08_output_then_dir_absent__json => Json,
-    fp08_output_then_dir_absent__machine => Machine,
+    fp08_output_then_dir_absent_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9690,13 +9543,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "--output=f", "-o", "d", "-1"],
     "options '--output' and '--output-directory' cannot be used together";
-    fp08_output_then_dir_sentinel__msg => Message,
-    fp08_output_then_dir_sentinel__code => Code,
-    fp08_output_then_dir_sentinel__exit => Exit,
-    fp08_output_then_dir_sentinel__stdout => Stdout,
-    fp08_output_then_dir_sentinel__fs => Files,
-    fp08_output_then_dir_sentinel__json => Json,
-    fp08_output_then_dir_sentinel__machine => Machine,
+    fp08_output_then_dir_sentinel_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9704,13 +9551,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "-o", "d", "--output=f", "-1"],
     "options '--output' and '--output-directory' cannot be used together";
-    fp08_dir_then_output_absent__msg => Message,
-    fp08_dir_then_output_absent__code => Code,
-    fp08_dir_then_output_absent__exit => Exit,
-    fp08_dir_then_output_absent__stdout => Stdout,
-    fp08_dir_then_output_absent__fs => Files,
-    fp08_dir_then_output_absent__json => Json,
-    fp08_dir_then_output_absent__machine => Machine,
+    fp08_dir_then_output_absent_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9718,13 +9559,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Usage,
     &["format-patch", "-o", "d", "--output=f", "-1"],
     "options '--output' and '--output-directory' cannot be used together";
-    fp08_dir_then_output_sentinel__msg => Message,
-    fp08_dir_then_output_sentinel__code => Code,
-    fp08_dir_then_output_sentinel__exit => Exit,
-    fp08_dir_then_output_sentinel__stdout => Stdout,
-    fp08_dir_then_output_sentinel__fs => Files,
-    fp08_dir_then_output_sentinel__json => Json,
-    fp08_dir_then_output_sentinel__machine => Machine,
+    fp08_dir_then_output_sentinel_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9732,13 +9567,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Io,
     &["format-patch", "--output=f", "-1"],
     "could not open 'f' for writing: Is a directory";
-    fp08_output_replace_fails__msg => Message,
-    fp08_output_replace_fails__code => Code,
-    fp08_output_replace_fails__exit => Exit,
-    fp08_output_replace_fails__stdout => Stdout,
-    fp08_output_replace_fails__fs => Files,
-    fp08_output_replace_fails__json => Json,
-    fp08_output_replace_fails__machine => Machine,
+    fp08_output_replace_fails_refusal,
 );
 
 fp08_refusal_gates!(
@@ -9746,13 +9575,7 @@ fp08_refusal_gates!(
     Fp08ErrorKind::Io,
     &["format-patch", "--output=f", "-1"],
     "";
-    fp08_output_fail_before_replace__msg => Message,
-    fp08_output_fail_before_replace__code => Code,
-    fp08_output_fail_before_replace__exit => Exit,
-    fp08_output_fail_before_replace__stdout => Stdout,
-    fp08_output_fail_before_replace__fs => Files,
-    fp08_output_fail_before_replace__json => Json,
-    fp08_output_fail_before_replace__machine => Machine,
+    fp08_output_fail_before_replace_refusal,
 );
 
 // ---------------------------------------------------------------------------
@@ -9993,188 +9816,86 @@ fn ignore_if_in_upstream_tag_t4014_4() {
 // issues/529 FP-10: cover letter tri-state & interdiff/range-diff preconditions
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum Fp10XGate {
-    Message,
-    Code,
-    Exit,
-    Stdout,
-    Files,
-    Json,
-    Machine,
-    Hint,
-}
-
-fn assert_fp10_config_refusal(
-    config_values: &[&str],
-    argv: &[&str],
-    message: &str,
-    gate: RefusalGate,
-) {
+fn assert_fp10_config_refusal(config_values: &[&str], argv: &[&str], message: &str) {
+    let mut failures: Vec<String> = Vec::new();
     for value in config_values {
-        let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-        assert_cli_success(
-            &run_libra_command(&["config", "set", "format.coverLetter", value], repo.path()),
-            &format!("configure format.coverLetter={value}"),
+        let mut config_failures = Vec::new();
+        fp_collect_refusal_gates(
+            argv,
+            || {
+                let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+                assert_cli_success(
+                    &run_libra_command(
+                        &["config", "set", "format.coverLetter", value],
+                        repo.path(),
+                    ),
+                    &format!("configure format.coverLetter={value}"),
+                );
+                (repo, message.to_owned())
+            },
+            run_libra_command,
+            FP_USAGE_REFUSAL,
+            |_, _| {},
+            &mut config_failures,
         );
-        let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
-        let mut args = argv.to_vec();
-        match gate {
-            RefusalGate::Json => args.push("--json"),
-            RefusalGate::Machine => args.push("--machine"),
-            _ => {}
-        }
-        let output = run_libra_command(&args, repo.path());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        match gate {
-            RefusalGate::Message => assert_eq!(
-                stderr.lines().next(),
-                Some(format!("fatal: {message}").as_str()),
-                "format.coverLetter={value}"
-            ),
-            RefusalGate::Code => assert_eq!(
-                stderr.lines().nth(1),
-                Some("Error-Code: LBR-CLI-002"),
-                "format.coverLetter={value}"
-            ),
-            RefusalGate::Exit => assert_eq!(
-                output.status.code(),
-                Some(128),
-                "format.coverLetter={value}: {stderr}"
-            ),
-            RefusalGate::Stdout => assert!(
-                output.stdout.is_empty(),
-                "format.coverLetter={value}: unexpected stdout: {:?}",
-                output.stdout
-            ),
-            RefusalGate::Files => {
-                let before = before.expect("captured snapshot");
-                let after = format_patch_snapshot(repo.path());
-                let changed: std::collections::BTreeSet<_> = before
-                    .keys()
-                    .chain(after.keys())
-                    .filter(|path| before.get(*path) != after.get(*path))
-                    .collect();
-                assert!(
-                    changed.is_empty(),
-                    "format.coverLetter={value}: refusal changed paths: {changed:?}"
-                );
-            }
-            RefusalGate::Json | RefusalGate::Machine => {
-                if matches!(gate, RefusalGate::Machine) {
-                    assert_eq!(
-                        stderr.lines().count(),
-                        1,
-                        "format.coverLetter={value}: machine error must be one JSON line"
-                    );
-                }
-                let actual: serde_json::Value =
-                    serde_json::from_slice(&output.stderr).expect("structured error");
-                assert_eq!(
-                    actual,
-                    serde_json::json!({
-                        "ok": false,
-                        "error_code": "LBR-CLI-002",
-                        "category": "cli",
-                        "exit_code": 128,
-                        "severity": "fatal",
-                        "message": message,
-                    }),
-                    "format.coverLetter={value}"
-                );
-            }
-        }
+        failures.extend(
+            config_failures
+                .into_iter()
+                .map(|failure| format!("format.coverLetter={value}: {failure}")),
+        );
+    }
+    if !failures.is_empty() {
+        panic!(
+            "format-patch cover letter config gates failed:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
-fn assert_fp10_x_refusal(argv: &[&str], message: &str, hint: &str, gate: Fp10XGate) {
-    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-    let before = matches!(gate, Fp10XGate::Files).then(|| format_patch_snapshot(repo.path()));
-    let mut args = argv.to_vec();
-    match gate {
-        Fp10XGate::Json => args.push("--json"),
-        Fp10XGate::Machine => args.push("--machine"),
-        _ => {}
-    }
-    let output = run_libra_command(&args, repo.path());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match gate {
-        Fp10XGate::Message => assert_eq!(
-            stderr.lines().next(),
-            Some(format!("error: {message}").as_str())
-        ),
-        Fp10XGate::Code => assert_eq!(
-            stderr.lines().nth(1),
-            Some("Error-Code: LBR-UNSUPPORTED-001")
-        ),
-        Fp10XGate::Exit => assert_eq!(output.status.code(), Some(128), "{stderr}"),
-        Fp10XGate::Stdout => assert!(
-            output.stdout.is_empty(),
-            "unexpected stdout: {:?}",
-            output.stdout
-        ),
-        Fp10XGate::Files => {
-            let before = before.expect("captured snapshot");
-            let after = format_patch_snapshot(repo.path());
-            let changed: std::collections::BTreeSet<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|path| before.get(*path) != after.get(*path))
-                .collect();
-            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
-        }
-        Fp10XGate::Hint => {
-            let expected = format!("Hint: {hint}");
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(matches, 1, "expected exact hint line in stderr:\n{stderr}");
-        }
-        Fp10XGate::Json | Fp10XGate::Machine => {
-            if matches!(gate, Fp10XGate::Machine) {
-                assert_eq!(
-                    stderr.lines().count(),
-                    1,
-                    "machine error must be one JSON line"
-                );
-            }
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("structured error");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": "LBR-UNSUPPORTED-001",
-                    "category": "internal",
-                    "exit_code": 128,
-                    "severity": "error",
-                    "message": message,
-                    "hints": [hint],
-                })
-            );
-        }
+fn assert_fp10_x_refusal(argv: &[&str], message: &str, hint: &str) {
+    let mut failures: Vec<String> = Vec::new();
+    fp_collect_refusal_gates(
+        argv,
+        || {
+            (
+                repo_with_patch_subjects(&["3", "4", "rename"]),
+                message.to_owned(),
+            )
+        },
+        run_libra_command,
+        FormatPatchRefusal {
+            code: "LBR-UNSUPPORTED-001",
+            category: "internal",
+            exit: 128,
+            severity: "error",
+            hint: Some(hint),
+        },
+        |_, _| {},
+        &mut failures,
+    );
+    if !failures.is_empty() {
+        panic!(
+            "format-patch unsupported cover letter gates failed:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
 macro_rules! fp10_config_refusal_gates {
-    ($values:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_fp10_config_refusal($values, $args, $message, RefusalGate::$gate);
-            }
-        )+
+    ($values:expr, $args:expr, $message:expr; $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_fp10_config_refusal($values, $args, $message);
+        }
     };
 }
 
 macro_rules! fp10_x_refusal_gates {
-    ($args:expr, $message:expr, $hint:expr; $($name:ident => $gate:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_fp10_x_refusal($args, $message, $hint, Fp10XGate::$gate);
-            }
-        )+
+    ($args:expr, $message:expr, $hint:expr; $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_fp10_x_refusal($args, $message, $hint);
+        }
     };
 }
 
@@ -10360,13 +10081,7 @@ refusal_gates!(
         "--stdout",
     ],
     "--interdiff requires --cover-letter or single patch";
-    fp10_interdiff_needs_cover__msg => Message,
-    fp10_interdiff_needs_cover__code => Code,
-    fp10_interdiff_needs_cover__exit => Exit,
-    fp10_interdiff_needs_cover__stdout => Stdout,
-    fp10_interdiff_needs_cover__fs => Files,
-    fp10_interdiff_needs_cover__json => Json,
-    fp10_interdiff_needs_cover__machine => Machine,
+    fp10_interdiff_needs_cover_refusal,
 );
 
 refusal_gates!(
@@ -10378,40 +10093,21 @@ refusal_gates!(
         "--stdout",
     ],
     "--range-diff requires --cover-letter or single patch";
-    fp10_range_diff_needs_cover__msg => Message,
-    fp10_range_diff_needs_cover__code => Code,
-    fp10_range_diff_needs_cover__exit => Exit,
-    fp10_range_diff_needs_cover__stdout => Stdout,
-    fp10_range_diff_needs_cover__fs => Files,
-    fp10_range_diff_needs_cover__json => Json,
-    fp10_range_diff_needs_cover__machine => Machine,
+    fp10_range_diff_needs_cover_refusal,
 );
 
 fp10_config_refusal_gates!(
     &["no", "false", "off", "0"],
     &["format-patch", "--interdiff=HEAD~1", "-2", "-v23", "--stdout"],
     "--interdiff requires --cover-letter or single patch";
-    fp10_config_no_interdiff_needs_cover__msg => Message,
-    fp10_config_no_interdiff_needs_cover__code => Code,
-    fp10_config_no_interdiff_needs_cover__exit => Exit,
-    fp10_config_no_interdiff_needs_cover__stdout => Stdout,
-    fp10_config_no_interdiff_needs_cover__fs => Files,
-    fp10_config_no_interdiff_needs_cover__json => Json,
-    fp10_config_no_interdiff_needs_cover__machine => Machine,
+    fp10_config_no_interdiff_needs_cover_refusal,
 );
 
 fp10_x_refusal_gates!(
     &["format-patch", "--range-diff=HEAD~1", "-2", "--stdout"],
     "format-patch --range-diff is not supported",
     "see https://github.com/libra-tools/libra/issues/898";
-    fp10_range_diff_implied_cover__msg => Message,
-    fp10_range_diff_implied_cover__code => Code,
-    fp10_range_diff_implied_cover__exit => Exit,
-    fp10_range_diff_implied_cover__stdout => Stdout,
-    fp10_range_diff_implied_cover__fs => Files,
-    fp10_range_diff_implied_cover__json => Json,
-    fp10_range_diff_implied_cover__machine => Machine,
-    fp10_range_diff_implied_cover__hint => Hint,
+    fp10_range_diff_implied_cover_refusal,
 );
 
 // Real `--interdiff` rendering already shipped via FPG-19 / FPG-34 (#898);
@@ -10679,98 +10375,50 @@ fn assert_fp11_f_refusal(
     env: &[(&str, &str)],
     argv: &[&str],
     message: &str,
-    gate: RefusalGate,
 ) {
-    let repo = fp11_repo();
-    for key in unset_keys {
-        assert_cli_success(
-            &run_libra_command(&["config", "--unset", key], repo.path()),
-            &format!("unset {key}"),
-        );
-    }
-    for (key, value) in set_config {
-        assert_cli_success(
-            &run_libra_command(&["config", key, value], repo.path()),
-            &format!("set {key}={value}"),
-        );
-    }
-    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
-    let mut args = argv.to_vec();
-    match gate {
-        RefusalGate::Json => args.push("--json"),
-        RefusalGate::Machine => args.push("--machine"),
-        _ => {}
-    }
-    let output = run_libra_command_with_env(&args, repo.path(), env);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    match gate {
-        RefusalGate::Message => assert_eq!(
-            stderr.lines().next(),
-            Some(format!("fatal: {message}").as_str()),
-            "stderr:\n{stderr}"
-        ),
-        RefusalGate::Code => assert_eq!(
-            stderr.lines().nth(1),
-            Some("Error-Code: LBR-CLI-003"),
-            "stderr:\n{stderr}"
-        ),
-        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
-        RefusalGate::Stdout => assert!(
-            output.stdout.is_empty(),
-            "unexpected stdout: {:?}",
-            output.stdout
-        ),
-        RefusalGate::Files => {
-            let before = before.expect("captured snapshot");
-            let after = format_patch_snapshot(repo.path());
-            let changed: std::collections::BTreeSet<_> = before
-                .keys()
-                .chain(after.keys())
-                .filter(|path| before.get(*path) != after.get(*path))
-                .collect();
-            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
-        }
-        RefusalGate::Json | RefusalGate::Machine => {
-            if matches!(gate, RefusalGate::Machine) {
-                assert_eq!(
-                    stderr.lines().count(),
-                    1,
-                    "machine error must be one JSON line"
+    let mut failures: Vec<String> = Vec::new();
+    fp_collect_refusal_gates(
+        argv,
+        || {
+            let repo = fp11_repo();
+            for key in unset_keys {
+                assert_cli_success(
+                    &run_libra_command(&["config", "--unset", key], repo.path()),
+                    &format!("unset {key}"),
                 );
             }
-            let actual: serde_json::Value =
-                serde_json::from_slice(&output.stderr).expect("structured error");
-            assert_eq!(
-                actual,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": "LBR-CLI-003",
-                    "category": "cli",
-                    "exit_code": 129,
-                    "severity": "fatal",
-                    "message": message,
-                })
-            );
-        }
+            for (key, value) in set_config {
+                assert_cli_success(
+                    &run_libra_command(&["config", key, value], repo.path()),
+                    &format!("set {key}={value}"),
+                );
+            }
+            (repo, message.to_owned())
+        },
+        |args, root| run_libra_command_with_env(args, root, env),
+        FormatPatchRefusal {
+            code: "LBR-CLI-003",
+            exit: 129,
+            ..FP_USAGE_REFUSAL
+        },
+        |_, _| {},
+        &mut failures,
+    );
+    if !failures.is_empty() {
+        panic!(
+            "format-patch identity refusal gates failed:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
 macro_rules! fp11_f_refusal_gates {
-    (
-        unset: $unset:expr,
-        config: $config:expr,
-        env: $env:expr,
-        args: $args:expr,
-        msg: $message:expr;
-        $($name:ident => $gate:ident),+ $(,)?
-    ) => {
-        $(
-            #[test]
-            #[allow(non_snake_case)]
-            fn $name() {
-                assert_fp11_f_refusal($unset, $config, $env, $args, $message, RefusalGate::$gate);
-            }
-        )+
+    (unset: $unset:expr, config: $config:expr, env: $env:expr, args: $args:expr, msg: $message:expr;
+        $test:ident $(,)?) => {
+        #[test]
+        fn $test() {
+            assert_fp11_f_refusal($unset, $config, $env, $args, $message);
+        }
     };
 }
 
@@ -10780,13 +10428,7 @@ fp11_f_refusal_gates!(
     env: &[],
     args: &["format-patch", "-s", "-1", "--stdout"],
     msg: "identity unknown: user.name and user.email are not configured";
-    fp11_no_identity__msg => Message,
-    fp11_no_identity__code => Code,
-    fp11_no_identity__exit => Exit,
-    fp11_no_identity__stdout => Stdout,
-    fp11_no_identity__fs => Files,
-    fp11_no_identity__json => Json,
-    fp11_no_identity__machine => Machine,
+    fp11_no_identity_refusal,
 );
 
 fp11_f_refusal_gates!(
@@ -10795,13 +10437,7 @@ fp11_f_refusal_gates!(
     env: &[("GIT_COMMITTER_NAME", "")],
     args: &["format-patch", "-s", "-1", "--stdout"],
     msg: "empty ident name (for <t@e>) not allowed";
-    fp11_empty_env_name__msg => Message,
-    fp11_empty_env_name__code => Code,
-    fp11_empty_env_name__exit => Exit,
-    fp11_empty_env_name__stdout => Stdout,
-    fp11_empty_env_name__fs => Files,
-    fp11_empty_env_name__json => Json,
-    fp11_empty_env_name__machine => Machine,
+    fp11_empty_env_name_refusal,
 );
 
 fp11_f_refusal_gates!(
@@ -10810,13 +10446,7 @@ fp11_f_refusal_gates!(
     env: &[("EMAIL", "mail@x")],
     args: &["format-patch", "-s", "-1", "--stdout"],
     msg: "no email was given and auto-detection is disabled";
-    fp11_config_only_blocks_email_env__msg => Message,
-    fp11_config_only_blocks_email_env__code => Code,
-    fp11_config_only_blocks_email_env__exit => Exit,
-    fp11_config_only_blocks_email_env__stdout => Stdout,
-    fp11_config_only_blocks_email_env__fs => Files,
-    fp11_config_only_blocks_email_env__json => Json,
-    fp11_config_only_blocks_email_env__machine => Machine,
+    fp11_config_only_blocks_email_env_refusal,
 );
 
 // ---------------------------------------------------------------------------

@@ -2897,1056 +2897,206 @@ fn pl_state_snapshot(
     }
 }
 
-#[allow(unused_macros)]
+fn pl_check_refusal_code(
+    out: &std::process::Output,
+    code: &str,
+    exit: i32,
+    failures: &mut Vec<String>,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let code_line = format!("Error-Code: {code}");
+    if stderr.lines().filter(|line| *line == code_line).count() != 1 {
+        failures.push(format!("expected one {code_line:?} line: {stderr}"));
+    }
+    if out.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {stderr}",
+            out.status.code()
+        ));
+    }
+}
+
+fn pl_check_empty_stdout(out: &std::process::Output, failures: &mut Vec<String>) {
+    if !out.stdout.is_empty() {
+        failures.push(format!(
+            "expected empty stdout, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        ));
+    }
+}
+
+fn pl_run_unchanged(
+    env: &PlEnv,
+    repo: &Path,
+    argv: &[&str],
+    heads_only: bool,
+    sentinel_ref: Option<&str>,
+    failures: &mut Vec<String>,
+) -> std::process::Output {
+    let before = pl_state_snapshot(env, repo, heads_only, sentinel_ref);
+    let out = env.run(repo, argv);
+    let after = pl_state_snapshot(env, repo, heads_only, sentinel_ref);
+    if after != before {
+        failures.push(format!(
+            "pull refusal changed repo state: {before:?} -> {after:?}"
+        ));
+    }
+    out
+}
+
+fn pl_check_structured_refusal(
+    env: &PlEnv,
+    repo: &Path,
+    mode: &str,
+    argv: &[&str],
+    expected: &serde_json::Value,
+    failures: &mut Vec<String>,
+) {
+    let mut args = vec![mode];
+    args.extend_from_slice(argv);
+    let out = env.run(repo, &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let actual = if mode == "--machine" {
+        if stderr.lines().count() != 1 {
+            failures.push(format!("expected one {mode} stderr line: {stderr}"));
+        }
+        serde_json::from_str::<serde_json::Value>(stderr.lines().next().unwrap_or(""))
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&out.stderr)
+    };
+    match actual {
+        Ok(value) if value == *expected => {}
+        Ok(value) => failures.push(format!("{mode}: expected {expected}, got {value}")),
+        Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+    }
+}
+
+fn pl_check_refusal_first_line(
+    out: &std::process::Output,
+    first_line: &str,
+    code: &str,
+    exit: i32,
+    failures: &mut Vec<String>,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.lines().next() != Some(first_line) {
+        failures.push(format!(
+            "expected first stderr line {first_line:?}: {stderr}"
+        ));
+    }
+    if stderr.lines().nth(1).unwrap_or("") != format!("Error-Code: {code}") {
+        failures.push(format!(
+            "expected second stderr line Error-Code: {code}: {stderr}"
+        ));
+    }
+    if out.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {stderr}",
+            out.status.code()
+        ));
+    }
+    pl_check_empty_stdout(out, failures);
+}
+
 macro_rules! pull_refusal_gates {
-    (
-        r,
-        names = [$code_fn:ident, $exit_fn:ident, $stdout_fn:ident, $state_fn:ident],
-        setup = $setup:expr,
-        argv = $argv:expr,
-        code = $code:expr,
-        exit = $exit:expr
-    ) => {
+    (r, names = $test:ident, setup = $setup:expr, argv = $argv:expr, code = $code:expr, exit = $exit:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
             let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Error-Code: {}", $code);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one `{expected}` line in stderr:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some($exit),
-                "expected exit {}, stderr:\n{}",
-                $exit,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, true, None);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, true, None);
-            assert_eq!(
-                after, before,
-                "R-type refusal must leave repo state unchanged"
-            );
+            let out = pl_run_unchanged(&env, &repo, $argv, true, None, &mut failures);
+            pl_check_refusal_code(&out, $code, $exit, &mut failures);
+            pl_check_empty_stdout(&out, &mut failures);
+            if !failures.is_empty() {
+                panic!("pull refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
-    (
-        d,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $state_sentinel_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident,
-            $hint_fn:ident
-        ],
-        setup = $setup:expr,
-        setup_sentinel = $setup_sentinel:expr,
-        sentinel_ref = $sentinel_ref:expr,
-        argv = $argv:expr,
-        msg = $msg:expr,
-        hint = $hint:expr
-    ) => {
+    (m, names = $test:ident, setup = $setup:expr, argv = $argv:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first,
-                format!("error: {}", $msg),
-                "unexpected first stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second,
-                "Error-Code: LBR-REPO-003",
-                "unexpected second stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "expected exit 128, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "D-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_sentinel_fn() {
-            let (env, repo) = ($setup_sentinel)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "D-type refusal must leave sentinel ref and repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {}", $hint);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one `{expected}` line in stderr:\n{stderr}"
-            );
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            let (env, repo, message) = ($setup)();
+            let out = pl_run_unchanged(&env, &repo, $argv, true, None, &mut failures);
+            pl_check_refusal_first_line(&out, &format!("error: {message}"), "LBR-REPO-003", 128, &mut failures);
+            for mode in ["--json", "--machine"] {
+                let (env, repo, message) = ($setup)();
+                let expected = serde_json::json!({
+                    "ok": false, "error_code": "LBR-REPO-003", "category": "repo",
+                    "exit_code": 128, "severity": "error", "message": message,
+                    "details": { "phase": "merge" },
+                });
+                pl_check_structured_refusal(&env, &repo, mode, $argv, &expected, &mut failures);
+            }
+            if !failures.is_empty() {
+                panic!("pull merge refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
-    (
-        u,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $state_sentinel_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident
-        ],
-        setup = $setup:expr,
-        setup_sentinel = $setup_sentinel:expr,
-        sentinel_ref = $sentinel_ref:expr,
-        argv = $argv:expr,
-        msg = $msg:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first,
-                format!("error: {}", $msg),
-                "unexpected first stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second,
-                "Error-Code: LBR-CLI-002",
-                "unexpected second stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(129),
-                "expected exit 129, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "U-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_sentinel_fn() {
-            let (env, repo) = ($setup_sentinel)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "U-type refusal must leave sentinel ref and repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": "error",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-CLI-002",
-                "category": "cli",
-                "exit_code": 129,
-                "severity": "error",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
+    ($kind:ident, names = $test:ident, setup = $setup:expr, setup_sentinel = $sentinel_setup:expr,
+        sentinel_ref = $sentinel:expr, argv = $argv:expr, msg = $msg:expr $(, hint = $hint:expr)?) => {
+        pull_refusal_gates!(@family $kind, $test, $setup, $sentinel_setup, $sentinel, $argv, $msg $(, $hint)?);
     };
-    (
-        x,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $state_sentinel_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident,
-            $hint_fn:ident
-        ],
-        setup = $setup:expr,
-        setup_sentinel = $setup_sentinel:expr,
-        sentinel_ref = $sentinel_ref:expr,
-        argv = $argv:expr,
-        msg = $msg:expr,
-        hint = $hint:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first,
-                format!("error: {}", $msg),
-                "unexpected first stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second,
-                "Error-Code: LBR-UNSUPPORTED-001",
-                "unexpected second stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "expected exit 128, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "X-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_sentinel_fn() {
-            let (env, repo) = ($setup_sentinel)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "X-type refusal must leave sentinel ref and repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected = format!("Hint: {}", $hint);
-            let matches = stderr.lines().filter(|line| *line == expected).count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one `{expected}` line in stderr:\n{stderr}"
-            );
-        }
+    (@family d, $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr, $msg:expr, $hint:expr) => {
+        pull_refusal_gates!(@structured $test, $setup, $sentinel_setup, $sentinel, $argv, $msg,
+            "LBR-REPO-003", "repo", 128, "error", false, $hint);
     };
-    (
-        s,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $state_sentinel_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident
-        ],
-        setup = $setup:expr,
-        setup_sentinel = $setup_sentinel:expr,
-        sentinel_ref = $sentinel_ref:expr,
-        argv = $argv:expr,
-        msg = $msg:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first,
-                format!("fatal: {}", $msg),
-                "unexpected first stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second,
-                "Error-Code: LBR-REPO-003",
-                "unexpected second stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "expected exit 128, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "S-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_sentinel_fn() {
-            let (env, repo) = ($setup_sentinel)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "S-type refusal must leave sentinel ref and repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
+    (@family u, $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr, $msg:expr) => {
+        pull_refusal_gates!(@structured $test, $setup, $sentinel_setup, $sentinel, $argv, $msg,
+            "LBR-CLI-002", "cli", 129, "error", false);
     };
-    (
-        a,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $state_sentinel_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident
-        ],
-        setup = $setup:expr,
-        setup_sentinel = $setup_sentinel:expr,
-        sentinel_ref = $sentinel_ref:expr,
-        argv = $argv:expr,
-        msg = $msg:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr
-                .lines()
-                .take_while(|line| !line.starts_with("Error-Code:"))
-                .collect();
-            let expected: Vec<&str> = $msg.lines().collect();
-            assert_eq!(lines, expected, "unexpected A-type block in stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let matches = stderr
-                .lines()
-                .filter(|line| *line == "Error-Code: LBR-REPO-003")
-                .count();
-            assert_eq!(
-                matches, 1,
-                "expected exactly one `Error-Code: LBR-REPO-003` line in stderr:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "expected exit 128, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "A-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_sentinel_fn() {
-            let (env, repo) = ($setup_sentinel)();
-            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
-            assert_eq!(
-                after, before,
-                "A-type refusal must leave sentinel ref and repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": $msg,
-            });
-            assert_eq!(parsed, expected);
-        }
+    (@family x, $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr, $msg:expr, $hint:expr) => {
+        pull_refusal_gates!(@structured $test, $setup, $sentinel_setup, $sentinel, $argv, $msg,
+            "LBR-UNSUPPORTED-001", "internal", 128, "error", false, $hint);
     };
-    (
-        m,
-        names = [
-            $msg_fn:ident,
-            $code_fn:ident,
-            $exit_fn:ident,
-            $stdout_fn:ident,
-            $state_fn:ident,
-            $json_fn:ident,
-            $machine_lines_fn:ident,
-            $machine_json_fn:ident
-        ],
-        setup = $setup:expr,
-        argv = $argv:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let (env, repo, expected_msg) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(
-                first,
-                format!("error: {expected_msg}"),
-                "unexpected first stderr line:\n{stderr}"
-            );
-        }
+    (@family s, $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr, $msg:expr) => {
+        pull_refusal_gates!(@structured $test, $setup, $sentinel_setup, $sentinel, $argv, $msg,
+            "LBR-REPO-003", "repo", 128, "fatal", false);
+    };
+    (@family a, $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr, $msg:expr) => {
+        pull_refusal_gates!(@structured $test, $setup, $sentinel_setup, $sentinel, $argv, $msg,
+            "LBR-REPO-003", "repo", 128, "error", true);
+    };
 
+    (@structured $test:ident, $setup:expr, $sentinel_setup:expr, $sentinel:expr, $argv:expr,
+        $msg:expr, $code:expr, $category:expr, $exit:expr, $severity:expr, $block:expr $(, $hint:expr)?) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo, _expected_msg) = ($setup)();
-            let out = env.run(&repo, $argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(
-                second,
-                "Error-Code: LBR-REPO-003",
-                "unexpected second stderr line:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo, _expected_msg) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "expected exit 128, stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo, _expected_msg) = ($setup)();
-            let out = env.run(&repo, $argv);
-            assert!(
-                out.stdout.is_empty(),
-                "expected 0-byte stdout, got:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
-            let (env, repo, _expected_msg) = ($setup)();
-            let before = pl_state_snapshot(&env, &repo, true, None);
-            let _out = env.run(&repo, $argv);
-            let after = pl_state_snapshot(&env, &repo, true, None);
-            assert_eq!(
-                after, before,
-                "M-type refusal must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let (env, repo, expected_msg) = ($setup)();
-            let mut json_argv = vec!["--json"];
-            json_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &json_argv);
-            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
-                |e| {
-                    panic!(
-                        "invalid --json stderr ({e}): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                },
-            );
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            let (env, repo) = ($setup)();
+            let out = pl_run_unchanged(&env, &repo, $argv, false, $sentinel, &mut failures);
+            if $block {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let actual = stderr.lines().take_while(|line| !line.starts_with("Error-Code:"));
+                if !actual.eq($msg.lines()) {
+                    failures.push(format!("expected stderr block {:?}: {stderr}", $msg));
+                }
+                pl_check_refusal_code(&out, $code, $exit, &mut failures);
+                pl_check_empty_stdout(&out, &mut failures);
+            } else {
+                pl_check_refusal_first_line(&out, &format!("{}: {}", $severity, $msg), $code, $exit, &mut failures);
+            }
+            $(
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let hint_line = format!("Hint: {}", $hint);
+                if stderr.lines().filter(|line| *line == hint_line).count() != 1 {
+                    failures.push(format!("expected one {hint_line:?} line: {stderr}"));
+                }
+            )?
+            let (env, repo) = ($sentinel_setup)();
+            pl_run_unchanged(&env, &repo, $argv, false, $sentinel, &mut failures);
             let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": expected_msg,
-                "details": { "phase": "merge" },
+                "ok": false, "error_code": $code, "category": $category, "exit_code": $exit,
+                "severity": $severity, "message": $msg
+                $(, "hints": [$hint])?
             });
-            assert_eq!(parsed, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let (env, repo, _expected_msg) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr.lines().count(),
-                1,
-                "expected single-line --machine stderr, got:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let (env, repo, expected_msg) = ($setup)();
-            let mut machine_argv = vec!["--machine"];
-            machine_argv.extend_from_slice($argv);
-            let out = env.run(&repo, &machine_argv);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let line = stderr.lines().next().unwrap_or("");
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-REPO-003",
-                "category": "repo",
-                "exit_code": 128,
-                "severity": "error",
-                "message": expected_msg,
-                "details": { "phase": "merge" },
-            });
-            assert_eq!(parsed, expected);
+            for mode in ["--json", "--machine"] {
+                let (env, repo) = ($setup)();
+                pl_check_structured_refusal(&env, &repo, mode, $argv, &expected, &mut failures);
+            }
+            if !failures.is_empty() {
+                panic!("pull refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
@@ -4059,29 +3209,17 @@ fn pl01_anonymous_rebase_hook_arg() {
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn pl01_rebase_conflict__code() {
+fn pl01_rebase_conflict_refusal() {
     let f1c = PlFixtureF1::new_conflict();
     let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let matches = stderr
-        .lines()
-        .filter(|line| *line == "Error-Code: LBR-CONFLICT-001")
-        .count();
-    assert_eq!(matches, 1, "expected LBR-CONFLICT-001 in stderr:\n{stderr}");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl01_rebase_conflict__exit() {
-    let f1c = PlFixtureF1::new_conflict();
-    let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let mut failures: Vec<String> = Vec::new();
+    pl_check_refusal_code(&out, "LBR-CONFLICT-001", 128, &mut failures);
+    if !failures.is_empty() {
+        panic!(
+            "pull rebase conflict gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 #[test]
@@ -4182,12 +3320,7 @@ fn pl02_ff_only_then_no_ff_merges() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl02_ff_only_rebase_diverged__code,
-        pl02_ff_only_rebase_diverged__exit,
-        pl02_ff_only_rebase_diverged__stdout,
-        pl02_ff_only_rebase_diverged__state
-    ],
+    names = pl02_ff_only_rebase_diverged_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -4199,12 +3332,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl02_rebase_ff_only_diverged__code,
-        pl02_rebase_ff_only_diverged__exit,
-        pl02_rebase_ff_only_diverged__stdout,
-        pl02_rebase_ff_only_diverged__state
-    ],
+    names = pl02_rebase_ff_only_diverged_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -4288,12 +3416,7 @@ fn pl03_commit_then_rebase_rebases() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl03_cfg_rebase_and_ff_only_diverged__code,
-        pl03_cfg_rebase_and_ff_only_diverged__exit,
-        pl03_cfg_rebase_and_ff_only_diverged__stdout,
-        pl03_cfg_rebase_and_ff_only_diverged__state
-    ],
+    names = pl03_cfg_rebase_and_ff_only_diverged_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
@@ -4430,18 +3553,7 @@ fn pl15_setup_f1_c0_sentinel() -> PlFixtureF1 {
 
 pull_refusal_gates!(
     d,
-    names = [
-        pl15_dirty_unstaged__msg,
-        pl15_dirty_unstaged__code,
-        pl15_dirty_unstaged__exit,
-        pl15_dirty_unstaged__stdout,
-        pl15_dirty_unstaged__state,
-        pl15_dirty_unstaged__state_sentinel,
-        pl15_dirty_unstaged__json,
-        pl15_dirty_unstaged__machine_lines,
-        pl15_dirty_unstaged__machine_json,
-        pl15_dirty_unstaged__hint
-    ],
+    names = pl15_dirty_unstaged_refusal,
     setup = || {
         let f1 = PlFixtureF1::from_c0();
         fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
@@ -4460,18 +3572,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     d,
-    names = [
-        pl15_dirty_index__msg,
-        pl15_dirty_index__code,
-        pl15_dirty_index__exit,
-        pl15_dirty_index__stdout,
-        pl15_dirty_index__state,
-        pl15_dirty_index__state_sentinel,
-        pl15_dirty_index__json,
-        pl15_dirty_index__machine_lines,
-        pl15_dirty_index__machine_json,
-        pl15_dirty_index__hint
-    ],
+    names = pl15_dirty_index_refusal,
     setup = || {
         let f1 = PlFixtureF1::from_c0();
         fs::write(f1.repo.join("n.txt"), "staged\n").expect("write n.txt");
@@ -4492,18 +3593,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     d,
-    names = [
-        pl15_dirty_unstaged_ff_only__msg,
-        pl15_dirty_unstaged_ff_only__code,
-        pl15_dirty_unstaged_ff_only__exit,
-        pl15_dirty_unstaged_ff_only__stdout,
-        pl15_dirty_unstaged_ff_only__state,
-        pl15_dirty_unstaged_ff_only__state_sentinel,
-        pl15_dirty_unstaged_ff_only__json,
-        pl15_dirty_unstaged_ff_only__machine_lines,
-        pl15_dirty_unstaged_ff_only__machine_json,
-        pl15_dirty_unstaged_ff_only__hint
-    ],
+    names = pl15_dirty_unstaged_ff_only_refusal,
     setup = || {
         let f1 = PlFixtureF1::from_c0();
         fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
@@ -4522,18 +3612,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     d,
-    names = [
-        pl15_dirty_cfg_rebase__msg,
-        pl15_dirty_cfg_rebase__code,
-        pl15_dirty_cfg_rebase__exit,
-        pl15_dirty_cfg_rebase__stdout,
-        pl15_dirty_cfg_rebase__state,
-        pl15_dirty_cfg_rebase__state_sentinel,
-        pl15_dirty_cfg_rebase__json,
-        pl15_dirty_cfg_rebase__machine_lines,
-        pl15_dirty_cfg_rebase__machine_json,
-        pl15_dirty_cfg_rebase__hint
-    ],
+    names = pl15_dirty_cfg_rebase_refusal,
     setup = || {
         let f1 = PlFixtureF1::from_c0();
         f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
@@ -4654,17 +3733,7 @@ fn pl04_short_rtrue_rebases() {
 
 pull_refusal_gates!(
     u,
-    names = [
-        pl04_invalid__msg,
-        pl04_invalid__code,
-        pl04_invalid__exit,
-        pl04_invalid__stdout,
-        pl04_invalid__state,
-        pl04_invalid__state_sentinel,
-        pl04_invalid__json,
-        pl04_invalid__machine_lines,
-        pl04_invalid__machine_json
-    ],
+    names = pl04_invalid_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -4705,12 +3774,7 @@ fn pl04_cfg_capital_merges__msg() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl04_cfg_capital_merges__code,
-        pl04_cfg_capital_merges__exit,
-        pl04_cfg_capital_merges__stdout,
-        pl04_cfg_capital_merges__state
-    ],
+    names = pl04_cfg_capital_merges_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         f1.env.ok(&f1.repo, &["config", "pull.rebase", "Merges"]);
@@ -4904,17 +3968,7 @@ fn pl05_fetch_witness_control() {
 
 pull_refusal_gates!(
     s,
-    names = [
-        pl05_unborn_staged__msg,
-        pl05_unborn_staged__code,
-        pl05_unborn_staged__exit,
-        pl05_unborn_staged__stdout,
-        pl05_unborn_staged__state,
-        pl05_unborn_staged__state_sentinel,
-        pl05_unborn_staged__json,
-        pl05_unborn_staged__machine_lines,
-        pl05_unborn_staged__machine_json
-    ],
+    names = pl05_unborn_staged_refusal,
     setup = || {
         let (env, child, _) = pl05_setup_staged();
         (env, child)
@@ -4939,17 +3993,7 @@ fn pl05_unborn_staged__no_fetch() {
 
 pull_refusal_gates!(
     s,
-    names = [
-        pl05_unborn_staged_ff_only__msg,
-        pl05_unborn_staged_ff_only__code,
-        pl05_unborn_staged_ff_only__exit,
-        pl05_unborn_staged_ff_only__stdout,
-        pl05_unborn_staged_ff_only__state,
-        pl05_unborn_staged_ff_only__state_sentinel,
-        pl05_unborn_staged_ff_only__json,
-        pl05_unborn_staged_ff_only__machine_lines,
-        pl05_unborn_staged_ff_only__machine_json
-    ],
+    names = pl05_unborn_staged_ff_only_refusal,
     setup = || {
         let (env, child, _) = pl05_setup_staged();
         (env, child)
@@ -5463,17 +4507,7 @@ fn pl08_rebase_ignores_log() {
 
 pull_refusal_gates!(
     u,
-    names = [
-        pl08_log_invalid__msg,
-        pl08_log_invalid__code,
-        pl08_log_invalid__exit,
-        pl08_log_invalid__stdout,
-        pl08_log_invalid__state,
-        pl08_log_invalid__state_sentinel,
-        pl08_log_invalid__json,
-        pl08_log_invalid__machine_lines,
-        pl08_log_invalid__machine_json
-    ],
+    names = pl08_log_invalid_refusal,
     setup = || {
         let f4 = PlFixtureF4::new();
         (f4.env, f4.repo)
@@ -5500,12 +4534,7 @@ fn pl08_cfg_merge_log_invalid__msg() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl08_cfg_merge_log_invalid__code,
-        pl08_cfg_merge_log_invalid__exit,
-        pl08_cfg_merge_log_invalid__stdout,
-        pl08_cfg_merge_log_invalid__state
-    ],
+    names = pl08_cfg_merge_log_invalid_refusal,
     setup = || {
         let f4 = PlFixtureF4::new();
         f4.env.ok(&f4.repo, &["config", "merge.log", "bogus"]);
@@ -5533,57 +4562,26 @@ fn pl08_cfg_merge_log_invalid_with_no_log__exit() {
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn pl08_cfg_merge_log_read_failure__code() {
-    let f4 = PlFixtureF4::new();
-    let out = f4.env.run_with_env(
-        &f4.repo,
+fn pl08_cfg_merge_log_read_failure() {
+    let fixture = PlFixtureF4::new();
+    let out = fixture.env.run_with_env(
+        &fixture.repo,
         &["pull", "--no-rebase", ".", "side"],
         &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
     );
+    let mut failures: Vec<String> = Vec::new();
+    pl_check_refusal_code(&out, "LBR-IO-001", 128, &mut failures);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr
-            .lines()
-            .filter(|l| *l == "Error-Code: LBR-IO-001")
-            .count(),
-        1,
-        "stderr:\n{stderr}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl08_cfg_merge_log_read_failure__exit() {
-    let f4 = PlFixtureF4::new();
-    let out = f4.env.run_with_env(
-        &f4.repo,
-        &["pull", "--no-rebase", ".", "side"],
-        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl08_cfg_merge_log_read_failure__msg() {
-    let f4 = PlFixtureF4::new();
-    let out = f4.env.run_with_env(
-        &f4.repo,
-        &["pull", "--no-rebase", ".", "side"],
-        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.log")],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        "fatal: failed to read config 'merge.log': injected failpoint",
-        "stderr:\n{stderr}"
-    );
+    if stderr.lines().next() != Some("fatal: failed to read config 'merge.log': injected failpoint")
+    {
+        failures.push(format!("expected config failpoint message: {stderr}"));
+    }
+    if !failures.is_empty() {
+        panic!(
+            "pull config failpoint gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 #[test]
@@ -5836,16 +4834,7 @@ fn pl09_rebase_ff_signed_no_warning() {
 
 pull_refusal_gates!(
     m,
-    names = [
-        pl09_unsigned_flag__msg,
-        pl09_unsigned_flag__code,
-        pl09_unsigned_flag__exit,
-        pl09_unsigned_flag__stdout,
-        pl09_unsigned_flag__state,
-        pl09_unsigned_flag__json,
-        pl09_unsigned_flag__machine_lines,
-        pl09_unsigned_flag__machine_json
-    ],
+    names = pl09_unsigned_flag_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         let msg = format!("commit {} does not have a GPG signature", f5.c1);
@@ -5856,16 +4845,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     m,
-    names = [
-        pl09_unsigned_config__msg,
-        pl09_unsigned_config__code,
-        pl09_unsigned_config__exit,
-        pl09_unsigned_config__stdout,
-        pl09_unsigned_config__state,
-        pl09_unsigned_config__json,
-        pl09_unsigned_config__machine_lines,
-        pl09_unsigned_config__machine_json
-    ],
+    names = pl09_unsigned_config_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         f5.env
@@ -5878,16 +4858,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     m,
-    names = [
-        pl09_bad_signature__msg,
-        pl09_bad_signature__code,
-        pl09_bad_signature__exit,
-        pl09_bad_signature__stdout,
-        pl09_bad_signature__state,
-        pl09_bad_signature__json,
-        pl09_bad_signature__machine_lines,
-        pl09_bad_signature__machine_json
-    ],
+    names = pl09_bad_signature_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         let msg = format!("commit {} has a bad GPG signature", f5.s1x);
@@ -5898,16 +4869,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     m,
-    names = [
-        pl09_rebase_ff_unsigned__msg,
-        pl09_rebase_ff_unsigned__code,
-        pl09_rebase_ff_unsigned__exit,
-        pl09_rebase_ff_unsigned__stdout,
-        pl09_rebase_ff_unsigned__state,
-        pl09_rebase_ff_unsigned__json,
-        pl09_rebase_ff_unsigned__machine_lines,
-        pl09_rebase_ff_unsigned__machine_json
-    ],
+    names = pl09_rebase_ff_unsigned_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         let msg = format!("commit {} does not have a GPG signature", f5.c1);
@@ -5918,16 +4880,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     m,
-    names = [
-        pl09_rebase_ff_config_unsigned__msg,
-        pl09_rebase_ff_config_unsigned__code,
-        pl09_rebase_ff_config_unsigned__exit,
-        pl09_rebase_ff_config_unsigned__stdout,
-        pl09_rebase_ff_config_unsigned__state,
-        pl09_rebase_ff_config_unsigned__json,
-        pl09_rebase_ff_config_unsigned__machine_lines,
-        pl09_rebase_ff_config_unsigned__machine_json
-    ],
+    names = pl09_rebase_ff_config_unsigned_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         f5.env
@@ -5955,12 +4908,7 @@ fn pl09_cfg_verify_invalid__msg() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl09_cfg_verify_invalid__code,
-        pl09_cfg_verify_invalid__exit,
-        pl09_cfg_verify_invalid__stdout,
-        pl09_cfg_verify_invalid__state
-    ],
+    names = pl09_cfg_verify_invalid_refusal,
     setup = || {
         let f5 = PlFixtureF5::from_c0();
         f5.env
@@ -5990,57 +4938,27 @@ fn pl09_cfg_verify_invalid_with_override__exit() {
 }
 
 #[test]
-#[allow(non_snake_case)]
-fn pl09_cfg_verify_read_failure__code() {
-    let f5 = PlFixtureF5::from_c0();
-    let out = f5.env.run_with_env(
-        &f5.repo,
+fn pl09_cfg_verify_read_failure() {
+    let fixture = PlFixtureF5::from_c0();
+    let out = fixture.env.run_with_env(
+        &fixture.repo,
         &["pull", ".", "side"],
         &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
     );
+    let mut failures: Vec<String> = Vec::new();
+    pl_check_refusal_code(&out, "LBR-IO-001", 128, &mut failures);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr
-            .lines()
-            .filter(|l| *l == "Error-Code: LBR-IO-001")
-            .count(),
-        1,
-        "stderr:\n{stderr}"
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl09_cfg_verify_read_failure__exit() {
-    let f5 = PlFixtureF5::from_c0();
-    let out = f5.env.run_with_env(
-        &f5.repo,
-        &["pull", ".", "side"],
-        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl09_cfg_verify_read_failure__msg() {
-    let f5 = PlFixtureF5::from_c0();
-    let out = f5.env.run_with_env(
-        &f5.repo,
-        &["pull", ".", "side"],
-        &[("LIBRA_TEST_PULL_FAIL_CONFIG_READ", "merge.verifySignatures")],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        "fatal: failed to read config 'merge.verifySignatures': injected failpoint",
-        "stderr:\n{stderr}"
-    );
+    if stderr.lines().next()
+        != Some("fatal: failed to read config 'merge.verifySignatures': injected failpoint")
+    {
+        failures.push(format!("expected config failpoint message: {stderr}"));
+    }
+    if !failures.is_empty() {
+        panic!(
+            "pull config failpoint gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 #[test]
@@ -6192,12 +5110,7 @@ fn pl10_configured_remote_unchanged() {
 
 pull_refusal_gates!(
     r,
-    names = [
-        pl10_empty_remote__code,
-        pl10_empty_remote__exit,
-        pl10_empty_remote__stdout,
-        pl10_empty_remote__state
-    ],
+    names = pl10_empty_remote_refusal,
     setup = || {
         let f2 = PlFixtureF2::new();
         let empty = f2.env.root.join("empty");
@@ -6353,17 +5266,7 @@ fn pl11_branch_json_branch_name() {
 
 pull_refusal_gates!(
     a,
-    names = [
-        pl11_bare__msg,
-        pl11_bare__code,
-        pl11_bare__exit,
-        pl11_bare__stdout,
-        pl11_bare__state,
-        pl11_bare__state_sentinel,
-        pl11_bare__json,
-        pl11_bare__machine_lines,
-        pl11_bare__machine_json
-    ],
+    names = pl11_bare_refusal,
     setup = || {
         let f2 = pl11_setup_detached();
         (f2.env, f2.d)
@@ -6380,17 +5283,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     a,
-    names = [
-        pl11_bare_rebase__msg,
-        pl11_bare_rebase__code,
-        pl11_bare_rebase__exit,
-        pl11_bare_rebase__stdout,
-        pl11_bare_rebase__state,
-        pl11_bare_rebase__state_sentinel,
-        pl11_bare_rebase__json,
-        pl11_bare_rebase__machine_lines,
-        pl11_bare_rebase__machine_json
-    ],
+    names = pl11_bare_rebase_refusal,
     setup = || {
         let f2 = pl11_setup_detached();
         (f2.env, f2.d)
@@ -6407,17 +5300,7 @@ pull_refusal_gates!(
 
 pull_refusal_gates!(
     a,
-    names = [
-        pl11_configured_remote__msg,
-        pl11_configured_remote__code,
-        pl11_configured_remote__exit,
-        pl11_configured_remote__stdout,
-        pl11_configured_remote__state,
-        pl11_configured_remote__state_sentinel,
-        pl11_configured_remote__json,
-        pl11_configured_remote__machine_lines,
-        pl11_configured_remote__machine_json
-    ],
+    names = pl11_configured_remote_refusal,
     setup = pl11_setup_detached_unfetched_origin,
     setup_sentinel = || {
         let f2 = pl11_setup_detached();
@@ -6909,116 +5792,41 @@ fn pl13_noisy_editor_human_inherits() {
 }
 
 macro_rules! pl13_fail_editor_gates {
-    (
-        names = [$code_fn:ident, $exit_fn:ident, $stdout_fn:ident, $state_fn:ident, $editor_ran_fn:ident],
-        setup = $setup:expr,
-        argv = $argv:expr
-    ) => {
+    (names = $test:ident, setup = $setup:expr, argv = $argv:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let (env, repo) = ($setup)();
-            let (editor, marker) = pl13_fail_editor(&env);
-            let marker_str = marker.to_str().expect("utf8 marker");
-            let out = env.run_with_env(
-                &repo,
-                $argv,
-                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
-            );
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(
-                stderr
-                    .lines()
-                    .filter(|l| *l == "Error-Code: LBR-REPO-003")
-                    .count(),
-                1,
-                "stderr:\n{stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let (env, repo) = ($setup)();
-            let (editor, marker) = pl13_fail_editor(&env);
-            let marker_str = marker.to_str().expect("utf8 marker");
-            let out = env.run_with_env(
-                &repo,
-                $argv,
-                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
-            );
-            assert_eq!(
-                out.status.code(),
-                Some(128),
-                "stderr:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let (env, repo) = ($setup)();
-            let (editor, marker) = pl13_fail_editor(&env);
-            let marker_str = marker.to_str().expect("utf8 marker");
-            let out = env.run_with_env(
-                &repo,
-                $argv,
-                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
-            );
-            assert!(
-                out.stdout.is_empty(),
-                "stdout:\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $state_fn() {
+        fn $test() {
             let (env, repo) = ($setup)();
             let (editor, marker) = pl13_fail_editor(&env);
             let marker_str = marker.to_str().expect("utf8 marker");
             let before = pl_state_snapshot(&env, &repo, true, None);
-            let _out = env.run_with_env(
+            let out = env.run_with_env(
                 &repo,
                 $argv,
                 &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
             );
             let after = pl_state_snapshot(&env, &repo, true, None);
-            assert_eq!(
-                after, before,
-                "failed interactive sequence editor must leave repo state unchanged"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $editor_ran_fn() {
-            let (env, repo) = ($setup)();
-            let (editor, marker) = pl13_fail_editor(&env);
-            let marker_str = marker.to_str().expect("utf8 marker");
-            let _out = env.run_with_env(
-                &repo,
-                $argv,
-                &[("EDITOR", &editor), ("PL_MARKER", marker_str)],
-            );
-            assert_eq!(
-                fs::read_to_string(&marker).expect("editor marker file should exist"),
-                "I was here\n"
-            );
+            let mut failures: Vec<String> = Vec::new();
+            pl_check_refusal_code(&out, "LBR-REPO-003", 128, &mut failures);
+            pl_check_empty_stdout(&out, &mut failures);
+            if before != after {
+                failures.push(format!(
+                    "failed sequence editor changed repo state: {before:?} -> {after:?}"
+                ));
+            }
+            match fs::read_to_string(&marker) {
+                Ok(text) if text == "I was here\n" => {}
+                Ok(text) => failures.push(format!("unexpected editor marker: {text:?}")),
+                Err(err) => failures.push(format!("could not read editor marker: {err}")),
+            }
+            if !failures.is_empty() {
+                panic!("pull editor refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
 
 pl13_fail_editor_gates!(
-    names = [
-        pl13_cli_interactive__code,
-        pl13_cli_interactive__exit,
-        pl13_cli_interactive__stdout,
-        pl13_cli_interactive__state,
-        pl13_cli_interactive__editor_ran
-    ],
+    names = pl13_cli_interactive_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -7027,13 +5835,7 @@ pl13_fail_editor_gates!(
 );
 
 pl13_fail_editor_gates!(
-    names = [
-        pl13_cli_i__code,
-        pl13_cli_i__exit,
-        pl13_cli_i__stdout,
-        pl13_cli_i__state,
-        pl13_cli_i__editor_ran
-    ],
+    names = pl13_cli_i_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -7042,13 +5844,7 @@ pl13_fail_editor_gates!(
 );
 
 pl13_fail_editor_gates!(
-    names = [
-        pl13_cfg_interactive__code,
-        pl13_cfg_interactive__exit,
-        pl13_cfg_interactive__stdout,
-        pl13_cfg_interactive__state,
-        pl13_cfg_interactive__editor_ran
-    ],
+    names = pl13_cfg_interactive_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         f1.env
@@ -7059,13 +5855,7 @@ pl13_fail_editor_gates!(
 );
 
 pl13_fail_editor_gates!(
-    names = [
-        pl13_branch_cfg_i__code,
-        pl13_branch_cfg_i__exit,
-        pl13_branch_cfg_i__stdout,
-        pl13_branch_cfg_i__state,
-        pl13_branch_cfg_i__editor_ran
-    ],
+    names = pl13_branch_cfg_i_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         f1.env.ok(&f1.repo, &["config", "branch.main.rebase", "i"]);
@@ -7075,13 +5865,7 @@ pl13_fail_editor_gates!(
 );
 
 pl13_fail_editor_gates!(
-    names = [
-        pl13_short_ri__code,
-        pl13_short_ri__exit,
-        pl13_short_ri__stdout,
-        pl13_short_ri__state,
-        pl13_short_ri__editor_ran
-    ],
+    names = pl13_short_ri_refusal,
     setup = || {
         let f1 = PlFixtureF1::new();
         (f1.env, f1.repo)
@@ -7090,98 +5874,45 @@ pl13_fail_editor_gates!(
 );
 
 #[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__exit() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    assert_eq!(out.status.code(), Some(128));
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__json_stdout() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    assert!(
-        out.stdout.is_empty(),
-        "stdout:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__json_one_object() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-        panic!(
-            "stderr must parse as a single JSON object ({e}):\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__json_code() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["--json", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&out.stderr).expect("parse --json stderr");
-    assert_eq!(parsed["error_code"], "LBR-REPO-003");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__machine_lines() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["--machine", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-}
-
-#[test]
-#[allow(non_snake_case)]
-fn pl13_noisy_fail_editor__machine_json() {
-    let f1 = PlFixtureF1::new();
-    let editor = pl13_noisy_fail_editor(&f1.env);
-    let out = f1.env.run_with_env(
-        &f1.repo,
-        &["--machine", "pull", "--rebase=interactive", ".", "side"],
-        &[("EDITOR", &editor)],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let line = stderr.lines().next().unwrap_or("");
-    let parsed: serde_json::Value =
-        serde_json::from_str(line).expect("parse --machine stderr line");
-    assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+fn pl13_noisy_fail_editor_refusal() {
+    let mut failures: Vec<String> = Vec::new();
+    for mode in [None, Some("--json"), Some("--machine")] {
+        let f1 = PlFixtureF1::new();
+        let editor = pl13_noisy_fail_editor(&f1.env);
+        let mut args = Vec::from(mode.as_slice());
+        args.extend(["pull", "--rebase=interactive", ".", "side"]);
+        let out = f1.env.run_with_env(&f1.repo, &args, &[("EDITOR", &editor)]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(mode) = mode {
+            let value = if mode == "--machine" {
+                if stderr.lines().count() != 1 {
+                    failures.push(format!("expected one {mode} stderr line: {stderr}"));
+                }
+                serde_json::from_str::<serde_json::Value>(stderr.lines().next().unwrap_or(""))
+            } else {
+                pl_check_empty_stdout(&out, &mut failures);
+                serde_json::from_slice::<serde_json::Value>(&out.stderr)
+            };
+            match value {
+                Ok(value) => {
+                    if !value.is_object() {
+                        failures.push(format!("{mode}: expected JSON error object, got {value}"));
+                    }
+                    if mode == "--json" && value["error_code"] != "LBR-REPO-003" {
+                        failures.push(format!(
+                            "{mode}: expected error code LBR-REPO-003, got {value}"
+                        ));
+                    }
+                }
+                Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+            }
+        } else if out.status.code() != Some(128) {
+            failures.push(format!("expected exit 128, got {:?}", out.status.code()));
+        }
+    }
+    if !failures.is_empty() {
+        panic!("pull noisy editor gates failed:\n{}", failures.join("\n"));
+    }
 }
 
 /// MP2-10 (#1002): `advice.diverging=false` suppresses the diverging-branches

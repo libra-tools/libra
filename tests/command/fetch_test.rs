@@ -7964,26 +7964,15 @@ fn cln01_ref_snapshot(w: &Path) -> Cln01RefSnapshot {
     (show_ref.stdout, fetch_head, reflogs)
 }
 
-fn cln01_parse_last_error_json(stderr: &[u8]) -> serde_json::Value {
-    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(stderr)
-        .into_iter::<serde_json::Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|err| {
-            panic!(
-                "expected valid JSON value sequence on stderr ({err}): {}",
-                String::from_utf8_lossy(stderr)
-            )
-        });
-    values
-        .into_iter()
-        .rev()
-        .find(|v| v.get("ok") == Some(&serde_json::Value::Bool(false)))
-        .unwrap_or_else(|| {
-            panic!(
-                "expected JSON error object with ok=false on stderr: {}",
-                String::from_utf8_lossy(stderr)
-            )
-        })
+fn cln01_parse_last_error_json(stderr: &[u8]) -> Result<serde_json::Value, String> {
+    let mut last_error = None;
+    for value in serde_json::Deserializer::from_slice(stderr).into_iter::<serde_json::Value>() {
+        let value = value.map_err(|err| format!("invalid JSON on stderr: {err}"))?;
+        if value.get("ok") == Some(&serde_json::Value::Bool(false)) {
+            last_error = Some(value);
+        }
+    }
+    last_error.ok_or_else(|| "missing JSON error object with ok=false".to_string())
 }
 
 fn cln01_setup_clobber_fixture(root: &Path) -> PathBuf {
@@ -8001,171 +7990,72 @@ fn cln01_setup_heads_to_tag_fixture(root: &Path) -> PathBuf {
 }
 
 macro_rules! cln01_refusal_gates {
-    (
-        msg_fn = $msg_fn:ident,
-        code_fn = $code_fn:ident,
-        exit_fn = $exit_fn:ident,
-        stdout_fn = $stdout_fn:ident,
-        fs_fn = $fs_fn:ident,
-        json_fn = $json_fn:ident,
-        machine_fn = $machine_fn:ident,
-        hint_fn = $hint_fn:ident;
-        setup = $setup:expr,
-        argv = $argv:expr,
-        prefix = $prefix:expr,
-        msg = $msg:expr,
-        code = $code:expr,
-        category = $category:expr,
-        severity = $severity:expr,
-        exit_code = $exit_code:expr,
-        hint = $hint:expr
-    ) => {
+    ($test:ident; setup = $setup:expr, argv = $argv:expr, prefix = $prefix:expr, msg = $msg:expr,
+        code = $code:expr, category = $category:expr, severity = $severity:expr,
+        exit_code = $exit:expr, hint = $hint:expr) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let out = run_libra_command($argv, &w);
+        fn $test() {
+            let mut failures: Vec<String> = Vec::new();
+            let root = tempdir().expect("create fetch fixture directory");
+            let repo = ($setup)(root.path());
+            let before = cln01_ref_snapshot(&repo);
+            let out = run_libra_command($argv, &repo);
+            let after = cln01_ref_snapshot(&repo);
+            if after != before {
+                failures.push(format!("fetch ref state changed: {before:?} -> {after:?}"));
+            }
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr
-                .lines()
-                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .unwrap_or("");
-            assert_eq!(first, format!("{}: {}", $prefix, $msg), "stderr={stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let out = run_libra_command($argv, &w);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let msg_idx = lines
-                .iter()
-                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
-                .expect("expected error/fatal line in stderr");
-            assert_eq!(
-                lines.get(msg_idx + 1).copied(),
-                Some(format!("Error-Code: {}", $code).as_str()),
-                "stderr={stderr}"
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let out = run_libra_command($argv, &w);
-            assert_eq!(
-                out.status.code(),
-                Some($exit_code),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let out = run_libra_command($argv, &w);
-            assert!(
-                out.stdout.is_empty(),
-                "expected empty stdout, got: {:?}",
-                String::from_utf8_lossy(&out.stdout)
-            );
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $fs_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let before = cln01_ref_snapshot(&w);
-            let _out = run_libra_command($argv, &w);
-            let after = cln01_ref_snapshot(&w);
-            assert_eq!(after, before, "ref snapshot must remain unchanged");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let mut argv = vec!["--json"];
-            argv.extend_from_slice($argv);
-            let out = run_libra_command(&argv, &w);
-            let actual = cln01_parse_last_error_json(&out.stderr);
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $category,
-                "exit_code": $exit_code,
-                "severity": $severity,
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let mut argv = vec!["--machine"];
-            argv.extend_from_slice($argv);
-            let out = run_libra_command(&argv, &w);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let last_line = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .expect("non-empty machine stderr line");
-            let actual: serde_json::Value =
-                serde_json::from_str(last_line).expect("parse machine last line JSON");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $category,
-                "exit_code": $exit_code,
-                "severity": $severity,
-                "message": $msg,
-                "hints": [$hint],
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let root = tempdir().expect("tempdir");
-            let w = ($setup)(root.path());
-            let out = run_libra_command($argv, &w);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut lines = stderr.lines();
+            let message = lines.find(|line| line.starts_with("fatal: ") || line.starts_with("error: "));
+            let expected_message = format!("{}: {}", $prefix, $msg);
+            if message != Some(expected_message.as_str()) {
+                failures.push(format!("expected {expected_message:?}: {stderr}"));
+            }
+            if lines.next().unwrap_or("") != format!("Error-Code: {}", $code) {
+                failures.push(format!("missing error code {} after message: {stderr}", $code));
+            }
+            if out.status.code() != Some($exit) {
+                failures.push(format!("expected exit {}, got {:?}: {stderr}", $exit, out.status.code()));
+            }
+            if !out.stdout.is_empty() {
+                failures.push(format!("expected empty stdout, got {:?}", String::from_utf8_lossy(&out.stdout)));
+            }
             let expected_hint = format!("Hint: {}", $hint);
-            let matching: Vec<&str> = stderr
-                .lines()
-                .filter(|l| *l == expected_hint)
-                .collect();
-            assert_eq!(matching.len(), 1, "expected exact hint line in stderr={stderr}");
+            if stderr.lines().filter(|line| *line == expected_hint).count() != 1 {
+                failures.push(format!("expected one {expected_hint:?} line: {stderr}"));
+            }
+            let expected = serde_json::json!({
+                "ok": false, "error_code": $code, "category": $category,
+                "exit_code": $exit, "severity": $severity, "message": $msg, "hints": [$hint],
+            });
+            for mode in ["--json", "--machine"] {
+                let root = tempdir().expect("create fetch fixture directory");
+                let repo = ($setup)(root.path());
+                let mut argv = vec![mode];
+                argv.extend_from_slice($argv);
+                let out = run_libra_command(&argv, &repo);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let actual = if mode == "--json" {
+                    cln01_parse_last_error_json(&out.stderr)
+                } else {
+                    let line = stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
+                    serde_json::from_str::<serde_json::Value>(line).map_err(|err| err.to_string())
+                };
+                match actual {
+                    Ok(value) if value == expected => {}
+                    Ok(value) => failures.push(format!("{mode}: expected {expected}, got {value}")),
+                    Err(err) => failures.push(format!("{mode}: {err}: {stderr}")),
+                }
+            }
+            if !failures.is_empty() {
+                panic!("fetch refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
 }
 
 cln01_refusal_gates!(
-    msg_fn = cln01_clobber__msg,
-    code_fn = cln01_clobber__code,
-    exit_fn = cln01_clobber__exit,
-    stdout_fn = cln01_clobber__stdout,
-    fs_fn = cln01_clobber__fs,
-    json_fn = cln01_clobber__json,
-    machine_fn = cln01_clobber__machine,
-    hint_fn = cln01_clobber__hint;
+    cln01_clobber_refusal;
     setup = cln01_setup_clobber_fixture,
     argv = &["fetch"],
     prefix = "fatal",
@@ -8178,14 +8068,7 @@ cln01_refusal_gates!(
 );
 
 cln01_refusal_gates!(
-    msg_fn = cln01_heads_to_tag__msg,
-    code_fn = cln01_heads_to_tag__code,
-    exit_fn = cln01_heads_to_tag__exit,
-    stdout_fn = cln01_heads_to_tag__stdout,
-    fs_fn = cln01_heads_to_tag__fs,
-    json_fn = cln01_heads_to_tag__json,
-    machine_fn = cln01_heads_to_tag__machine,
-    hint_fn = cln01_heads_to_tag__hint;
+    cln01_heads_to_tag_refusal;
     setup = cln01_setup_heads_to_tag_fixture,
     argv = &["fetch"],
     prefix = "error",
