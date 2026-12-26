@@ -1839,13 +1839,175 @@ pub(crate) fn parse_upload_pack_command(spec: &str) -> Result<ParsedUploadPackCo
     })
 }
 
+#[cfg(windows)]
+fn parse_local_upload_pack_command(spec: &str) -> Result<ParsedUploadPackCommand, IoError> {
+    if spec.contains(['\0', '\r', '\n']) {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command contains disallowed control character",
+        ));
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command cannot be empty",
+        ));
+    }
+    reject_windows_upload_pack_metacharacters(trimmed)?;
+    let tokens = libra_core::utils::command_line::split_windows_command_line(trimmed)
+        .map_err(|error| IoError::new(std::io::ErrorKind::InvalidInput, error))?;
+    let mut iter = tokens.into_iter().peekable();
+    let mut envs = Vec::new();
+    while let Some(token) = iter.peek() {
+        let Some((key, _)) = token.split_once('=') else {
+            break;
+        };
+        if !is_valid_posix_env_name(key) {
+            break;
+        }
+        let token = iter.next().ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::InvalidInput,
+                "upload-pack command is missing an executable",
+            )
+        })?;
+        let (key, value) = token.split_once('=').ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::InvalidInput,
+                "upload-pack command has an invalid environment assignment",
+            )
+        })?;
+        envs.push((key.to_string(), value.to_string()));
+    }
+    let program = iter.next().ok_or_else(|| {
+        IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command is missing an executable",
+        )
+    })?;
+    if program.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command executable cannot be empty",
+        ));
+    }
+    Ok(ParsedUploadPackCommand {
+        envs,
+        program,
+        args: iter.collect(),
+    })
+}
+
+#[cfg(windows)]
+fn reject_windows_upload_pack_metacharacters(spec: &str) -> Result<(), IoError> {
+    let mut in_quotes = false;
+    let mut chars = spec.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' => {
+                let mut backslashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    backslashes += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    if backslashes.is_multiple_of(2) {
+                        in_quotes = !in_quotes;
+                    }
+                }
+            }
+            ';' | '|' | '&' | '(' | ')' | '<' | '>' if !in_quotes => {
+                return Err(IoError::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("upload-pack command contains disallowed shell metacharacter '{ch}'"),
+                ));
+            }
+            '$' | '`' => {
+                return Err(IoError::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "upload-pack command contains disallowed shell expansion character '{ch}'"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn parse_local_upload_pack_command(spec: &str) -> Result<ParsedUploadPackCommand, IoError> {
+    parse_upload_pack_command(spec)
+}
+
+#[cfg(windows)]
+fn build_windows_upload_pack_command(
+    program: &str,
+    args: &[std::ffi::OsString],
+) -> std::io::Result<tokio::process::Command> {
+    use std::ffi::OsStr;
+
+    use libra_core::utils::{
+        command_line::resolve_windows_executable,
+        shell_cmd::{escape_windows_cmd_arg, format_windows_shell_command},
+        windows_process::CREATE_NO_WINDOW,
+    };
+
+    let resolved =
+        resolve_windows_executable(program).unwrap_or_else(|| std::path::PathBuf::from(program));
+    let is_batch = resolved
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
+    let mut cmd = if is_batch {
+        let program_text = resolved.to_string_lossy();
+        let escaped_program = escape_windows_cmd_arg(&program_text).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+        })?;
+        let full = format_windows_shell_command(&escaped_program, args).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+        })?;
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.arg("/V:OFF")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{full}\""));
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new(&resolved);
+        cmd.args(args);
+        cmd
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok(cmd)
+}
+
 async fn spawn_custom_upload_pack(
     upload_pack: &str,
     repo_path: &Path,
 ) -> Result<tokio::process::Child, IoError> {
-    let parsed = parse_upload_pack_command(upload_pack)?;
-    let mut cmd = tokio::process::Command::new(parsed.program);
-    cmd.envs(parsed.envs).args(parsed.args).arg(repo_path);
+    let parsed = parse_local_upload_pack_command(upload_pack)?;
+    let mut args: Vec<std::ffi::OsString> = parsed
+        .args
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    args.push(repo_path.as_os_str().to_os_string());
+    #[cfg(windows)]
+    let mut cmd = build_windows_upload_pack_command(&parsed.program, &args)?;
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new(parsed.program);
+        cmd.args(&args);
+        cmd
+    };
+    cmd.envs(parsed.envs);
 
     // Force v0 negotiation so custom upload-pack executables match `parse_discovered_references`.
     cmd.env_remove("GIT_PROTOCOL");
@@ -5309,6 +5471,63 @@ mod tests {
         assert!(escaped.envs.is_empty());
         assert_eq!(escaped.program, "/opt/my bin/git-upload-pack");
         assert_eq!(escaped.args, vec!["--flag"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_local_upload_pack_command_preserves_windows_and_unc_paths() {
+        let native = parse_local_upload_pack_command(r"C:\tools\git-upload-pack.exe")
+            .expect("parse native Windows upload-pack path");
+        assert_eq!(native.program, r"C:\tools\git-upload-pack.exe");
+        assert!(native.args.is_empty());
+
+        let unc = parse_local_upload_pack_command(r#""\\srv\share\up.exe" --strict"#)
+            .expect("parse quoted UNC upload-pack path");
+        assert_eq!(unc.program, r"\\srv\share\up.exe");
+        assert_eq!(unc.args, vec!["--strict"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_local_upload_pack_command_rejects_shell_metacharacters() {
+        for bad in [
+            "git-upload-pack; touch C:\\pwned",
+            "git-upload-pack | more",
+            "git-upload-pack $(id)",
+            "git-upload-pack `id`",
+        ] {
+            let err = parse_local_upload_pack_command(bad)
+                .expect_err("Windows local upload-pack must reject shell metacharacters");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_custom_upload_pack_runs_windows_cmd_wrapper() {
+        let dir = tempdir().expect("create cmd wrapper test dir");
+        let marker = dir.path().join("ran.txt");
+        let wrapper = dir.path().join("up.cmd");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "@echo off\r\necho %CUSTOM_FLAG%_%~1> \"{}\"\r\n",
+                marker.display()
+            ),
+        )
+        .expect("write cmd wrapper");
+        let spec = format!("CUSTOM_FLAG=ok \"{}\"", wrapper.display());
+        let mut child = spawn_custom_upload_pack(&spec, dir.path())
+            .await
+            .expect("spawn cmd wrapper");
+        let status = child.wait().await.expect("wait for cmd wrapper");
+        assert!(status.success(), "cmd wrapper exited with {status}");
+        assert_eq!(
+            std::fs::read_to_string(&marker)
+                .expect("read cmd wrapper marker")
+                .trim(),
+            format!("ok_{}", dir.path().display())
+        );
     }
 
     #[test]

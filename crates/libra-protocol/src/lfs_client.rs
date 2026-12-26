@@ -132,11 +132,96 @@ fn destination_parent(path: &Path) -> &Path {
 }
 
 fn create_staging_temp_path(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempPath> {
-    std::fs::create_dir_all(parent)?;
+    #[cfg(windows)]
+    let parent = libra_core::utils::path_ntfs::to_extended_length_path_if_needed(parent);
+    #[cfg(not(windows))]
+    let parent = parent.to_path_buf();
+    std::fs::create_dir_all(&parent)?;
     let named = tempfile::Builder::new()
         .prefix(prefix)
-        .tempfile_in(parent)?;
+        .tempfile_in(&parent)?;
     Ok(named.into_temp_path())
+}
+
+#[cfg(not(windows))]
+fn persist_staged_file(staged: tempfile::TempPath, target: &Path) -> std::io::Result<()> {
+    staged
+        .persist(target)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const ERROR_LOCK_VIOLATION: i32 = 33;
+#[cfg(windows)]
+const PERSIST_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 100, 100, 100];
+
+#[cfg(windows)]
+fn persist_staged_file(mut staged: tempfile::TempPath, target: &Path) -> std::io::Result<()> {
+    let target = libra_core::utils::path_ntfs::to_extended_length_path_if_needed(target);
+    let target = target.as_path();
+    let mut cleared_readonly = false;
+    let mut attempt = 0usize;
+    loop {
+        match staged.persist(target) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let io_error = error.error;
+                staged = error.path;
+                if !cleared_readonly && clear_readonly_target(target, &io_error) {
+                    cleared_readonly = true;
+                    continue;
+                }
+                if attempt < PERSIST_RETRY_DELAYS_MS.len()
+                    && is_retryable_windows_persist(target, &io_error)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        PERSIST_RETRY_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(io_error);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_target(target: &Path, error: &std::io::Error) -> bool {
+    if error.kind() != std::io::ErrorKind::PermissionDenied
+        && error.raw_os_error() != Some(ERROR_ACCESS_DENIED)
+    {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(target) else {
+        return false;
+    };
+    let mut permissions = metadata.permissions();
+    if !permissions.readonly() {
+        return false;
+    }
+    permissions.set_readonly(false);
+    std::fs::set_permissions(target, permissions).is_ok()
+}
+
+#[cfg(windows)]
+fn is_retryable_windows_persist(target: &Path, error: &std::io::Error) -> bool {
+    if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(raw)
+            if raw == ERROR_ACCESS_DENIED
+                || raw == ERROR_SHARING_VIOLATION
+                || raw == ERROR_LOCK_VIOLATION
+    ) || error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 fn absolute_normalized_path(path: &Path) -> Option<PathBuf> {
@@ -219,7 +304,7 @@ async fn write_pointer_fallback_atomic(path: &Path, oid: &str, size: u64) -> any
             .await
             .context("failed to flush LFS pointer fallback")?;
     }
-    staged.persist(path).map_err(|error| {
+    persist_staged_file(staged, path).map_err(|error| {
         anyhow!(
             "failed to publish LFS pointer fallback to {}: {error}",
             path.display()
@@ -237,11 +322,27 @@ async fn persist_verified_cache(
     if util::try_get_storage_path(None).is_err() {
         return Ok(());
     }
-    let cache_path = lfs::lfs_object_path(oid);
-    if paths_refer_to_same_location(requested_destination, &cache_path) {
+    persist_verified_cache_to_path(
+        source,
+        requested_destination,
+        &lfs::lfs_object_path(oid),
+        oid,
+        size,
+    )
+    .await
+}
+
+async fn persist_verified_cache_to_path(
+    source: &Path,
+    destination: &Path,
+    cache_path: &Path,
+    oid: &str,
+    size: u64,
+) -> anyhow::Result<()> {
+    if paths_refer_to_same_location(destination, cache_path) {
         return Ok(());
     }
-    if let Ok(metadata) = tokio::fs::metadata(&cache_path).await
+    if let Ok(metadata) = tokio::fs::metadata(cache_path).await
         && metadata.is_file()
         && metadata.len() == size
     {
@@ -280,13 +381,31 @@ async fn persist_verified_cache(
         .context("failed to sync staged LFS cache object")?;
     drop(cache_file);
     drop(source_file);
-    staged.persist(&cache_path).map_err(|error| {
-        anyhow!(
+    publish_verified_cache_file(staged, cache_path, oid, size).await?;
+    tracing::debug!(oid = %oid, path = %cache_path.display(), "persisted verified LFS object in cache");
+    Ok(())
+}
+
+async fn publish_verified_cache_file(
+    staged: tempfile::TempPath,
+    cache_path: &Path,
+    oid: &str,
+    size: u64,
+) -> anyhow::Result<()> {
+    if let Err(error) = persist_staged_file(staged, cache_path) {
+        if file_matches_lfs_object(cache_path, oid, size).await {
+            tracing::debug!(
+                oid = %oid,
+                path = %cache_path.display(),
+                "another worker published the verified LFS cache object"
+            );
+            return Ok(());
+        }
+        return Err(anyhow!(
             "failed to publish verified LFS object {oid} to {}: {error}",
             cache_path.display()
-        )
-    })?;
-    tracing::debug!(oid = %oid, path = %cache_path.display(), "persisted verified LFS object in cache");
+        ));
+    }
     Ok(())
 }
 
@@ -1182,7 +1301,7 @@ impl LFSClient {
         if checksum == oid {
             if let Some(staging) = staging {
                 persist_verified_cache(staging.as_ref(), path.as_ref(), oid, size).await?;
-                staging.persist(path.as_ref()).map_err(|error| {
+                persist_staged_file(staging, path.as_ref()).map_err(|error| {
                     anyhow!(
                         "failed to publish verified LFS object to {}: {error}",
                         path.as_ref().display()
@@ -1711,6 +1830,77 @@ mod tests {
             "404 pointer fallback must never be written into .libra/lfs/objects"
         );
         handle.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn persist_verified_cache_tolerates_verified_object_held_with_read_share() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let repo = tempfile::tempdir().expect("create cache race test dir");
+        let payload = b"verified lfs cache payload";
+        let oid = hex::encode(ring::digest::digest(&SHA256, payload).as_ref());
+        let cache_path = repo.path().join("cache").join(&oid);
+        std::fs::create_dir_all(cache_path.parent().expect("cache parent"))
+            .expect("create cache parent");
+        std::fs::write(&cache_path, payload).expect("seed verified cache object");
+        let shared = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&cache_path)
+            .expect("open cache object with FILE_SHARE_READ");
+
+        let source = repo.path().join("source.bin");
+        std::fs::write(&source, payload).expect("write verified source");
+        let destination = repo.path().join("worktree.bin");
+        persist_verified_cache_to_path(
+            &source,
+            &destination,
+            &cache_path,
+            &oid,
+            payload.len() as u64,
+        )
+        .await
+        .expect("persist_verified_cache must tolerate a read-share holder");
+
+        // Also exercise the publication error fallback while the verified
+        // cache object is still held open with FILE_SHARE_READ.
+        let staged = create_staging_temp_path(
+            cache_path.parent().expect("cache parent"),
+            ".libra-lfs-cache-",
+        )
+        .expect("create staged cache object");
+        let staged_path: &Path = staged.as_ref();
+        std::fs::write(staged_path, b"different staged bytes").expect("write staged cache object");
+        publish_verified_cache_file(staged, &cache_path, &oid, payload.len() as u64)
+            .await
+            .expect("verified cache publication must tolerate a read-share holder");
+        drop(shared);
+        assert_eq!(std::fs::read(&cache_path).expect("read cache"), payload);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn write_pointer_fallback_atomic_replaces_readonly_destination() {
+        let dir = tempfile::tempdir().expect("create readonly destination test dir");
+        let target = dir.path().join("object.bin");
+        std::fs::write(&target, b"stale readonly contents").expect("seed destination");
+        let mut permissions = std::fs::metadata(&target)
+            .expect("stat destination")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).expect("mark destination readonly");
+
+        let oid = "4859402c258b836d02e955d1090e29f586e58b2040504d68afec3d8d43757bba";
+        write_pointer_fallback_atomic(&target, oid, 10)
+            .await
+            .expect("pointer fallback must replace a readonly destination");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read pointer fallback"),
+            lfs::format_pointer_string(oid, 10)
+        );
     }
 
     fn test_lfs_client(base_url: &str) -> LFSClient {

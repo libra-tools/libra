@@ -686,12 +686,10 @@ fn remote_spec_is_plain_local_path(spec: &str) -> bool {
     if remote_spec_is_file_url(spec) || spec.contains("://") {
         return false;
     }
-    // scp-like `git@host:path` is a network remote, not a filesystem path.
-    if let Some((user, rest)) = spec.split_once('@')
-        && !user.is_empty()
-        && rest.contains(':')
-        && !Path::new(spec).exists()
-    {
+    // Delegate SCP-style `[user@]host:path` (including userless `host:path`)
+    // detection to the protocol's shared rule, which already excludes
+    // single-letter Windows drive prefixes such as `C:\repo`.
+    if libra_protocol::ssh_client::is_ssh_spec(spec) {
         return false;
     }
     true
@@ -703,15 +701,14 @@ fn clone_url_basename(url: &str) -> Option<String> {
     if url.is_empty() {
         return None;
     }
-    // Accept both URL separators and native Windows path separators. A
-    // backslash inside a URL is not a valid unescaped path separator, so
-    // treating it like `/` cannot change standard http/ssh/file URL results,
-    // while `D:\Temp\repo` and `..\repo` now infer the same basename.
-    let name = url.rsplit(['/', '\\']).next().unwrap_or(url);
-    if name.ends_with(':') {
-        // A drive root such as `C:\` has no repository basename.
+    // A drive root such as `C:\`, `C:/`, or `C:` has no repository basename.
+    // Check before splitting on `:` so `C:repo` still infers `repo`.
+    if url.len() == 2 && url.as_bytes()[0].is_ascii_alphabetic() && url.as_bytes()[1] == b':' {
         return None;
     }
+    // Treat URL separators, native Windows path separators, and SCP/Windows
+    // drive colons as component boundaries.
+    let name = url.rsplit(['/', '\\', ':']).next().unwrap_or(url);
     let name = name.strip_suffix(".git").unwrap_or(name);
     let name = name.strip_suffix(".bundle").unwrap_or(name);
     if name.is_empty() || name == "." || name == ".." {
@@ -5915,6 +5912,19 @@ mod tests {
     }
 
     #[test]
+    fn clone_url_basename_handles_scp_and_windows_drive_roots() {
+        assert_eq!(
+            clone_url_basename("git@host:repo.git").as_deref(),
+            Some("repo")
+        );
+        assert_eq!(clone_url_basename("host:repo.git").as_deref(), Some("repo"));
+        assert_eq!(clone_url_basename(r"C:\"), None);
+        assert_eq!(clone_url_basename("C:/"), None);
+        assert_eq!(clone_url_basename("C:"), None);
+        assert_eq!(clone_url_basename("C:repo").as_deref(), Some("repo"));
+    }
+
+    #[test]
     fn plain_local_path_uses_local_clone_semantics_unless_no_local_or_file_url() {
         use clap::Parser;
 
@@ -5942,6 +5952,10 @@ mod tests {
         assert!(
             !remote_spec_is_plain_local_path("git@example.com:user/r.git"),
             "scp-like URL is not a local path"
+        );
+        assert!(
+            !remote_spec_is_plain_local_path("myhost:org/repo.git"),
+            "userless scp-like URL is not a local path"
         );
 
         let plain = parse(&["--depth", "1", "/tmp/src"]);

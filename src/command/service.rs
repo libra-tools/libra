@@ -27,7 +27,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -283,6 +283,35 @@ enum MarkScope {
     },
 }
 
+fn paths_match_for_scope(left: &Path, right: &Path) -> bool {
+    let left = crate::utils::util::normalize_path_for_comparison(left);
+    let right = crate::utils::util::normalize_path_for_comparison(right);
+    #[cfg(windows)]
+    {
+        let left_components: Vec<String> = left
+            .components()
+            .map(|component| {
+                crate::utils::path_case::fold_path_key(
+                    component.as_os_str().to_string_lossy().as_ref(),
+                )
+            })
+            .collect();
+        let right_components: Vec<String> = right
+            .components()
+            .map(|component| {
+                crate::utils::path_case::fold_path_key(
+                    component.as_os_str().to_string_lossy().as_ref(),
+                )
+            })
+            .collect();
+        left_components == right_components
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 /// Validate a requested scope against the registry and return its scope key.
 ///
 /// An id the registry does not know is refused: marking paths for a worktree
@@ -425,7 +454,7 @@ async fn resolve_request_scope(scope: &MarkScope) -> Result<String, (StatusCode,
                 |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
             let claimed_path = canonical(workdir);
             let registered = canonical(entry.registered_path());
-            if claimed_path != registered {
+            if !paths_match_for_scope(&claimed_path, &registered) {
                 return Err((
                     StatusCode::CONFLICT,
                     format!(
@@ -958,6 +987,27 @@ mod tests {
         for bad in ["0.0.0.0", "192.168.1.10", "8.8.8.8", "localhost", "::"] {
             assert!(parse_loopback_host(bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_scope_paths_match_across_drive_case_and_verbatim_prefix() {
+        assert!(paths_match_for_scope(
+            Path::new(r"d:\repo"),
+            Path::new(r"D:\repo")
+        ));
+        assert!(paths_match_for_scope(
+            Path::new("d:/repo"),
+            Path::new(r"D:\repo")
+        ));
+        assert!(paths_match_for_scope(
+            Path::new(r"\\?\D:\repo"),
+            Path::new(r"D:\repo")
+        ));
+        assert!(!paths_match_for_scope(
+            Path::new(r"D:\other"),
+            Path::new(r"D:\repo")
+        ));
     }
 
     #[test]

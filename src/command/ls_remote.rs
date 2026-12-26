@@ -519,7 +519,7 @@ fn resolve_local_upload_pack_target(
     }
 
     if let Ok(canon) = std::fs::canonicalize(&local_path) {
-        return Ok(canon);
+        return Ok(util::normalize_canonical_path(canon));
     }
     let abs = local_path
         .absolutize()
@@ -2031,6 +2031,27 @@ mod tests {
         }
         .into();
         assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_local_upload_pack_target_strips_verbatim_canonical_prefix() {
+        let tmp = tempfile::tempdir().expect("create upload-pack target tempdir");
+        let target = tmp.path().join("repo.git");
+        std::fs::create_dir_all(&target).expect("create git repo directory");
+        let target_text = target.to_string_lossy().into_owned();
+
+        let resolved = resolve_local_upload_pack_target(&target_text, &target_text)
+            .expect("resolve local upload-pack target");
+        let expected = util::normalize_canonical_path(
+            std::fs::canonicalize(&target).expect("canonicalize target"),
+        );
+        assert_eq!(resolved, expected);
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "external git-upload-pack must receive a non-verbatim path: {}",
+            resolved.display()
+        );
     }
 
     #[cfg(windows)]

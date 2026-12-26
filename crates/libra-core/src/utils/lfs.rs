@@ -14,7 +14,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use ring::digest::{Context, SHA256};
 use url::Url;
 
-use crate::utils::{attributes, path, util};
+use crate::utils::{atomic_stream::StreamingAtomicFile, attributes, path, util};
 
 lazy_static! {
     pub static ref LFS_HEADERS: HeaderMap = {
@@ -284,12 +284,25 @@ pub fn generate_lfs_server_url(url_str: String) -> String {
 
 /// Generate LFS cache path, in `.libra/lfs/objects`
 pub fn lfs_object_path(oid: &str) -> PathBuf {
-    lfs_object_path_in(&util::storage_path().join("lfs/objects"), oid)
+    lfs_object_path_in(&util::storage_path().join("lfs").join("objects"), oid)
 }
 
 /// Generate a content-addressed LFS object path beneath an explicit object root.
 pub(crate) fn lfs_object_path_in(objects_root: &Path, oid: &str) -> PathBuf {
-    objects_root.join(&oid[..2]).join(&oid[2..4]).join(oid)
+    let mut path = objects_root.to_path_buf();
+    if let (Some(first), Some(second)) = (oid.get(..2), oid.get(2..4)) {
+        path.push(first);
+        path.push(second);
+    }
+    path.push(oid);
+    #[cfg(windows)]
+    {
+        crate::utils::path_ntfs::to_extended_length_path_if_needed(&path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 /// Get LFS file oid by path (through `Index`), NOT re-calculate.
@@ -341,16 +354,34 @@ where
 {
     let path = path.as_ref();
     let backup_path = lfs_object_path(oid);
-    if !backup_path.exists() {
-        // INVARIANT: lfs_object_path() always returns `.libra/lfs/objects/AB/CD/<oid>`
-        // which has a parent.
-        let parent = backup_path
-            .parent()
-            .expect("lfs_object_path always produces a path with a parent");
-        fs::create_dir_all(parent)?;
-        fs::copy(path, backup_path)?;
+    if backup_path.exists() {
+        return Ok(());
+    }
+    let parent = backup_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "LFS cache path has no parent")
+    })?;
+    let mut staged = StreamingAtomicFile::new_in(parent, false)?;
+    let mut source = File::open(path)?;
+    io::copy(&mut source, &mut staged)?;
+    if let Err(error) = staged.persist(&backup_path) {
+        if lfs_cache_object_matches_oid(&backup_path, oid).unwrap_or(false) {
+            return Ok(());
+        }
+        return Err(error);
     }
     Ok(())
+}
+
+fn lfs_cache_object_matches_oid(path: &Path, oid: &str) -> io::Result<bool> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    Ok(calc_lfs_file_hash(path)? == oid)
 }
 
 /// SHA256 without type
@@ -415,36 +446,43 @@ where
 
 /// Check if `data` is an LFS pointer, return `oid` & `size`
 ///
-/// Returns `None` for any malformed input, including pointer-shape bytes that
-/// happen to contain non-UTF-8 sequences where the oid or size are expected.
+/// Accepts both LF and CRLF line endings. Returns `None` for any malformed
+/// input, including pointer-shape bytes that happen to contain non-UTF-8
+/// sequences where the oid or size are expected.
 pub fn parse_pointer_data(data: &[u8]) -> Option<(String, u64)> {
     if data.len() > LFS_POINTER_MAX_SIZE {
         return None;
     }
-    // Start with format `version ...`
-    if let Some(data) =
-        data.strip_prefix(format!("version {LFS_VERSION}\noid {LFS_HASH_ALGO}:").as_bytes())
-        && data.len() > LFS_OID_LEN
-        && data[LFS_OID_LEN] == b'\n'
-    {
-        // Check `oid` length and that it is valid UTF-8 (LFS oids are hex ASCII).
-        let oid = String::from_utf8(data[..LFS_OID_LEN].to_vec()).ok()?;
-        // Per the LFS pointer spec the sha256 oid is lowercase hex; reject
-        // anything else so corrupt pointers fail at parse time instead of
-        // propagating garbage into `LfsFileOutput`, batch-protocol object
-        // ids, or server-side requests that would surface as an opaque
-        // 4xx much later.
-        if !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        if let Some(data) = data.strip_prefix(format!("{oid}\nsize ").as_bytes()) {
-            let data = String::from_utf8(data.to_vec()).ok()?;
-            if let Ok(size) = data.trim_end().parse::<u64>() {
-                return Some((oid, size));
-            }
-        }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let expected_version = format!("version {LFS_VERSION}");
+    if lines.next()? != expected_version {
+        return None;
     }
-    None
+    let oid_line = lines.next()?;
+    let oid_prefix = format!("oid {LFS_HASH_ALGO}:");
+    let oid = oid_line.strip_prefix(&oid_prefix)?.to_string();
+    if oid.len() != LFS_OID_LEN
+        || !oid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let size_line = lines.next()?;
+    let size_text = size_line.strip_prefix("size ")?;
+    if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let size = size_text.parse::<u64>().ok()?;
+    // The pointer has exactly three fields. Allow optional trailing newlines
+    // (which yield empty split entries), but reject extra content.
+    if lines.any(|line| !line.is_empty()) {
+        return None;
+    }
+    Some((oid, size))
 }
 
 /// Read max LFS_POINTER_MAX_SIZE bytes
@@ -661,6 +699,56 @@ mod tests {
         ] {
             assert_eq!(generate_lfs_server_url(remote.to_owned()), expected);
         }
+    }
+
+    #[test]
+    fn parse_pointer_data_and_file_accept_crlf() {
+        let oid = "4859402c258b836d02e955d1090e29f586e58b2040504d68afec3d8d43757bba";
+        let pointer = format!("version {LFS_VERSION}\r\noid {LFS_HASH_ALGO}:{oid}\r\nsize 10\r\n");
+        assert_eq!(
+            parse_pointer_data(pointer.as_bytes()),
+            Some((oid.to_string(), 10))
+        );
+        assert_eq!(
+            parse_pointer_data(pointer.trim_end_matches('\n').as_bytes()),
+            Some((oid.to_string(), 10))
+        );
+        assert!(parse_pointer_data(format!("{pointer}junk\r\n").as_bytes()).is_none());
+        assert!(parse_pointer_data(pointer.replace("size 10", "size -1").as_bytes()).is_none());
+
+        let dir = tempfile::tempdir().expect("create pointer test directory");
+        let path = dir.path().join("pointer");
+        std::fs::write(&path, &pointer).expect("write CRLF pointer");
+        assert_eq!(
+            parse_pointer_file(&path).expect("parse CRLF pointer file"),
+            (oid.to_string(), 10)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lfs_object_path_in_uses_extended_prefix_and_creates_long_cache_path() {
+        let temp = tempfile::tempdir().expect("create long-path test directory");
+        let base = temp.path().to_string_lossy().into_owned();
+        let filler_len = 190usize.saturating_sub(base.len() + 1);
+        let long_root = temp.path().join("r".repeat(filler_len));
+        assert_eq!(long_root.to_string_lossy().len(), 190);
+
+        let oid = "4859402c258b836d02e955d1090e29f586e58b2040504d68afec3d8d43757bba";
+        let object_path = lfs_object_path_in(&long_root, oid);
+        let rendered = object_path.to_string_lossy();
+        assert!(
+            rendered.starts_with(r"\\?\"),
+            "expected verbatim prefix: {rendered}"
+        );
+        assert!(
+            !rendered.contains('/'),
+            "expected native separators: {rendered}"
+        );
+        let parent = object_path.parent().expect("object path parent");
+        std::fs::create_dir_all(parent).expect("create long cache directory");
+        std::fs::write(&object_path, b"payload").expect("write long cache object");
+        assert!(object_path.is_file());
     }
 
     #[test]
