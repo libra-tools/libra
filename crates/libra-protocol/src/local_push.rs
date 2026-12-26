@@ -208,7 +208,23 @@ pub(crate) fn verify_push_cert_signature(
     let program = gpg_program
         .filter(|p| !p.trim().is_empty())
         .unwrap_or("gpg");
-    let mut cmd = Command::new(program);
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            let program = libra_core::utils::command_line::resolve_windows_executable_os(
+                std::ffi::OsStr::new(program),
+            );
+            let mut cmd = Command::new(program);
+            cmd.creation_flags(libra_core::utils::windows_process::CREATE_NO_WINDOW);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new(program)
+        }
+    };
     cmd.args(["--status-fd=1", "--verify"])
         .arg(sig_file.path())
         .arg("-")

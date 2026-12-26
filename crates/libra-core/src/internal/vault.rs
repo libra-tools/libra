@@ -1793,6 +1793,20 @@ pub fn gpg_version_at_least(version: Option<(u32, u32)>, min_major: u32, min_min
     }
 }
 
+#[cfg(windows)]
+fn gpg_command(program: &str) -> tokio::process::Command {
+    let program =
+        crate::utils::command_line::resolve_windows_executable_os(std::ffi::OsStr::new(program));
+    let mut command = tokio::process::Command::new(program);
+    command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(windows))]
+fn gpg_command(program: &str) -> tokio::process::Command {
+    tokio::process::Command::new(program)
+}
+
 /// Run `gpg --with-colons --list-secret-keys` and return the raw colon output
 /// plus the first line of `gpg --version`. Reads the user's GnuPG home only
 /// (read-only); never modifies it.
@@ -1802,7 +1816,7 @@ pub async fn discover_gpg_secret_keys(
 ) -> Result<(Option<(u32, u32)>, Vec<GpgCandidate>)> {
     use std::process::Stdio;
 
-    let version_output = tokio::process::Command::new(gpg_program)
+    let version_output = gpg_command(gpg_program)
         .arg("--version")
         .output()
         .await
@@ -1813,7 +1827,7 @@ pub async fn discover_gpg_secret_keys(
         .map(str::to_string);
     let version = version_first_line.as_deref().and_then(parse_gpg_version);
 
-    let mut cmd = tokio::process::Command::new(gpg_program);
+    let mut cmd = gpg_command(gpg_program);
     cmd.arg("--with-colons")
         .arg("--list-secret-keys")
         .stdout(Stdio::piped())
@@ -1842,7 +1856,7 @@ pub async fn export_gpg_secret_key(
 ) -> Result<String> {
     use std::process::Stdio;
 
-    let mut cmd = tokio::process::Command::new(gpg_program);
+    let mut cmd = gpg_command(gpg_program);
     cmd.arg("--batch")
         .arg("--armor")
         .arg("--export-secret-keys")

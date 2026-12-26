@@ -45,11 +45,13 @@ documented, intentional differences from Git.
 `-l` lists every resolvable variable as `NAME=value` lines in Git's order (`GIT_COMMITTER_IDENT`, `GIT_AUTHOR_IDENT`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_DEFAULT_BRANCH`, `GIT_SHELL_PATH`, `GIT_ATTR_SYSTEM`, `GIT_ATTR_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`), skipping variables that cannot be resolved, followed by cascaded configuration `<key>=<value>` entries (matching Git's `var -l`). Unknown names, a missing name, and extra arguments print `usage: git var (-l | <variable>)` (`LBR-CLI-002`); a missing identity is `LBR-AUTH-001`; the command needs a repository (`LBR-REPO-001` outside one, an intentional difference from Git).
 
 `GIT_EDITOR` reports the editor `libra commit` would launch: `GIT_EDITOR` >
-`core.editor` > `VISUAL` > `EDITOR`. With none of them set, a usable `TERM`
-(`TERM` set and not `dumb`) prints `vi`; otherwise the command exits 1 with no
-stdout. `GIT_SEQUENCE_EDITOR` reports the `rebase -i` chain first
+`core.editor` > `VISUAL` > `EDITOR`. With none of them set, Unix follows Git's
+terminal fallback (a usable `TERM` — set and not `dumb` — prints `vi`; otherwise
+the command exits 1 with no stdout), while Windows does not require `TERM` and
+probes `vi`, then `vim`, falling back to `notepad.exe`.
+`GIT_SEQUENCE_EDITOR` reports the `rebase -i` chain first
 (`GIT_SEQUENCE_EDITOR` > `sequence.editor`, then the `GIT_EDITOR` resolution) and
-uses the same terminal fallback.
+uses the same platform fallback.
 
 `GIT_PAGER` and Libra's shared pager follow Git's precedence: `LIBRA_PAGER=never`
 (forces `cat`) > `GIT_PAGER` > cascaded `core.pager` (honoring `-c`) > `PAGER` >

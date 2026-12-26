@@ -1918,7 +1918,7 @@ async fn resolve_commit_message_settings(
     let editor_cmd = if !dry_run && needs_editor && !output.is_json() {
         match editor::resolve_editor().await {
             Some(cmd) => Some(cmd),
-            None if std::io::stdin().is_terminal() => Some("vi".to_string()),
+            None if std::io::stdin().is_terminal() => Some(editor::default_interactive_editor()),
             None => None,
         }
     } else {
@@ -3859,7 +3859,7 @@ fn join_message_paragraphs(paragraphs: &[String]) -> String {
 /// editor is opened when `-e`/`-c` is given, or when no non-interactive source
 /// is supplied (including bare `--squash`) and `--no-edit` is absent — provided
 /// an editor is available (an explicitly configured `$GIT_EDITOR`/`core.editor`/
-/// `$VISUAL`/`$EDITOR` runs even without a TTY; the implicit `vi` fallback
+/// `$VISUAL`/`$EDITOR` runs even without a TTY; the implicit platform default
 /// requires an interactive terminal). With `-v` the staged diff (or `HEAD^`
 /// diff for `--amend -v`) is appended to the template and truncated at the
 /// scissors marker so it never enters the message. An empty final message

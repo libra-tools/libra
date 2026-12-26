@@ -661,6 +661,7 @@ fn main() {
         }
         return;
     }
+    libra::utils::output::enable_windows_virtual_terminal_processing();
     install_broken_pipe_panic_hook();
     init_tracing();
 

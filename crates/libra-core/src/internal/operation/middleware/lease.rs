@@ -1897,7 +1897,273 @@ async fn terminate_verified_process_tree(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct WindowsProcessEntry {
+    pid: u32,
+    parent_pid: u32,
+    creation_time: u64,
+}
+
+#[cfg(windows)]
+fn windows_process_snapshot() -> Result<Vec<WindowsProcessEntry>, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+
+    // SAFETY: CreateToolhelp32Snapshot returns either INVALID_HANDLE_VALUE or
+    // a fresh owned snapshot handle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "failed to snapshot Windows processes: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `snapshot` is a fresh non-invalid handle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut raw_entry: PROCESSENTRY32 = unsafe { std::mem::zeroed() };
+    raw_entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+    let mut entries = Vec::new();
+    // SAFETY: snapshot handle and PROCESSENTRY32 output are valid.
+    let mut found = unsafe { Process32First(snapshot.as_raw_handle(), &mut raw_entry) };
+    while found != 0 {
+        if raw_entry.th32ProcessID != 0
+            && let Some(creation_time) = windows_process_creation_time(raw_entry.th32ProcessID)
+        {
+            entries.push(WindowsProcessEntry {
+                pid: raw_entry.th32ProcessID,
+                parent_pid: raw_entry.th32ParentProcessID,
+                creation_time,
+            });
+        }
+        // SAFETY: snapshot handle and PROCESSENTRY32 output remain valid.
+        found = unsafe { Process32Next(snapshot.as_raw_handle(), &mut raw_entry) };
+    }
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn windows_descendants_of(
+    root_pid: u32,
+    root_start_time: u64,
+    outer_pid: u32,
+    snapshot: &[WindowsProcessEntry],
+) -> Vec<WindowsProcessEntry> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let current_pid = std::process::id();
+    let mut by_parent: HashMap<u32, Vec<WindowsProcessEntry>> = HashMap::new();
+    for entry in snapshot {
+        if entry.pid == current_pid || entry.pid == outer_pid {
+            continue;
+        }
+        by_parent.entry(entry.parent_pid).or_default().push(*entry);
+    }
+
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::from([(root_pid, root_start_time)]);
+    while let Some((parent_pid, parent_start)) = queue.pop_front() {
+        let Some(children) = by_parent.get(&parent_pid) else {
+            continue;
+        };
+        for child in children {
+            if child.creation_time < parent_start || !visited.insert(child.pid) {
+                continue;
+            }
+            descendants.push(*child);
+            queue.push_back((child.pid, child.creation_time));
+        }
+    }
+    descendants
+}
+
+#[cfg(windows)]
+fn windows_handle_creation_time(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<u64, String> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut creation = zero;
+    let mut exit_time = zero;
+    let mut kernel_time = zero;
+    let mut user_time = zero;
+    // SAFETY: handle is live and all FILETIME outputs are writable.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &mut creation,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "failed to query Windows process creation time: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn open_verified_windows_process(
+    pid: u32,
+    expected_creation_time: u64,
+    access: u32,
+) -> Result<Option<std::os::windows::io::OwnedHandle>, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    // Query access is always required to verify the incarnation before kill.
+    // SAFETY: OpenProcess returns null or a fresh owned process handle.
+    let raw = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            return Ok(None);
+        }
+        return Err(format!("failed to open Windows process {pid}: {error}"));
+    }
+    // SAFETY: `raw` is a fresh non-null process handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let actual_creation_time = windows_handle_creation_time(handle.as_raw_handle() as HANDLE)?;
+    if actual_creation_time != expected_creation_time {
+        return Err("registered nested commit PID was reused".to_string());
+    }
+    Ok(Some(handle))
+}
+
+#[cfg(windows)]
+async fn terminate_verified_process_tree(
+    claim: &ReentryProcessIdentity,
+    outer_pid: u32,
+    info_dir: &Path,
+) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            GetExitCodeProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
+        },
+    };
+
+    if is_libra_test_env()
+        && std::env::var_os("LIBRA_TEST_COMMIT_NESTED_FAIL_TERMINATE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        return Err("injected termination failure".to_string());
+    }
+
+    let Some(root_start_time) = claim.start_time else {
+        return Err("missing process start time".to_string());
+    };
+    let liveness = inspect_process_identity(claim);
+    match liveness {
+        ProcessLiveness::PidReused => {
+            return Err("registered nested commit PID was reused".to_string());
+        }
+        ProcessLiveness::Uncertain => {
+            return Err("could not verify registered nested commit PID".to_string());
+        }
+        ProcessLiveness::AliveMatch | ProcessLiveness::Exited => {}
+    }
+
+    let snapshot = windows_process_snapshot()?;
+    let descendants = windows_descendants_of(claim.pid, root_start_time, outer_pid, &snapshot);
+
+    let mut handles = Vec::with_capacity(
+        descendants.len() + usize::from(liveness == ProcessLiveness::AliveMatch),
+    );
+    if liveness == ProcessLiveness::AliveMatch {
+        let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        if let Some(root) = open_verified_windows_process(claim.pid, root_start_time, access)? {
+            // SAFETY: root is a verified live process handle.
+            if unsafe { TerminateProcess(root.as_raw_handle() as HANDLE, 1) } == 0 {
+                // SAFETY: root remains live for this zero-time status check.
+                if unsafe { WaitForSingleObject(root.as_raw_handle() as HANDLE, 0) }
+                    != WAIT_OBJECT_0
+                {
+                    return Err(format!(
+                        "failed to terminate nested commit process {}: {}",
+                        claim.pid,
+                        io::Error::last_os_error()
+                    ));
+                }
+            }
+            handles.push(root);
+        }
+    }
+
+    for descendant in descendants {
+        let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let Ok(Some(handle)) =
+            open_verified_windows_process(descendant.pid, descendant.creation_time, access)
+        else {
+            continue;
+        };
+        // SAFETY: handle is a verified descendant process handle.
+        let _ = unsafe { TerminateProcess(handle.as_raw_handle() as HANDLE, 1) };
+        handles.push(handle);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut all_exited = true;
+        for handle in &handles {
+            // SAFETY: handle is live and still owned by this scope.
+            let status = unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) };
+            if status == WAIT_TIMEOUT {
+                all_exited = false;
+                break;
+            }
+            if status != WAIT_OBJECT_0 {
+                // A terminated process may still report an unusual wait
+                // result; verify through GetExitCodeProcess before declaring
+                // the tree alive.
+                let mut code = 0u32;
+                // SAFETY: handle is live and code is writable.
+                let ok = unsafe { GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut code) };
+                if ok == 0 || code == STILL_ACTIVE as u32 {
+                    all_exited = false;
+                    break;
+                }
+            }
+        }
+        let lock_held = is_nested_lock_held(info_dir)
+            .map_err(|error| format!("failed to verify nested lock release: {error}"))?;
+        if all_exited && !lock_held {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "controlled nested commit process tree did not exit after termination".to_string(),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 async fn terminate_verified_process_tree(
     _claim: &ReentryProcessIdentity,
     _outer_pid: u32,
@@ -1963,6 +2229,61 @@ mod reentry_unit_tests {
             inspect_process_identity(&mismatched),
             ProcessLiveness::PidReused
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_terminate_verified_process_tree_kills_verified_child() {
+        use std::os::windows::process::CommandExt as _;
+
+        let info = tempfile::tempdir().expect("tempdir");
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn controllable Windows child");
+        let pid = child.id();
+        let start_time = windows_process_creation_time(pid).expect("child start time");
+        let claim = ReentryProcessIdentity {
+            pid,
+            start_time: Some(start_time),
+            claim_id: "matched".to_string(),
+        };
+        terminate_verified_process_tree(&claim, std::process::id(), info.path())
+            .await
+            .expect("verified process tree must terminate");
+        let status = child.wait().expect("wait terminated child");
+        assert!(!status.success(), "child should have been terminated");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_terminate_tree_leaves_mismatched_start_time_pid_alive() {
+        use std::os::windows::process::CommandExt as _;
+
+        let info = tempfile::tempdir().expect("tempdir");
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn distinguishable Windows child");
+        let pid = child.id();
+        let start_time = windows_process_creation_time(pid).expect("child start time");
+        let mismatched = ReentryProcessIdentity {
+            pid,
+            start_time: Some(start_time.wrapping_add(1)),
+            claim_id: "reused".to_string(),
+        };
+        let error = terminate_verified_process_tree(&mismatched, std::process::id(), info.path())
+            .await
+            .expect_err("mismatched start time must refuse termination");
+        assert!(error.contains("reused"), "unexpected error: {error}");
+        assert!(
+            child.try_wait().expect("probe child").is_none(),
+            "mismatched PID must not be terminated"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[cfg(windows)]

@@ -764,25 +764,9 @@ fn compatible_service_starttime() -> Option<u64> {
 }
 
 async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    crate::internal::process_terminate::ShutdownSignal::install()
+        .wait()
+        .await;
 }
 
 #[derive(Debug, Serialize)]

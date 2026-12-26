@@ -28,63 +28,23 @@ impl ProcessTerminateGate {
         let signaled_at = Arc::clone(&gate.signaled_at);
         let notify = Arc::clone(&gate.notify);
 
-        #[cfg(unix)]
-        {
-            let mut sigterm = tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to subscribe to SIGTERM for Code process terminate gate: {error}"
-                )
-            })?;
-            let mut sigint = tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::interrupt(),
-            )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to subscribe to SIGINT for Code process terminate gate: {error}"
-                )
-            })?;
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = sigterm.recv() => {}
-                    _ = sigint.recv() => {}
+        // Install the platform listeners synchronously so a signal arriving
+        // immediately after `install()` returns cannot be missed before the
+        // background task is first polled.
+        let shutdown = ShutdownSignal::install();
+        tokio::spawn(async move {
+            shutdown.wait().await;
+            {
+                let mut stamped = signaled_at
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if stamped.is_none() {
+                    *stamped = Some(Instant::now());
                 }
-                {
-                    let mut stamped = signaled_at
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if stamped.is_none() {
-                        *stamped = Some(Instant::now());
-                    }
-                }
-                signaled.store(true, std::sync::atomic::Ordering::Release);
-                notify.notify_waiters();
-            });
-        }
-
-        #[cfg(not(unix))]
-        {
-            tokio::spawn(async move {
-                if let Err(error) = tokio::signal::ctrl_c().await {
-                    tracing::warn!(
-                        error = %error,
-                        "failed while waiting for SIGINT/ctrl_c in Code process terminate gate"
-                    );
-                }
-                {
-                    let mut stamped = signaled_at
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if stamped.is_none() {
-                        *stamped = Some(Instant::now());
-                    }
-                }
-                signaled.store(true, std::sync::atomic::Ordering::Release);
-                notify.notify_waiters();
-            });
-        }
+            }
+            signaled.store(true, std::sync::atomic::Ordering::Release);
+            notify.notify_waiters();
+        });
 
         Ok(gate)
     }
@@ -114,6 +74,121 @@ impl ProcessTerminateGate {
                 return;
             }
             notified.await;
+        }
+    }
+}
+
+/// Installed platform shutdown listeners.
+///
+/// Unix listens for SIGINT and SIGTERM; Windows listens for console
+/// `CTRL_C_EVENT`, `CTRL_BREAK_EVENT`, and `CTRL_CLOSE_EVENT`. When no
+/// platform listener can be registered, waiting falls back to Tokio's
+/// portable `ctrl_c()`.
+pub struct ShutdownSignal {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    #[cfg(windows)]
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
+    #[cfg(windows)]
+    ctrl_close: Option<tokio::signal::windows::CtrlClose>,
+}
+
+impl ShutdownSignal {
+    /// Register all listeners supported by the current platform.
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+
+            Self {
+                interrupt: signal(SignalKind::interrupt()).ok(),
+                terminate: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+
+            Self {
+                ctrl_c: ctrl_c().ok(),
+                ctrl_break: ctrl_break().ok(),
+                ctrl_close: ctrl_close().ok(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for the first shutdown signal.
+    pub async fn wait(self) {
+        #[cfg(unix)]
+        {
+            match (self.interrupt, self.terminate) {
+                (Some(mut interrupt), Some(mut terminate)) => {
+                    tokio::select! {
+                        _ = interrupt.recv() => {}
+                        _ = terminate.recv() => {}
+                    }
+                }
+                (Some(mut interrupt), None) => {
+                    let _ = interrupt.recv().await;
+                }
+                (None, Some(mut terminate)) => {
+                    let _ = terminate.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let Self {
+                ctrl_c,
+                ctrl_break,
+                ctrl_close,
+            } = self;
+            if ctrl_c.is_none() && ctrl_break.is_none() && ctrl_close.is_none() {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+            let wait_ctrl_c = async move {
+                if let Some(mut signal) = ctrl_c {
+                    let _ = signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let wait_ctrl_break = async move {
+                if let Some(mut signal) = ctrl_break {
+                    let _ = signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let wait_ctrl_close = async move {
+                if let Some(mut signal) = ctrl_close {
+                    let _ = signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = wait_ctrl_c => {}
+                _ = wait_ctrl_break => {}
+                _ = wait_ctrl_close => {}
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self;
+            let _ = tokio::signal::ctrl_c().await;
         }
     }
 }

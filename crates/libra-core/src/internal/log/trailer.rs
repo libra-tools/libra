@@ -746,25 +746,33 @@ fn execute_trailer_command(
         } else {
             vec![std::ffi::OsString::from(arg_value)]
         };
-        crate::utils::shell_cmd::build_shell_command(cmd_str, &args)
+        crate::utils::shell_cmd::build_git_posix_shell_command(cmd_str, &args)
             .map_err(|error| map_launch_error(error.to_string()))?
     } else if let Some(command_str) = command {
-        let script = crate::utils::shell_cmd::expand_shell_placeholder(
+        let script = crate::utils::shell_cmd::expand_git_posix_shell_placeholder(
             command_str,
             "$ARG",
             std::ffi::OsStr::new(arg_value),
         )
         .map_err(|error| map_launch_error(error.to_string()))?;
-        crate::utils::shell_cmd::build_shell_script(&script)
+        crate::utils::shell_cmd::build_git_posix_shell_script(&script)
             .map_err(|error| map_launch_error(error.to_string()))?
     } else {
         return Ok(arg_value.to_string());
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        proc.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    }
     let output = proc
         .output()
         .map_err(|error| map_launch_error(error.to_string()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::utils::shell_cmd::decode_windows_command_output(&output.stderr)
+            .trim()
+            .to_string();
         return Err(TrailerConfigError::CommandFailed {
             token: token.to_string(),
             detail: if stderr.is_empty() {
@@ -774,7 +782,7 @@ fn execute_trailer_command(
             },
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = crate::utils::shell_cmd::decode_windows_command_output(&output.stdout);
     Ok(stdout.trim_end_matches(['\r', '\n']).to_string())
 }
 

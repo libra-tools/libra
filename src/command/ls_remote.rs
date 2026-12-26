@@ -604,16 +604,56 @@ async fn discover_via_local_upload_pack(
 
     let target_path = resolve_local_upload_pack_target(remote_url, visible_remote)?;
 
-    let mut child = tokio::process::Command::new(program)
-        .arg(&target_path)
+    #[cfg(windows)]
+    let mut command = {
+        let resolved = crate::utils::command_line::resolve_windows_executable(program)
+            .unwrap_or_else(|| PathBuf::from(program));
+        let args = vec![target_path.to_string_lossy().into_owned()];
+        let mut command =
+            match libra_core::utils::windows_hooks::windows_hook_command(&resolved, &args) {
+                Ok(plan) => {
+                    let mut command = tokio::process::Command::new(&plan.program);
+                    plan.configure_std_command(command.as_std_mut());
+                    command
+                }
+                Err(_) => {
+                    let mut command = tokio::process::Command::new(&resolved);
+                    command.arg(&target_path);
+                    command
+                }
+            };
+        command.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = tokio::process::Command::new(program);
+        command.arg(&target_path);
+        command
+    };
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|err| LsRemoteError::Discovery {
-            remote: visible_remote.to_string(),
-            source: GitError::IOError(err),
-        })?;
+        .stderr(Stdio::inherit());
+    let mut child = command.spawn().map_err(|err| LsRemoteError::Discovery {
+        remote: visible_remote.to_string(),
+        source: GitError::IOError(err),
+    })?;
+    #[cfg(windows)]
+    let _job = match child
+        .id()
+        .ok_or_else(|| io::Error::other("upload-pack helper has no process id"))
+        .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume)
+    {
+        Ok(job) => job,
+        Err(err) => {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            });
+        }
+    };
 
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(b"0000").await;

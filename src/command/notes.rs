@@ -852,10 +852,13 @@ async fn compose_note_via_editor(initial: &str, object: &str) -> CliResult<Strin
     use std::io::IsTerminal;
 
     // An explicitly configured editor runs even without a TTY (so scripted
-    // editors work in tests/automation); `vi` is only assumed on a terminal.
+    // editors work in tests/automation); the platform default is only assumed
+    // on a terminal.
     let editor_cmd = match crate::command::editor::resolve_editor().await {
         Some(cmd) => cmd,
-        None if std::io::stdin().is_terminal() => "vi".to_string(),
+        None if std::io::stdin().is_terminal() => {
+            crate::command::editor::default_interactive_editor()
+        }
         None => {
             return Err(CliError::fatal(format!(
                 "no editor configured to compose the note for '{object}'"

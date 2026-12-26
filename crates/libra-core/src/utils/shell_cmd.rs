@@ -499,6 +499,63 @@ pub fn build_git_posix_shell_script(script: &OsStr) -> io::Result<Command> {
     }
 }
 
+/// Build a `Command` for a Git-compatible POSIX shell command plus forwarded
+/// positional arguments. On Windows this prefers Git for Windows' `sh.exe` so
+/// assignments and POSIX syntax work; only when no `sh.exe` can be found does it
+/// fall back to cmd.exe.
+pub fn build_git_posix_shell_command(command: &str, args: &[OsString]) -> Result<Command> {
+    if command.contains('\0') {
+        return Err(anyhow!("shell command contains NUL byte"));
+    }
+
+    #[cfg(unix)]
+    {
+        build_shell_command(command, args)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        for arg in args {
+            if arg.encode_wide().any(|unit| unit == 0) {
+                return Err(anyhow!(
+                    "shell command argument contains unsupported NUL control character"
+                ));
+            }
+        }
+        if args.is_empty() {
+            return Ok(build_git_posix_shell_script(OsStr::new(command))?);
+        }
+        if let Some(shell) = find_windows_git_posix_shell() {
+            let normalized = normalize_windows_command_text(command);
+            if normalized.trim().is_empty() {
+                return Err(anyhow!("shell command is empty"));
+            }
+            let mut process = Command::new(shell);
+            process
+                .arg("-c")
+                .arg(format!("{normalized} \"$@\""))
+                .arg("sh")
+                .args(args);
+            return Ok(process);
+        }
+        let body = prepare_windows_command_body(command)?;
+        let full = format_windows_shell_command(&body, args)?;
+        Ok(windows_cmd_for_full_line(&windows_git_posix_cmd_payload(
+            &full,
+        )))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = args;
+        Err(anyhow!(
+            "Git-compatible POSIX shell execution is unsupported on this platform"
+        ))
+    }
+}
+
 /// Return `(program, args)` for executing a Git-compatible POSIX shell snippet.
 ///
 /// `libra-ai::sandbox::CommandSpec` requires owned strings, so `rebase --exec`
@@ -693,6 +750,55 @@ pub fn quote_shell_argument(value: &OsStr) -> Result<OsString> {
     }
 }
 
+/// Quote one argument for interpolation into a Git-contract POSIX shell
+/// snippet. On Windows this strips `\\?\` prefixes and uses POSIX
+/// single-quote escaping (with `/` separators) when Git's `sh.exe` is
+/// available; when only the `cmd.exe` fallback exists it uses cmd quoting.
+pub fn quote_git_posix_shell_argument(value: &OsStr) -> Result<OsString> {
+    #[cfg(unix)]
+    {
+        quote_shell_argument(value)
+    }
+
+    #[cfg(windows)]
+    {
+        let normalized = normalize_windows_argument(value)?;
+        if find_windows_git_posix_shell().is_none() {
+            return Ok(OsString::from(escape_windows_cmd_arg(&normalized)?));
+        }
+        let normalized = normalized.replace('\\', "/");
+        let mut quoted = String::with_capacity(normalized.len() + 2);
+        quoted.push('\'');
+        for ch in normalized.chars() {
+            if ch == '\'' {
+                quoted.push_str("'\\''");
+            } else {
+                quoted.push(ch);
+            }
+        }
+        quoted.push('\'');
+        Ok(OsString::from(quoted))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = value;
+        Err(anyhow!(
+            "Git POSIX shell argument quoting is unsupported on this platform"
+        ))
+    }
+}
+
+/// Replace every occurrence of `placeholder` in a Git-contract POSIX shell
+/// snippet with a safely quoted representation of `value`.
+pub fn expand_git_posix_shell_placeholder(
+    command: &str,
+    placeholder: &str,
+    value: &OsStr,
+) -> Result<OsString> {
+    expand_shell_placeholder_with(command, placeholder, value, quote_git_posix_shell_argument)
+}
+
 /// Replace every occurrence of `placeholder` in `command` with a
 /// platform-quoted representation of `value`.
 pub fn expand_shell_placeholder(
@@ -700,10 +806,19 @@ pub fn expand_shell_placeholder(
     placeholder: &str,
     value: &OsStr,
 ) -> Result<OsString> {
+    expand_shell_placeholder_with(command, placeholder, value, quote_shell_argument)
+}
+
+fn expand_shell_placeholder_with(
+    command: &str,
+    placeholder: &str,
+    value: &OsStr,
+    quote: fn(&OsStr) -> Result<OsString>,
+) -> Result<OsString> {
     if placeholder.is_empty() {
         return Err(anyhow!("shell placeholder must not be empty"));
     }
-    let quoted = quote_shell_argument(value)?;
+    let quoted = quote(value)?;
     let mut out = OsString::new();
     let mut rest = command;
     while let Some(index) = rest.find(placeholder) {
@@ -718,6 +833,23 @@ pub fn expand_shell_placeholder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_posix_shell_command_forwards_arguments_positionally() {
+        let output = build_git_posix_shell_command("echo", &[OsString::from("hello world")])
+            .expect("build Git POSIX shell command")
+            .output()
+            .expect("run Git POSIX shell command");
+        assert!(
+            output.status.success(),
+            "command failed: {}",
+            decode_windows_command_output(&output.stderr)
+        );
+        assert_eq!(
+            decode_windows_command_output(&output.stdout).trim_end_matches(['\r', '\n']),
+            "hello world"
+        );
+    }
 
     #[test]
     fn windows_command_builder_uses_double_quotes_without_posix_single_quotes() {

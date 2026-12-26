@@ -28,7 +28,7 @@ Name <email> <unix-timestamp> <±hhmm>
 
 `-l` 按 Git 顺序逐行输出全部可解析逻辑变量（`GIT_COMMITTER_IDENT`、`GIT_AUTHOR_IDENT`、`GIT_EDITOR`、`GIT_SEQUENCE_EDITOR`、`GIT_PAGER`、`GIT_DEFAULT_BRANCH`、`GIT_SHELL_PATH`、`GIT_ATTR_SYSTEM`、`GIT_ATTR_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_GLOBAL`），跳过无法解析的变量，并在其后追加级联配置条目 `<key>=<value>`（与 Git 的 `var -l` 一致）。未知名称、缺少名称或多参数输出 `usage: git var (-l | <variable>)`（`LBR-CLI-002`）；身份缺失以 `LBR-AUTH-001` 失败；命令需要仓库（仓库外 `LBR-REPO-001`，与 Git 的有意差异）。
 
-`GIT_EDITOR` 报告 `libra commit` 会启动的编辑器：`GIT_EDITOR` > `core.editor` > `VISUAL` > `EDITOR`。四者都未设置时：`TERM` 可用（已设置且不为 `dumb`）则输出 `vi`，否则以退出码 1 结束且 stdout 为空。`GIT_SEQUENCE_EDITOR` 先走 `rebase -i` 的解析链（`GIT_SEQUENCE_EDITOR` > `sequence.editor`，其后是 `GIT_EDITOR` 的解析结果），回落规则与前者一致。
+`GIT_EDITOR` 报告 `libra commit` 会启动的编辑器：`GIT_EDITOR` > `core.editor` > `VISUAL` > `EDITOR`。四者都未设置时：Unix 在 `TERM` 可用（已设置且不为 `dumb`）时输出 `vi`，否则以退出码 1 结束且 stdout 为空；Windows 不要求 `TERM`，依次探测 `vi`、`vim`，均不存在时回退 `notepad.exe`。`GIT_SEQUENCE_EDITOR` 先走 `rebase -i` 的解析链（`GIT_SEQUENCE_EDITOR` > `sequence.editor`，其后是 `GIT_EDITOR` 的解析结果），回落规则与前者一致。
 
 `GIT_PAGER` 及 Libra 共享分页器遵循 Git 优先级：`LIBRA_PAGER=never`（强制 `cat`）> `GIT_PAGER` > 级联 `core.pager`（尊重 `-c`）> `PAGER` > `less`；显式空值或 `cat` 解析为 `cat`，派生分页器时在未设置的情况下注入默认 `LESS=FRX` 与 `LV=-c`。`GIT_DEFAULT_BRANCH` 报告 `init.defaultBranch`，未配置时为 `main`。`GIT_SHELL_PATH` 报告 POSIX shell 路径（Unix 上为 `/bin/sh`）。`GIT_ATTR_GLOBAL` 报告展开后的 `core.attributesFile`，否则为 XDG/HOME 默认路径（`<XDG_CONFIG_HOME 或 ~/.config>/git/attributes`）；`GIT_ATTR_SYSTEM` 恒不可用（退出码 1、stdout 为空），因为 Libra 没有系统属性文件。`GIT_CONFIG_SYSTEM`（尊重 `GIT_CONFIG_NOSYSTEM`，真值时静默退出 1）与 `GIT_CONFIG_GLOBAL` 分别报告系统与全局配置路径。
 

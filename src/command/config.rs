@@ -4032,7 +4032,7 @@ async fn serve_config_file(
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
             .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| "vi".to_string());
+            .unwrap_or_else(crate::command::editor::default_interactive_editor);
         let mut command = libra_core::utils::shell_cmd::build_shell_command(
             &editor,
             &[std::ffi::OsString::from(path)],
@@ -5612,7 +5612,8 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
 }
 
 /// Render, edit, validate, and apply a scope's config through `$GIT_EDITOR`
-/// (falling back to `core.editor`, `$VISUAL`, `$EDITOR`, then `vi`).
+/// (falling back to `core.editor`, `$VISUAL`, `$EDITOR`, then the platform
+/// default interactive editor).
 async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()> {
     use std::io::Write as _;
 
@@ -5678,7 +5679,7 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
     {
         value
     } else {
-        "vi".to_string()
+        crate::command::editor::default_interactive_editor()
     };
     let mut command = libra_core::utils::shell_cmd::build_shell_command(
         &editor,

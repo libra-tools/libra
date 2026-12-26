@@ -3260,16 +3260,17 @@ fn write_custom_tar_filter_archive<W: Write>(
     let mut cmd = {
         use std::os::windows::process::CommandExt as _;
 
-        let mut c =
-            libra_core::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(&full_cmd))
-                .map_err(|error| {
-                    CliError::fatal(format!(
-                        "failed to spawn archive filter '{filter_name}' ('{full_cmd}'): {error}"
-                    ))
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-                })?;
-        c.creation_flags(0x0800_0000);
+        let mut c = libra_core::utils::shell_cmd::build_git_posix_shell_script(
+            std::ffi::OsStr::new(&full_cmd),
+        )
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to spawn archive filter '{filter_name}' ('{full_cmd}'): {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        c.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
         c
     };
     #[cfg(not(any(unix, windows)))]
@@ -3838,7 +3839,9 @@ fn run_upload_archive_pkt_line_exchange<R: Read, W: Write>(
     match read_pkt_line(&mut peer_stdout) {
         Ok(PktLineRead::Data(ack)) if ack == b"ACK\n" || ack == b"ACK" => {}
         Ok(PktLineRead::Data(other)) => {
-            let msg = String::from_utf8_lossy(&other).trim().to_string();
+            let msg = libra_core::utils::shell_cmd::decode_windows_command_output(&other)
+                .trim()
+                .to_string();
             return Err(
                 CliError::fatal(format!("remote upload-archive rejected request: {msg}"))
                     .with_exit_code(128)
@@ -3908,7 +3911,11 @@ fn run_upload_archive_pkt_line_exchange<R: Read, W: Write>(
                         })?;
                     }
                     3 => {
-                        let msg = String::from_utf8_lossy(&payload[1..]).trim().to_string();
+                        let msg = libra_core::utils::shell_cmd::decode_windows_command_output(
+                            &payload[1..],
+                        )
+                        .trim()
+                        .to_string();
                         return Err(CliError::fatal(format!("remote error: {msg}"))
                             .with_exit_code(128)
                             .with_stable_code(StableErrorCode::CliInvalidTarget));
@@ -4045,11 +4052,35 @@ async fn execute_external_remote_archive(
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
             })?;
         let mut cmd = if let Some(invocation) = configured_ssh {
-            let mut c = Command::new(&invocation.program);
+            let program = {
+                #[cfg(windows)]
+                {
+                    libra_core::utils::command_line::resolve_windows_executable_os(
+                        &invocation.program,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    invocation.program
+                }
+            };
+            let mut c = Command::new(program);
             c.args(&invocation.args);
             c
         } else {
-            Command::new("ssh")
+            let program = {
+                #[cfg(windows)]
+                {
+                    libra_core::utils::command_line::resolve_windows_executable_os(
+                        std::ffi::OsStr::new("ssh"),
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    std::ffi::OsString::from("ssh")
+                }
+            };
+            Command::new(program)
         };
         if let Some(p) = port {
             cmd.arg("-p").arg(p.to_string());
@@ -4058,7 +4089,7 @@ async fn execute_external_remote_archive(
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
-            cmd.creation_flags(0x0800_0000);
+            cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
         }
         return invoke_pkt_line_upload_archive_command(
             cmd,
@@ -4087,7 +4118,7 @@ async fn execute_external_remote_archive(
         let cmd = {
             use std::os::windows::process::CommandExt as _;
 
-            let mut c = libra_core::utils::shell_cmd::build_shell_command(
+            let mut c = libra_core::utils::shell_cmd::build_git_posix_shell_command(
                 exec_cmd,
                 &[local_path.as_os_str().to_os_string()],
             )
@@ -4096,7 +4127,7 @@ async fn execute_external_remote_archive(
                     .with_exit_code(128)
                     .with_stable_code(StableErrorCode::IoWriteFailed)
             })?;
-            c.creation_flags(0x0800_0000);
+            c.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
             c
         };
         #[cfg(not(any(unix, windows)))]

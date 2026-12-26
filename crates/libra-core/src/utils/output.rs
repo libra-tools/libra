@@ -490,8 +490,50 @@ impl OutputConfig {
     pub fn apply_color_override(&self) {
         match self.color {
             ColorChoice::Never => colored::control::set_override(false),
-            ColorChoice::Always => colored::control::set_override(true),
-            ColorChoice::Auto => colored::control::unset_override(),
+            ColorChoice::Always => {
+                enable_windows_virtual_terminal_processing();
+                colored::control::set_override(true);
+            }
+            ColorChoice::Auto => {
+                enable_windows_virtual_terminal_processing();
+                colored::control::unset_override();
+            }
+        }
+    }
+}
+
+/// Best-effort enable ANSI virtual-terminal processing on Windows console
+/// stdout and stderr. Redirected/non-console handles are left untouched.
+/// No-op on non-Windows platforms.
+pub fn enable_windows_virtual_terminal_processing() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+            System::Console::{
+                ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+                STD_OUTPUT_HANDLE, SetConsoleMode,
+            },
+        };
+
+        for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: `GetStdHandle` only returns a borrowed standard handle.
+            let handle: HANDLE = unsafe { GetStdHandle(stream) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut mode = 0u32;
+            // SAFETY: `handle` is a standard handle and `mode` is writable.
+            // GetConsoleMode fails for pipes/files, leaving them untouched.
+            if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+                continue;
+            }
+            if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+                continue;
+            }
+            // SAFETY: `handle` is a console handle and the requested mode only
+            // adds the VT processing capability.
+            let _ = unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
         }
     }
 }

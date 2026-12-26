@@ -347,24 +347,9 @@ fn terminal_label(state: Option<InvestigateTerminalState>, pause: Option<PauseRe
 /// — foreground signals and `investigate cancel` funnel into the SAME
 /// engine cleanup path.
 async fn cancel_on_signal(cancel: InvestigateCancelHandle) {
-    #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    crate::internal::process_terminate::ShutdownSignal::install()
+        .wait()
+        .await;
     cancel.cancel();
 }
 

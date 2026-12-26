@@ -179,7 +179,8 @@ impl FilterProcess {
             command: command.to_string(),
             source,
         })?;
-        cmd.current_dir(workdir)
+        let workdir = filter_process_workdir(workdir);
+        cmd.current_dir(&workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -1099,6 +1100,12 @@ fn build_shell_command(command: &str) -> io::Result<Command> {
     Ok(cmd)
 }
 
+fn filter_process_workdir(workdir: &Path) -> PathBuf {
+    // cmd.exe cannot use a verbatim `\\?\` working directory and silently
+    // falls back to C:\Windows; Git for Windows' sh handles the stripped form.
+    crate::utils::util::normalize_canonical_path(workdir.to_path_buf())
+}
+
 #[cfg(windows)]
 fn build_shell_command(command: &str) -> io::Result<Command> {
     use std::os::windows::process::CommandExt as _;
@@ -1109,7 +1116,8 @@ fn build_shell_command(command: &str) -> io::Result<Command> {
             "filter process command is empty",
         ));
     }
-    let mut cmd = crate::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(command))?;
+    let mut cmd =
+        crate::utils::shell_cmd::build_git_posix_shell_script(std::ffi::OsStr::new(command))?;
     cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
     Ok(cmd)
 }
@@ -1446,5 +1454,14 @@ while True:
             .err()
             .expect("empty filter command must be rejected before spawn");
         assert!(matches!(error, FilterProcessError::Spawn { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_filter_process_strips_verbatim_workdir_prefix() {
+        assert_eq!(
+            filter_process_workdir(Path::new(r"\\?\C:\repo\work")),
+            PathBuf::from(r"C:\repo\work")
+        );
     }
 }
