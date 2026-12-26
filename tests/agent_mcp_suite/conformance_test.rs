@@ -150,6 +150,17 @@ fn every_tool_success_example_is_success() {
             "{} success example failed: {result}",
             tool.name
         );
+        if tool.name == "libra_checkpoint_show" {
+            let checkpoint = &result["structuredContent"];
+            assert_eq!(
+                checkpoint["checkpoint_id"],
+                fixture.success_arguments["checkpoint_id"]
+            );
+            assert_eq!(
+                checkpoint["target_oid"],
+                "1111111111111111111111111111111111111111"
+            );
+        }
     }
 }
 
