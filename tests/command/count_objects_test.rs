@@ -12,6 +12,19 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+fn expected_alternate_path(path: &Path) -> String {
+    #[cfg(windows)]
+    let normalized = libra_core::utils::util::normalize_canonical_path(path.to_path_buf());
+    #[cfg(windows)]
+    {
+        libra_core::utils::index_path::normalize(&normalized.to_string_lossy()).into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        path.display().to_string()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ObjectSnapshotEntry {
     rel_path: PathBuf,
@@ -602,10 +615,10 @@ fn count_objects_alternates_matrix() {
     .unwrap();
 
     let expected_order = vec![
-        objs_a.display().to_string(),
-        objs_a1.display().to_string(),
-        objs_a2.display().to_string(),
-        objs_b.display().to_string(),
+        expected_alternate_path(&objs_a),
+        expected_alternate_path(&objs_a1),
+        expected_alternate_path(&objs_a2),
+        expected_alternate_path(&objs_b),
     ];
     let text_order = count_output(repo_order.path(), &["-v"]);
     let actual_human_order: Vec<String> = text_order
@@ -661,8 +674,8 @@ fn count_objects_alternates_matrix() {
     assert_eq!(
         cyc_alts,
         vec![
-            cyc_a_objs.display().to_string(),
-            cyc_b_objs.display().to_string(),
+            expected_alternate_path(&cyc_a_objs),
+            expected_alternate_path(&cyc_b_objs),
         ],
         "A3 must skip missing directory and terminate cycle without duplicates"
     );
@@ -735,7 +748,7 @@ fn count_objects_alternate_json_keeps_raw_space_path() {
     let body = parse_json_stdout(&out);
     assert_eq!(
         body["data"]["alternates"],
-        serde_json::json!([alternate_objects.to_str().expect("UTF-8 fixture")])
+        serde_json::json!([expected_alternate_path(&alternate_objects)])
     );
     #[cfg(unix)]
     {

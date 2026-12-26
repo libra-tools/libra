@@ -818,9 +818,11 @@ async fn resolve_rev_parse(
             let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
             let gitdir = util::try_get_worktree_gitdir(None).map_err(map_repo_path_error)?;
             let cwd = util::cur_dir();
-            let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
-            let workdir = fs::canonicalize(&workdir).unwrap_or(workdir);
-            let gitdir = fs::canonicalize(&gitdir).unwrap_or(gitdir);
+            let cwd = util::normalize_canonical_path(fs::canonicalize(&cwd).unwrap_or(cwd));
+            let workdir =
+                util::normalize_canonical_path(fs::canonicalize(&workdir).unwrap_or(workdir));
+            let gitdir =
+                util::normalize_canonical_path(fs::canonicalize(&gitdir).unwrap_or(gitdir));
             util::is_sub_path(&cwd, &workdir) && !util::is_sub_path(&cwd, &gitdir)
         };
         return Ok(RevParseOutput {
@@ -836,8 +838,11 @@ async fn resolve_rev_parse(
         // worktree. Part C §C.5: a linked worktree has its own local gitdir, so
         // this must test the local gitdir — not the shared common storage, which
         // would misreport a cwd inside the linked `.libra` as outside GIT_DIR.
-        let gitdir = util::try_get_worktree_gitdir(None).map_err(map_repo_path_error)?;
+        let gitdir = util::normalize_canonical_path(
+            util::try_get_worktree_gitdir(None).map_err(map_repo_path_error)?,
+        );
         let cwd = util::cur_dir();
+        let cwd = util::normalize_canonical_path(fs::canonicalize(&cwd).unwrap_or(cwd));
         return Ok(RevParseOutput {
             mode: "is_inside_git_dir",
             input: None,
@@ -899,8 +904,10 @@ async fn resolve_rev_parse(
     if args.show_prefix {
         let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
         let (cwd, worktree_root) = normalized_worktree_paths(&storage);
-        let prefix = cwd
-            .strip_prefix(&worktree_root)
+        let prefix = util::is_sub_path(&cwd, &worktree_root)
+            .then(|| util::try_to_relative(&cwd, &worktree_root))
+            .flatten()
+            .filter(|prefix| prefix != Path::new("."))
             .map(|prefix| {
                 prefix
                     .components()
@@ -924,8 +931,10 @@ async fn resolve_rev_parse(
     if args.show_cdup {
         let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
         let (cwd, worktree_root) = normalized_worktree_paths(&storage);
-        let depth = cwd
-            .strip_prefix(&worktree_root)
+        let depth = util::is_sub_path(&cwd, &worktree_root)
+            .then(|| util::try_to_relative(&cwd, &worktree_root))
+            .flatten()
+            .filter(|relative| relative != Path::new("."))
             .map(|relative| relative.components().count())
             .unwrap_or(0);
         let value = "../".repeat(depth);
@@ -1345,7 +1354,9 @@ fn is_shallow_repository() -> CliResult<bool> {
     }
 }
 
-/// Return canonicalized, comparison-normalized `(cwd, worktree_root)` paths.
+/// Return canonicalized `(cwd, worktree_root)` paths with Windows verbatim
+/// prefixes and drive-letter casing normalized while preserving component
+/// spelling for `--show-prefix` / `--show-cdup`.
 ///
 /// Windows `canonicalize` emits `\\?\` prefixes and drive letters may differ
 /// in case, so strip and normalize both sides before prefix/component
@@ -1353,13 +1364,11 @@ fn is_shallow_repository() -> CliResult<bool> {
 fn normalized_worktree_paths(storage: &Path) -> (PathBuf, PathBuf) {
     let worktree_root = storage.parent().unwrap_or(storage);
     let cwd = util::cur_dir();
-    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
-    let worktree_root =
-        fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
-    (
-        util::normalize_path_for_comparison(&cwd),
-        util::normalize_path_for_comparison(&worktree_root),
-    )
+    let cwd = util::normalize_canonical_path(fs::canonicalize(&cwd).unwrap_or(cwd));
+    let worktree_root = util::normalize_canonical_path(
+        fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf()),
+    );
+    (cwd, worktree_root)
 }
 
 async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
@@ -1454,9 +1463,10 @@ fn resolve_git_path(raw_path: &str) -> CliResult<String> {
         }
     };
 
-    let base_canon = fs::canonicalize(&base_dir).unwrap_or(base_dir);
+    let base_canon =
+        util::normalize_canonical_path(fs::canonicalize(&base_dir).unwrap_or(base_dir));
     let cwd_raw = util::cur_dir();
-    let cwd_canon = fs::canonicalize(&cwd_raw).unwrap_or(cwd_raw);
+    let cwd_canon = util::normalize_canonical_path(fs::canonicalize(&cwd_raw).unwrap_or(cwd_raw));
     let mut target = base_canon;
     for component in &components {
         target.push(component);

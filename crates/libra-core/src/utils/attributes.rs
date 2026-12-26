@@ -238,6 +238,11 @@ struct AttributeAssignment {
 struct AttributeRule {
     matcher: Gitignore,
     assignments: Vec<AttributeAssignment>,
+    /// Base directory used to compile `matcher`, kept so mixed-case/verbatim
+    /// paths can be rebased before `Gitignore::strip`.
+    base: PathBuf,
+    /// Whether this rule's globs were compiled case-insensitively.
+    case_insensitive: bool,
     /// `[attr]<name> ...` definitions never match paths; they register a macro.
     macro_def: Option<String>,
 }
@@ -246,6 +251,7 @@ struct AttributeRule {
 struct AttributeCacheKey {
     source: PathBuf,
     base: PathBuf,
+    case_insensitive: bool,
 }
 
 struct CachedAttributes {
@@ -318,6 +324,7 @@ struct BeneathCachedSource {
 struct BeneathAttributeCache {
     root: BeneathRootIdentity,
     session: Option<u64>,
+    case_insensitive: bool,
     sources: HashMap<BeneathSourceKey, BeneathCachedSource>,
     missing_sources: HashSet<BeneathSourceKey>,
     #[cfg(test)]
@@ -327,10 +334,11 @@ struct BeneathAttributeCache {
 }
 
 impl BeneathAttributeCache {
-    fn new(root: BeneathRootIdentity, session: Option<u64>) -> Self {
+    fn new(root: BeneathRootIdentity, session: Option<u64>, case_insensitive: bool) -> Self {
         Self {
             root,
             session,
+            case_insensitive,
             sources: HashMap::new(),
             missing_sources: HashSet::new(),
             #[cfg(test)]
@@ -360,7 +368,11 @@ impl BeneathAttributeCache {
         let (contents, descriptor_fingerprint) =
             read_regular_beneath_attribute_source(root, source)?;
         let contents = String::from_utf8_lossy(&contents);
-        let rules = Arc::new(parse_attribute_contents(&contents, base));
+        let rules = Arc::new(parse_attribute_contents(
+            &contents,
+            base,
+            self.case_insensitive,
+        ));
         #[cfg(test)]
         {
             self.parse_count += 1;
@@ -648,7 +660,11 @@ pub fn repo_info_attributes_paths(workdir: Option<&Path>) -> Vec<PathBuf> {
 /// Read an `info/attributes` file safely with pinned-parent no-follow I/O and
 /// a hard `MAX_ATTRIBUTE_FILE_BYTES` ceiling so symlinks and FIFOs cannot
 /// escape or stall attribute lookups.
-fn parse_info_attributes_no_follow(path: &Path, base: &Path) -> Option<Arc<Vec<AttributeRule>>> {
+fn parse_info_attributes_no_follow(
+    path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> Option<Arc<Vec<AttributeRule>>> {
     let parent = path.parent()?;
     let name = path.file_name()?;
     let parent_root = crate::utils::beneath::open_root(parent).ok()?;
@@ -659,7 +675,11 @@ fn parse_info_attributes_no_follow(path: &Path, base: &Path) -> Option<Arc<Vec<A
     )
     .ok()?;
     let contents = String::from_utf8_lossy(&bytes);
-    Some(Arc::new(parse_attribute_contents(&contents, base)))
+    Some(Arc::new(parse_attribute_contents(
+        &contents,
+        base,
+        case_insensitive,
+    )))
 }
 
 fn active_attribute_workdir_and_storage() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -710,8 +730,8 @@ fn resolve_attribute_root_and_target(
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => return None,
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                if let Ok(stripped) = path.strip_prefix(&base_root) {
-                    normalized_rel = stripped.to_path_buf();
+                if let Some(stripped) = strip_workdir_prefix(path, &base_root) {
+                    normalized_rel = stripped;
                     break;
                 }
                 return None;
@@ -741,11 +761,12 @@ pub fn all_attribute_states_for_path_from(
     else {
         return Vec::new();
     };
+    let case_insensitive = attribute_matching_case_insensitive(&config_base);
     let mut rule_sets: Vec<RuleSet> = Vec::new();
 
     // 1. Lowest precedence: global `core.attributesFile` / XDG attributes.
     if let Some(configured) = global_attributes_path(&config_base) {
-        let rules = cached_attribute_file(&configured, &base_root);
+        let rules = cached_attribute_file(&configured, &base_root, case_insensitive);
         if !rules.is_empty() {
             rule_sets.push((configured, base_root.clone(), rules));
         }
@@ -755,10 +776,8 @@ pub fn all_attribute_states_for_path_from(
     // outermost directory first so a deeper directory overrides shallower ones.
     for dir in attribute_dirs(&base_root, &absolute) {
         for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
-            let Some(relative) = dir
-                .strip_prefix(&base_root)
-                .ok()
-                .map(|prefix| prefix.join(name))
+            let Some(relative) =
+                strip_workdir_prefix(&dir, &base_root).map(|prefix| prefix.join(name))
             else {
                 continue;
             };
@@ -769,7 +788,7 @@ pub fn all_attribute_states_for_path_from(
             rule_sets.push((
                 dir.join(name),
                 dir.clone(),
-                Arc::new(parse_attribute_contents(&contents, &dir)),
+                Arc::new(parse_attribute_contents(&contents, &dir, case_insensitive)),
             ));
         }
     }
@@ -777,7 +796,8 @@ pub fn all_attribute_states_for_path_from(
     // 3. Highest precedence: repository `<git-dir>/info/attributes` (no-follow,
     // bounded read), working in both worktree and bare repositories.
     for info_attributes in repo_info_attributes_paths(workdir_opt.as_deref()) {
-        if let Some(rules) = parse_info_attributes_no_follow(&info_attributes, &base_root)
+        if let Some(rules) =
+            parse_info_attributes_no_follow(&info_attributes, &base_root, case_insensitive)
             && !rules.is_empty()
         {
             rule_sets.push((info_attributes, base_root.clone(), rules));
@@ -853,9 +873,10 @@ pub fn all_attribute_states_for_path(path: &Path) -> Vec<(String, AttributeState
     else {
         return Vec::new();
     };
+    let case_insensitive = attribute_matching_case_insensitive(&config_base);
     let mut rule_sets: Vec<RuleSet> = Vec::new();
     if let Some(configured) = global_attributes_path(&config_base) {
-        let rules = cached_attribute_file(&configured, &base_root);
+        let rules = cached_attribute_file(&configured, &base_root, case_insensitive);
         if !rules.is_empty() {
             rule_sets.push((configured, base_root.clone(), rules));
         }
@@ -865,7 +886,7 @@ pub fn all_attribute_states_for_path(path: &Path) -> Vec<(String, AttributeState
             for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
                 let source_path = dir.join(name);
                 if source_path.exists() {
-                    let rules = cached_attribute_file(&source_path, &dir);
+                    let rules = cached_attribute_file(&source_path, &dir, case_insensitive);
                     if !rules.is_empty() {
                         rule_sets.push((source_path, dir.clone(), rules));
                     }
@@ -874,7 +895,8 @@ pub fn all_attribute_states_for_path(path: &Path) -> Vec<(String, AttributeState
         }
     }
     for info_attributes in repo_info_attributes_paths(workdir_opt.as_deref()) {
-        if let Some(rules) = parse_info_attributes_no_follow(&info_attributes, &base_root)
+        if let Some(rules) =
+            parse_info_attributes_no_follow(&info_attributes, &base_root, case_insensitive)
             && !rules.is_empty()
         {
             rule_sets.push((info_attributes, base_root.clone(), rules));
@@ -949,6 +971,7 @@ pub fn format_eol_attr(states: &[(String, AttributeState)]) -> String {
 /// files (such as FIFOs), and enforce a hard size cap (`MAX_ATTRIBUTE_FILE_BYTES`).
 pub struct WorktreeAttributeResolver {
     workdir: PathBuf,
+    case_insensitive: bool,
     worktree_root: Option<fs::File>,
     configured: Option<PathBuf>,
     info: Vec<PathBuf>,
@@ -970,8 +993,10 @@ impl WorktreeAttributeResolver {
         worktree_root: Option<fs::File>,
         max_file_bytes: usize,
     ) -> Self {
+        let case_insensitive = attribute_matching_case_insensitive(workdir);
         Self {
             workdir: workdir.to_path_buf(),
+            case_insensitive,
             worktree_root,
             configured: global_attributes_path(workdir),
             info: repo_info_attributes_paths(Some(workdir)),
@@ -989,6 +1014,7 @@ impl WorktreeAttributeResolver {
         let key = AttributeCacheKey {
             source: source.to_path_buf(),
             base: base.to_path_buf(),
+            case_insensitive: self.case_insensitive,
         };
         {
             let cache = match self.cache.lock() {
@@ -1003,7 +1029,7 @@ impl WorktreeAttributeResolver {
         let rules = match load() {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                Arc::new(parse_attribute_contents(&text, base))
+                Arc::new(parse_attribute_contents(&text, base, self.case_insensitive))
             }
             Err(_) => Arc::new(Vec::new()),
         };
@@ -1036,7 +1062,7 @@ impl WorktreeAttributeResolver {
 
         if let Some(root) = self.worktree_root.as_ref() {
             for dir in attribute_dirs(&self.workdir, &absolute) {
-                let Ok(rel_dir) = dir.strip_prefix(&self.workdir) else {
+                let Some(rel_dir) = strip_workdir_prefix(&dir, &self.workdir) else {
                     continue;
                 };
                 for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
@@ -1204,11 +1230,20 @@ pub(crate) fn attribute_states_beneath_with_context(
         path: path.clone(),
         base: workdir.to_path_buf(),
     }));
+    let case_insensitive = attribute_matching_case_insensitive(workdir);
     let root_identity = beneath_root_identity(workdir, root)?;
     BENEATH_ATTRIBUTE_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_none_or(|cache| cache.root != root_identity || cache.session != session) {
-            *slot = Some(BeneathAttributeCache::new(root_identity, session));
+        if slot.as_ref().is_none_or(|cache| {
+            cache.root != root_identity
+                || cache.session != session
+                || cache.case_insensitive != case_insensitive
+        }) {
+            *slot = Some(BeneathAttributeCache::new(
+                root_identity,
+                session,
+                case_insensitive,
+            ));
         }
         let cache = slot.as_mut().ok_or_else(|| io::Error::other("conversion attribute cache unavailable"))?;
         let mut states = BTreeMap::new();
@@ -1221,8 +1256,8 @@ pub(crate) fn attribute_states_beneath_with_context(
             }
         };
         for source in sources {
-            let rules = if let Ok(relative) = source.path.strip_prefix(workdir) {
-                strict_source_rules(root, relative, &source.base, cache, killable)
+            let rules = if let Some(relative) = strip_workdir_prefix(&source.path, workdir) {
+                strict_source_rules(root, &relative, &source.base, cache, killable)
             } else {
                 // The caller explicitly supplies external config/info sources.
                 // Worktree rules cannot choose an external file capability.
@@ -1231,7 +1266,13 @@ pub(crate) fn attribute_states_beneath_with_context(
                 match crate::utils::beneath::open_root(parent) {
                     Ok(external_root) => {
                         let contents = read_strict_attribute_source(&external_root, Path::new(name))?;
-                        Ok(contents.map(|bytes| Arc::new(parse_attribute_contents(&String::from_utf8_lossy(&bytes), &source.base))))
+                        Ok(contents.map(|bytes| {
+                            Arc::new(parse_attribute_contents(
+                                &String::from_utf8_lossy(&bytes),
+                                &source.base,
+                                cache.case_insensitive,
+                            ))
+                        }))
                     },
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                     Err(error) => Err(error),
@@ -1278,8 +1319,8 @@ pub(crate) fn conversion_sources_fingerprint(
         let bytes = crate::internal::worktree_io::protocol::path_to_bytes(&source);
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
-        let stat = if let Ok(relative) = source.strip_prefix(workdir) {
-            crate::utils::beneath::lstat_beneath(root, relative)
+        let stat = if let Some(relative) = strip_workdir_prefix(&source, workdir) {
+            crate::utils::beneath::lstat_beneath(root, &relative)
         } else {
             let parent = source.parent().ok_or_else(|| {
                 io::Error::new(
@@ -1304,8 +1345,8 @@ pub(crate) fn conversion_sources_fingerprint(
             Ok(_) => {
                 // Inspect the source using the killable path, retaining FIFO
                 // timeout behavior instead of treating non-regular as absent.
-                if let Ok(relative) = source.strip_prefix(workdir) {
-                    read_beneath_attribute_source(root, relative)?;
+                if let Some(relative) = strip_workdir_prefix(&source, workdir) {
+                    read_beneath_attribute_source(root, &relative)?;
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1369,6 +1410,7 @@ fn strict_source_rules(
             Some(Arc::new(parse_attribute_contents(
                 &String::from_utf8_lossy(&bytes),
                 base,
+                cache.case_insensitive,
             )))
         });
     }
@@ -1460,15 +1502,24 @@ pub(crate) fn is_lfs_tracked_beneath_session(
         directories.push(current.clone());
     }
 
+    let case_insensitive = attribute_matching_case_insensitive(root_path);
     let root_identity = beneath_root_identity(root_path, root)?;
     BENEATH_ATTRIBUTE_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let replace = match slot.as_ref() {
-            Some(cache) => cache.root != root_identity || cache.session != session,
+            Some(cache) => {
+                cache.root != root_identity
+                    || cache.session != session
+                    || cache.case_insensitive != case_insensitive
+            }
             None => true,
         };
         if replace {
-            *slot = Some(BeneathAttributeCache::new(root_identity, session));
+            *slot = Some(BeneathAttributeCache::new(
+                root_identity,
+                session,
+                case_insensitive,
+            ));
         }
         let Some(cache) = slot.as_mut() else {
             return Err(io::Error::other("beneath attribute cache unavailable"));
@@ -1565,7 +1616,11 @@ fn apply_beneath_attribute_source(
                 Err(error) => return Err(error),
             };
             let contents = String::from_utf8_lossy(&contents);
-            Arc::new(parse_attribute_contents(&contents, base))
+            Arc::new(parse_attribute_contents(
+                &contents,
+                base,
+                cache.case_insensitive,
+            ))
         }
     };
     for rule in rules.iter() {
@@ -1675,9 +1730,47 @@ fn global_attributes_path(workdir: &Path) -> Option<PathBuf> {
         .or_else(|| util::xdg_config_home("attributes"))
 }
 
+fn attribute_matching_case_insensitive(dir: &Path) -> bool {
+    crate::utils::path_case::effective_ignore_case_for_dir_sync(dir).unwrap_or(cfg!(windows))
+}
+
+fn strip_workdir_prefix(path: &Path, workdir: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        util::strip_prefix_case_insensitive(path, workdir)
+    } else {
+        path.strip_prefix(workdir).ok().map(Path::to_path_buf)
+    }
+}
+
+/// Rebase `path` onto the exact root spelling stored in its compiled matcher
+/// so `ignore::Gitignore::strip` sees a byte-identical prefix. The suffix keeps
+/// the caller's casing; glob case-insensitivity is controlled by the builder.
+fn attribute_match_candidate(path: &Path, base: &Path, case_insensitive: bool) -> PathBuf {
+    let root = if cfg!(windows) {
+        util::strip_verbatim_prefix(base)
+    } else {
+        base.to_path_buf()
+    };
+    let raw = if cfg!(windows) {
+        util::strip_verbatim_prefix(path)
+    } else {
+        path.to_path_buf()
+    };
+    let suffix = if case_insensitive || cfg!(windows) {
+        util::strip_prefix_case_insensitive(&raw, &root)
+    } else {
+        raw.strip_prefix(&root).ok().map(Path::to_path_buf)
+    };
+    match suffix {
+        Some(suffix) if suffix.as_os_str().is_empty() => root,
+        Some(suffix) => root.join(suffix),
+        None => raw,
+    }
+}
+
 fn attribute_dirs(workdir: &Path, absolute: &Path) -> Vec<PathBuf> {
     let parent = absolute.parent().unwrap_or(workdir);
-    let Ok(relative_parent) = parent.strip_prefix(workdir) else {
+    let Some(relative_parent) = strip_workdir_prefix(parent, workdir) else {
         return vec![workdir.to_path_buf()];
     };
     let mut dirs = vec![workdir.to_path_buf()];
@@ -1689,7 +1782,11 @@ fn attribute_dirs(workdir: &Path, absolute: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
+fn cached_attribute_file(
+    path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> Arc<Vec<AttributeRule>> {
     let Ok(metadata) = fs::metadata(path) else {
         return Arc::new(Vec::new());
     };
@@ -1697,12 +1794,13 @@ fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
         return Arc::new(Vec::new());
     }
     let Ok(modified) = metadata.modified() else {
-        return Arc::new(parse_attribute_file(path, base));
+        return Arc::new(parse_attribute_file(path, base, case_insensitive));
     };
     let len = metadata.len();
     let key = AttributeCacheKey {
         source: path.to_path_buf(),
         base: base.to_path_buf(),
+        case_insensitive,
     };
     let mut cache = match ATTRIBUTES_CACHE.lock() {
         Ok(cache) => cache,
@@ -1715,7 +1813,7 @@ fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
         return Arc::clone(&cached.rules);
     }
 
-    let rules = Arc::new(parse_attribute_file(path, base));
+    let rules = Arc::new(parse_attribute_file(path, base, case_insensitive));
     cache.insert(
         key,
         CachedAttributes {
@@ -1806,14 +1904,14 @@ fn read_info_attribute_file_bounded(
     info_path: &Path,
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
-    if let Ok(rel) = info_path.strip_prefix(workdir) {
+    if let Some(rel) = strip_workdir_prefix(info_path, workdir) {
         let Some(root) = worktree_root else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "worktree root descriptor unavailable",
             ));
         };
-        return crate::utils::beneath::read_file_beneath_bounded(root, rel, max_bytes);
+        return crate::utils::beneath::read_file_beneath_bounded(root, &rel, max_bytes);
     }
     let parent = info_path.parent().ok_or_else(|| {
         io::Error::new(
@@ -1837,18 +1935,22 @@ fn read_info_attribute_file_bounded(
 /// `*.dat` with no assignment parses to nothing, while an indented `#…`
 /// line is a real pattern.
 pub fn file_defines_any_rule(path: &Path, base: &Path) -> bool {
-    !parse_attribute_file(path, base).is_empty()
+    !parse_attribute_file(path, base, attribute_matching_case_insensitive(base)).is_empty()
 }
 
-fn parse_attribute_file(path: &Path, base: &Path) -> Vec<AttributeRule> {
+fn parse_attribute_file(path: &Path, base: &Path, case_insensitive: bool) -> Vec<AttributeRule> {
     let Ok(bytes) = read_regular_file_bounded(path, MAX_ATTRIBUTE_FILE_BYTES) else {
         return Vec::new();
     };
     let contents = String::from_utf8_lossy(&bytes);
-    parse_attribute_contents(&contents, base)
+    parse_attribute_contents(&contents, base, case_insensitive)
 }
 
-fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
+fn parse_attribute_contents(
+    contents: &str,
+    base: &Path,
+    case_insensitive: bool,
+) -> Vec<AttributeRule> {
     // PowerShell 5.1 writes UTF-8 with a leading U+FEFF. Strip it once at the
     // start of the file so the first pattern is not corrupted; embedded U+FEFF
     // characters remain literal.
@@ -1879,12 +1981,12 @@ fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
             .filter(|name| !name.is_empty())
             .map(str::to_string);
         let matcher = if macro_def.is_some() {
-            match compile_attribute_pattern("\u{0}never-match", base) {
+            match compile_attribute_pattern("\u{0}never-match", base, case_insensitive) {
                 Some(matcher) => matcher,
                 None => continue,
             }
         } else {
-            match compile_attribute_pattern(pattern, base) {
+            match compile_attribute_pattern(pattern, base, case_insensitive) {
                 Some(matcher) => matcher,
                 None => continue,
             }
@@ -1892,6 +1994,8 @@ fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
         rules.push(AttributeRule {
             matcher,
             assignments,
+            base: base.to_path_buf(),
+            case_insensitive,
             macro_def,
         });
     }
@@ -1947,8 +2051,20 @@ fn parse_assignment(token: &str) -> Option<AttributeAssignment> {
     })
 }
 
-fn compile_attribute_pattern(pattern: &str, base: &Path) -> Option<Gitignore> {
-    let mut builder = GitignoreBuilder::new(base);
+fn compile_attribute_pattern(
+    pattern: &str,
+    base: &Path,
+    case_insensitive: bool,
+) -> Option<Gitignore> {
+    let root = if cfg!(windows) {
+        util::strip_verbatim_prefix(base)
+    } else {
+        base.to_path_buf()
+    };
+    let mut builder = GitignoreBuilder::new(root);
+    if builder.case_insensitive(case_insensitive).is_err() {
+        return None;
+    }
     if builder.add_line(None, pattern).is_err() {
         return None;
     }
@@ -1956,14 +2072,17 @@ fn compile_attribute_pattern(pattern: &str, base: &Path) -> Option<Gitignore> {
 }
 
 fn attribute_rule_matches(rule: &AttributeRule, path: &Path) -> bool {
-    rule.macro_def.is_none() && !matches!(rule.matcher.matched(path, path.is_dir()), Match::None)
+    let candidate = attribute_match_candidate(path, &rule.base, rule.case_insensitive);
+    rule.macro_def.is_none()
+        && !matches!(rule.matcher.matched(&candidate, path.is_dir()), Match::None)
 }
 
 fn attribute_rule_matches_file(rule: &AttributeRule, path: &Path) -> bool {
     if rule.macro_def.is_some() {
         return false;
     }
-    !matches!(rule.matcher.matched(path, false), Match::None)
+    let candidate = attribute_match_candidate(path, &rule.base, rule.case_insensitive);
+    !matches!(rule.matcher.matched(&candidate, false), Match::None)
 }
 
 #[cfg(test)]
@@ -2003,14 +2122,14 @@ mod tests {
         let attr_path = base.join(GIT_ATTRIBUTES_FILE);
         fs::write(&attr_path, &bytes)?;
 
-        let file_rules = parse_attribute_file(&attr_path, base);
+        let file_rules = parse_attribute_file(&attr_path, base, false);
         assert_eq!(file_rules.len(), 1);
         assert!(attribute_rule_matches_file(
             &file_rules[0],
             &base.join("notes.txt")
         ));
 
-        let rules = parse_attribute_contents("\u{feff}*.txt text eol=lf\n", base);
+        let rules = parse_attribute_contents("\u{feff}*.txt text eol=lf\n", base, false);
         assert_eq!(rules.len(), 1);
         assert!(attribute_rule_matches_file(
             &rules[0],
@@ -2020,7 +2139,7 @@ mod tests {
         assert_eq!(rules[0].assignments[0].name, "text");
         assert_eq!(rules[0].assignments[0].state, AttributeState::Set);
 
-        let embedded = parse_attribute_contents("*.txt\u{feff} text\n", base);
+        let embedded = parse_attribute_contents("*.txt\u{feff} text\n", base, false);
         assert_eq!(embedded.len(), 1);
         assert!(!attribute_rule_matches_file(
             &embedded[0],
@@ -2031,6 +2150,62 @@ mod tests {
             &base.join("notes.txt\u{feff}")
         ));
         Ok(())
+    }
+
+    #[test]
+    fn attribute_patterns_respect_case_insensitive_mode() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path();
+        let upper = base.join("NOTES.TXT");
+
+        let sensitive = parse_attribute_contents("*.txt text eol=lf\n", base, false);
+        assert_eq!(sensitive.len(), 1);
+        assert!(!attribute_rule_matches_file(&sensitive[0], &upper));
+
+        let insensitive = parse_attribute_contents("*.txt text eol=lf\n", base, true);
+        assert_eq!(insensitive.len(), 1);
+        assert!(attribute_rule_matches_file(&insensitive[0], &upper));
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_cache_keys_separate_case_modes() {
+        let source = PathBuf::from("repo/.gitattributes");
+        let base = PathBuf::from("repo");
+        let sensitive = AttributeCacheKey {
+            source: source.clone(),
+            base: base.clone(),
+            case_insensitive: false,
+        };
+        let insensitive = AttributeCacheKey {
+            source,
+            base,
+            case_insensitive: true,
+        };
+        assert_ne!(sensitive, insensitive);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn attribute_dirs_and_anchored_rules_retain_drive_case_and_verbatim_paths() {
+        let workdir = Path::new(r"D:\Temp\repo");
+        let absolute = Path::new(r"\\?\D:\TEMP\REPO\Sub\NOTES.TXT");
+        assert_eq!(
+            attribute_dirs(workdir, absolute),
+            vec![
+                PathBuf::from(r"D:\Temp\repo"),
+                PathBuf::from(r"D:\Temp\repo\Sub"),
+            ]
+        );
+
+        let anchored = parse_attribute_contents("/Sub/NOTES.TXT text eol=lf\n", workdir, false);
+        assert_eq!(anchored.len(), 1);
+        assert!(attribute_rule_matches_file(&anchored[0], absolute));
+
+        let insensitive = parse_attribute_contents("*.txt text eol=lf\n", workdir, true);
+        assert!(attribute_rule_matches_file(&insensitive[0], absolute));
+        let sensitive = parse_attribute_contents("*.txt text eol=lf\n", workdir, false);
+        assert!(!attribute_rule_matches_file(&sensitive[0], absolute));
     }
 
     #[test]
@@ -2159,8 +2334,11 @@ mod tests {
         clear_beneath_attribute_cache();
         let root_dir = tempfile::tempdir()?;
         let root = crate::utils::beneath::open_root(root_dir.path())?;
-        let mut cache =
-            BeneathAttributeCache::new(beneath_root_identity(root_dir.path(), &root)?, Some(1));
+        let mut cache = BeneathAttributeCache::new(
+            beneath_root_identity(root_dir.path(), &root)?,
+            Some(1),
+            false,
+        );
         for index in 0..(BENEATH_ATTRIBUTE_CACHE_CAP + 17) {
             cache.remember_missing_source(BeneathSourceKey {
                 source: PathBuf::from(format!("dir-{index}/.gitattributes")),
@@ -2423,13 +2601,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside, info.join("attributes"))?;
 
         assert!(
-            parse_info_attributes_no_follow(&info.join("attributes"), &bare).is_none(),
+            parse_info_attributes_no_follow(&info.join("attributes"), &bare, false).is_none(),
             "symlinked info/attributes must not be followed"
         );
 
         fs::remove_file(info.join("attributes"))?;
         fs::write(info.join("attributes"), "*.txt diff=safe\n")?;
-        let rules = parse_info_attributes_no_follow(&info.join("attributes"), &bare)
+        let rules = parse_info_attributes_no_follow(&info.join("attributes"), &bare, false)
             .expect("regular info/attributes must parse");
         assert!(!rules.is_empty());
         Ok(())

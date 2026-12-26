@@ -609,6 +609,7 @@ fn check_ignore_stdin_global_excludes_and_quotepath() {
     let ext_dir = tempdir().expect("external excludes dir");
     let global_excludes = ext_dir.path().join("global-excludes");
     fs::write(&global_excludes, "globaltwo\n").expect("write global-excludes");
+    let global_excludes_display = global_excludes.to_string_lossy().replace('\\', "/");
     assert_cli_success(
         &run_libra_command(
             &[
@@ -632,7 +633,7 @@ fn check_ignore_stdin_global_excludes_and_quotepath() {
 a/b/.gitignore:1:!on*\ta/b/one two\n\
 {}:1:globaltwo\tglobaltwo\n\
 ::\ta/space dir/x\n",
-            global_excludes.display()
+            global_excludes_display
         )
     );
 
@@ -645,7 +646,7 @@ a/b/.gitignore:1:!on*\ta/b/one two\n\
     assert_cli_success(&sub_out, "subdir stdin global excludes");
     assert_eq!(
         String::from_utf8_lossy(&sub_out.stdout),
-        format!("{}:1:globaltwo\tglobaltwo\n", global_excludes.display())
+        format!("{}:1:globaltwo\tglobaltwo\n", global_excludes_display)
     );
 
     // Control characters and non-ASCII bytes are C-quoted under default

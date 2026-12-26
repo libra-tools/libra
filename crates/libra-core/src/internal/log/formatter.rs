@@ -872,7 +872,11 @@ fn format_fixed_signature_date(timestamp: i64, timezone: &str, mode: &str) -> St
     match mode {
         "short" => local.format("%Y-%m-%d").to_string(),
         "iso" => local.format("%Y-%m-%d %H:%M:%S %z").to_string(),
-        _ => format_human_date(timestamp, offset, chrono::Local::now().fixed_offset()),
+        _ => format_human_date(
+            timestamp,
+            offset,
+            crate::utils::approxidate::local_now_fixed(),
+        ),
     }
 }
 
@@ -927,7 +931,11 @@ pub fn format_timestamp_with_timezone(timestamp: i64, timezone: &str, mode: &str
         "rfc" | "rfc2822" => local.format("%a, %d %b %Y %H:%M:%S %z").to_string(),
         "unix" => timestamp.to_string(),
         "raw" => format!("{timestamp} {timezone}"),
-        "human" => format_human_date(timestamp, offset, chrono::Local::now().fixed_offset()),
+        "human" => format_human_date(
+            timestamp,
+            offset,
+            crate::utils::approxidate::local_now_fixed(),
+        ),
         _ => format_timestamp_with(timestamp, mode),
     }
 }
@@ -979,13 +987,20 @@ pub fn format_timestamp_with(timestamp: i64, mode: &str) -> String {
         "rfc" | "rfc2822" => dt.to_rfc2822(),
         "unix" => timestamp.to_string(),
         "raw" => format!("{timestamp} +0000"),
-        "local" => dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %z")
-            .to_string(),
+        "local" => match crate::utils::approxidate::local_from_timestamp(timestamp) {
+            chrono::LocalResult::Single(local) | chrono::LocalResult::Ambiguous(local, _) => {
+                local.format("%Y-%m-%d %H:%M:%S %z").to_string()
+            }
+            chrono::LocalResult::None => dt
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S %z")
+                .to_string(),
+        },
         "relative" => crate::utils::text::relative_date(timestamp),
         "human" => FixedOffset::east_opt(0)
-            .map(|utc| format_human_date(timestamp, utc, chrono::Local::now().fixed_offset()))
+            .map(|utc| {
+                format_human_date(timestamp, utc, crate::utils::approxidate::local_now_fixed())
+            })
             .unwrap_or_else(|| timestamp.to_string()),
         // Git's default date form does not zero-pad the day of month
         // (`Fri Jan 2 00:00:00 2026 +0000`), so `%d` would be wrong here.

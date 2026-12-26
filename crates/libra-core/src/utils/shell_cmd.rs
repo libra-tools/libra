@@ -230,6 +230,60 @@ fn split_direct_windows_command(command: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Normalize the leading executable token of a Windows command line while
+/// leaving the command's arguments (including flags such as `/c` and `/K`)
+/// untouched. Git for Windows' `core.editor` values commonly use either a
+/// POSIX single-quoted executable or a forward-slash executable path.
+#[cfg(any(windows, test))]
+fn normalize_windows_leading_executable(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let quoted = trimmed
+        .strip_prefix('\'')
+        .map(|after| ('\'', after))
+        .or_else(|| trimmed.strip_prefix('"').map(|after| ('"', after)));
+    if let Some((quote, after)) = quoted {
+        let Some(end) = after.find(quote) else {
+            return trimmed.to_string();
+        };
+        let rest = &after[end + 1..];
+        if !(rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)) {
+            return trimmed.to_string();
+        }
+        let executable = normalize_windows_executable_token(&after[..end]);
+        return format!("\"{executable}\"{rest}");
+    }
+
+    let end = trimmed
+        .find(|ch: char| ch.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    let token = &trimmed[..end];
+    let rest = &trimmed[end..];
+    let starts_with_flag = token.starts_with('/') && !token[1..].contains('/');
+    let looks_like_path = !starts_with_flag
+        && (token.starts_with("//")
+            || token.starts_with("./")
+            || token.starts_with("../")
+            || (token.len() >= 2 && token.as_bytes()[1] == b':')
+            || token.contains('/'));
+    if looks_like_path {
+        format!("{}{rest}", normalize_windows_executable_token(token))
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_executable_token(token: &str) -> String {
+    if token.starts_with('/') && !token[1..].contains('/') {
+        return token.to_string();
+    }
+    token.replace('/', "\\")
+}
+
 #[cfg(windows)]
 fn prepare_windows_command_body(command: &str) -> Result<String> {
     if command.contains('\0') {
@@ -240,15 +294,16 @@ fn prepare_windows_command_body(command: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(anyhow!("shell command is empty"));
     }
-    if !trimmed.starts_with('"') {
-        if std::path::Path::new(trimmed).is_file() {
-            return escape_windows_cmd_arg(trimmed);
+    let body = normalize_windows_leading_executable(trimmed);
+    if !body.starts_with('"') {
+        if std::path::Path::new(&body).is_file() {
+            return escape_windows_cmd_arg(&body);
         }
-        if let Some((executable, rest)) = split_direct_windows_command(trimmed) {
+        if let Some((executable, rest)) = split_direct_windows_command(&body) {
             return Ok(format!("{}{rest}", escape_windows_cmd_arg(executable)?));
         }
     }
-    Ok(normalized)
+    Ok(body)
 }
 
 #[cfg(windows)]
@@ -718,6 +773,52 @@ pub fn expand_shell_placeholder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_leading_executable_normalizes_quotes_and_path_slashes() {
+        assert_eq!(
+            normalize_windows_leading_executable("'C:/Windows/System32/cmd.exe' /c exit 0"),
+            r#""C:\Windows\System32\cmd.exe" /c exit 0"#
+        );
+        assert_eq!(
+            normalize_windows_leading_executable("\"C:/Windows/System32/cmd.exe\" /c exit 0"),
+            r#""C:\Windows\System32\cmd.exe" /c exit 0"#
+        );
+        assert_eq!(
+            normalize_windows_leading_executable("C:/Windows/System32/cmd.exe /c exit 0"),
+            r"C:\Windows\System32\cmd.exe /c exit 0"
+        );
+        assert_eq!(
+            normalize_windows_leading_executable(
+                "'C:/Program Files/Git/usr/bin/editor.exe' --wait"
+            ),
+            r#""C:\Program Files\Git\usr\bin\editor.exe" --wait"#
+        );
+        assert_eq!(
+            normalize_windows_leading_executable("/c /K exit 0"),
+            "/c /K exit 0"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_forward_slash_cmd_editor_forms_execute_cleanly() {
+        for command in [
+            "'C:/Windows/System32/cmd.exe' /c exit 0",
+            "\"C:/Windows/System32/cmd.exe\" /c exit 0",
+        ] {
+            let output = build_shell_command(command, &[])
+                .expect("build editor shell command")
+                .output()
+                .expect("execute editor shell command");
+            assert!(
+                output.status.success(),
+                "command {command:?} failed: stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn windows_command_builder_uses_double_quotes_without_posix_single_quotes() {

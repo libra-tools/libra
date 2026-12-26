@@ -1725,6 +1725,28 @@ fn test_tag_dash_f_reads_message_from_file_and_stdin() {
         String::from_utf8_lossy(&shown.stdout)
     );
 
+    // Windows UTF-8 BOM + CRLF message files are normalized before object storage.
+    std::fs::write(
+        p.join("tagbom.txt"),
+        b"\xEF\xBB\xBFline one\r\nline two\r\n",
+    )
+    .unwrap();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-F", "tagbom.txt", "v-bom"], p),
+        "tag -F BOM/CRLF file",
+    );
+    let shown_bom = run_libra_command(&["cat-file", "-p", "v-bom"], p);
+    assert_cli_success(&shown_bom, "cat-file -p v-bom");
+    let shown_bom_text = String::from_utf8_lossy(&shown_bom.stdout);
+    assert!(
+        !shown_bom_text.contains('\u{feff}') && !shown_bom_text.contains('\r'),
+        "BOM/CRLF must be normalized in tag object: {shown_bom_text:?}"
+    );
+    assert!(
+        shown_bom_text.contains("line one\nline two"),
+        "normalized tag message missing: {shown_bom_text:?}"
+    );
+
     // `-F -` reads the message from standard input.
     let out = run_libra_command_with_stdin(&["tag", "-F", "-", "v-stdin"], p, "from stdin\n");
     assert_cli_success(&out, "tag -F -");

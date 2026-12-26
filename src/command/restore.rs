@@ -1429,7 +1429,8 @@ async fn run_restore_with_progress(
 
 fn render_restore_output(result: &RestoreOutput, output: &OutputConfig) -> CliResult<()> {
     if output.is_json() {
-        return emit_json_data("restore", result, output);
+        let normalized = normalize_restore_output_paths(result);
+        return emit_json_data("restore", &normalized, output);
     }
 
     if output.quiet {
@@ -1442,6 +1443,24 @@ fn render_restore_output(result: &RestoreOutput, output: &OutputConfig) -> CliRe
         println!("Updated {total} path(s) from {source_desc}");
     }
     Ok(())
+}
+
+fn normalize_restore_output_paths(result: &RestoreOutput) -> RestoreOutput {
+    RestoreOutput {
+        source: result.source.clone(),
+        worktree: result.worktree,
+        staged: result.staged,
+        restored_files: result
+            .restored_files
+            .iter()
+            .map(|path| crate::utils::index_path::normalize(path).into_owned())
+            .collect(),
+        deleted_files: result
+            .deleted_files
+            .iter()
+            .map(|path| crate::utils::index_path::normalize(path).into_owned())
+            .collect(),
+    }
 }
 
 // ── Resolve target blobs ─────────────────────────────────────────────
@@ -1778,7 +1797,8 @@ fn write_regular_blob_prepared(
         let stable = snapshot.and_then(|before| {
             stable_published_snapshot_pinned(&before, &item.pinned, item.expected_disk_hash)
         });
-        let display = item.path_wd.display().to_string();
+        let display =
+            crate::utils::index_path::normalize(&item.path_wd.to_string_lossy()).into_owned();
         Ok((item.path_wd, display, stable))
     }
     #[cfg(not(unix))]
@@ -1797,7 +1817,8 @@ fn write_regular_blob_prepared(
         let stable = snapshot.and_then(|before| {
             stable_published_snapshot(&before, &item.path_abs, item.expected_disk_hash)
         });
-        let display = item.path_wd.display().to_string();
+        let display =
+            crate::utils::index_path::normalize(&item.path_wd.to_string_lossy()).into_owned();
         Ok((item.path_wd, display, stable))
     }
 }
@@ -5746,6 +5767,24 @@ mod tests {
             test::{ChangeDirGuard, setup_with_new_libra_in},
         },
     };
+
+    #[test]
+    fn restore_output_paths_use_forward_slashes() {
+        let native = PathBuf::from("sub")
+            .join("a.txt")
+            .to_string_lossy()
+            .into_owned();
+        let output = RestoreOutput {
+            source: None,
+            worktree: true,
+            staged: false,
+            restored_files: vec![native.clone()],
+            deleted_files: vec![native],
+        };
+        let normalized = normalize_restore_output_paths(&output);
+        assert_eq!(normalized.restored_files, vec!["sub/a.txt".to_string()]);
+        assert_eq!(normalized.deleted_files, vec!["sub/a.txt".to_string()]);
+    }
 
     #[tokio::test]
     #[serial(cwd, env)]

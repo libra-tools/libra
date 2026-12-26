@@ -1137,6 +1137,12 @@ impl From<TagError> for CliError {
     }
 }
 
+/// Normalize a tag message read from `-F`/stdin or supplied with `-m`: strip a
+/// leading UTF-8 BOM and normalize Windows CRLF line endings to LF.
+fn normalize_tag_message_text(text: &str) -> String {
+    libra_core::utils::util::strip_utf8_bom_str(text).replace("\r\n", "\n")
+}
+
 /// Resolve the annotated-tag message from `-m`/`-F`: when `--file` is given,
 /// read the message from that file (or standard input for `-`); otherwise fall
 /// back to `--message`.
@@ -1151,9 +1157,9 @@ fn resolve_tag_message(args: &TagArgs) -> Result<Option<String>, TagError> {
             path: path.clone(),
             source,
         })?;
-        Ok(Some(content))
+        Ok(Some(normalize_tag_message_text(&content)))
     } else {
-        Ok(args.message.clone())
+        Ok(args.message.as_deref().map(normalize_tag_message_text))
     }
 }
 
@@ -1216,6 +1222,7 @@ async fn compose_tag_message(
 /// `#`), trim trailing whitespace per line, and collapse blank-line runs while
 /// dropping leading/trailing blanks.
 fn clean_tag_message(raw: &str) -> String {
+    let raw = libra_core::utils::util::strip_utf8_bom_str(raw);
     let mut out: Vec<String> = Vec::new();
     let mut pending_blank = false;
     for line in raw.lines() {
@@ -2143,7 +2150,11 @@ async fn resolve_tagger_signature() -> git_internal::internal::object::signature
             .filter(|v| !v.trim().is_empty())
     })
     .unwrap_or_else(|| "user@example.com".to_string());
-    Signature::new(SignatureType::Tagger, name, email)
+    let mut signature = Signature::new(SignatureType::Tagger, name, email);
+    let now = crate::utils::approxidate::local_now_fixed();
+    signature.timestamp = usize::try_from(now.timestamp()).unwrap_or(signature.timestamp);
+    signature.timezone = now.format("%z").to_string();
+    signature
 }
 
 async fn external_gpg_sign_tag_payload(
@@ -2531,7 +2542,7 @@ async fn verify_external_gpg_tag_signature(
 }
 
 fn format_tag_ssh_verify_time(tagger_timestamp: usize) -> Result<String, tag::VerifyTagError> {
-    use chrono::{Local, TimeZone, Utc};
+    use chrono::{TimeZone, Utc};
     let ts = i64::try_from(tagger_timestamp).map_err(|_| {
         tag::VerifyTagError::Vault(
             "tag has unrepresentable tagger timestamp for ssh signature verification".to_string(),
@@ -2542,9 +2553,10 @@ fn format_tag_ssh_verify_time(tagger_timestamp: usize) -> Result<String, tag::Ve
             "tag tagger timestamp {ts} is out of range for ssh signature verification"
         ))
     })?;
-    if let Some(local_dt) = Local.timestamp_opt(ts, 0).single()
+    if let chrono::LocalResult::Single(local_dt) =
+        crate::utils::approxidate::local_from_timestamp(ts)
         && matches!(
-            Local.from_local_datetime(&local_dt.naive_local()),
+            crate::utils::approxidate::local_from_naive(&local_dt.naive_local()),
             chrono::LocalResult::Single(_)
         )
     {
@@ -3812,6 +3824,18 @@ mod tests {
         internal::{config::ConfigKv, tag},
         utils::test::ChangeDirGuard,
     };
+
+    #[test]
+    fn tag_message_normalization_strips_bom_and_crlf() {
+        assert_eq!(
+            normalize_tag_message_text("\u{feff}release\r\nnotes\r\n"),
+            "release\nnotes\n"
+        );
+        assert_eq!(
+            clean_tag_message("\u{feff}# generated\r\nrelease\r\n"),
+            "release"
+        );
+    }
 
     async fn setup_repo_with_commit() -> (tempfile::TempDir, ChangeDirGuard) {
         let temp_dir = tempdir().unwrap();

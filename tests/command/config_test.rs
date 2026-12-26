@@ -356,7 +356,12 @@ async fn fix_npr_config_import_refuses_plaintext_over_encrypted() {
                 .iter()
                 .all(|row| row.key != "alpha.first" || row.value == "imported-first")
         );
-        let reveal = call(&["config", "get", scope, "--reveal", "probe.value"]);
+        // Inspect the Libra DB directly: GIT_CONFIG_GLOBAL would otherwise take
+        // precedence for reads and return the unimported Git INI value.
+        let reveal = run_libra_command(
+            &["config", "get", scope, "--reveal", "probe.value"],
+            repo.path(),
+        );
         assert_cli_success(&reveal, "original ciphertext still reveals");
         assert_eq!(
             String::from_utf8_lossy(&reveal.stdout).trim(),

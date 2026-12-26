@@ -31,6 +31,7 @@ struct TreeAttrAssignment {
 struct TreeAttrRule {
     matcher: Gitignore,
     assignments: Vec<TreeAttrAssignment>,
+    base: PathBuf,
     macro_def: Option<String>,
 }
 
@@ -39,6 +40,7 @@ struct TreeAttrRule {
 /// `.libra_attributes`, and `<git-dir>/info/attributes` in exact Git
 /// precedence order without requiring a working tree).
 pub struct TreeAttributeMatcher {
+    case_insensitive: bool,
     global_rules: Vec<TreeAttrRule>,
     rules_by_dir: BTreeMap<PathBuf, Vec<TreeAttrRule>>,
     info_rules: Vec<TreeAttrRule>,
@@ -48,7 +50,12 @@ pub struct TreeAttributeMatcher {
 impl TreeAttributeMatcher {
     /// Build a matcher from tree/worktree attribute sources only.
     pub fn from_sources(sources: &[TreeAttributeSource]) -> Self {
-        Self::from_sources_with_layers(sources, None, None)
+        Self::from_sources_with_layers_and_case(
+            sources,
+            None,
+            None,
+            current_attribute_case_insensitive(),
+        )
     }
 
     /// Build a matcher with optional low-precedence global attributes
@@ -59,12 +66,28 @@ impl TreeAttributeMatcher {
         global_contents: Option<&[u8]>,
         info_contents: Option<&[u8]>,
     ) -> Self {
+        Self::from_sources_with_layers_and_case(
+            sources,
+            global_contents,
+            info_contents,
+            current_attribute_case_insensitive(),
+        )
+    }
+
+    /// Build a matcher with an explicit case-sensitivity policy, used by tests
+    /// and callers that already resolved `core.ignorecase`.
+    pub fn from_sources_with_layers_and_case(
+        sources: &[TreeAttributeSource],
+        global_contents: Option<&[u8]>,
+        info_contents: Option<&[u8]>,
+        case_insensitive: bool,
+    ) -> Self {
         let root_base = synthetic_base(Path::new(""));
         let global_rules = global_contents
-            .map(|bytes| parse_tree_attribute_rules(bytes, &root_base))
+            .map(|bytes| parse_tree_attribute_rules(bytes, &root_base, case_insensitive))
             .unwrap_or_default();
         let info_rules = info_contents
-            .map(|bytes| parse_tree_attribute_rules(bytes, &root_base))
+            .map(|bytes| parse_tree_attribute_rules(bytes, &root_base, case_insensitive))
             .unwrap_or_default();
 
         let mut sorted = sources.iter().collect::<Vec<_>>();
@@ -82,9 +105,12 @@ impl TreeAttributeMatcher {
             }
             let dir = source_dir(&source.path);
             let base = synthetic_base(&dir);
-            let parsed = parse_tree_attribute_rules(&source.contents, &base);
+            let parsed = parse_tree_attribute_rules(&source.contents, &base, case_insensitive);
             if !parsed.is_empty() {
-                rules_by_dir.entry(dir).or_default().extend(parsed);
+                rules_by_dir
+                    .entry(tree_dir_key(&dir, case_insensitive))
+                    .or_default()
+                    .extend(parsed);
             }
         }
 
@@ -106,7 +132,7 @@ impl TreeAttributeMatcher {
                 macros.insert(name.clone(), rule.assignments.clone());
             }
         }
-        if let Some(root_rules) = rules_by_dir.get(Path::new("")) {
+        if let Some(root_rules) = rules_by_dir.get(&tree_dir_key(Path::new(""), case_insensitive)) {
             for rule in root_rules {
                 if let Some(name) = &rule.macro_def {
                     macros.insert(name.clone(), rule.assignments.clone());
@@ -120,6 +146,7 @@ impl TreeAttributeMatcher {
         }
 
         Self {
+            case_insensitive,
             global_rules,
             rules_by_dir,
             info_rules,
@@ -145,7 +172,10 @@ impl TreeAttributeMatcher {
             ordered_rule_slices.push(&self.global_rules);
         }
         for dir in ancestor_dirs(path) {
-            if let Some(rules) = self.rules_by_dir.get(&dir) {
+            if let Some(rules) = self
+                .rules_by_dir
+                .get(&tree_dir_key(&dir, self.case_insensitive))
+            {
                 ordered_rule_slices.push(rules);
             }
         }
@@ -161,7 +191,9 @@ impl TreeAttributeMatcher {
                 if rule.macro_def.is_some() {
                     continue;
                 }
-                if matches!(rule.matcher.matched(&absolute, false), Match::None) {
+                let candidate =
+                    tree_attribute_candidate(&absolute, &rule.base, self.case_insensitive);
+                if matches!(rule.matcher.matched(&candidate, false), Match::None) {
                     continue;
                 }
                 apply_tree_assignments(&rule.assignments, &self.macros, &mut decided);
@@ -246,7 +278,11 @@ pub fn is_tree_attribute_file(path: &Path) -> bool {
     )
 }
 
-fn parse_tree_attribute_rules(bytes: &[u8], base: &Path) -> Vec<TreeAttrRule> {
+fn parse_tree_attribute_rules(
+    bytes: &[u8],
+    base: &Path,
+    case_insensitive: bool,
+) -> Vec<TreeAttrRule> {
     let mut rules = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
         let raw_trimmed = line.trim_end_matches('\r').trim_start();
@@ -280,12 +316,12 @@ fn parse_tree_attribute_rules(bytes: &[u8], base: &Path) -> Vec<TreeAttrRule> {
         }
 
         let matcher = if macro_def.is_some() {
-            match compile_attribute_pattern("\u{0}never-match", base) {
+            match compile_attribute_pattern("\u{0}never-match", base, case_insensitive) {
                 Some(m) => m,
                 None => continue,
             }
         } else {
-            match compile_attribute_pattern(pattern, base) {
+            match compile_attribute_pattern(pattern, base, case_insensitive) {
                 Some(m) => m,
                 None => continue,
             }
@@ -294,6 +330,7 @@ fn parse_tree_attribute_rules(bytes: &[u8], base: &Path) -> Vec<TreeAttrRule> {
         rules.push(TreeAttrRule {
             matcher,
             assignments,
+            base: base.to_path_buf(),
             macro_def,
         });
     }
@@ -349,8 +386,20 @@ fn split_attribute_line(line: &str) -> Option<Vec<String>> {
     (!tokens.is_empty()).then_some(tokens)
 }
 
-fn compile_attribute_pattern(pattern: &str, base: &Path) -> Option<Gitignore> {
-    let mut builder = GitignoreBuilder::new(base);
+fn compile_attribute_pattern(
+    pattern: &str,
+    base: &Path,
+    case_insensitive: bool,
+) -> Option<Gitignore> {
+    let root = if cfg!(windows) {
+        crate::utils::util::strip_verbatim_prefix(base)
+    } else {
+        base.to_path_buf()
+    };
+    let mut builder = GitignoreBuilder::new(root);
+    if builder.case_insensitive(case_insensitive).is_err() {
+        return None;
+    }
     if builder.add_line(None, pattern).is_err() {
         return None;
     }
@@ -369,6 +418,49 @@ fn source_rank(path: &Path) -> u8 {
         Some(GIT_ATTRIBUTES_FILE) => 0,
         Some(LIBRA_ATTRIBUTES_FILE) => 1,
         _ => 2,
+    }
+}
+
+fn current_attribute_case_insensitive() -> bool {
+    let dir = crate::utils::util::try_working_dir()
+        .or_else(|_| crate::utils::util::try_get_storage_path(None));
+    match dir {
+        Ok(dir) => crate::utils::path_case::effective_ignore_case_for_dir_sync(&dir)
+            .unwrap_or(cfg!(windows)),
+        Err(_) => cfg!(windows),
+    }
+}
+
+fn tree_attribute_candidate(path: &Path, base: &Path, case_insensitive: bool) -> PathBuf {
+    let root = if cfg!(windows) {
+        crate::utils::util::strip_verbatim_prefix(base)
+    } else {
+        base.to_path_buf()
+    };
+    let raw = if cfg!(windows) {
+        crate::utils::util::strip_verbatim_prefix(path)
+    } else {
+        path.to_path_buf()
+    };
+    let suffix = if case_insensitive || cfg!(windows) {
+        crate::utils::util::strip_prefix_case_insensitive(&raw, &root)
+    } else {
+        raw.strip_prefix(&root).ok().map(Path::to_path_buf)
+    };
+    match suffix {
+        Some(suffix) if suffix.as_os_str().is_empty() => root,
+        Some(suffix) => root.join(suffix),
+        None => raw,
+    }
+}
+
+fn tree_dir_key(dir: &Path, case_insensitive: bool) -> PathBuf {
+    if case_insensitive {
+        PathBuf::from(crate::utils::path_case::fold_path_key(
+            &dir.to_string_lossy(),
+        ))
+    } else {
+        dir.to_path_buf()
     }
 }
 
@@ -466,6 +558,54 @@ mod tests {
         assert_eq!(
             matcher.attribute_state(Path::new("bin.dat"), "text"),
             AttributeState::Unset
+        );
+    }
+
+    #[test]
+    fn tree_attribute_matcher_honors_case_insensitive_mode() {
+        let root_sources = [source(".gitattributes", "*.txt tag=tree\n")];
+        let sensitive = TreeAttributeMatcher::from_sources_with_layers_and_case(
+            &root_sources,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            sensitive.attribute_state(Path::new("NOTES.TXT"), "tag"),
+            AttributeState::Unspecified
+        );
+
+        let insensitive = TreeAttributeMatcher::from_sources_with_layers_and_case(
+            &root_sources,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            insensitive.attribute_state(Path::new("NOTES.TXT"), "tag"),
+            AttributeState::Value("tree".to_string())
+        );
+
+        let nested_sources = [source("sub/.gitattributes", "*.txt tag=nested\n")];
+        let nested_sensitive = TreeAttributeMatcher::from_sources_with_layers_and_case(
+            &nested_sources,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            nested_sensitive.attribute_state(Path::new("SUB/NOTES.TXT"), "tag"),
+            AttributeState::Unspecified
+        );
+        let nested_insensitive = TreeAttributeMatcher::from_sources_with_layers_and_case(
+            &nested_sources,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            nested_insensitive.attribute_state(Path::new("SUB/NOTES.TXT"), "tag"),
+            AttributeState::Value("nested".to_string())
         );
     }
 }

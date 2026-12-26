@@ -2163,6 +2163,154 @@ pub fn legacy_global_config_path() -> Option<std::path::PathBuf> {
     crate::utils::util::home_dir().map(|home| home.join(".libra").join("config.db"))
 }
 
+/// Explicit `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` override recognized by
+/// Git: the null device disables the scope, while any other path names an INI
+/// configuration file that replaces Libra's database for reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitConfigEnvOverride {
+    Disabled,
+    File(PathBuf),
+}
+
+fn is_windows_null_device_path(value: &str) -> bool {
+    cfg!(windows) && (value.eq_ignore_ascii_case("NUL") || value.eq_ignore_ascii_case(r"\\.\NUL"))
+}
+
+fn git_config_env_override(var: &str) -> Option<GitConfigEnvOverride> {
+    let raw = std::env::var_os(var)?;
+    let text = raw.to_string_lossy();
+    if text.is_empty() || text == "/dev/null" || is_windows_null_device_path(&text) {
+        Some(GitConfigEnvOverride::Disabled)
+    } else {
+        Some(GitConfigEnvOverride::File(PathBuf::from(raw)))
+    }
+}
+
+fn git_config_global_env_override() -> Option<GitConfigEnvOverride> {
+    git_config_env_override("GIT_CONFIG_GLOBAL")
+}
+
+fn git_config_system_env_override() -> Option<GitConfigEnvOverride> {
+    git_config_env_override("GIT_CONFIG_SYSTEM")
+}
+
+fn git_config_global_disabled() -> bool {
+    matches!(
+        git_config_global_env_override(),
+        Some(GitConfigEnvOverride::Disabled)
+    )
+}
+
+fn git_config_system_disabled() -> bool {
+    matches!(
+        git_config_system_env_override(),
+        Some(GitConfigEnvOverride::Disabled)
+    ) || std::env::var("GIT_CONFIG_NOSYSTEM")
+        .ok()
+        .and_then(|raw| parse_git_config_bool(&raw))
+        .unwrap_or(false)
+}
+
+fn git_config_env_override_for_role(role: DatabaseRole) -> Option<GitConfigEnvOverride> {
+    match role {
+        DatabaseRole::GlobalConfig => git_config_global_env_override(),
+        DatabaseRole::SystemConfig => git_config_system_env_override(),
+        DatabaseRole::Repository | DatabaseRole::Derived | DatabaseRole::Capture => None,
+    }
+}
+
+async fn read_git_config_env_entries(role: DatabaseRole) -> Result<Option<Vec<ConfigKvEntry>>> {
+    if role == DatabaseRole::SystemConfig && git_config_system_disabled() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(override_source) = git_config_env_override_for_role(role) else {
+        return Ok(None);
+    };
+    let path = match override_source {
+        GitConfigEnvOverride::Disabled => return Ok(Some(Vec::new())),
+        GitConfigEnvOverride::File(path) => path,
+    };
+    let ctx = resolve_include_context(LocalIdentityTarget::CurrentRepo).await;
+    let budget = MAX_CONFIG_INCLUDE_BYTES.saturating_mul(
+        u64::try_from(MAX_CONFIG_INCLUDE_DEPTH)
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
+    let entries = load_git_config_file_with_includes_bounded(&path, &ctx, budget, false)
+        .with_context(|| {
+            format!(
+                "failed to read {} config file '{}'",
+                if role == DatabaseRole::GlobalConfig {
+                    "global"
+                } else {
+                    "system"
+                },
+                path.display()
+            )
+        })?;
+    Ok(Some(
+        entries
+            .into_iter()
+            .map(|entry| entry.to_config_kv_entry())
+            .collect(),
+    ))
+}
+
+fn is_worktree_config_db_path(db_path: &Path) -> bool {
+    crate::internal::scoped_config::ConfigScope::Worktree
+        .get_config_path()
+        .is_some_and(|worktree_path| worktree_path.as_path() == db_path)
+        || db_path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "config-worktree")
+}
+
+async fn read_git_config_env_entries_for_db_path(
+    db_path: &Path,
+    role: DatabaseRole,
+) -> Result<Option<Vec<ConfigKvEntry>>> {
+    if role == DatabaseRole::GlobalConfig && is_worktree_config_db_path(db_path) {
+        return Ok(None);
+    }
+    read_git_config_env_entries(role).await
+}
+
+/// Whether `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` supplies the read source
+/// for `scope` (including a null-device disable).
+pub fn git_config_env_scope_active(scope: crate::internal::scoped_config::ConfigScope) -> bool {
+    match scope {
+        crate::internal::scoped_config::ConfigScope::Global => {
+            git_config_global_env_override().is_some()
+        }
+        crate::internal::scoped_config::ConfigScope::System => {
+            git_config_system_disabled() || git_config_system_env_override().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Read all entries supplied by an explicit `GIT_CONFIG_GLOBAL` /
+/// `GIT_CONFIG_SYSTEM` INI override. `None` means no override applies; an
+/// empty vector means the scope is explicitly disabled.
+pub async fn read_git_config_env_scope_entries(
+    scope: crate::internal::scoped_config::ConfigScope,
+) -> Result<Option<Vec<ConfigKvEntry>>> {
+    match scope {
+        crate::internal::scoped_config::ConfigScope::Global => {
+            read_git_config_env_entries(DatabaseRole::GlobalConfig).await
+        }
+        crate::internal::scoped_config::ConfigScope::System => {
+            read_git_config_env_entries(DatabaseRole::SystemConfig).await
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn config_key_matches(actual: &str, requested: &str) -> bool {
+    git_config_key_matches(actual, requested)
+}
+
 /// Resolve the global config database plus its provenance.
 ///
 /// Boundary conditions (ADR-GCX-01):
@@ -2289,6 +2437,12 @@ fn inspect_database_path(path: &Path) -> Result<bool> {
 /// degrade storage failures to a miss must do so *after* this function returns
 /// the error, never by falling back to the legacy path.
 pub(crate) fn global_config_path_without_creation() -> Result<Option<std::path::PathBuf>> {
+    if let Some(override_source) = git_config_global_env_override() {
+        return Ok(match override_source {
+            GitConfigEnvOverride::Disabled => None,
+            GitConfigEnvOverride::File(path) => Some(path),
+        });
+    }
     if let Some(raw) = std::env::var_os("LIBRA_CONFIG_GLOBAL_DB")
         && !raw.is_empty()
     {
@@ -2416,6 +2570,12 @@ pub(crate) async fn resolve_global_config_for_access(
 /// Active global config path for a read, migrating the legacy database first.
 pub(crate) async fn global_config_path_for_read() -> Option<std::path::PathBuf> {
     record_persistent_config_open();
+    // An explicit Git override replaces the DB for reads, so skip legacy DB
+    // migration while still returning the local DB path for callers such as
+    // `ScopedConfig` that need a concrete store location.
+    if git_config_global_env_override().is_some() {
+        return global_config_path();
+    }
     match resolve_global_config_for_access(GlobalConfigAccess::Read).await {
         Ok(resolution) => resolution.map(|resolution| resolution.path),
         // `Read` never fails closed; keep the cascade alive on the active path.
@@ -2431,6 +2591,12 @@ pub(crate) async fn global_config_path_for_write() -> Result<Option<std::path::P
 }
 
 fn system_config_path() -> Option<std::path::PathBuf> {
+    if git_config_system_disabled() {
+        return None;
+    }
+    if let Some(GitConfigEnvOverride::File(path)) = git_config_system_env_override() {
+        return Some(path);
+    }
     if let Some(path) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
         return Some(std::path::PathBuf::from(path));
     }
@@ -2925,9 +3091,10 @@ async fn read_cascaded_config_value_inner(
 /// global -> system`, failing closed on read, corruption, or decryption errors
 /// in every enabled scope (including system).
 ///
-/// Honors `GIT_CONFIG_GLOBAL=""` (disabling global scope),
-/// `GIT_CONFIG_SYSTEM=""`, and truthy `GIT_CONFIG_NOSYSTEM` (disabling system
-/// scope), as well as global future-schema skipping.
+/// Honors `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` overrides (an explicit
+/// INI path, or an empty/null-device value that disables the scope), truthy
+/// `GIT_CONFIG_NOSYSTEM` (disabling system scope), and global future-schema
+/// skipping.
 pub async fn read_cascaded_config_value_fail_closed(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
@@ -2957,7 +3124,7 @@ pub async fn read_cascaded_config_value_fail_closed(
         ));
     }
 
-    let global_disabled = std::env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|v| v.is_empty());
+    let global_disabled = git_config_global_disabled();
     if !global_disabled && let Some(path) = global_config_path_without_creation()? {
         match read_config_entry_from_db_path_case_insensitive(
             &path,
@@ -2976,11 +3143,7 @@ pub async fn read_cascaded_config_value_fail_closed(
         }
     }
 
-    let system_disabled = std::env::var_os("GIT_CONFIG_SYSTEM").is_some_and(|v| v.is_empty())
-        || std::env::var("GIT_CONFIG_NOSYSTEM")
-            .ok()
-            .and_then(|raw| parse_git_config_bool(&raw))
-            .unwrap_or(false);
+    let system_disabled = git_config_system_disabled();
     if !system_disabled
         && let Some(path) = system_config_path()
         && let Some(entry) =
@@ -3529,6 +3692,13 @@ async fn read_config_keys_by_prefix_from_db_path(
     prefix: &str,
     role: DatabaseRole,
 ) -> Result<BTreeSet<String>> {
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| config_key_has_prefix(&entry.key, prefix))
+            .map(|entry| entry.key)
+            .collect());
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -3751,6 +3921,24 @@ async fn read_subsection_entries_from_db_path(
     variable: &str,
     role: DatabaseRole,
 ) -> Result<Vec<(String, ConfigKvEntry)>> {
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        let mut seen = HashSet::new();
+        let mut matched = Vec::new();
+        for entry in entries.into_iter().rev() {
+            let Some((stored_section, Some(subsection), stored_variable)) =
+                split_git_config_key(&entry.key)
+            else {
+                continue;
+            };
+            if stored_section.eq_ignore_ascii_case(section)
+                && stored_variable.eq_ignore_ascii_case(variable)
+                && seen.insert(subsection.to_string())
+            {
+                matched.push((subsection.to_string(), entry));
+            }
+        }
+        return Ok(matched);
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -4395,6 +4583,27 @@ async fn read_cascaded_fresh_conn_at(
     }
 
     async fn fresh_conn_read(db_path: &Path, key: &str, role: DatabaseRole) -> ScopeRead {
+        if let Some(entries) = match read_git_config_env_entries_for_db_path(db_path, role).await {
+            Ok(entries) => entries,
+            Err(_) => return ScopeRead::Unusable,
+        } {
+            let Some(entry) = entries
+                .into_iter()
+                .rev()
+                .find(|entry| git_config_key_matches(&entry.key, key))
+            else {
+                return ScopeRead::Absent;
+            };
+            if entry.encrypted {
+                return ScopeRead::Unusable;
+            }
+            let trimmed = entry.value.trim();
+            return if trimmed.is_empty() {
+                ScopeRead::Absent
+            } else {
+                ScopeRead::Value(trimmed.to_string())
+            };
+        }
         match detect_config_backend_for_db_path(db_path, role) {
             crate::storage::StorageBackendKind::Redb => {
                 let store = match open_redb_config_store_for_db_path(db_path, role).await {
@@ -4665,6 +4874,12 @@ async fn read_config_entry_from_db_path(
     key: &str,
     role: DatabaseRole,
 ) -> Result<Option<ConfigKvEntry>> {
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        return Ok(entries
+            .into_iter()
+            .rev()
+            .find(|entry| git_config_key_matches(&entry.key, key)));
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -4720,6 +4935,12 @@ pub(crate) async fn read_config_entry_from_db_path_case_insensitive(
     role: DatabaseRole,
 ) -> Result<Option<ConfigKvEntry>> {
     record_persistent_config_open();
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        return Ok(entries
+            .into_iter()
+            .rev()
+            .find(|entry| git_config_key_matches(&entry.key, key)));
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -4849,6 +5070,12 @@ async fn read_config_entries_from_db_path_case_insensitive(
     key: &str,
     role: DatabaseRole,
 ) -> Result<Vec<ConfigKvEntry>> {
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| git_config_key_matches(&entry.key, key))
+            .collect());
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role)
@@ -4992,6 +5219,18 @@ async fn read_config_entries_for_keys_from_db_path_case_insensitive(
 ) -> Result<Vec<(String, ConfigKvEntry)>> {
     if keys.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        let mut matched = Vec::new();
+        for entry in entries {
+            if let Some(&requested) = keys
+                .iter()
+                .find(|&&key| git_config_key_matches(&entry.key, key))
+            {
+                matched.push((requested.to_string(), entry));
+            }
+        }
+        return Ok(matched);
     }
     let keys_label = keys.join(", ");
     let parsed_keys: Vec<(&str, &str, Option<&str>, &str)> = keys
@@ -6073,6 +6312,30 @@ fn normalize_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn is_windows_absolute_gitdir_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\'))
+        || pattern.starts_with(r"\\")
+}
+
+#[cfg(windows)]
+fn normalize_windows_gitdir_drive_letter(value: &str) -> String {
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            let mut normalized = String::with_capacity(value.len());
+            normalized.push(drive.to_ascii_uppercase());
+            normalized.push(':');
+            normalized.push_str(chars.as_str());
+            normalized
+        }
+        _ => value.to_string(),
+    }
+}
+
 /// Git-compatible pathname wildmatch supporting `*` (non-slash), `?`
 /// (non-slash), `**` (cross-slash), `[...]` character classes, and `\` escapes.
 fn git_wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
@@ -6272,16 +6535,24 @@ fn matches_include_if_condition_inner(
         }
         return Ok(false);
     };
-    let mut pattern = if let Some(rest) = raw_pattern.strip_prefix("~/") {
-        let expanded = expand_tilde_path(&format!("~/{rest}"));
+    let mut pattern = if raw_pattern.starts_with("~/") || raw_pattern.starts_with("~\\") {
+        let expanded = expand_tilde_path(raw_pattern);
         normalize_slashes(&expanded)
     } else if let Some(rest) = raw_pattern.strip_prefix("./") {
         let Some(dir) = base_dir else {
             return Ok(false);
         };
         normalize_slashes(&dir.join(rest))
-    } else if raw_pattern.starts_with('/') {
-        raw_pattern.to_string()
+    } else if raw_pattern.starts_with('/')
+        || (cfg!(windows) && is_windows_absolute_gitdir_pattern(raw_pattern))
+    {
+        if is_windows_absolute_gitdir_pattern(raw_pattern) {
+            raw_pattern.replace('\\', "/")
+        } else {
+            raw_pattern.to_string()
+        }
+    } else if cfg!(windows) && raw_pattern.starts_with('\\') {
+        raw_pattern.replace('\\', "/")
     } else {
         format!("**/{raw_pattern}")
     };
@@ -6289,11 +6560,20 @@ fn matches_include_if_condition_inner(
         pattern.push_str("**");
     }
 
-    let mut candidates = vec![normalize_slashes(git_dir)];
-    if let Ok(canon) = std::fs::canonicalize(git_dir) {
+    let normalized_git_dir = crate::utils::util::normalize_canonical_path(git_dir.to_path_buf());
+    let mut candidates = vec![normalize_slashes(&normalized_git_dir)];
+    if let Ok(canon) = std::fs::canonicalize(&normalized_git_dir) {
+        let canon = crate::utils::util::normalize_canonical_path(canon);
         let canon_str = normalize_slashes(&canon);
         if !candidates.contains(&canon_str) {
             candidates.push(canon_str);
+        }
+    }
+    #[cfg(windows)]
+    {
+        pattern = normalize_windows_gitdir_drive_letter(&pattern);
+        for candidate in &mut candidates {
+            *candidate = normalize_windows_gitdir_drive_letter(candidate);
         }
     }
     Ok(candidates
@@ -6752,7 +7032,8 @@ fn read_bounded_ini_file_with_limit(
             path.display()
         ));
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = String::from_utf8_lossy(&bytes);
+    let text = crate::utils::util::strip_utf8_bom_str(&text).to_string();
     Ok(Some((canonical, text, byte_len)))
 }
 
@@ -7313,6 +7594,12 @@ async fn read_config_entries_by_prefix_from_db_path(
     prefix: &str,
     role: DatabaseRole,
 ) -> Result<Vec<ConfigKvEntry>> {
+    if let Some(entries) = read_git_config_env_entries_for_db_path(db_path, role).await? {
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| config_key_has_prefix(&entry.key, prefix))
+            .collect());
+    }
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -7499,11 +7786,11 @@ fn candidate_git_layout_repo_config_files() -> Vec<(PathBuf, ConfigIncludeContex
 }
 
 fn candidate_git_layout_global_config_files() -> Vec<PathBuf> {
-    if let Some(override_global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if override_global.is_empty() {
-            return Vec::new();
-        }
-        return vec![PathBuf::from(override_global)];
+    if let Some(override_global) = git_config_global_env_override() {
+        return match override_global {
+            GitConfigEnvOverride::Disabled => Vec::new(),
+            GitConfigEnvOverride::File(path) => vec![path],
+        };
     }
     #[cfg(windows)]
     let home = std::env::var_os("HOME")
@@ -9987,6 +10274,133 @@ mod tests {
         .await
         .expect("read cascaded values");
         assert_eq!(values, vec!["s1", "g2", "g1", "l2", "l1"]);
+
+        // An explicit GIT_CONFIG_GLOBAL INI replaces the global DB for reads
+        // and strips a leading UTF-8 BOM before parsing.
+        let git_global = tmp.path().join("custom.gitconfig");
+        std::fs::write(
+            &git_global,
+            b"\xEF\xBB\xBF[format]\nheaders = g3\n[demo]\nkey = custom\n",
+        )
+        .expect("write custom GIT_CONFIG_GLOBAL");
+        let git_global_env = ScopedEnvVar::set("GIT_CONFIG_GLOBAL", &git_global);
+        let values = read_cascaded_config_values_strict(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            "format.headers",
+        )
+        .await
+        .expect("read values from GIT_CONFIG_GLOBAL");
+        assert_eq!(values, vec!["s1", "g3", "l2", "l1"]);
+        assert_eq!(
+            read_cascaded_config_value_fail_closed(
+                LocalIdentityTarget::ExplicitDb(&loc_path),
+                "demo.key",
+            )
+            .await
+            .expect("fail-closed global INI read"),
+            Some("custom".to_string())
+        );
+        drop(git_global_env);
+
+        // The platform null device disables the global scope completely.
+        let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let git_global_null = ScopedEnvVar::set("GIT_CONFIG_GLOBAL", null_device);
+        let values = read_cascaded_config_values_strict(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            "format.headers",
+        )
+        .await
+        .expect("read values with disabled global scope");
+        assert_eq!(values, vec!["s1", "l2", "l1"]);
+        assert_eq!(
+            read_cascaded_config_value_fail_closed(
+                LocalIdentityTarget::ExplicitDb(&loc_path),
+                "demo.key",
+            )
+            .await
+            .expect("fail-closed disabled global read"),
+            None
+        );
+        drop(git_global_null);
+
+        // GIT_CONFIG_SYSTEM shares the same null-device/disable contract.
+        let git_system_null = ScopedEnvVar::set("GIT_CONFIG_SYSTEM", null_device);
+        let values = read_cascaded_config_values_strict(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            "format.headers",
+        )
+        .await
+        .expect("read values with disabled system scope");
+        assert_eq!(values, vec!["g2", "g1", "l2", "l1"]);
+        drop(git_system_null);
+
+        #[cfg(windows)]
+        {
+            let _git_global_device = ScopedEnvVar::set("GIT_CONFIG_GLOBAL", r"\\.\NUL");
+            let values = read_cascaded_config_values_strict(
+                LocalIdentityTarget::ExplicitDb(&loc_path),
+                "format.headers",
+            )
+            .await
+            .expect("read values with Windows device global scope");
+            assert_eq!(values, vec!["s1", "l2", "l1"]);
+        }
+
+        // Preserve worktree config DB coverage inside this already-registered
+        // serial(env) test so tests/SRC_SERIAL_REGISTRY.tsv stays untouched.
+        {
+            use crate::{internal::db::create_database, utils::test::ScopedEnvVar};
+
+            async fn read_worktree_pager(db_path: &Path) -> Result<Option<String>> {
+                Ok(read_config_entry_from_db_path_case_insensitive(
+                    db_path,
+                    "core.pager",
+                    DatabaseRole::GlobalConfig,
+                )
+                .await?
+                .map(|entry| entry.value))
+            }
+
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let worktree_dir = tmp.path().join("config-worktree");
+            std::fs::create_dir_all(&worktree_dir).expect("create worktree config dir");
+            let worktree_db = worktree_dir.join(crate::storage::CONFIG_SQLITE_FILE_NAME);
+            let db = create_database(worktree_db.to_str().expect("utf8 worktree db path"))
+                .await
+                .expect("create worktree config db");
+            ConfigKv::add_with_conn(&db, "core.pager", "worktree-pager", false)
+                .await
+                .expect("seed worktree core.pager");
+            db.close().await.expect("close worktree config db");
+
+            let git_global = tmp.path().join("global.gitconfig");
+            std::fs::write(&git_global, "[core]\n\tpager = global-pager\n")
+                .expect("write GIT_CONFIG_GLOBAL INI");
+
+            for (label, value) in [("empty", PathBuf::new()), ("INI", git_global.clone())] {
+                let _guard = ScopedEnvVar::set("GIT_CONFIG_GLOBAL", &value);
+                assert_eq!(
+                    read_worktree_pager(&worktree_db)
+                        .await
+                        .expect("read worktree config with GIT_CONFIG_GLOBAL set"),
+                    Some("worktree-pager".to_string()),
+                    "GIT_CONFIG_GLOBAL={label} must not intercept or override the worktree config DB"
+                );
+            }
+
+            std::fs::write(&worktree_db, b"corrupt-worktree-config")
+                .expect("corrupt worktree config db");
+            for (label, value) in [("empty", PathBuf::new()), ("INI", git_global.clone())] {
+                let _guard = ScopedEnvVar::set("GIT_CONFIG_GLOBAL", &value);
+                read_worktree_pager(&worktree_db).await.expect_err(
+                    "corrupt worktree config DB must fail closed despite GIT_CONFIG_GLOBAL",
+                );
+                assert!(
+                    is_worktree_config_db_path(&worktree_db),
+                    "config-worktree directory path must be recognized ({label})"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -12820,6 +13234,39 @@ mod include_and_alias_gic_tests {
         assert_eq!(
             err.to_string(),
             "fatal: bad config line 1 in file /tmp/bad.ini"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn include_if_gitdir_matches_windows_absolute_tilde_and_verbatim_paths() {
+        use super::{expand_tilde_path, matches_include_if_condition_inner};
+
+        let tilde_work = expand_tilde_path("~/work/");
+        let tilde_ctx = ConfigIncludeContext {
+            git_dir: Some(tilde_work.join(".libra")),
+            ..ConfigIncludeContext::default()
+        };
+        assert!(
+            matches_include_if_condition_inner("gitdir:~/work/", &tilde_ctx, None, false)
+                .expect("tilde gitdir condition")
+        );
+
+        let verbatim_ctx = ConfigIncludeContext {
+            git_dir: Some(std::path::PathBuf::from(r"\\?\D:\work\.libra")),
+            ..ConfigIncludeContext::default()
+        };
+        assert!(
+            matches_include_if_condition_inner("gitdir:D:/work/", &verbatim_ctx, None, false)
+                .expect("drive-root gitdir condition")
+        );
+        assert!(
+            matches_include_if_condition_inner("gitdir/i:d:/WORK/", &verbatim_ctx, None, false)
+                .expect("case-insensitive gitdir condition")
+        );
+        assert!(
+            !matches_include_if_condition_inner("gitdir:d:/WORK/", &verbatim_ctx, None, false)
+                .expect("case-sensitive directory condition")
         );
     }
 

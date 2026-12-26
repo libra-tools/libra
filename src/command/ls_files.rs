@@ -761,6 +761,16 @@ async fn run_ls_files(
         .transpose()?;
     let workdir = util::working_dir();
     let current_dir = util::cur_dir();
+    let ignore_case = if _args.others {
+        crate::utils::path_case::effective_ignore_case()
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!("failed to read core.ignorecase: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+            })?
+    } else {
+        false
+    };
     let pathspecs = PathspecSet::from_workdir(&_args.pathspec, &current_dir, &workdir)
         .map_err(pathspec_error_to_cli)?;
 
@@ -1002,15 +1012,16 @@ async fn run_ls_files(
         // Git's `index_name_is_other`: a path that exists in the index — even as
         // an unmerged conflict stage — is never "other". Libra's index exposes
         // entries per stage, so union stages 0..=3.
-        let tracked: HashSet<String> = (0u8..=3)
+        let tracked_entries: HashSet<String> = (0u8..=3)
             .flat_map(|stage| index.tracked_entries(stage))
             .map(|entry| entry.name.clone())
             .collect();
+        let tracked = TrackedPaths::new(tracked_entries, ignore_case);
         if let Some(matcher) = dir_matcher.as_ref() {
             // LF-03: single-pass directory-folding walk respecting nested-repo
             // boundaries, partially tracked directories, pathspec collapse rules,
             // and `--no-empty-directory`.
-            let tracked_dirs = tracked_dir_prefixes(&tracked);
+            let tracked_dirs = TrackedPaths::new(tracked_dir_prefixes(&tracked), ignore_case);
             let folded = collect_others_directory_entries(
                 &workdir,
                 &cwd_relative,
@@ -1216,9 +1227,42 @@ fn ensure_error_unmatch(
     Ok(())
 }
 
-fn tracked_dir_prefixes(tracked: &HashSet<String>) -> HashSet<String> {
+struct TrackedPaths {
+    paths: HashSet<String>,
+    folded: Option<HashSet<String>>,
+}
+
+impl TrackedPaths {
+    fn new(paths: HashSet<String>, ignore_case: bool) -> Self {
+        let paths: HashSet<String> = paths
+            .into_iter()
+            .map(|path| crate::utils::index_path::normalize(&path).into_owned())
+            .collect();
+        let folded = ignore_case.then(|| {
+            paths
+                .iter()
+                .map(|path| crate::utils::path_case::fold_path_key(path))
+                .collect()
+        });
+        Self { paths, folded }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        let normalized = crate::utils::index_path::normalize(path);
+        self.paths.contains(normalized.as_ref())
+            || self.folded.as_ref().is_some_and(|folded| {
+                folded.contains(&crate::utils::path_case::fold_path_key(&normalized))
+            })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.paths.iter()
+    }
+}
+
+fn tracked_dir_prefixes(tracked: &TrackedPaths) -> HashSet<String> {
     let mut dirs = HashSet::new();
-    for path in tracked {
+    for path in tracked.iter() {
         let mut cursor = path.as_str();
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             if !dirs.insert(parent.to_string()) {
@@ -1506,7 +1550,7 @@ fn dir_has_visible_untracked<F>(
     dir: &util::PinnedWorkdir,
     dir_path: &Path,
     rel_prefix: &str,
-    tracked: &HashSet<String>,
+    tracked: &TrackedPaths,
     is_excluded: &F,
 ) -> io::Result<bool>
 where
@@ -1560,7 +1604,7 @@ fn scan_dir_ignored_state<F>(
     dir: &util::PinnedWorkdir,
     dir_path: &Path,
     rel_prefix: &str,
-    tracked: &HashSet<String>,
+    tracked: &TrackedPaths,
     is_excluded: &F,
 ) -> io::Result<(bool, bool)>
 where
@@ -1622,8 +1666,8 @@ where
 fn collect_others_directory_entries<F>(
     workdir: &Path,
     cwd_relative: &Path,
-    tracked: &HashSet<String>,
-    tracked_dirs: &HashSet<String>,
+    tracked: &TrackedPaths,
+    tracked_dirs: &TrackedPaths,
     dir_matcher: &DirCollapseMatcher,
     is_excluded: &F,
     ignored_mode: bool,
@@ -1641,8 +1685,8 @@ where
         dir_path: &Path,
         rel_prefix: &str,
         cwd_relative: &Path,
-        tracked: &HashSet<String>,
-        tracked_dirs: &HashSet<String>,
+        tracked: &TrackedPaths,
+        tracked_dirs: &TrackedPaths,
         dir_matcher: &DirCollapseMatcher,
         is_excluded: &F,
         ignored_mode: bool,
@@ -2324,7 +2368,22 @@ fn eol_column(entry: &FileEntry, ctx: &EolContext) -> String {
 mod tests {
     use std::io::Cursor;
 
-    use super::classify_eol_reader_capped;
+    use super::{TrackedPaths, classify_eol_reader_capped};
+
+    #[test]
+    fn tracked_paths_lookup_honors_ignore_case() {
+        let tracked = TrackedPaths::new(
+            std::collections::HashSet::from(["readme.md".to_string()]),
+            true,
+        );
+        assert!(tracked.contains("README.MD"));
+        let sensitive = TrackedPaths::new(
+            std::collections::HashSet::from(["readme.md".to_string()]),
+            false,
+        );
+        assert!(!sensitive.contains("README.MD"));
+        assert!(sensitive.contains("readme.md"));
+    }
 
     #[test]
     fn classify_eol_reader_capped_detects_truncation_instead_of_misclassifying() {

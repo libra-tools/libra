@@ -785,7 +785,11 @@ async fn build_note_content_bytes(argv: &[String]) -> CliResult<Vec<u8>> {
 
     for part in &ordered {
         match part {
-            ContentPart::Message(msg) => parts.push(msg.as_bytes().to_vec()),
+            ContentPart::Message(msg) => parts.push(
+                crate::utils::util::strip_utf8_bom_str(msg)
+                    .replace("\r\n", "\n")
+                    .into_bytes(),
+            ),
             ContentPart::Reuse(object) => parts.push(reused_blob_bytes(object).await?),
             ContentPart::Reedit(object) => {
                 let raw = reused_blob_bytes(object).await?;
@@ -807,7 +811,7 @@ async fn build_note_content_bytes(argv: &[String]) -> CliResult<Vec<u8>> {
                     std::fs::read(file_path)
                         .map_err(|e| CliError::io(format!("failed to read '{file_path}': {e}")))?
                 };
-                parts.push(data);
+                parts.push(normalize_note_file_bytes(data));
             }
         }
     }
@@ -835,6 +839,23 @@ async fn build_note_content_bytes(argv: &[String]) -> CliResult<Vec<u8>> {
     }
 
     Ok(content)
+}
+
+/// Normalize BOM/CRLF in UTF-8 note text supplied with `-F`, while preserving
+/// raw binary payloads (non-UTF-8 or NUL-containing bytes) byte-for-byte.
+fn normalize_note_file_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.contains(&0) {
+        return bytes;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return bytes;
+    };
+    let stripped = crate::utils::util::strip_utf8_bom_str(text);
+    if stripped.len() != text.len() || stripped.contains("\r\n") {
+        stripped.replace("\r\n", "\n").into_bytes()
+    } else {
+        bytes
+    }
 }
 
 /// Whether the invocation supplied note content via `-m`/`--message` or
@@ -1700,6 +1721,16 @@ pub(crate) async fn execute_amend_notes_rewrite_phase2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_file_bytes_normalize_bom_and_crlf_but_preserve_binary() {
+        assert_eq!(
+            normalize_note_file_bytes(b"\xEF\xBB\xBFline one\r\nline two\r\n".to_vec()),
+            b"line one\nline two\n".to_vec()
+        );
+        let binary = vec![0x89, b'P', 0x0d, 0x0a, 0x00, 0xff];
+        assert_eq!(normalize_note_file_bytes(binary.clone()), binary);
+    }
 
     #[test]
     fn notes_rewrite_glob_matcher_covers_star_question_and_classes() {

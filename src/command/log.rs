@@ -6253,7 +6253,8 @@ async fn run_log(
             files: files
                 .into_iter()
                 .map(|file| LogFileChange {
-                    path: file.path.display().to_string(),
+                    path: crate::utils::index_path::normalize(&file.path.to_string_lossy())
+                        .into_owned(),
                     status: match file.status {
                         ChangeType::Added => "added",
                         ChangeType::Modified => "modified",
@@ -6744,6 +6745,7 @@ fn filter_file_changes(changes: &mut Vec<FileChange>, filter: &crate::command::d
 fn format_changes(changes: &[FileChange], include_status: bool, null: bool) -> String {
     let mut out = String::new();
     for change in changes {
+        let path = crate::utils::index_path::normalize(&change.path.to_string_lossy()).into_owned();
         if include_status {
             let status = match change.status {
                 ChangeType::Added => "A",
@@ -6753,23 +6755,23 @@ fn format_changes(changes: &[FileChange], include_status: bool, null: bool) -> S
             if null {
                 out.push_str(status);
                 out.push('\0');
-                out.push_str(&change.path.display().to_string());
+                out.push_str(&path);
                 out.push('\0');
             } else {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&format!("{}\t{}", status, change.path.display()));
+                out.push_str(&format!("{}\t{}", status, path));
             }
         } else {
             if null {
-                out.push_str(&change.path.display().to_string());
+                out.push_str(&path);
                 out.push('\0');
             } else {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&change.path.display().to_string());
+                out.push_str(&path);
             }
         }
     }
@@ -8925,6 +8927,17 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[test]
+    fn name_outputs_normalize_repository_paths_to_forward_slashes() {
+        let changes = vec![FileChange {
+            path: PathBuf::from("sub").join("a.txt"),
+            status: ChangeType::Added,
+        }];
+        assert_eq!(format_changes(&changes, false, false), "sub/a.txt");
+        assert_eq!(format_changes(&changes, true, false), "A\tsub/a.txt");
+        assert_eq!(format_changes(&changes, false, true), "sub/a.txt\0");
+    }
 
     #[test]
     #[serial_test::serial(hash_kind)]

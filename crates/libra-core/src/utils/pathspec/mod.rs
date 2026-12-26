@@ -960,28 +960,29 @@ fn resolve_body(
     } else {
         base.join(body_path)
     };
-    let normalized_abs = util::normalize_path_for_comparison(&normalize_lexical(&absolute));
-    let normalized_workdir = util::normalize_path_for_comparison(&normalize_lexical(workdir));
+    let normalized_abs = normalize_lexical(&absolute);
+    let normalized_workdir = normalize_lexical(workdir);
     if !util::is_sub_path(&normalized_abs, &normalized_workdir) {
         return Err(PathspecError::OutsideRepository {
             spec: raw.to_string(),
             workdir: workdir.to_path_buf(),
         });
     }
-    let relative = pathdiff::diff_paths(&normalized_abs, &normalized_workdir).ok_or_else(|| {
-        PathspecError::InvalidPattern {
-            spec: raw.to_string(),
-            detail: "failed to relativize pathspec to repository root".to_string(),
-        }
-    })?;
+    let relative =
+        util::try_to_relative(&normalized_abs, &normalized_workdir).ok_or_else(|| {
+            PathspecError::InvalidPattern {
+                spec: raw.to_string(),
+                detail: "failed to relativize pathspec to repository root".to_string(),
+            }
+        })?;
     let normalized = normalize_pattern(relative);
 
     let lit_components = if top || body_path.is_absolute() {
         0
     } else {
-        let cwd_norm = util::normalize_path_for_comparison(&normalize_lexical(current_dir));
+        let cwd_norm = normalize_lexical(current_dir);
         if util::is_sub_path(&cwd_norm, &normalized_workdir) {
-            let cwd_rel = pathdiff::diff_paths(&cwd_norm, &normalized_workdir)
+            let cwd_rel = util::try_to_relative(&cwd_norm, &normalized_workdir)
                 .map(normalize_pattern)
                 .unwrap_or_default();
             let initial_len = slash_component_count(&cwd_rel);
@@ -1564,6 +1565,19 @@ mod tests {
         assert!(!is_path_outside_workdir(":/a.txt", workdir, workdir));
         assert!(!is_path_outside_workdir(":!a.txt", workdir, workdir));
         assert!(!is_path_outside_workdir(":^a.txt", workdir, workdir));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_case_absolute_pathspec_stays_inside_and_preserves_suffix() {
+        let workdir = Path::new(r"D:\Temp\repo");
+        let raw = r"D:\TEMP\repo\Sub\A.TXT";
+        assert!(!is_path_outside_workdir(raw, workdir, workdir));
+
+        let specs = PathspecSet::from_workdir(&[raw.to_string()], workdir, workdir)
+            .expect("mixed-case absolute pathspec must compile");
+        assert!(specs.matches_path(Path::new("Sub/A.TXT")));
+        assert!(!specs.matches_path(Path::new("sub/a.txt")));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::{
     utils::{
         beneath,
         error::{CliError, CliResult, StableErrorCode},
+        index_path,
         output::{OutputConfig, emit_json_data},
         path,
         pathspec::{PathspecFileError, PathspecSet, parse_pathspec_file},
@@ -284,12 +285,14 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
 
     let mut unmerged_paths: std::collections::HashSet<String> = (1..=3)
         .flat_map(|stage| index.tracked_entries(stage))
-        .map(|entry| entry.name.clone())
+        .map(|entry| index_path::normalize(&entry.name).into_owned())
         .collect();
     let skip_worktree_paths: std::collections::HashSet<PathBuf> = index
         .tracked_entries(0)
         .into_iter()
-        .filter(|entry| entry.flags.skip_worktree && !unmerged_paths.contains(&entry.name))
+        .filter(|entry| {
+            entry.flags.skip_worktree && !unmerged_contains(&unmerged_paths, &entry.name)
+        })
         .map(|entry| PathBuf::from(&entry.name))
         .collect();
     let mut tracked_files = index.tracked_files();
@@ -337,7 +340,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
     let mut remove_list = selectable_tracked
         .iter()
         .filter(|path| compiled.matches_path(path))
-        .map(|path| path_to_string(path))
+        .map(|path| index_path::normalize(&path_to_string(path)).into_owned())
         .collect::<Vec<_>>();
     remove_list.sort();
     remove_list.dedup();
@@ -384,14 +387,13 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             }
         };
         let mut changes_staged = changes_staged;
-        changes_staged
-            .retain(|path| !unmerged_paths.contains(&path.to_string_lossy().into_owned()));
+        changes_staged.retain(|path| !unmerged_contains(&unmerged_paths, &path.to_string_lossy()));
         changes_committed
-            .retain(|path| !unmerged_paths.contains(&path.to_string_lossy().into_owned()));
+            .retain(|path| !unmerged_contains(&unmerged_paths, &path.to_string_lossy()));
         // Check for both
         let mut buf = Vec::new();
         for path_str in remove_list.iter() {
-            if unmerged_paths.contains(path_str) {
+            if unmerged_contains(&unmerged_paths, path_str) {
                 // Git skips local-modification checks for unmerged paths.
                 continue;
             }
@@ -422,6 +424,9 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             // Check for unstaged changes in workingtree files
             let mut buf = Vec::new();
             for path_str in remove_list.iter() {
+                if unmerged_contains(&unmerged_paths, path_str) {
+                    continue;
+                }
                 if changes_staged.contains(&PathBuf::from(path_str))
                     && !diff_status.index_commit_workingtree.contains(path_str)
                 {
@@ -434,6 +439,9 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             // Check for workingtree changes in committed files
             let mut buf = Vec::new();
             for path_str in remove_list.iter() {
+                if unmerged_contains(&unmerged_paths, path_str) {
+                    continue;
+                }
                 if changes_committed.contains(&PathBuf::from(path_str))
                     && !diff_status.index_commit_workingtree.contains(path_str)
                 {
@@ -536,7 +544,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             for stage in 0..=3 {
                 index.remove(path_str, stage);
             }
-            unmerged_paths.remove(path_str);
+            unmerged_paths.remove(index_path::normalize(path_str).as_ref());
         }
     }
     let mut kept_on_disk = std::collections::HashSet::new();
@@ -761,6 +769,10 @@ fn matched_directory_prefixes(
     dirs
 }
 
+fn unmerged_contains(unmerged: &std::collections::HashSet<String>, path: &str) -> bool {
+    unmerged.contains(index_path::normalize(path).as_ref())
+}
+
 fn directory_prefixes_for_removal(
     pathspecs: &PathspecSet,
     matched_tracked_files: &[String],
@@ -782,7 +794,9 @@ fn directory_prefixes_for_removal(
 
 #[cfg(test)]
 mod tests {
-    use super::{broken_pipe_exit_code, read_bounded_pathspec_input};
+    use std::path::PathBuf;
+
+    use super::{broken_pipe_exit_code, read_bounded_pathspec_input, unmerged_contains};
     use crate::utils::error::StableErrorCode;
 
     #[test]
@@ -804,5 +818,12 @@ mod tests {
         assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
         assert_eq!(err.exit_code(), 128);
         assert!(err.to_string().contains("exceeds 4 bytes"));
+    }
+
+    #[test]
+    fn native_separator_path_matches_normalized_unmerged_entry() {
+        let unmerged = std::collections::HashSet::from(["sub/conflict.txt".to_string()]);
+        let native = PathBuf::from("sub").join("conflict.txt");
+        assert!(unmerged_contains(&unmerged, &native.to_string_lossy()));
     }
 }

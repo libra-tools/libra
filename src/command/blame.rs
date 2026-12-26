@@ -367,7 +367,7 @@ fn uncommitted_summary(file_path: &str) -> String {
 }
 
 fn current_uncommitted_timestamp_and_tz() -> (i64, String) {
-    let now = chrono::Local::now();
+    let now = crate::utils::approxidate::local_now_fixed();
     (now.timestamp(), now.format("%z").to_string())
 }
 
@@ -817,11 +817,17 @@ fn format_human_date(blame: &BlameLine, raw_timestamp: bool, has_custom_date: bo
     blame
         .date
         .parse::<DateTime<chrono::FixedOffset>>()
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %z")
-                .to_string()
-        })
+        .map(
+            |dt| match crate::utils::approxidate::local_from_timestamp(blame.timestamp) {
+                chrono::LocalResult::Single(local) | chrono::LocalResult::Ambiguous(local, _) => {
+                    local.format("%Y-%m-%d %H:%M:%S %z").to_string()
+                }
+                chrono::LocalResult::None => dt
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S %z")
+                    .to_string(),
+            },
+        )
         .unwrap_or_else(|_| blame.date.clone())
 }
 

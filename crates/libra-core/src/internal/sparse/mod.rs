@@ -466,7 +466,12 @@ impl SparseView {
             return true;
         };
         let abs = self.workdir.join(rel_path);
-        let candidate = util::normalize_path_for_comparison(&abs);
+        let root = util::normalize_path_for_comparison(&self.workdir);
+        let candidate = match util::try_to_relative(&abs, &self.workdir) {
+            Some(relative) if relative != Path::new(".") => root.join(relative),
+            Some(_) => root,
+            None => util::normalize_path_for_comparison(&abs),
+        };
         match matcher.matched(&candidate, false) {
             Match::Ignore(_) => true,
             Match::Whitelist(_) | Match::None => false,

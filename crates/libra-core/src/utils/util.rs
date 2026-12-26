@@ -334,6 +334,7 @@ static CONFIG_PATH_CACHE: Lazy<Mutex<HashMap<ConfigPathCacheKey, Option<PathBuf>
 struct IgnoreCacheKey {
     source: PathBuf,
     base: PathBuf,
+    case_insensitive: bool,
 }
 
 struct CachedGitignore {
@@ -2452,25 +2453,27 @@ pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
 
 /// Normalize a path for lexical comparison and relativization.
 ///
-/// Unlike [`strip_verbatim_prefix`], this also canonicalizes the ASCII case of
-/// a Windows drive letter so `d:\repo` and `D:\repo` compare as the same
-/// directory. It is intended for in-memory comparisons only, never as an
-/// argument to filesystem APIs.
+/// Unlike [`strip_verbatim_prefix`], this folds every Windows path component
+/// (including the drive letter) so mixed-case spellings of the same path
+/// compare equal. It is intended for in-memory comparisons only, never as an
+/// argument to filesystem APIs or user-facing output; use [`try_to_relative`]
+/// when the caller needs the original suffix casing.
 #[cfg(windows)]
 pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
-    use std::{
-        ffi::OsString,
-        os::windows::ffi::{OsStrExt, OsStringExt},
-    };
-
     let stripped = strip_verbatim_prefix(path);
-    let mut units: Vec<u16> = stripped.as_os_str().encode_wide().collect();
-    if units.len() >= 2 && units[1] == u16::from(b':') && matches!(units[0], 0x61..=0x7A) {
-        units[0] -= u16::from(b'a' - b'A');
-        PathBuf::from(OsString::from_wide(&units))
-    } else {
-        stripped
+    let mut folded = PathBuf::new();
+    for component in stripped.components() {
+        match component {
+            Component::Prefix(_) | Component::Normal(_) => {
+                let key = crate::utils::path_case::fold_path_key(
+                    component.as_os_str().to_string_lossy().as_ref(),
+                );
+                folded.push(key);
+            }
+            other => folded.push(other.as_os_str()),
+        }
     }
+    folded
 }
 
 /// Non-Windows passthrough for [`normalize_path_for_comparison`].
@@ -2539,6 +2542,65 @@ pub fn canonicalize_deepest_existing(path: impl AsRef<Path>) -> io::Result<PathB
     Ok(normalize_canonical_path(normalize_abs_path(&joined)))
 }
 
+/// Strip `base` from `path` using component-aware case-insensitive matching,
+/// preserving the remaining components' original spelling.
+///
+/// Windows verbatim prefixes are removed before comparison. An exact match
+/// returns an empty path (use [`try_to_relative`] for the `"."` spelling).
+pub fn strip_prefix_case_insensitive(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path = if cfg!(windows) {
+        strip_verbatim_prefix(path)
+    } else {
+        path.to_path_buf()
+    };
+    let base = if cfg!(windows) {
+        strip_verbatim_prefix(base)
+    } else {
+        base.to_path_buf()
+    };
+    let path_components: Vec<_> = path.components().collect();
+    let base_components: Vec<_> = base.components().collect();
+    if base_components.len() > path_components.len() {
+        return None;
+    }
+    for (path_component, base_component) in path_components.iter().zip(&base_components) {
+        let path_key = crate::utils::path_case::fold_path_key(
+            path_component.as_os_str().to_string_lossy().as_ref(),
+        );
+        let base_key = crate::utils::path_case::fold_path_key(
+            base_component.as_os_str().to_string_lossy().as_ref(),
+        );
+        if path_key != base_key {
+            return None;
+        }
+    }
+    let mut suffix = PathBuf::new();
+    for component in &path_components[base_components.len()..] {
+        match component {
+            Component::CurDir => {}
+            other => suffix.push(other.as_os_str()),
+        }
+    }
+    Some(suffix)
+}
+
+/// Whether the stage-0 index contains `path`, optionally matching case
+/// insensitively according to the repository's effective `core.ignorecase`.
+pub fn index_tracks_path(index: &Index, path: &str, ignore_case: bool) -> bool {
+    let normalized = crate::utils::index_path::normalize(path);
+    if index.tracked(normalized.as_ref(), 0) {
+        return true;
+    }
+    if !ignore_case {
+        return false;
+    }
+    let wanted = crate::utils::path_case::fold_path_key(normalized.as_ref());
+    index.tracked_entries(0).into_iter().any(|entry| {
+        let entry_key = crate::utils::index_path::normalize(&entry.name);
+        crate::utils::path_case::fold_path_key(entry_key.as_ref()) == wanted
+    })
+}
+
 /// Judge if the path is a sub path of the parent path
 /// - Not check existence
 /// - `true` if path == parent
@@ -2566,7 +2628,21 @@ where
         }
     };
 
-    normalize_path_for_comparison(&path_abs).starts_with(normalize_path_for_comparison(&parent_abs))
+    let path_abs = if cfg!(windows) {
+        strip_verbatim_prefix(&path_abs)
+    } else {
+        path_abs
+    };
+    let parent_abs = if cfg!(windows) {
+        strip_verbatim_prefix(&parent_abs)
+    } else {
+        parent_abs
+    };
+    if cfg!(windows) {
+        crate::utils::path_case::path_starts_with_casefold(&path_abs, &parent_abs)
+    } else {
+        path_abs.starts_with(&parent_abs)
+    }
 }
 
 /// Judge if the `path` is sub-path of `paths`(include sub-dirs)
@@ -2604,41 +2680,107 @@ where
         .collect()
 }
 
+/// Non-panicking relative-path computation.
+///
+/// Both inputs may be absolute or relative to the current directory. Windows
+/// verbatim prefixes are stripped, and a same-volume, case-mismatched prefix is
+/// removed case-insensitively while the suffix keeps its original spelling.
+/// Returns `None` when the paths cannot be relativized (for example, different
+/// Windows drives). Returns `"."` when both resolve to the same directory.
+pub fn try_to_relative(path: &Path, base: &Path) -> Option<PathBuf> {
+    let cwd = cur_dir();
+    let path_abs = match path.absolutize_from(&cwd) {
+        Ok(p) => p.into_owned(),
+        Err(_) => cwd.join(path),
+    };
+    let base_abs = match base.absolutize_from(&cwd) {
+        Ok(b) => b.into_owned(),
+        Err(_) => cwd.join(base),
+    };
+
+    #[cfg(windows)]
+    {
+        let path_abs = normalize_abs_path(&strip_verbatim_prefix(&path_abs));
+        let base_abs = normalize_abs_path(&strip_verbatim_prefix(&base_abs));
+        let path_components: Vec<_> = path_abs.components().collect();
+        let base_components: Vec<_> = base_abs.components().collect();
+        if let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(base_prefix))) =
+            (path_components.first(), base_components.first())
+        {
+            let path_prefix = crate::utils::path_case::fold_path_key(
+                path_prefix.as_os_str().to_string_lossy().as_ref(),
+            );
+            let base_prefix = crate::utils::path_case::fold_path_key(
+                base_prefix.as_os_str().to_string_lossy().as_ref(),
+            );
+            if path_prefix != base_prefix {
+                return None;
+            }
+        }
+        let mut common = 0usize;
+        while common < path_components.len() && common < base_components.len() {
+            let path_key = crate::utils::path_case::fold_path_key(
+                path_components[common]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+            let base_key = crate::utils::path_case::fold_path_key(
+                base_components[common]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+            if path_key != base_key {
+                break;
+            }
+            common += 1;
+        }
+        if common == 0 {
+            return pathdiff::diff_paths(&path_abs, &base_abs);
+        }
+        let mut relative = PathBuf::new();
+        for component in &base_components[common..] {
+            match component {
+                Component::Normal(_) => relative.push(".."),
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        for component in &path_components[common..] {
+            match component {
+                Component::Normal(part) => relative.push(part),
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        Some(if relative.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            relative
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let path_abs = normalize_abs_path(&path_abs);
+        let base_abs = normalize_abs_path(&base_abs);
+        match pathdiff::diff_paths(&path_abs, &base_abs) {
+            Some(rel_path) if rel_path.as_os_str().is_empty() => Some(PathBuf::from(".")),
+            other => other,
+        }
+    }
+}
+
 /// `path` & `base` must be absolute or relative (to current dir)
-/// <br> return "." if `path` == `base`
+/// <br> return "." if `path` == `base`; cross-volume paths fall back to `path`
+/// instead of panicking.
 pub fn to_relative<P, B>(path: P, base: B) -> PathBuf
 where
     P: AsRef<Path>,
     B: AsRef<Path>,
 {
-    // Snapshot the current directory once so both inputs resolve against the same base
-    // even if another test or thread changes the process cwd concurrently.
-    let cwd = cur_dir();
-    let path_abs = match path.as_ref().absolutize_from(&cwd) {
-        Ok(p) => p.into_owned(),
-        Err(_) => cwd.join(path.as_ref()),
-    };
-    let base_abs = match base.as_ref().absolutize_from(&cwd) {
-        Ok(b) => b.into_owned(),
-        Err(_) => cwd.join(base.as_ref()),
-    };
-
-    let path_abs = normalize_path_for_comparison(&path_abs);
-    let base_abs = normalize_path_for_comparison(&base_abs);
-    if let Some(rel_path) = pathdiff::diff_paths(&path_abs, &base_abs) {
-        if rel_path.to_string_lossy() == "" {
-            PathBuf::from(".")
-        } else {
-            rel_path
-        }
-    } else {
-        // panic is intentional: this indicates a bug in path resolution logic
-        panic!(
-            "fatal: path {:?} cannot convert to relative based on {:?}",
-            path.as_ref(),
-            base.as_ref()
-        );
-    }
+    try_to_relative(path.as_ref(), base.as_ref()).unwrap_or_else(|| path.as_ref().to_path_buf())
 }
 
 /// Convert a workdir path to relative path
@@ -7074,14 +7216,40 @@ pub fn default_progress_bar(len: u64) -> ProgressBar {
 /// below `work_dir` is inspected, so a repository that merely lives under an
 /// ancestor path containing `.git` is unaffected.
 fn path_has_git_dir_component(work_dir: &Path, target_file: &Path) -> bool {
-    let work_dir = normalize_path_for_comparison(work_dir);
-    let target_file = normalize_path_for_comparison(target_file);
-    let Ok(relative) = target_file.strip_prefix(&work_dir) else {
+    let Some(relative) = relative_under_workdir(work_dir, target_file) else {
         return false;
     };
-    relative
-        .components()
-        .any(|component| component.as_os_str() == OsStr::new(GIT_DIR))
+    relative.components().any(|component| {
+        let name = component.as_os_str();
+        name == OsStr::new(GIT_DIR)
+            || (cfg!(windows) && name.to_string_lossy().eq_ignore_ascii_case(GIT_DIR))
+    })
+}
+
+/// Lexical path root used by the ignore engine. Windows verbatim prefixes are
+/// stripped so builders and candidates share one component spelling.
+fn ignore_workdir_root(work_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        strip_verbatim_prefix(work_dir)
+    } else {
+        work_dir.to_path_buf()
+    }
+}
+
+/// Return `target` relative to `work_dir` only when it is lexically beneath it,
+/// preserving the suffix casing. Windows comparisons are case-insensitive.
+fn relative_under_workdir(work_dir: &Path, target: &Path) -> Option<PathBuf> {
+    let work_dir = ignore_workdir_root(work_dir);
+    let target = if cfg!(windows) {
+        strip_verbatim_prefix(target)
+    } else {
+        target.to_path_buf()
+    };
+    if cfg!(windows) {
+        strip_prefix_case_insensitive(&target, &work_dir)
+    } else {
+        target.strip_prefix(&work_dir).ok().map(Path::to_path_buf)
+    }
 }
 
 /// Check each directory level from `work_dir` to `target_file` to see if an
@@ -7451,7 +7619,7 @@ pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<Igno
 struct IgnoreSource {
     path: PathBuf,
     base: PathBuf,
-    /// Comparison-normalized `base`, computed once per source. A source can
+    /// Ignore-root spelling of `base`, computed once per source. A source can
     /// only decide strict descendants of its base.
     normalized_base: PathBuf,
     /// When set, the matcher was loaded via fd/beneath and must not be
@@ -7461,7 +7629,7 @@ struct IgnoreSource {
 
 impl IgnoreSource {
     fn new(path: PathBuf, base: PathBuf, preloaded: Option<Arc<Gitignore>>) -> Self {
-        let normalized_base = normalize_path_for_comparison(&base);
+        let normalized_base = ignore_workdir_root(&base);
         Self {
             path,
             base,
@@ -7482,8 +7650,15 @@ impl IgnoreSource {
     /// A per-directory ignore file applies to descendants of its directory,
     /// never to that directory itself or any ancestor of it.
     fn base_is_strict_ancestor_of(&self, ancestor: &Path) -> bool {
-        ancestor != self.normalized_base.as_path()
-            && ancestor.starts_with(self.normalized_base.as_path())
+        let ancestor = ignore_workdir_root(ancestor);
+        if cfg!(windows) {
+            strip_prefix_case_insensitive(&ancestor, &self.normalized_base)
+                .is_some_and(|suffix| !suffix.as_os_str().is_empty())
+        } else {
+            ancestor
+                .strip_prefix(&self.normalized_base)
+                .is_ok_and(|suffix| !suffix.as_os_str().is_empty())
+        }
     }
 }
 
@@ -7493,9 +7668,7 @@ fn ignore_sources_for_target(
     index: Option<&Index>,
 ) -> Vec<IgnoreSource> {
     let mut sources = Vec::new();
-    let work_dir_cmp = normalize_path_for_comparison(work_dir);
-    let target_cmp = normalize_path_for_comparison(target_file);
-    if let Ok(relative) = target_cmp.strip_prefix(&work_dir_cmp) {
+    if let Some(relative) = relative_under_workdir(work_dir, target_file) {
         let mut dir_rel = relative.parent().unwrap_or(Path::new("")).to_path_buf();
         loop {
             let dir_abs = if dir_rel.as_os_str().is_empty() {
@@ -7742,12 +7915,8 @@ fn normalized_ignore_paths(
     work_dir: &Path,
     target_file: &Path,
 ) -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
-    let work_dir = normalize_path_for_comparison(work_dir);
-    let target_file = normalize_path_for_comparison(target_file);
-    if !target_file.starts_with(&work_dir) {
-        return None;
-    }
-    let relative = target_file.strip_prefix(&work_dir).ok()?;
+    let work_dir = ignore_workdir_root(work_dir);
+    let relative = relative_under_workdir(&work_dir, target_file)?;
     let components: Vec<_> = relative.components().collect();
     if components
         .iter()
@@ -7755,6 +7924,11 @@ fn normalized_ignore_paths(
     {
         return None;
     }
+    let target_file = if relative.as_os_str().is_empty() {
+        work_dir.clone()
+    } else {
+        work_dir.join(&relative)
+    };
     let mut cursor = work_dir.clone();
     let mut ancestors = Vec::with_capacity(components.len().saturating_sub(1));
     for component in components.iter().take(components.len().saturating_sub(1)) {
@@ -7865,18 +8039,20 @@ fn find_pattern_line(source: &Path, pattern: &str) -> Option<usize> {
 }
 
 fn cached_ignore_file(ignore_path: &Path, base: &Path) -> Arc<Gitignore> {
+    let case_insensitive = ignore_rules_case_insensitive(base);
     let Ok(metadata) = fs::metadata(ignore_path) else {
-        return load_ignore_file(ignore_path, base)
+        return load_ignore_file(ignore_path, base, case_insensitive)
             .unwrap_or_else(|()| Arc::new(Gitignore::empty()));
     };
     let Ok(modified) = metadata.modified() else {
-        return load_ignore_file(ignore_path, base)
+        return load_ignore_file(ignore_path, base, case_insensitive)
             .unwrap_or_else(|()| Arc::new(Gitignore::empty()));
     };
     let len = metadata.len();
     let key = IgnoreCacheKey {
         source: ignore_path.to_path_buf(),
         base: base.to_path_buf(),
+        case_insensitive,
     };
 
     {
@@ -7893,7 +8069,7 @@ fn cached_ignore_file(ignore_path: &Path, base: &Path) -> Arc<Gitignore> {
     }
 
     // A blocked source must not hold the process-wide cache lock.
-    let Ok(matcher) = load_ignore_file(ignore_path, base) else {
+    let Ok(matcher) = load_ignore_file(ignore_path, base, case_insensitive) else {
         // Failed reads must relatch in later walks, including after epoch-zero warmup.
         return Arc::new(Gitignore::empty());
     };
@@ -7914,6 +8090,7 @@ fn cached_ignore_file(ignore_path: &Path, base: &Path) -> Arc<Gitignore> {
 
 fn cached_ignore_file_from_bytes(ignore_path: &Path, base: &Path, bytes: &[u8]) -> Arc<Gitignore> {
     use std::hash::{Hash, Hasher};
+    let case_insensitive = ignore_rules_case_insensitive(base);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     let content_tag = hasher.finish();
@@ -7922,6 +8099,7 @@ fn cached_ignore_file_from_bytes(ignore_path: &Path, base: &Path, bytes: &[u8]) 
     let key = IgnoreCacheKey {
         source: ignore_path.to_path_buf(),
         base: base.to_path_buf(),
+        case_insensitive,
     };
     {
         let cache = match LIBRAIGNORE_CACHE.lock() {
@@ -7936,7 +8114,8 @@ fn cached_ignore_file_from_bytes(ignore_path: &Path, base: &Path, bytes: &[u8]) 
         }
     }
     // Parsing and warning emission do not serialize unrelated cache users.
-    let Ok(matcher) = load_ignore_file_from_bytes(ignore_path, base, bytes) else {
+    let Ok(matcher) = load_ignore_file_from_bytes(ignore_path, base, bytes, case_insensitive)
+    else {
         return Arc::new(Gitignore::empty());
     };
     let mut cache = match LIBRAIGNORE_CACHE.lock() {
@@ -8005,11 +8184,16 @@ pub fn exclude_matcher_verdict(
     abs_path: &Path,
     is_dir: bool,
 ) -> Option<bool> {
-    let work_dir = normalize_path_for_comparison(work_dir);
-    let abs_path = normalize_path_for_comparison(abs_path);
-    if let Ok(rel) = abs_path.strip_prefix(&work_dir) {
+    let matcher_root = normalize_path_for_comparison(work_dir);
+    let relative = relative_under_workdir(work_dir, abs_path);
+    let abs_path = match &relative {
+        Some(rel) if rel.as_os_str().is_empty() => matcher_root.clone(),
+        Some(rel) => matcher_root.join(rel),
+        None => normalize_path_for_comparison(abs_path),
+    };
+    if let Some(rel) = relative {
         let comps: Vec<_> = rel.components().collect();
-        let mut cur = work_dir.clone();
+        let mut cur = matcher_root;
         for comp in comps.iter().take(comps.len().saturating_sub(1)) {
             cur.push(comp.as_os_str());
             if matches!(matcher.matched(&cur, true), Match::Ignore(_)) {
@@ -8188,15 +8372,14 @@ impl PerDirectoryMatcher {
             self.work_dir.join(dir_rel)
         };
         let text = String::from_utf8_lossy(strip_utf8_bom(&bytes));
-        let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(&dir_abs));
-        builder
-            .case_insensitive(ignore_rules_case_insensitive(&dir_abs))
-            .map_err(|err| {
-                format!(
-                    "failed to configure per-directory exclude file '{}': {err}",
-                    rel_file.display()
-                )
-            })?;
+        let case_insensitive = ignore_rules_case_insensitive(&dir_abs);
+        let mut builder = GitignoreBuilder::new(ignore_workdir_root(&dir_abs));
+        builder.case_insensitive(case_insensitive).map_err(|err| {
+            format!(
+                "failed to configure per-directory exclude file '{}': {err}",
+                rel_file.display()
+            )
+        })?;
         let mut has_rule = false;
         for line in text.lines() {
             // LF-04 (Git 2.56.0 probe): skip malformed lines such as unclosed
@@ -8259,14 +8442,18 @@ pub fn per_directory_verdict(
     abs_path: &Path,
     is_dir: bool,
 ) -> Result<Option<bool>, String> {
-    let work_dir_cmp = normalize_path_for_comparison(work_dir);
-    let abs_path_cmp = normalize_path_for_comparison(abs_path);
-    let Ok(rel) = abs_path_cmp.strip_prefix(&work_dir_cmp) else {
+    let work_dir_cmp = ignore_workdir_root(work_dir);
+    let Some(rel) = relative_under_workdir(&work_dir_cmp, abs_path) else {
         return Err(format!(
             "path '{}' escapes worktree '{}'",
             abs_path.display(),
             work_dir.display()
         ));
+    };
+    let abs_path_cmp = if rel.as_os_str().is_empty() {
+        work_dir_cmp.clone()
+    } else {
+        work_dir_cmp.join(&rel)
     };
     let comps: Vec<_> = rel.components().collect();
     if comps.is_empty() {
@@ -8350,11 +8537,9 @@ fn latch_ignore_read_failed() {
 /// semantics — an INDENTED `#…` line is a real pattern, and a line the
 /// builder rejects contributes nothing.
 pub fn ignore_file_defines_any_pattern(ignore_path: &Path, base: &Path) -> bool {
-    let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(base));
-    if builder
-        .case_insensitive(ignore_rules_case_insensitive(base))
-        .is_err()
-    {
+    let case_insensitive = ignore_rules_case_insensitive(base);
+    let mut builder = GitignoreBuilder::new(ignore_workdir_root(base));
+    if builder.case_insensitive(case_insensitive).is_err() {
         return false;
     }
     let Ok(contents) = fs::read_to_string(ignore_path) else {
@@ -8398,11 +8583,15 @@ fn ignore_rules_case_insensitive(_base: &Path) -> bool {
     false
 }
 
-fn load_ignore_file(ignore_path: &Path, base: &Path) -> Result<Arc<Gitignore>, ()> {
+fn load_ignore_file(
+    ignore_path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> Result<Arc<Gitignore>, ()> {
     match fs::read(ignore_path) {
-        Ok(bytes) => load_ignore_file_from_bytes(ignore_path, base, &bytes),
+        Ok(bytes) => load_ignore_file_from_bytes(ignore_path, base, &bytes, case_insensitive),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            load_ignore_file_from_bytes(ignore_path, base, b"")
+            load_ignore_file_from_bytes(ignore_path, base, b"", case_insensitive)
         }
         Err(error) => {
             latch_ignore_read_failed();
@@ -8419,6 +8608,7 @@ fn load_ignore_file_from_bytes(
     ignore_path: &Path,
     base: &Path,
     bytes: &[u8],
+    case_insensitive: bool,
 ) -> Result<Arc<Gitignore>, ()> {
     let contents = match std::str::from_utf8(strip_utf8_bom(bytes)) {
         Ok(text) => text,
@@ -8431,8 +8621,8 @@ fn load_ignore_file_from_bytes(
             return Err(());
         }
     };
-    let mut builder = GitignoreBuilder::new(normalize_path_for_comparison(base));
-    if let Err(error) = builder.case_insensitive(ignore_rules_case_insensitive(base)) {
+    let mut builder = GitignoreBuilder::new(ignore_workdir_root(base));
+    if let Err(error) = builder.case_insensitive(case_insensitive) {
         crate::utils::error::emit_warning(format!(
             "failed to configure ignore file {}: {error}",
             ignore_path.display()
@@ -8965,6 +9155,50 @@ mod test {
             to_relative(r"\\?\c:\repo\src\main.rs", r"C:\repo"),
             expected
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_to_relative_preserves_mixed_case_suffix_and_handles_cross_drive() {
+        let path = Path::new(r"D:\TEMP\repo\Sub\A.TXT");
+        let base = Path::new(r"D:\Temp\repo");
+        assert!(is_sub_path(path, base));
+        assert_eq!(
+            normalize_path_for_comparison(path),
+            normalize_path_for_comparison(Path::new(r"d:\temp\REPO\sub\a.txt"))
+        );
+        assert_eq!(
+            try_to_relative(path, base),
+            Some(PathBuf::from("Sub").join("A.TXT"))
+        );
+        assert_eq!(
+            try_to_relative(
+                Path::new(r"\\?\d:\temp\REPO\Sub\A.TXT"),
+                Path::new(r"D:\Temp\repo")
+            ),
+            Some(PathBuf::from("Sub").join("A.TXT"))
+        );
+        assert_eq!(
+            try_to_relative(Path::new(r"C:\a"), Path::new(r"D:\b")),
+            None
+        );
+    }
+
+    #[test]
+    fn ignore_cache_key_separates_case_modes() {
+        let source = PathBuf::from("repo/.libraignore");
+        let base = PathBuf::from("repo");
+        let case_sensitive = IgnoreCacheKey {
+            source: source.clone(),
+            base: base.clone(),
+            case_insensitive: false,
+        };
+        let case_insensitive = IgnoreCacheKey {
+            source,
+            base,
+            case_insensitive: true,
+        };
+        assert_ne!(case_sensitive, case_insensitive);
     }
 
     #[test]
