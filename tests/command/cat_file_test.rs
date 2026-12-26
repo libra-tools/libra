@@ -4794,11 +4794,15 @@ fn cf10_no_allow_unknown_type_noop() {
 fn cf08_f1_with_symlink() -> CfF1Repo {
     let f1 = cf_f1_repo();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("hello", f1.path.join("samelink")).expect("create samelink");
-    assert_cli_success(
-        &run_libra_command(&["add", "samelink"], &f1.path),
-        "add samelink",
-    );
+    {
+        std::os::unix::fs::symlink("hello", f1.path.join("samelink")).expect("create samelink");
+        assert_cli_success(
+            &run_libra_command(&["add", "samelink"], &f1.path),
+            "add samelink",
+        );
+    }
+    #[cfg(not(unix))]
+    cf_stage_symlink_cacheinfo(&f1.path, "samelink", "hello");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "add samelink", "--no-verify"], &f1.path),
         "commit samelink",

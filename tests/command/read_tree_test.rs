@@ -617,7 +617,9 @@ fn rt_snapshot_worktree_full(
     out
 }
 
-fn rt_snapshot_dir_bytes(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+pub(super) fn rt_snapshot_dir_bytes(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     if !root.exists() {
         return out;
@@ -654,7 +656,7 @@ fn rt_snapshot_dir_bytes(root: &std::path::Path) -> std::collections::BTreeMap<S
     out
 }
 
-fn rt_run_with_env(
+pub(super) fn rt_run_with_env(
     args: &[&str],
     cwd: &std::path::Path,
     envs: &[(&str, &str)],

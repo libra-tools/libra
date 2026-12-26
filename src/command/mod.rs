@@ -102,6 +102,7 @@ pub mod op;
 pub mod open;
 pub mod pack_objects;
 pub mod pack_refs;
+pub mod prune;
 pub mod pull;
 pub mod push;
 pub mod range_diff;

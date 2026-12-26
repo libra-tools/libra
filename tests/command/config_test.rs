@@ -2982,10 +2982,11 @@ async fn test_config_typed_set() {
         &run_libra_command(&["config", "--local", "--path", "dir.home", "~/work"], p),
         "typed path set",
     );
+    let expanded = get("dir.home");
+    let path = std::path::Path::new(&expanded);
     assert!(
-        get("dir.home").ends_with("/work") && !get("dir.home").starts_with('~'),
-        "path is home-expanded: {}",
-        get("dir.home")
+        path.is_absolute() && path.ends_with("work"),
+        "path is home-expanded: {expanded}"
     );
 
     // An invalid typed value errors and does NOT store the key.
@@ -4601,6 +4602,27 @@ fn stored_config_value(repo: &std::path::Path, key: &str) -> String {
     })
 }
 
+fn configure_pty_runtime(cmd: &mut portable_pty::CommandBuilder) {
+    cmd.env_clear();
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
 /// Run a libra command on a pty and feed it `input`, so branches gated on
 /// `stdin().is_terminal()` are reachable. `LIBRA_TEST` is deliberately NOT set:
 /// it is the other half of the interactive short-circuit. Returns whether the
@@ -4628,8 +4650,7 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
         cmd.arg(arg);
     }
     cmd.cwd(cwd);
-    cmd.env_clear();
-    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    configure_pty_runtime(&mut cmd);
     cmd.env("HOME", &home);
     cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
@@ -4669,9 +4690,14 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
     // Type only once the prompt is on screen. A fixed sleep would race the
     // child's switch out of echo mode, and typing into a still-echoing pty
     // would look exactly like the leak this test exists to catch.
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    #[cfg(windows)]
+    let mut answered = false;
     let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let seen = String::from_utf8_lossy(&sink.lock().expect("pty sink")).into_owned();
+        #[cfg(windows)]
+        super::answer_cursor_query(seen.as_bytes(), &mut writer, &mut answered);
         if seen.contains("Enter value for") {
             break;
         }
@@ -4682,7 +4708,8 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     {
-        let mut writer = pair.master.take_writer().expect("pty writer");
+        #[cfg(windows)]
+        let input = input.replace('\n', "\r");
         writer.write_all(input.as_bytes()).expect("type into pty");
         writer.flush().expect("flush pty");
     }
@@ -4702,13 +4729,15 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
             None => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     };
+    drop(writer);
     drop(pair.master);
     let _ = drain.join();
     let output = sink.lock().expect("pty sink").clone();
-    (
-        status.success(),
-        String::from_utf8_lossy(&output).into_owned(),
-    )
+    let transcript = String::from_utf8_lossy(&output).into_owned();
+    // ConPTY can toggle cursor visibility between the prompt and the key name.
+    #[cfg(windows)]
+    let transcript = transcript.replace("\x1b[?25l", "").replace("\x1b[?25h", "");
+    (status.success(), transcript)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -14995,8 +15024,7 @@ fn run_config_in_pty_expect_immediate_exit(args: &[&str], cwd: &std::path::Path)
         cmd.arg(arg);
     }
     cmd.cwd(cwd);
-    cmd.env_clear();
-    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    configure_pty_runtime(&mut cmd);
     cmd.env("HOME", &home);
     cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
@@ -15031,8 +15059,14 @@ fn run_config_in_pty_expect_immediate_exit(args: &[&str], cwd: &std::path::Path)
         }
     });
 
+    #[cfg(windows)]
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    #[cfg(windows)]
+    let mut answered = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let status = loop {
+        #[cfg(windows)]
+        super::answer_cursor_query(&sink.lock().expect("pty sink"), &mut writer, &mut answered);
         match child.try_wait().expect("poll pty child") {
             Some(status) => break status,
             None if std::time::Instant::now() >= deadline => {

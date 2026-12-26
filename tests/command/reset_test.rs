@@ -2104,44 +2104,15 @@ fn reset_pathspec_from_file_rejects_escape() {
 
 #[test]
 fn test_reset_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
-        "commit",
-    );
-    std::fs::write(p.join("x.txt"), "x2\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star2\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "stage");
-    assert_cli_success(
-        &run_libra_command(&["--literal-pathspecs", "reset", "--", "*.txt"], p),
-        "reset literal",
-    );
-    let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
-    let names = String::from_utf8_lossy(&cached.stdout);
-    assert!(names.contains("x.txt"), "x.txt still staged: {names}");
-    assert!(!names.contains("*.txt"), "*.txt was reset: {names}");
-}
-
-/// FIX-AD-01: `reset -- <pathspec>` unstages every matching path through the
-/// shared pathspec engine, so a glob covers `x.txt` as well as the literal
-/// `*.txt` (Git parity).
-#[test]
-fn test_reset_pathspec_glob_unstages_all_matches() {
-    let repo = tempdir().unwrap();
-    let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
-    std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    std::fs::write(p.join("notes.md"), "md\n").unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "x.txt", "*.txt", "notes.md"], p),
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
         "add",
     );
     assert_cli_success(
@@ -2149,10 +2120,68 @@ fn test_reset_pathspec_glob_unstages_all_matches() {
         "commit",
     );
     std::fs::write(p.join("x.txt"), "x2\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star2\n").unwrap();
+    std::fs::write(p.join(literal_name), "star2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "stage",
+    );
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "reset", "--", literal_name], p),
+        "reset literal",
+    );
+    let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
+    let names = String::from_utf8_lossy(&cached.stdout);
+    assert!(names.contains("x.txt"), "x.txt still staged: {names}");
+    assert!(
+        !names.contains(literal_name),
+        "{literal_name} was reset: {names}"
+    );
+}
+
+/// FIX-AD-01: `reset -- <pathspec>` unstages every matching path through the
+/// shared pathspec engine, so a glob covers `x.txt` as well as the literal
+/// `*.txt` (Git parity).
+#[test]
+fn test_reset_pathspec_glob_unstages_all_matches() {
+    let literal_name = super::LITERAL_GLOB_NAME;
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("x.txt"), "x\n").unwrap();
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    std::fs::write(p.join("notes.md"), "md\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "x.txt",
+                literal_name,
+                "notes.md",
+            ],
+            p,
+        ),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit",
+    );
+    std::fs::write(p.join("x.txt"), "x2\n").unwrap();
+    std::fs::write(p.join(literal_name), "star2\n").unwrap();
     std::fs::write(p.join("notes.md"), "md2\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["add", "x.txt", "*.txt", "notes.md"], p),
+        &run_libra_command(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "x.txt",
+                literal_name,
+                "notes.md",
+            ],
+            p,
+        ),
         "stage",
     );
 
@@ -2166,13 +2195,25 @@ fn test_reset_pathspec_glob_unstages_all_matches() {
         !names.contains("x.txt"),
         "x.txt unstaged by the glob: {names}"
     );
-    assert!(!names.contains("*.txt"), "*.txt unstaged: {names}");
+    assert!(
+        !names.contains(literal_name),
+        "{literal_name} unstaged: {names}"
+    );
     assert!(names.contains("notes.md"), "notes.md untouched: {names}");
 
     // `:(exclude)` pairs with the include spec — it must never form an
     // exclude-only set that unstages the whole index (FIX-AD-01 review P0-1).
     assert_cli_success(
-        &run_libra_command(&["add", "*.txt", "x.txt", "notes.md"], p),
+        &run_libra_command(
+            &[
+                "--literal-pathspecs",
+                "add",
+                literal_name,
+                "x.txt",
+                "notes.md",
+            ],
+            p,
+        ),
         "re-stage",
     );
     let out = run_libra_command(&["reset", "--", "*.txt", ":(exclude)x.txt"], p);
@@ -2180,8 +2221,8 @@ fn test_reset_pathspec_glob_unstages_all_matches() {
     let cached = run_libra_command(&["diff", "--cached", "--name-only"], p);
     let names = String::from_utf8_lossy(&cached.stdout);
     assert!(
-        !names.contains("*.txt"),
-        "*.txt reset by the include spec: {names}"
+        !names.contains(literal_name),
+        "{literal_name} reset by the include spec: {names}"
     );
     assert!(
         names.contains("x.txt"),
@@ -9949,7 +9990,7 @@ fn reset_no_refresh_merge_still_refreshes_stat() {
 
 #[test]
 fn lf08_icase_reset_regression() {
-    let repo = tempdir().expect("create lf08 reset tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);

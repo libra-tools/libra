@@ -4798,6 +4798,7 @@ fn test_log_only_trailers_display_and_errors() {
 
 #[test]
 fn test_log_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
@@ -4808,14 +4809,23 @@ fn test_log_literal_pathspecs_global() {
         &run_libra_command(&["commit", "-m", "x", "--no-verify"], p),
         "commit x",
     );
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "*.txt"], p), "add star");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", literal_name], p),
+        "add star",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "star", "--no-verify"], p),
         "commit star",
     );
     let out = run_libra_command(
-        &["--literal-pathspecs", "log", "--oneline", "--", "*.txt"],
+        &[
+            "--literal-pathspecs",
+            "log",
+            "--oneline",
+            "--",
+            literal_name,
+        ],
         p,
     );
     assert_cli_success(&out, "log literal");
@@ -4824,7 +4834,7 @@ fn test_log_literal_pathspecs_global() {
     assert_eq!(
         text.lines().filter(|line| !line.is_empty()).count(),
         1,
-        "only the *.txt commit: {text}"
+        "only the {literal_name} commit: {text}"
     );
 }
 
@@ -4833,6 +4843,7 @@ fn test_log_literal_pathspecs_global() {
 /// them literal (see the test above).
 #[test]
 fn test_log_pathspec_globs_match_via_shared_engine() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
@@ -4843,14 +4854,17 @@ fn test_log_pathspec_globs_match_via_shared_engine() {
         &run_libra_command(&["commit", "-m", "x-commit", "--no-verify"], p),
         "commit x",
     );
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "*.txt"], p), "add star");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", literal_name], p),
+        "add star",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "star-commit", "--no-verify"], p),
         "commit star",
     );
 
-    // `*.txt` matches both the literal `*.txt` and `x.txt` (Git glob parity).
+    // `*.txt` matches both the literal glob name and `x.txt` (Git glob parity).
     let glob = run_libra_command(&["log", "--oneline", "--", "*.txt"], p);
     assert_cli_success(&glob, "glob pathspec");
     let text = String::from_utf8_lossy(&glob.stdout);
@@ -4867,7 +4881,15 @@ fn test_log_pathspec_globs_match_via_shared_engine() {
     assert!(!text.contains("star-commit"), "{text}");
 
     // `:(literal)` disables the wildcard and matches the literal name.
-    let literal = run_libra_command(&["log", "--oneline", "--", ":(literal)*.txt"], p);
+    let literal = run_libra_command(
+        &[
+            "log",
+            "--oneline",
+            "--",
+            &format!(":(literal){literal_name}"),
+        ],
+        p,
+    );
     assert_cli_success(&literal, "literal magic");
     let text = String::from_utf8_lossy(&literal.stdout);
     assert!(text.contains("star-commit"), "{text}");
@@ -4879,7 +4901,7 @@ fn test_log_pathspec_globs_match_via_shared_engine() {
     assert_cli_success(&stat, "log --stat glob");
     let text = String::from_utf8_lossy(&stat.stdout);
     assert!(text.contains("x.txt"), "the glob reaches --stat: {text}");
-    assert!(text.contains("*.txt"), "{text}");
+    assert!(text.contains(literal_name), "{text}");
 }
 
 #[test]
@@ -15762,11 +15784,9 @@ fn log_walk_reflogs_rebase_messages_and_git_reflog_action_tc2368_tc2409() {
     );
 }
 
-/// LSD-27 AC3 (`I1040-08` / TC-3456): starting on default `main`, Option B
-/// (`ADR-I1040-03`) keeps unflagged `branch -m main A` locked while
-/// `branch --git-compat -m main A` renames `main` to `A` and the full `t6016`
-/// history renders `log --graph --format=%s --all` line-for-line equal to
-/// `t6016:53-72`.
+/// LSD-27 AC3 (`I1040-08` / TC-3456): ordinary `branch -m main A`
+/// renames `main` to `A` and the full `t6016` history renders
+/// `log --graph --format=%s --all` line-for-line equal to `t6016:53-72`.
 #[test]
 fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
     let repo = i1040_init_repo_with_branch("main");
@@ -15774,16 +15794,9 @@ fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
     let base: u64 = 1_700_000_000;
 
     i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
-    // Unflagged `branch -m main A` remains locked per ADR-I1040-03 Option B.
-    let denied = run_libra_command(&["branch", "-m", "main", "A"], p);
-    assert!(
-        !denied.status.success(),
-        "default branch -m main A stays locked"
-    );
-    // Explicit `--git-compat` renames `main` -> `A`.
     assert_cli_success(
-        &run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], p),
-        "branch --git-compat -m main A",
+        &run_libra_command(&["branch", "-m", "main", "A"], p),
+        "branch -m main A",
     );
 
     i1040_commit_at(p, "foo.txt", "A2\n", "A2", base + 120, Some("A2"));

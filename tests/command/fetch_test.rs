@@ -2607,6 +2607,7 @@ fn local_fetch_args(repository: &str, prune: bool, dry_run: bool) -> fetch::Fetc
         porcelain: false,
         no_porcelain: false,
         force: false,
+        prefetch: false,
         tags: false,
         no_tags: false,
         set_upstream: false,
@@ -12694,6 +12695,592 @@ fn assert_negative_ref_oid(repo: &Path, reference: &str, expected: &str) {
     );
 }
 
+fn init_prefetch_client(root: &Path, source: &Path, name: &str) -> PathBuf {
+    let client = root.join(name);
+    fs::create_dir_all(&client).expect("create prefetch client");
+    assert_cli_success(
+        &run_libra_command(&["init"], &client),
+        "init prefetch client",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "origin",
+                source.to_str().expect("UTF-8 source path"),
+            ],
+            &client,
+        ),
+        "add prefetch origin",
+    );
+    client
+}
+
+fn set_origin_fetch_refspecs(repo: &Path, refspecs: &[&str]) {
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset-all", "remote.origin.fetch"], repo),
+        "clear origin fetch refspecs",
+    );
+    for refspec in refspecs {
+        assert_cli_success(
+            &run_libra_command(&["config", "--add", "remote.origin.fetch", refspec], repo),
+            "add origin fetch refspec",
+        );
+    }
+}
+
+fn assert_empty_prefetch(repo: &Path, remote_tip: &str) {
+    for reference in [
+        "refs/tags/extra",
+        "refs/prefetch/tags/extra",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/HEAD",
+    ] {
+        assert_eq!(
+            rev_parse_ok(repo, reference),
+            None,
+            "empty prefetch unexpectedly created {reference}"
+        );
+    }
+    assert!(
+        !run_libra_command(&["cat-file", "-e", remote_tip], repo)
+            .status
+            .success(),
+        "empty prefetch must not download the tag target or remote HEAD"
+    );
+    let refs = run_libra_command(&["for-each-ref", "--format=%(refname)"], repo);
+    assert_cli_success(&refs, "list refs after empty prefetch");
+    assert_eq!(
+        String::from_utf8_lossy(&refs.stdout).trim(),
+        "",
+        "empty prefetch must not create any refs"
+    );
+}
+
+#[test]
+fn fetch_prefetch_rewrites_refspecs_1265() {
+    let root = tempdir().expect("prefetch refspec root");
+    let source = setup_negative_fetch_source(root.path());
+    for (branch, start) in [("bogus/fetched", "main"), ("bogus/ignore", "alternate")] {
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, start], &source.path),
+            "create prefetch source branch",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "never", "never-fetch-tag", "main"],
+            &source.path,
+        ),
+        "create tag excluded by --no-tags",
+    );
+    let client = init_prefetch_client(root.path(), &source.path, "prefetch");
+
+    // Seed a descendant at the prefetch destination. Moving it back to main
+    // proves that prefetch forces surviving refspec updates.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--no-tags",
+                "origin",
+                "refs/heads/alternate:refs/prefetch/bogus/fetched",
+            ],
+            &client,
+        ),
+        "seed non-fast-forward prefetch destination",
+    );
+    set_origin_fetch_refspecs(
+        &client,
+        &[
+            "^refs/heads/bogus/ignore",
+            "refs/tags/*:refs/tags/*",
+            "refs/heads/bogus/*:bogus/*",
+        ],
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch", "--no-tags"], &client),
+        "prefetch rewrites configured refspecs",
+    );
+    assert_negative_ref_oid(&client, "refs/prefetch/bogus/fetched", &source.main);
+    for reference in [
+        "refs/prefetch/bogus/ignore",
+        "refs/tags/never-fetch-tag",
+        "refs/prefetch/tags/never-fetch-tag",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/HEAD",
+    ] {
+        assert_eq!(
+            rev_parse_ok(&client, reference),
+            None,
+            "unexpected {reference}"
+        );
+    }
+
+    // Once only tag refspecs remain, prefetch is an empty successful operation
+    // and must not remove the refs written by the preceding prefetch.
+    set_origin_fetch_refspecs(&client, &["refs/tags/*:refs/tags/*"]);
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch", "--no-tags"], &client),
+        "tag-only prefetch has an empty refspec set",
+    );
+    assert_negative_ref_oid(&client, "refs/prefetch/bogus/fetched", &source.main);
+    for reference in [
+        "refs/prefetch/bogus/ignore",
+        "refs/tags/never-fetch-tag",
+        "refs/prefetch/tags/never-fetch-tag",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/HEAD",
+    ] {
+        assert_eq!(
+            rev_parse_ok(&client, reference),
+            None,
+            "unexpected {reference}"
+        );
+    }
+
+    // Without --prefetch, configured negative filtering keeps the ordinary
+    // destination instead of inventing a prefetch namespace.
+    let control = init_prefetch_client(root.path(), &source.path, "ordinary-control");
+    set_origin_fetch_refspecs(
+        &control,
+        &[
+            "^refs/heads/bogus/ignore",
+            "refs/heads/bogus/*:refs/remotes/origin/bogus/*",
+        ],
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--no-tags"], &control),
+        "ordinary configured fetch control",
+    );
+    assert_negative_ref_oid(&control, "refs/remotes/origin/bogus/fetched", &source.main);
+    for reference in [
+        "refs/remotes/origin/bogus/ignore",
+        "refs/prefetch/bogus/fetched",
+        "refs/tags/never-fetch-tag",
+    ] {
+        assert_eq!(
+            rev_parse_ok(&control, reference),
+            None,
+            "unexpected {reference}"
+        );
+    }
+}
+
+fn origin_head_symref(repo: &Path) -> String {
+    let output = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(symref)",
+            "refs/remotes/origin/HEAD",
+        ],
+        repo,
+    );
+    assert_cli_success(&output, "read origin HEAD symref");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn fetch_prefetch_preserves_remote_head_1265() {
+    let root = tempdir().expect("prefetch remote HEAD root");
+    let source = setup_negative_fetch_source(root.path());
+    let client = init_prefetch_client(root.path(), &source.path, "remote-head");
+    set_origin_fetch_refspecs(&client, &["+refs/heads/*:refs/remotes/origin/*"]);
+
+    // Ordinary fetch seeds the conventional symbolic remote HEAD. Prefetch must
+    // neither retarget it nor mistake its refs/prefetch/* destinations for a
+    // missing ordinary mapping and delete it as stale.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--no-tags", "origin"], &client),
+        "seed ordinary remote HEAD",
+    );
+    assert_eq!(origin_head_symref(&client), "refs/remotes/origin/main");
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch", "--no-tags", "origin"], &client),
+        "configured conventional prefetch",
+    );
+    for (branch, oid) in [
+        ("main", &source.main),
+        ("alternate", &source.alternate),
+        ("alternate-two", &source.alternate_two),
+    ] {
+        assert_negative_ref_oid(
+            &client,
+            &format!("refs/prefetch/remotes/origin/{branch}"),
+            oid,
+        );
+    }
+    assert_eq!(
+        rev_parse_ok(&client, "refs/prefetch/refs/remotes/origin/main"),
+        None,
+        "only one leading refs/ component is stripped"
+    );
+    assert_eq!(
+        origin_head_symref(&client),
+        "refs/remotes/origin/main",
+        "configured prefetch must preserve the symbolic remote HEAD"
+    );
+    assert_negative_ref_oid(&client, "refs/remotes/origin/main", &source.main);
+}
+
+#[test]
+fn fetch_prefetch_empty_config_1265() {
+    let root = tempdir().expect("configured empty prefetch root");
+    let source = setup_negative_fetch_source(root.path());
+    assert_cli_success(
+        &run_libra_command(&["tag", "extra", "main"], &source.path),
+        "create extra tag",
+    );
+    let client = init_prefetch_client(root.path(), &source.path, "configured-empty");
+    set_origin_fetch_refspecs(&client, &["+refs/tags/extra"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "remote.origin.tagOpt", "--", "--no-tags"],
+            &client,
+        ),
+        "disable tags for configured empty prefetch",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch"], &client),
+        "configured destination-less tag refspec filters to empty",
+    );
+    assert_empty_prefetch(&client, &source.main);
+
+    // The identical configuration without --prefetch still fetches the tag
+    // target into the object store and records FETCH_HEAD.
+    assert_cli_success(
+        &run_libra_command(&["fetch"], &client),
+        "ordinary configured destination-less tag control",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &source.main], &client),
+        "ordinary configured tag fetch downloads its target",
+    );
+    assert!(
+        fs::read_to_string(client.join(".libra/FETCH_HEAD"))
+            .expect("read ordinary configured FETCH_HEAD")
+            .contains(&source.main)
+    );
+
+    // A destination-less non-tag positive is dropped as well. Use a fresh
+    // client so the ordinary control above cannot supply its objects.
+    let non_tag = init_prefetch_client(root.path(), &source.path, "configured-non-tag-empty");
+    set_origin_fetch_refspecs(&non_tag, &["+refs/heads/main"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "remote.origin.tagOpt", "--", "--no-tags"],
+            &non_tag,
+        ),
+        "disable tags for configured non-tag empty prefetch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch"], &non_tag),
+        "configured destination-less non-tag refspec filters to empty",
+    );
+    assert_empty_prefetch(&non_tag, &source.main);
+}
+
+#[test]
+fn fetch_prefetch_empty_cli_1265() {
+    let root = tempdir().expect("CLI empty prefetch root");
+    let source = setup_negative_fetch_source(root.path());
+    assert_cli_success(
+        &run_libra_command(&["tag", "extra", "main"], &source.path),
+        "create extra tag",
+    );
+    let client = init_prefetch_client(root.path(), &source.path, "cli-empty");
+    set_origin_fetch_refspecs(&client, &["+refs/tags/extra"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "remote.origin.tagOpt", "--", "--no-tags"],
+            &client,
+        ),
+        "disable tags for CLI empty prefetch",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--prefetch", "origin", "+refs/tags/extra"],
+            &client,
+        ),
+        "explicit destination-less tag refspec filters to empty",
+    );
+    assert_empty_prefetch(&client, &source.main);
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin", "+refs/tags/extra"], &client),
+        "ordinary explicit destination-less tag control",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &source.main], &client),
+        "ordinary explicit tag fetch downloads its target",
+    );
+    assert!(
+        fs::read_to_string(client.join(".libra/FETCH_HEAD"))
+            .expect("read ordinary explicit FETCH_HEAD")
+            .contains(&source.main)
+    );
+    assert_eq!(
+        rev_parse_ok(&client, "refs/prefetch/tags/extra"),
+        None,
+        "ordinary fetch must not create prefetch refs"
+    );
+
+    let with_destination =
+        init_prefetch_client(root.path(), &source.path, "cli-tag-destination-empty");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--prefetch",
+                "--no-tags",
+                "origin",
+                "+refs/tags/extra:refs/tags/extra",
+            ],
+            &with_destination,
+        ),
+        "explicit tag refspec with a destination also filters to empty",
+    );
+    assert_empty_prefetch(&with_destination, &source.main);
+
+    // A destination-less non-tag refspec is also filtered to an empty fetch.
+    // --set-upstream must observe that transformed selection rather than
+    // writing branch config from the raw command-line refspec.
+    let set_upstream = init_prefetch_client(root.path(), &source.path, "cli-set-upstream-empty");
+    let output = run_libra_command(
+        &[
+            "fetch",
+            "--prefetch",
+            "--no-tags",
+            "--set-upstream",
+            "origin",
+            "main",
+        ],
+        &set_upstream,
+    );
+    assert_cli_success(
+        &output,
+        "destination-less non-tag prefetch with --set-upstream filters to empty",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("specify exactly one branch"),
+        "filtered prefetch refspec warns without setting upstream: {stderr}"
+    );
+    let current = run_libra_command(&["branch", "--show-current"], &set_upstream);
+    assert_cli_success(&current, "show current branch after empty prefetch");
+    let current = String::from_utf8_lossy(&current.stdout).trim().to_string();
+    for suffix in ["remote", "merge"] {
+        let key = format!("branch.{current}.{suffix}");
+        let value = run_libra_command(&["config", "get", &key], &set_upstream);
+        assert!(
+            !value.status.success(),
+            "{key} must remain unset after an empty prefetch: {}",
+            String::from_utf8_lossy(&value.stdout)
+        );
+    }
+    assert_empty_prefetch(&set_upstream, &source.main);
+    assert_eq!(
+        fs::read(set_upstream.join(".libra/FETCH_HEAD")).expect("read empty prefetch FETCH_HEAD"),
+        b"",
+        "empty prefetch with --set-upstream creates an empty FETCH_HEAD, matching Git"
+    );
+}
+
+#[test]
+fn fetch_prefetch_cli_filter_1265() {
+    let root = tempdir().expect("explicit prefetch filter root");
+    let source = setup_negative_fetch_source(root.path());
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "never", "never-fetch-tag", "main"],
+            &source.path,
+        ),
+        "create explicit prefetch tag source",
+    );
+    for (branch, start) in [
+        ("keep/a", "main"),
+        ("keep/b", "alternate"),
+        ("drop/a", "alternate-two"),
+        ("drop/b", "main"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, start], &source.path),
+            "create explicit prefetch source branch",
+        );
+    }
+    let client = init_prefetch_client(root.path(), &source.path, "explicit-filter");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--prefetch",
+                "--no-tags",
+                "origin",
+                "+refs/heads/keep/*:refs/remotes/origin/keep/*",
+                "^refs/heads/keep/b",
+                "+refs/heads/drop/*:refs/remotes/origin/drop/*",
+                "^refs/heads/drop/a",
+                "+refs/tags/never-fetch-tag:refs/tags/never-fetch-tag",
+                "+refs/heads/alternate-two",
+            ],
+            &client,
+        ),
+        "mixed explicit prefetch refspecs",
+    );
+    assert_negative_ref_oid(&client, "refs/prefetch/remotes/origin/keep/a", &source.main);
+    assert_negative_ref_oid(&client, "refs/prefetch/remotes/origin/drop/b", &source.main);
+    for reference in [
+        "refs/prefetch/remotes/origin/keep/b",
+        "refs/prefetch/remotes/origin/drop/a",
+        "refs/prefetch/remotes/origin/alternate-two",
+        "refs/prefetch/tags/never-fetch-tag",
+        "refs/tags/never-fetch-tag",
+        "refs/remotes/origin/keep/a",
+    ] {
+        assert_eq!(
+            rev_parse_ok(&client, reference),
+            None,
+            "explicit prefetch unexpectedly created {reference}"
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &source.main], &client),
+        "surviving explicit prefetch downloaded its object",
+    );
+    for oid in [&source.alternate, &source.alternate_two] {
+        assert!(
+            !run_libra_command(&["cat-file", "-e", oid], &client)
+                .status
+                .success(),
+            "negative or destination-less explicit refspec downloaded {oid}"
+        );
+    }
+    let fetch_head =
+        fs::read_to_string(client.join(".libra/FETCH_HEAD")).expect("read explicit FETCH_HEAD");
+    assert_eq!(fetch_head.lines().count(), 2);
+    for branch in ["keep/a", "drop/b"] {
+        assert!(
+            fetch_head.contains(&format!("branch '{branch}'")),
+            "surviving {branch} missing from FETCH_HEAD:\n{fetch_head}"
+        );
+    }
+    for dropped in ["keep/b", "drop/a", "alternate-two", "never-fetch-tag"] {
+        assert!(
+            !fetch_head.contains(dropped),
+            "dropped {dropped} reached FETCH_HEAD:\n{fetch_head}"
+        );
+    }
+}
+
+#[test]
+fn fetch_prefetch_prune_1265() {
+    let root = tempdir().expect("prefetch prune root");
+    let source = setup_negative_fetch_source(root.path());
+    let client = init_prefetch_client(root.path(), &source.path, "prefetch-prune");
+    set_origin_fetch_refspecs(&client, &["+refs/heads/*:refs/remotes/origin/*"]);
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--no-tags", "origin"], &client),
+        "seed ordinary refs before prefetch prune",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prefetch", "--no-tags", "origin"], &client),
+        "seed rewritten prefetch refs",
+    );
+    assert_negative_ref_oid(
+        &client,
+        "refs/prefetch/remotes/origin/alternate",
+        &source.alternate,
+    );
+    assert_negative_ref_oid(&client, "refs/remotes/origin/alternate", &source.alternate);
+    assert_eq!(origin_head_symref(&client), "refs/remotes/origin/main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "alternate"], &source.path),
+        "make one prefetch destination stale",
+    );
+
+    let ref_snapshot = || {
+        let output = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname)|%(objectname)|%(symref)",
+            ],
+            &client,
+        );
+        assert_cli_success(&output, "snapshot refs around prefetch prune");
+        output.stdout
+    };
+    let fetch_head_path = client.join(".libra/FETCH_HEAD");
+    let refs_before = ref_snapshot();
+    let fetch_head_before = fs::read(&fetch_head_path).expect("seeded FETCH_HEAD");
+
+    let dry = run_libra_command(
+        &[
+            "fetch",
+            "--prefetch",
+            "--no-tags",
+            "--dry-run",
+            "--prune",
+            "origin",
+        ],
+        &client,
+    );
+    assert_cli_success(&dry, "dry-run prefetch prune");
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_stderr.contains("[deleted]")
+            && dry_stderr.contains("refs/prefetch/remotes/origin/alternate"),
+        "dry-run must report the rewritten stale destination:\n{dry_stderr}"
+    );
+    assert_eq!(
+        ref_snapshot(),
+        refs_before,
+        "dry-run prefetch prune must not mutate any ref or symref"
+    );
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("FETCH_HEAD after dry-run"),
+        fetch_head_before,
+        "dry-run prefetch prune must not rewrite FETCH_HEAD"
+    );
+
+    let real = run_libra_command(
+        &["fetch", "--prefetch", "--no-tags", "--prune", "origin"],
+        &client,
+    );
+    assert_cli_success(&real, "actual prefetch prune");
+    assert_eq!(
+        rev_parse_ok(&client, "refs/prefetch/remotes/origin/alternate"),
+        None,
+        "actual prune must remove only the stale prefetch destination"
+    );
+    for (reference, oid) in [
+        ("refs/prefetch/remotes/origin/main", &source.main),
+        (
+            "refs/prefetch/remotes/origin/alternate-two",
+            &source.alternate_two,
+        ),
+        ("refs/remotes/origin/main", &source.main),
+        ("refs/remotes/origin/alternate", &source.alternate),
+        ("refs/remotes/origin/alternate-two", &source.alternate_two),
+    ] {
+        assert_negative_ref_oid(&client, reference, oid);
+    }
+    assert_eq!(
+        origin_head_symref(&client),
+        "refs/remotes/origin/main",
+        "prefetch prune must preserve ordinary remote HEAD"
+    );
+    let fetch_head = fs::read_to_string(&fetch_head_path).expect("FETCH_HEAD after actual prune");
+    assert!(!fetch_head.contains("branch 'alternate'"));
+    assert!(fetch_head.contains("branch 'main'"));
+    assert!(fetch_head.contains("branch 'alternate-two'"));
+}
+
 #[test]
 fn fetch_negative_refspecs_filter_refs_objects_and_prune() {
     let root = tempdir().expect("negative fetch root");
@@ -13198,4 +13785,129 @@ fn fetch_negative_refspecs_honor_config_and_reject_invalid_forms() {
         .success(),
         "remote prune must delete an unexcluded stale ref"
     );
+}
+
+#[test]
+fn fetch_negative_refspec_rejects_full_sha1_1265() {
+    let root = tempdir().expect("full-OID negative fetch root");
+    let source = setup_negative_fetch_source(root.path());
+    assert_eq!(source.main.len(), 40, "fixture must use SHA-1");
+    let client = init_negative_fetch_client(root.path(), &source.path, "full-sha1-negative");
+    let fetch_head = client.join(".libra/FETCH_HEAD");
+    fs::write(&fetch_head, "sentinel\n").expect("seed FETCH_HEAD sentinel");
+    let refs_before = run_libra_command(&["show-ref"], &client).stdout;
+    let negative_oid = format!("^{}", source.main);
+
+    let output = run_libra_command(
+        &[
+            "fetch",
+            "--no-tags",
+            "one",
+            "refs/heads/*:refs/remotes/one/*",
+            &negative_oid,
+        ],
+        &client,
+    );
+    assert_eq!(output.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid fetch refspec") && stderr.contains("LBR-CLI-002"),
+        "full SHA-1 negative must be an invalid refspec: {stderr}"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &client).stdout,
+        refs_before,
+        "invalid full SHA-1 negative must not write refs"
+    );
+    assert_eq!(
+        fs::read_to_string(&fetch_head).expect("read FETCH_HEAD sentinel"),
+        "sentinel\n",
+        "invalid full SHA-1 negative must not rewrite FETCH_HEAD"
+    );
+    assert!(
+        !run_libra_command(&["cat-file", "-e", &source.main], &client)
+            .status
+            .success(),
+        "invalid full SHA-1 negative must not fetch objects"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--no-tags", "one", &source.main], &client),
+        "the same full OID remains valid as a positive source",
+    );
+    assert_cli_success(
+        &run_libra_command(&["cat-file", "-e", &source.main], &client),
+        "positive full OID fetched its object",
+    );
+    assert!(
+        fs::read_to_string(&fetch_head)
+            .expect("read positive-OID FETCH_HEAD")
+            .contains(&source.main),
+        "positive full OID must be recorded in FETCH_HEAD"
+    );
+}
+
+#[test]
+fn fetch_negative_refspec_filters_before_duplicate_destination_1265() {
+    let root = tempdir().expect("duplicate-destination negative fetch root");
+    let source = setup_negative_fetch_source(root.path());
+    for branch in ["dups/a", "dups/b", "dups/c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, "main"], &source.path),
+            "create exact t5582 dups source",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["branch", "other/a", "alternate"], &source.path),
+        "create distinct other/a source",
+    );
+    let client = init_negative_fetch_client(root.path(), &source.path, "duplicate-filtered");
+    let positive = [
+        "refs/heads/dups/*:refs/dups/*",
+        "refs/heads/other/a:refs/dups/a",
+    ];
+    let refs_before = run_libra_command(&["show-ref"], &client).stdout;
+    let conflict = run_libra_command(
+        &["fetch", "--no-tags", "one", positive[0], positive[1]],
+        &client,
+    );
+    assert!(
+        !conflict.status.success(),
+        "control without the negative must retain the duplicate conflict"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &client).stdout,
+        refs_before,
+        "duplicate conflict must not write refs"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--no-tags",
+                "one",
+                "^refs/heads/dups/a",
+                positive[0],
+                positive[1],
+            ],
+            &client,
+        ),
+        "negative source is filtered before duplicate-destination validation",
+    );
+    assert_negative_ref_oid(&client, "refs/dups/a", &source.alternate);
+    assert_negative_ref_oid(&client, "refs/dups/b", &source.main);
+    assert_negative_ref_oid(&client, "refs/dups/c", &source.main);
+    let fetch_head =
+        fs::read_to_string(client.join(".libra/FETCH_HEAD")).expect("read filtered FETCH_HEAD");
+    assert!(
+        !fetch_head.contains("branch 'dups/a'"),
+        "excluded dups/a must not reach FETCH_HEAD:\n{fetch_head}"
+    );
+    for source_name in ["dups/b", "dups/c", "other/a"] {
+        assert!(
+            fetch_head.contains(&format!("branch '{source_name}'")),
+            "included {source_name} missing from FETCH_HEAD:\n{fetch_head}"
+        );
+    }
 }

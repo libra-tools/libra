@@ -4402,17 +4402,11 @@ impl GitStore for RedbGitStore {
                     replace_dst_symref = true;
                 }
             }
-            if destination_existed {
-                if crate::internal::branch::is_locked_branch(&req_owned.new_name) {
-                    return Ok((false, RenameBranchOutcome::DestinationLocked));
-                }
-                if !req_owned.force {
-                    return Ok((false, RenameBranchOutcome::DestinationExists));
-                }
-            } else if !req_owned.force
-                && crate::internal::branch::is_locked_branch(&req_owned.new_name)
-            {
+            if crate::internal::branch::is_ai_managed_branch(&req_owned.new_name) {
                 return Ok((false, RenameBranchOutcome::DestinationLocked));
+            }
+            if destination_existed && !req_owned.force {
+                return Ok((false, RenameBranchOutcome::DestinationExists));
             }
 
             // Enforce D/F namespace exclusivity excluding `old_name` inside the
@@ -4475,7 +4469,7 @@ impl GitStore for RedbGitStore {
                                     },
                                 ));
                             }
-                        } else if destination_existed && branch == &req_owned.new_name {
+                        } else if branch == &req_owned.new_name {
                             if is_current_wt {
                                 return Ok((
                                     false,

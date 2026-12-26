@@ -7892,7 +7892,7 @@ fn skip_to_omits_preceding_files() {
 
 #[test]
 fn lf08a_icase_conservative_regression() {
-    let repo = tempdir().expect("create lf08a diff tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);

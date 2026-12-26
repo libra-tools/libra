@@ -113,6 +113,14 @@ nor `remote.<name>.push` is configured, Libra falls back to `push.default`
 (`simple` by default, supporting `nothing`, `current`, `upstream`/`tracking`,
 `simple`, and `matching`) and honors `push.autoSetupRemote=true` (`CFP-03`).
 
+For this configured path only, when `:` or `+:` matching refspecs and negative
+refspecs select no updates because every common-branch candidate was excluded,
+the push succeeds as an up-to-date no-op and writes no refs. At least one common
+branch must have existed before negative filtering; an initially empty matching
+set still fails. Explicit command-line refspecs with no candidates, including a
+matching set emptied by negative refspecs, retain Git's `No refs in common`
+error and exit status 1.
+
 ### `--prune` / wildcard / negative refspecs
 
 A refspec may contain a single `*` wildcard: `refs/heads/feature/*` pushes every
@@ -135,7 +143,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
 | `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). May be omitted with `--all`/`--branches` (falls back to `branch.<current>.remote`); omitting it with `<refspec>`, `--tags`, or `--mirror` fails with `repository is required when specifying refspecs, --tags, or --mirror` (`LBR-CLI-002`). | `libra push origin main` |
-| `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
+| `<refspec>...` | Local ref, `<src>:<dst>` mapping, `:`/`+:` same-named branch matching, or `:<dst>` deletion; `^<pattern>` excludes refs selected by matching positive refspecs, regardless of argument order. Multiple values are sent as one update set. | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
@@ -143,6 +151,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |
+| `-v`, `--verbose` | Accepted for Git compatibility; currently a **no-op** that emits no additional output. General Git verbose-output parity is not implemented. | `libra push -v origin main` |
 | `--progress` | Force Git-style progress reporting on stderr (`Writing objects: 100% (<n>/<n>), done.` when objects are encoded), even when stderr is not a terminal or `-q` is set. Repeatable and paired with `--no-progress` (last wins). Suppressed in `--json`/`--machine` and `--progress=json` modes. When immediately followed by a global mode word (`json`/`text`/`none`/`auto`), it keeps the global `--progress <MODE>` meaning; to force progress for a remote named one of those words, pass `libra push --progress -- text main` (`--progress=<MODE>` selects the global mode only and does not force the text progress line). | `libra push --progress origin main` |
 | `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) and forced progress line on stderr, matching `git push --no-progress`. Repeatable and paired with `--progress` (last wins). | `libra push --no-progress origin main` |
 | `--porcelain` | Machine-readable output: a `To <url>` header then `<flag>\t<from>:<to>\t<summary>` per ref. Conflicts with `--json`/`--machine`. | `libra push --porcelain origin main` |
@@ -456,6 +465,9 @@ The following forms are supported:
 | `libra push origin main` | Push local `refs/heads/main` to remote `refs/heads/main` |
 | `libra push origin local:release` | Push local `refs/heads/local` to remote `refs/heads/release` |
 | `libra push origin main feature:release` | Validate and send multiple ref updates together |
+| `libra push origin :` | Push same-named branches that exist both locally and remotely; do not create local-only branches |
+| `libra push origin +:` | Same-named branch matching, allowing non-fast-forward updates |
+| `libra push origin : ^refs/heads/main` | Exclude `main` before planning matching-branch updates; if no refs remain, fail with Git's no-candidates error |
 | `libra push origin :feature` | Delete remote `refs/heads/feature` |
 | `libra push -d origin feature` | Delete remote `refs/heads/feature` (short form) |
 | `libra push -d origin v1.0` | Delete remote `refs/tags/v1.0` if no branch named `v1.0` is advertised (short-name deletion tries `refs/heads/<name>` then `refs/tags/<name>`) |

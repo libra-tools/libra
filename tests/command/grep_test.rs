@@ -6768,7 +6768,7 @@ fn gp10_populated_searches_worktree_cached_rev_tree_and_pathspecs() {
 
 #[test]
 fn lf08c_icase_max_depth() {
-    let repo = tempdir().expect("create lf08c grep tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     super::init_repo_via_cli(root);
     super::configure_identity_via_cli(root);

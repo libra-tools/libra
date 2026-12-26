@@ -103,6 +103,10 @@ pub struct PushArgs {
     #[clap(value_name = "REFSPEC")]
     refspecs: Vec<String>,
 
+    /// Whether the refspecs came from `remote.<name>.push` rather than the CLI.
+    #[clap(skip)]
+    refspecs_from_config: bool,
+
     /// Record the upstream tracking ref so future pushes/pulls default to it
     #[clap(long, short = 'u')]
     set_upstream: bool,
@@ -209,6 +213,10 @@ pub struct PushArgs {
     #[clap(long = "no-verify")]
     pub no_verify: bool,
 
+    /// Accepted for Git compatibility; no additional output is currently emitted.
+    #[clap(long, short = 'v')]
+    pub verbose: bool,
+
     /// Internal hidden flag rewritten from Git-style boolean `push --progress`
     /// by `src/cli.rs::rewrite_push_progress_args` (ADR-PS-04).
     #[clap(
@@ -234,6 +242,7 @@ impl PushArgs {
         Self {
             repository: Some(repository),
             refspecs,
+            refspecs_from_config: false,
             set_upstream: false,
             force: false,
             delete: false,
@@ -254,6 +263,7 @@ impl PushArgs {
             tags: false,
             mirror: false,
             no_verify: false,
+            verbose: false,
             force_progress: false,
             no_progress: false,
         }
@@ -286,6 +296,8 @@ pub enum PushError {
     DetachedHead,
 
     NoRemoteConfigured,
+
+    NoRefsInCommon,
 
     RemoteNotFound {
         name: String,
@@ -411,6 +423,9 @@ impl std::fmt::Display for PushError {
         match self {
             Self::DetachedHead => f.write_str("HEAD is detached; cannot determine what to push"),
             Self::NoRemoteConfigured => f.write_str("no configured push destination"),
+            Self::NoRefsInCommon => f.write_str(
+                "No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.",
+            ),
             Self::RemoteNotFound { name, .. } => {
                 write!(f, "remote '{}' not found", redact_url_credentials(name))
             }
@@ -656,6 +671,9 @@ impl From<PushError> for CliError {
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("use 'libra remote add <name> <url>' to configure a remote")
                 .with_hint("or specify the remote explicitly: 'libra push <remote> <branch>'"),
+            PushError::NoRefsInCommon => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(1),
             PushError::RemoteNotFound { suggestion, .. } => {
                 let mut err = CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -1140,6 +1158,8 @@ enum ParsedRefspec {
         dst: String,
         force: bool,
     },
+    /// Push same-named branches that exist on both sides (`:` or `+:`).
+    Match { force: bool },
     /// A negative refspec (`^<pattern>`) scoping the other refspecs.
     Exclude { pattern: String },
 }
@@ -1231,6 +1251,9 @@ fn parse_refspec(refspec: &str) -> Result<ParsedRefspec, PushError> {
     };
     if body.is_empty() || body.starts_with('^') {
         return Err(PushError::InvalidRefspec(refspec.to_string()));
+    }
+    if body == ":" {
+        return Ok(ParsedRefspec::Match { force });
     }
 
     // Only 0 or 1 colon is valid; reject multi-colon forms like "a:b:c"
@@ -1423,6 +1446,7 @@ fn validate_refspec_syntax(refspecs: &[String]) -> Result<(), PushError> {
                     validate_destination_ref_name(&pattern, refspec)?;
                 }
             }
+            ParsedRefspec::Match { .. } => {}
         }
     }
     Ok(())
@@ -1515,6 +1539,7 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
                 && !member_args.mirror
             {
                 member_args.refspecs = configured_push_refspecs(&member).await;
+                member_args.refspecs_from_config = true;
             }
             match run_push(member_args, output).await.map_err(CliError::from) {
                 Ok(result) => {
@@ -1561,6 +1586,7 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
         && let Some(repository) = args.repository.clone()
     {
         args.refspecs = configured_push_refspecs(&repository).await;
+        args.refspecs_from_config = true;
     }
 
     validate_push_args(&args).map_err(CliError::from)?;
@@ -2326,6 +2352,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     // were provided (covers bare `libra push` as well as `libra push <remote>`).
     if args.refspecs.is_empty() && !args.all && !args.tags && !args.mirror {
         args.refspecs = configured_push_refspecs(&repository).await;
+        args.refspecs_from_config = true;
     }
 
     // Resolve `push.default` BEFORE opening any transport when no explicit
@@ -2479,6 +2506,9 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     let allow_partial = !args.atomic;
     let mut rejected: Vec<PushRefRejection> = Vec::new();
     let mut auto_set_upstream = false;
+    let mut matching_candidates = 0usize;
+    let mut matching_selection_only = !args.refspecs.is_empty();
+    let mut has_negative_refspec = false;
     let mut plans = if args.mirror {
         build_mirror_update_plan(&remote_refs, &mut warnings).await?
     } else {
@@ -2517,33 +2547,17 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                     )?;
                 }
                 DefaultPushResolution::Matching => {
-                    let mut branches = Branch::list_branches_result(None)
-                        .await
-                        .map_err(|error| PushError::RepoState(error.to_string()))?;
-                    branches.sort_by(|a, b| a.name.cmp(&b.name));
-                    for branch in branches {
-                        if branch.name.starts_with("refs/") {
-                            continue;
-                        }
-                        let full_ref = normalize_branch_ref(&branch.name)?;
-                        if remote_refs.contains_key(&full_ref) {
-                            add_update_ref_plan(
-                                ResolvedLocalRef {
-                                    full_ref: full_ref.clone(),
-                                    oid: branch.commit,
-                                    kind: LocalRefKind::Branch,
-                                },
-                                full_ref,
-                                &remote_refs,
-                                effective_force,
-                                allow_partial,
-                                &mut warnings,
-                                &mut seen_remote_refs,
-                                &mut plans,
-                                &mut rejected,
-                            )?;
-                        }
-                    }
+                    add_matching_branch_update_plans(
+                        &remote_refs,
+                        effective_force,
+                        allow_partial,
+                        &[],
+                        &mut warnings,
+                        &mut seen_remote_refs,
+                        &mut plans,
+                        &mut rejected,
+                    )
+                    .await?;
                 }
             }
         }
@@ -2553,16 +2567,39 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         let mut destination_patterns: Vec<String> = Vec::new();
         for refspec in &args.refspecs {
             match parse_refspec(refspec)? {
-                ParsedRefspec::Exclude { pattern } => excludes.push(pattern),
-                ParsedRefspec::Update { dst, .. } => destination_patterns.push(dst),
-                ParsedRefspec::Wildcard { dst, .. } => destination_patterns.push(dst),
-                ParsedRefspec::Delete { .. } => {}
+                ParsedRefspec::Exclude { pattern } => {
+                    has_negative_refspec = true;
+                    excludes.push(pattern);
+                }
+                ParsedRefspec::Update { dst, .. } => {
+                    matching_selection_only = false;
+                    destination_patterns.push(dst);
+                }
+                ParsedRefspec::Wildcard { dst, .. } => {
+                    matching_selection_only = false;
+                    destination_patterns.push(dst);
+                }
+                ParsedRefspec::Delete { .. } => matching_selection_only = false,
+                ParsedRefspec::Match { .. } => {}
             }
         }
 
         for refspec in &args.refspecs {
             match parse_refspec(refspec)? {
                 ParsedRefspec::Exclude { .. } => {}
+                ParsedRefspec::Match { force } => {
+                    matching_candidates += add_matching_branch_update_plans(
+                        &remote_refs,
+                        effective_force || force,
+                        allow_partial,
+                        &excludes,
+                        &mut warnings,
+                        &mut seen_remote_refs,
+                        &mut plans,
+                        &mut rejected,
+                    )
+                    .await?;
+                }
                 ParsedRefspec::Wildcard { src, dst, force } => {
                     let plan_force = effective_force || force;
                     let local_refs = expand_wildcard_local_refs(&src).await?;
@@ -2724,6 +2761,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     } else {
         Vec::new()
     };
+    let no_refs_selected = plans.is_empty() && !args.refspecs.is_empty();
+    let configured_matching_fully_excluded = args.refspecs_from_config
+        && matching_selection_only
+        && has_negative_refspec
+        && matching_candidates > 0;
     plans.retain(|plan| plan.update.old_oid.as_deref() != Some(&plan.update.new_oid));
 
     if plans.is_empty() {
@@ -2753,6 +2795,9 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 upstreams_set: Vec::new(),
                 warnings,
             });
+        }
+        if no_refs_selected && !configured_matching_fully_excluded {
+            return Err(PushError::NoRefsInCommon);
         }
         let (upstream_set, upstreams_set) = set_upstreams_from_push_plans(
             &repository,
@@ -3720,7 +3765,7 @@ async fn resolve_branch_ref(
         .map_err(|error| PushError::RepoState(error.to_string()))?
         .ok_or_else(|| PushError::SourceRefNotFound(original.to_string()))?;
     Ok(ResolvedLocalRef {
-        full_ref: normalize_branch_ref(short_name)?,
+        full_ref: ensure_valid_ref(format!("refs/heads/{short_name}"), original)?,
         oid: branch.commit,
         kind: LocalRefKind::Branch,
     })
@@ -4038,6 +4083,52 @@ async fn collect_lease_tracking_oids(
         map.insert(plan.update.remote_ref.clone(), tracking_oid);
     }
     map
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add_matching_branch_update_plans(
+    remote_refs: &HashMap<String, String>,
+    force: bool,
+    allow_partial: bool,
+    excludes: &[String],
+    warnings: &mut Vec<String>,
+    seen_remote_refs: &mut HashSet<String>,
+    plans: &mut Vec<RefUpdatePlan>,
+    rejected: &mut Vec<PushRefRejection>,
+) -> Result<usize, PushError> {
+    let mut branches = Branch::list_branches_result(None)
+        .await
+        .map_err(|error| PushError::RepoState(error.to_string()))?;
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut candidates = 0usize;
+    for branch in branches {
+        let full_ref = format!("refs/heads/{}", branch.name);
+        if remote_refs.contains_key(&full_ref) {
+            candidates += 1;
+            if excludes
+                .iter()
+                .any(|pattern| negative_refspec_matches(pattern, &full_ref))
+            {
+                continue;
+            }
+            add_update_ref_plan(
+                ResolvedLocalRef {
+                    full_ref: full_ref.clone(),
+                    oid: branch.commit,
+                    kind: LocalRefKind::Branch,
+                },
+                full_ref,
+                remote_refs,
+                force,
+                allow_partial,
+                warnings,
+                seen_remote_refs,
+                plans,
+                rejected,
+            )?;
+        }
+    }
+    Ok(candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7481,6 +7572,7 @@ mod test {
         let args = PushArgs {
             repository: None,
             refspecs: vec!["main".to_string()],
+            refspecs_from_config: false,
             set_upstream: false,
             force: false,
             delete: false,
@@ -7501,6 +7593,7 @@ mod test {
             tags: false,
             mirror: false,
             no_verify: false,
+            verbose: false,
             force_progress: false,
             no_progress: false,
         };
@@ -7812,6 +7905,23 @@ old1 new1 refs/heads/main\n"
         );
         assert!(parse_refspec("+").is_err());
         assert!(parse_refspec("+^main").is_err());
+    }
+
+    #[test]
+    fn test_parse_refspec_matching() {
+        assert_eq!(
+            parse_refspec(":").unwrap(),
+            ParsedRefspec::Match { force: false }
+        );
+        assert_eq!(
+            parse_refspec("+:").unwrap(),
+            ParsedRefspec::Match { force: true }
+        );
+        assert!(parse_refspec("src:").is_err());
+        assert!(matches!(
+            parse_refspec(":dst"),
+            Ok(ParsedRefspec::Delete { dst }) if dst == "dst"
+        ));
     }
 
     #[test]

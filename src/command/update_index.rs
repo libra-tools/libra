@@ -1268,15 +1268,15 @@ fn process_one_path(
         }
         verbose_line(output, ctx, &format!("add '{path_str}'"));
         if let Some(target_mode) = ctx.chmod {
+            let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
             match refresh::chmod_entry(index, path_str, target_mode) {
-                Ok(true) => {
-                    updated += 1;
-                    let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
+                Ok(changed) => {
+                    if changed {
+                        updated += 1;
+                    }
                     verbose_line(output, ctx, &format!("chmod {flip}x '{path_str}'"));
                 }
-                Ok(false) => {}
                 Err(reason) => {
-                    let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
                     return Err(CliError::fatal(format!(
                         "git update-index: cannot chmod {flip}x '{path_str}'"
                     ))
@@ -1374,15 +1374,15 @@ fn process_one_path(
 
     // git runs `chmod_path` right after every successful `update_one`.
     if let Some(target_mode) = ctx.chmod {
+        let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
         match refresh::chmod_entry(index, path_str, target_mode) {
-            Ok(true) => {
-                updated += 1;
-                let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
+            Ok(changed) => {
+                if changed {
+                    updated += 1;
+                }
                 verbose_line(output, ctx, &format!("chmod {flip}x '{path_str}'"));
             }
-            Ok(false) => {}
             Err(reason) => {
-                let flip = if target_mode & 0o111 != 0 { '+' } else { '-' };
                 return Err(CliError::fatal(format!(
                     "git update-index: cannot chmod {flip}x '{path_str}'"
                 ))

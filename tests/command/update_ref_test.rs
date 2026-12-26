@@ -807,7 +807,7 @@ fn update_ref_revision_foreign_hash_length_rejected() {
 #[cfg(feature = "storage-sqlite")]
 fn repo_sqlite(repo: &TempDir, sql: &str) {
     let db = repo.path().join(".libra/libra.db");
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc = sqlite3.connect({db:?})\nc.executescript({sql:?})\nc.commit()\n"
@@ -2249,7 +2249,7 @@ fn repo_with_two_commits_sqlite() -> (TempDir, String, String) {
 #[cfg(feature = "storage-sqlite")]
 fn sqlite_scalar(repo: &TempDir, query: &str) -> String {
     let db = repo.path().join(".libra/libra.db");
-    let out = std::process::Command::new("python3")
+    let out = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc = sqlite3.connect({db:?})\nrow = c.execute({query:?}).fetchone()\nprint('' if row is None else row[0])\n"

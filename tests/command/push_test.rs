@@ -4171,6 +4171,162 @@ fn test_push_prune_wildcards_and_negative_refspecs() {
     assert_eq!(refs(&three6), before, "AC6: nothing changed");
 }
 
+fn matching_empty_fixture() -> (TempDir, TempDir, std::path::PathBuf) {
+    let source = create_committed_repo_via_cli();
+    let work = tempfile::tempdir().expect("matching empty work dir");
+    let target = work.path().join("target");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", "target"], work.path()),
+        "init matching empty target",
+    );
+    let target_arg = target.to_str().expect("matching empty target path");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", target_arg], source.path()),
+        "add matching empty remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "origin", "main"], source.path()),
+        "seed matching empty target",
+    );
+
+    let tree_output = run_libra_command(&["rev-parse", "HEAD^{tree}"], source.path());
+    assert_cli_success(&tree_output, "resolve matching empty tree");
+    let tree = String::from_utf8_lossy(&tree_output.stdout)
+        .trim()
+        .to_string();
+    let head_output = run_libra_command(&["rev-parse", "HEAD"], source.path());
+    assert_cli_success(&head_output, "resolve matching empty parent");
+    let head = String::from_utf8_lossy(&head_output.stdout)
+        .trim()
+        .to_string();
+    for (key, value) in [("user.name", "remote"), ("user.email", "remote@t")] {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", key, value], &target),
+            "configure matching empty target identity",
+        );
+    }
+    let divergent = run_libra_command(
+        &["commit-tree", &tree, "-p", &head, "-m", "remote divergence"],
+        &target,
+    );
+    assert_cli_success(&divergent, "create matching empty remote divergence");
+    let remote_oid = String::from_utf8_lossy(&divergent.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/main", &remote_oid], &target),
+        "diverge matching empty target",
+    );
+    (source, work, target)
+}
+
+fn set_matching_empty_refspecs(source: &std::path::Path, values: &[&str]) {
+    for (index, value) in values.iter().enumerate() {
+        let operation = if index == 0 { "--all" } else { "--add" };
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", operation, "remote.origin.push", *value],
+                source,
+            ),
+            "configure matching empty refspecs",
+        );
+    }
+}
+
+fn matching_empty_refs(repo: &std::path::Path) -> Vec<u8> {
+    let output = run_libra_command(&["show-ref"], repo);
+    assert_cli_success(&output, "snapshot matching empty refs");
+    output.stdout
+}
+
+#[test]
+fn push_configured_matching_empty_noop() {
+    let (source, _work, target) = matching_empty_fixture();
+    let local_before = matching_empty_refs(source.path());
+    let remote_before = matching_empty_refs(&target);
+
+    for (index, configured) in [
+        [":", "^refs/heads/main"],
+        ["^refs/heads/main", ":"],
+        ["+:", "^refs/heads/main"],
+        ["^refs/heads/main", "+:"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set_matching_empty_refspecs(source.path(), &configured);
+        let verbose = match index {
+            1 => Some("-v"),
+            2 => Some("--verbose"),
+            _ => None,
+        };
+        let mut args = vec!["push"];
+        if let Some(flag) = verbose {
+            args.push(flag);
+        }
+        args.push("origin");
+        let output = run_libra_command(&args, source.path());
+        assert_cli_success(
+            &output,
+            &format!(
+                "configured matching no-op {:?} with {verbose:?}",
+                configured
+            ),
+        );
+        assert_eq!(
+            matching_empty_refs(source.path()),
+            local_before,
+            "configured matching no-op must not write local refs"
+        );
+        assert_eq!(
+            matching_empty_refs(&target),
+            remote_before,
+            "configured matching no-op must not write remote refs"
+        );
+    }
+}
+
+#[test]
+fn push_explicit_matching_empty_fails() {
+    let (source, _work, target) = matching_empty_fixture();
+    let local_before = matching_empty_refs(source.path());
+    let remote_before = matching_empty_refs(&target);
+
+    for refspecs in [
+        [":", "^refs/heads/main"],
+        ["^refs/heads/main", ":"],
+        ["+:", "^refs/heads/main"],
+        ["^refs/heads/main", "+:"],
+    ] {
+        let output =
+            run_libra_command(&["push", "origin", refspecs[0], refspecs[1]], source.path());
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "explicit empty matching selection must fail"
+        );
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            diagnostic.contains("No refs in common"),
+            "explicit empty matching selection must preserve Git's error: {diagnostic}"
+        );
+        assert_eq!(
+            matching_empty_refs(source.path()),
+            local_before,
+            "failed explicit matching selection must not write local refs"
+        );
+        assert_eq!(
+            matching_empty_refs(&target),
+            remote_before,
+            "failed explicit matching selection must not write remote refs"
+        );
+    }
+}
+
 #[test]
 fn test_push_repository_only_uses_configured_refspecs() {
     use crate::command::{assert_cli_success, run_libra_command};
@@ -4230,9 +4386,7 @@ fn test_push_repository_only_uses_configured_refspecs() {
         let key = format!("remote.{remote}.push");
         for (index, value) in values.iter().enumerate() {
             let mut argv: Vec<&str> = vec!["config", "set"];
-            if index > 0 {
-                argv.push("--add");
-            }
+            argv.push(if index == 0 { "--all" } else { "--add" });
             argv.push(&key);
             argv.push(value);
             assert_cli_success(&run_libra_command(&argv, &s), "configure the push refspec");
@@ -4318,6 +4472,190 @@ fn test_push_repository_only_uses_configured_refspecs() {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
         "AC5: only the command-line refspec was pushed"
+    );
+
+    let tree = {
+        let out = run_libra_command(&["rev-parse", "HEAD^{tree}"], &s);
+        assert_cli_success(&out, "resolve matching tree");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let seed_divergent_target = |name: &str| {
+        let path = target(name);
+        assert_cli_success(
+            &run_libra_command(&["push", path.to_str().expect("target"), "main"], &s),
+            "seed matching target",
+        );
+        for (key, value) in [("user.name", "remote"), ("user.email", "remote@t")] {
+            assert_cli_success(
+                &run_libra_command(&["config", "set", key, value], &path),
+                "configure remote identity",
+            );
+        }
+        let out = run_libra_command(
+            &["commit-tree", &tree, "-p", &m2, "-m", "remote divergence"],
+            &path,
+        );
+        assert_cli_success(&out, "create divergent remote commit");
+        let remote_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_cli_success(
+            &run_libra_command(&["update-ref", "refs/heads/main", &remote_oid], &path),
+            "diverge remote main",
+        );
+        (path, remote_oid)
+    };
+    let (o6, remote6) = seed_divergent_target("o6");
+    let (o7, _) = seed_divergent_target("o7");
+    let o8 = target("o8");
+    assert_cli_success(
+        &run_libra_command(&["push", o8.to_str().expect("target"), "main"], &s),
+        "seed fast-forward matching target",
+    );
+    std::fs::write(s.join("f.txt"), "z\n").expect("modify f for local divergence");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &s), "stage m3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "m3", "--no-verify"], &s),
+        "commit divergent m3",
+    );
+    let m3 = {
+        let out = run_libra_command(&["rev-parse", "HEAD"], &s);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_cli_success(
+        &run_libra_command(&["branch", "local-only"], &s),
+        "create unmatched local branch",
+    );
+
+    set_push("o8", &[":"]);
+    assert_cli_success(
+        &run_libra_command(&["push", "o8"], &s),
+        "configured matching fast-forward control",
+    );
+    assert_eq!(
+        refs(&o8),
+        [format!("{m3} refs/heads/main")]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "configured matching updates the common branch without creating local-only"
+    );
+    let up_to_date = run_libra_command(&["push", "o8", "main"], &s);
+    assert_cli_success(&up_to_date, "ordinary explicit up-to-date push");
+    assert_eq!(
+        String::from_utf8_lossy(&up_to_date.stdout),
+        "Everything up-to-date\n"
+    );
+
+    let plain = run_libra_command(&["push", o6.to_str().expect("target"), ":"], &s);
+    assert!(!plain.status.success(), "plain matching push must reject");
+    let plain_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&plain.stdout),
+        String::from_utf8_lossy(&plain.stderr)
+    )
+    .to_lowercase();
+    assert!(
+        plain_output.contains("non-fast-forward"),
+        "plain matching must specifically report non-fast-forward: {plain_output}"
+    );
+    assert_eq!(
+        refs(&o6),
+        [format!("{remote6} refs/heads/main")]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["push", "o6", "topic"], &s),
+        "seed a second matching branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/topic", &m3], &s),
+        "advance the second matching branch",
+    );
+    let mixed = run_libra_command(&["push", "o6", ":", "^refs/heads/main"], &s);
+    assert_cli_success(
+        &mixed,
+        "negative matching must ignore the excluded non-fast-forward branch",
+    );
+    assert_eq!(
+        refs(&o6),
+        [
+            format!("{remote6} refs/heads/main"),
+            format!("{m3} refs/heads/topic"),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>(),
+        "the remaining matching branch updates while the excluded branch stays unchanged"
+    );
+
+    set_push("o7", &["+:"]);
+    assert_cli_success(
+        &run_libra_command(&["push", "o7"], &s),
+        "configured forced matching control",
+    );
+    assert_eq!(
+        refs(&o7),
+        [format!("{m3} refs/heads/main")]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "force updates main without creating the unmatched local-only branch"
+    );
+
+    // Use an anonymous target to keep this matching case independent of the
+    // separate SY-14 restriction on nested remote-tracking names.
+    let o9 = target("o9");
+    assert_cli_success(
+        &run_libra_command(&["branch", "refs/remotes/origin/main"], &s),
+        "create local branch with a literal refs/ prefix",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                o9.to_str().expect("target"),
+                "refs/heads/refs/remotes/origin/main:refs/heads/refs/remotes/origin/main",
+            ],
+            &s,
+        ),
+        "seed the literal remote branch and its objects",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/refs/remotes/origin/main", &m2],
+            &o9,
+        ),
+        "seed the same literal branch on the remote",
+    );
+    let advertised = run_libra_command(&["ls-remote", o9.to_str().expect("target")], &s);
+    assert_cli_success(&advertised, "discover the literal local branch");
+    assert_eq!(
+        String::from_utf8_lossy(&advertised.stdout),
+        format!("{m2}\trefs/heads/refs/remotes/origin/main\n"),
+        "local discovery must retain the complete canonical branch name"
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/o9/remote-only", &m3], &s),
+        "create an unrelated remote-tracking ref",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/heads/refs/remotes/o9/remote-only", &m2],
+            &o9,
+        ),
+        "seed a destination resembling the remote-tracking ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", o9.to_str().expect("target"), ":"], &s),
+        "matching push with literal and remote-tracking ref names",
+    );
+    assert_eq!(
+        refs(&o9),
+        [
+            format!("{m3} refs/heads/refs/remotes/origin/main"),
+            format!("{m2} refs/heads/refs/remotes/o9/remote-only"),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>(),
+        "matching updates only the literal local branch, not the remote-tracking lookalike"
     );
 }
 
@@ -10065,7 +10403,7 @@ fn cfp02_ac2_all_and_branches_on_detached_head_empty_repo_and_push_default() {
     let tmp = TempDir::new().expect("tempdir");
     let bare = tmp.path().join("bare.git");
     let empty_repo = tmp.path().join("empty");
-    let git_init = std::process::Command::new("/usr/bin/git")
+    let git_init = std::process::Command::new("git")
         .args(["init", "-q", "--bare", bare.to_str().unwrap()])
         .output()
         .expect("git init bare");

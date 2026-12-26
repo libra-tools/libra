@@ -151,6 +151,7 @@ fn run_libra_isolated_trace(
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("LIBRA_TEST", "1");
+    crate::command::apply_windows_runtime_env(&mut command);
     if let Some(llvm_profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", llvm_profile_file);
     }
@@ -390,6 +391,8 @@ fn trace_fd_card() {
     // AC6 & AC7: pure classifier checks run on all platforms.
     assert_eq!(classify_fd("3", false), FdClassification::Unsupported);
     assert_eq!(classify_fd("3", true), FdClassification::Fd(3));
+    assert_eq!(classify_fd("1024", true), FdClassification::OutOfRange);
+    assert_eq!(classify_fd("1024", false), FdClassification::Unsupported);
 
     // AC3, AC4, AC5: out-of-range fd warns, exits 0, emits no `trace: built-in:`.
     let work = tempdir().unwrap();
@@ -402,9 +405,14 @@ fn trace_fd_card() {
     );
     assert_eq!(oor.status.code(), Some(0));
     let oor_stderr = String::from_utf8_lossy(&oor.stderr);
+    let expected = if cfg!(unix) {
+        "warning: LIBRA_TRACE disabled: fd out of range"
+    } else {
+        "warning: LIBRA_TRACE disabled: fd unsupported on this platform"
+    };
     assert!(
-        oor_stderr.contains("warning: LIBRA_TRACE disabled: fd out of range"),
-        "expected fd-out-of-range warning, got: {oor_stderr}"
+        oor_stderr.contains(expected),
+        "expected {expected}, got: {oor_stderr}"
     );
     assert!(
         !oor_stderr.contains("trace: built-in:"),

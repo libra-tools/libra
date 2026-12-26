@@ -1140,13 +1140,13 @@ fn gc_stops_at_a_shallow_boundary_instead_of_reporting_corruption() {
     // cannot contain a projection for an object it never received, so remove
     // the synthetic row before deleting the grafted-away parent object.
     let db = root.join(".libra/libra.db");
-    let cleanup = std::process::Command::new("python3")
+    let cleanup = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(format!(
             "import sqlite3\nc = sqlite3.connect({db:?})\nc.execute(\"DELETE FROM change_revision WHERE commit_oid = ?\", ({cut:?},))\nc.commit()\n"
         ))
         .output()
-        .expect("run python3 sqlite3");
+        .expect("run Python with sqlite3");
     assert!(
         cleanup.status.success(),
         "remove synthetic change projection: {}",
@@ -1214,49 +1214,6 @@ fn gc_refuses_to_prune_with_unparseable_shallow_metadata() {
 // plan-20260714 §C.4.3 writer-vs-deleter: the maintenance exclusion lock
 // ---------------------------------------------------------------------------
 
-/// Hold the repository maintenance lock the way a concurrent publisher does.
-///
-/// A separate process is the honest fixture: `flock` is advisory and
-/// per-open-file-description, so a lock taken in THIS process would not be
-/// seen the same way by the spawned `libra` under test on every platform.
-/// Kills and reaps the helper on drop, including on an assertion unwind — a
-/// leaked holder keeps the lock (and a 600-second sleep) alive for every
-/// later test in this process.
-struct LockHolder(std::process::Child);
-
-impl Drop for LockHolder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn hold_shared_maintenance_lock(repo: &std::path::Path) -> LockHolder {
-    let lock_path = repo.join(".libra").join("maintenance.lock");
-    let script = format!(
-        "import fcntl, sys, time\n\
-         f = open({path:?}, 'a+')\n\
-         fcntl.flock(f, fcntl.LOCK_SH)\n\
-         sys.stdout.write('locked\\n')\n\
-         sys.stdout.flush()\n\
-         time.sleep(600)\n",
-        path = lock_path.to_string_lossy().to_string()
-    );
-    let mut child = std::process::Command::new("python3")
-        .args(["-c", &script])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn the publisher holding the maintenance lock");
-    // Wait for the lock to actually be held before returning.
-    use std::io::{BufRead, BufReader};
-    let stdout = child.stdout.take().expect("publisher stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("publisher ready line");
-    assert_eq!(line.trim(), "locked", "the publisher must hold the lock");
-    LockHolder(child)
-}
-
 /// §C.4.3: a deletion phase never unlinks while a publisher may be
 /// publishing — it DEFERS.
 ///
@@ -1300,7 +1257,9 @@ fn gc_defers_deletion_while_a_publisher_holds_the_maintenance_lock() {
     fs::write(&ledger_path, serde_json::to_vec(&aged).expect("serialize")).expect("age the ledger");
 
     // A publisher is running: deletion must be deferred, not performed.
-    let publisher = hold_shared_maintenance_lock(repo.path());
+    let publisher =
+        libra::internal::maintenance_lock::MaintenanceLock::shared(&repo.path().join(".libra"))
+            .expect("hold the publisher's maintenance lock");
     let blocked = run_libra_command(&["maintenance", "run", "--task", "gc"], repo.path());
     let blocked_out = format!(
         "{}{}",
@@ -1755,7 +1714,7 @@ async fn namespace_reference_is_gc_root() {
 // loose-objects / incremental-repack / gc auto conditions, and bounded lock wait
 // ---------------------------------------------------------------------------
 
-mod auto_maint_helpers {
+pub(super) mod auto_maint_helpers {
     #[cfg(not(feature = "storage-sqlite"))]
     use std::collections::BTreeSet;
     use std::{

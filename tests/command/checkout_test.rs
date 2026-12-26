@@ -1360,24 +1360,31 @@ fn test_checkout_no_overlay_is_accepted_noop() {
 
 #[test]
 fn test_checkout_literal_pathspecs_global() {
+    let literal_name = super::LITERAL_GLOB_NAME;
     let repo = tempdir().unwrap();
     let p = repo.path();
     init_repo_via_cli(p);
     configure_identity_via_cli(p);
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "x.txt", "*.txt"], p), "add");
+    std::fs::write(p.join(literal_name), "star\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["--literal-pathspecs", "add", "x.txt", literal_name], p),
+        "add",
+    );
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
         "commit",
     );
     std::fs::write(p.join("x.txt"), "x2\n").unwrap();
-    std::fs::write(p.join("*.txt"), "star2\n").unwrap();
+    std::fs::write(p.join(literal_name), "star2\n").unwrap();
     assert_cli_success(
-        &run_libra_command(&["--literal-pathspecs", "checkout", "--", "*.txt"], p),
+        &run_libra_command(&["--literal-pathspecs", "checkout", "--", literal_name], p),
         "checkout literal",
     );
-    assert_eq!(std::fs::read_to_string(p.join("*.txt")).unwrap(), "star\n");
+    assert_eq!(
+        std::fs::read_to_string(p.join(literal_name)).unwrap(),
+        "star\n"
+    );
     assert_eq!(std::fs::read_to_string(p.join("x.txt")).unwrap(), "x2\n");
 }
 

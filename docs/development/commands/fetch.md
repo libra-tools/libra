@@ -42,21 +42,49 @@ flowchart TD
 
 - `FetchRefspec` 把 `^` 前缀保存在独立的 `negative` 状态；精确模式和单个 `*`
   仍由 refspec 解析与校验负责，短名称保持字面匹配，不隐式补成 `refs/heads/*`。
+  完整 40 位十六进制 SHA-1 negative 走既有 invalid-refspec usage 错误；正向 OID 不变。
 - 配置式 fetch 先展开所有正向 `remote.<name>.fetch`，再应用配置负向项与
   Issue 专用的 `fetch.negativeRefSpec`。缺少 `remote.<name>.fetch` 时保留调用方既有
   默认选择（CLI 的 HEAD-only 或 pull/prune 的 heads/MR）再过滤；显式配置为负向-only
   则没有正向包含，保持空选择。显式 CLI source 不继承配置负向项；显式多 refspec
   先按命令行顺序展开正向项，再由全部负向项过滤组合结果，负向项的参数位置不影响结果。
-- 过滤发生在 object want、tracking 更新和 `FETCH_HEAD` 构造之前。默认 tag 模式下，
-  空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags 选择不被此次改动扩大。
-  负向-only `--set-upstream` 只发出 Git 兼容警告。
+- 过滤发生在 object want、tracking 更新、`FETCH_HEAD` 构造和 duplicate-destination
+  校验之前。默认 tag 模式下，空选择不写 tracking/tag，也不自动跟随 tag；独立的 all-tags
+  选择不被此次改动扩大。负向-only `--set-upstream` 只发出 Git 兼容警告。
 - prune 使用正向映射产生候选，再通过反向 source-shaped 映射保护负向排除的
   destination，包括 source 已消失的 stale ref；负向-only 配置不会因此清空 tracking
   namespace。
 - 聚焦回归位于 `tests/command/fetch_test.rs` 的
-  `fetch_negative_refspecs_filter_refs_objects_and_prune` 与
-  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`。当前文档只记录
+  `fetch_negative_refspecs_filter_refs_objects_and_prune`、
+  `fetch_negative_refspecs_honor_config_and_reject_invalid_forms`、
+  `fetch_negative_refspec_rejects_full_sha1_1265` 与
+  `fetch_negative_refspec_filters_before_duplicate_destination_1265`。当前文档只记录
   实现与覆盖位置，不声明 Cargo 编译或测试已经执行。
+
+### Issue #1265：bounded `fetch --prefetch` refspec slice
+
+固定行为参考是 Git `2b8f67cf026274450a444a363100d33b45040298` 的
+`t/t5582-fetch-negative-refspec.sh` 中 `--prefetch correctly modifies refspecs`、
+`--prefetch succeeds when refspec becomes empty` 与
+`--prefetch succeeds with empty command line refspec` 三项；引用这些场景不表示完整
+脚本已经执行。本 slice 的实现与验收边界如下：
+
+- 负向 refspec 原样保留，继续参与既有 source-side inclusion-then-exclusion 过滤。
+- 正向 refspec 若没有 destination，或 source 以 `refs/tags/` 开头，则在 prefetch
+  专用转换中移除；不过滤其它普通 source。
+- 每个存活正向映射保持 source 与 wildcard 不变并添加强制 `+`。destination 去掉
+  一个前导 `refs/`（若存在）后加 `refs/prefetch/` 前缀，而不是写入普通
+  remote-tracking namespace。
+- 配置或显式 refspec 经上述过滤后没有正向项时（包括 tag-only 选择），成功执行为空
+  no-op，不启用普通 remote-HEAD fallback。既有 `--no-tags` 与 tagOpt 处理保持独立，
+  不把 `--prefetch` 写成隐式全 tag 抓取。
+- 此 slice 不改变独立 `maintenance` `prefetch` task，也不宣称两者等价；不改 push/pull
+  语义，不吸收完整 t5582 或 Issue #1265 的其它 residual。
+
+原生 Windows patched/pristine SQLite 与 pure-Redb focused A/B、既有 negative-refspec
+controls、CP-19 coverage-ledger reconciliation、nightly fmt 与 strict Clippy 均为
+pending。完整固定版本 t5582 是单独的外部验收门，仍 pending；本开发记录不登记测试、
+CI 或交付提交结果。
 
 ## 实现历史
 

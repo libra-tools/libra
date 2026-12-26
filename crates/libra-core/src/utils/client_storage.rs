@@ -8422,7 +8422,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        for index in 0..8 {
+        for index in 0..20 {
             let blob = Blob::from_content(&format!("unscoped backlog {index}"));
             client
                 .put(&blob.id, &blob.data, blob.get_type())
@@ -8436,7 +8436,7 @@ mod tests {
                 .expect("enqueue invocation-scoped object");
             assert!(
                 ClientStorage::wait_for_background_tasks_until(
-                    Instant::now() + Duration::from_millis(400)
+                    Instant::now() + Duration::from_millis(1000)
                 )
                 .await,
                 "the invocation lane must drain independently of the earlier direct FIFO backlog"

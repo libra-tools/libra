@@ -66,6 +66,7 @@ Set `LIBRA_FINE_EXIT_CODES=1` to re-enable the legacy fine-grained exit codes (2
 - `grep -O` / `--open-files-in-pager` combined with `--cached`, `--tree`, or positional `<rev>` exits **128** (`--open-files-in-pager only works on the worktree`, `GR-26`); `grep --no-index` / `--untracked` with positional `<rev>` or outside-worktree usage (`GR-05`/`GR-06`) and invalid `color.grep.*` config slots (`GR-22`) also exit **128**; the stable code remains `LBR-CLI-002`.
 - `commit` refusals for nothing to commit (clean tree, untracked-only, unstaged tracked changes, or no tracked files) exit **1** like Git; the stable code remains `LBR-REPO-003`.
 - `push` refusals for a non-fast-forward update (single-ref or partial multi-ref), a stale `--force-with-lease`, or an unintegrated `--force-if-includes` tip exit **1** like Git; the stable code remains `LBR-CONFLICT-002`.
+- `push` with explicit refspecs that select no refs exits **1** like Git (`No refs in common and none specified`); the stable code remains `LBR-CLI-003`. Ordinary up-to-date pushes and an empty-repository `--all` push still exit **0**.
 
 The MCP front end (`libra agent mcp`) reuses `LBR-AGENT-022..038` as tool errors (`result.isError` with `structuredContent.stable_code`). It does not allocate new stable codes. The trigger for each code under MCP is in the agent command docs.
 

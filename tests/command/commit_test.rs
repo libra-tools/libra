@@ -12614,6 +12614,7 @@ mod commit_auto_maint_helpers {
             .env("LIBRA_COMMITTER_EMAIL", "commit-maint@example.com")
             .env("GIT_AUTHOR_DATE", "1700000000 +0000")
             .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        crate::command::apply_windows_runtime_env(&mut cmd);
         if let Some(llvm_profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", llvm_profile);
         }
@@ -12901,33 +12902,7 @@ mod commit_auto_maint_helpers {
         OverThresholdFixture { repo, aged_oids }
     }
 
-    pub fn is_pid_alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            if let Some((_, rest)) = stat.rsplit_once(") ")
-                && rest.starts_with('Z')
-            {
-                return false;
-            }
-            true
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-            if rc == 0 {
-                return true;
-            }
-            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pid;
-            false
-        }
-    }
+    use crate::command::maintenance_test::auto_maint_helpers::is_pid_alive;
 
     pub fn wait_for_pid_file(pid_path: &Path, timeout: Duration) -> u32 {
         let deadline = Instant::now() + timeout;

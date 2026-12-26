@@ -114,6 +114,15 @@ fn test_cf_54_predicates() {
         &repo,
     );
     assert_cli_success(&get, "nul get");
+    #[cfg(windows)]
+    {
+        let db = crate::command::repo_storage_db_path(&repo.join(".libra"));
+        assert_eq!(
+            get.stdout,
+            format!("file:{}\0value\0", db.display()).as_bytes()
+        );
+    }
+    #[cfg(not(windows))]
     assert!(get.stdout.starts_with(b"file:\""), "{:?}", get.stdout);
     assert!(get.stdout.ends_with(b"\0value\0"), "{:?}", get.stdout);
     let list = run_libra_command(
@@ -146,7 +155,11 @@ fn test_cf_54_predicates() {
         "command line:\tfallback"
     );
 
-    let quoted = repo.join("a\"b.cfg");
+    #[cfg(windows)]
+    let (name, escaped) = ("a b.cfg", "a b.cfg\"");
+    #[cfg(not(windows))]
+    let (name, escaped) = ("a\"b.cfg", "a\\\"b.cfg\"");
+    let quoted = repo.join(name);
     fs::write(&quoted, "[a]\n\tb = c\n").unwrap();
     let file = run_libra_command(
         &[
@@ -160,7 +173,7 @@ fn test_cf_54_predicates() {
     );
     assert_cli_success(&file, "quoted file origin");
     assert!(
-        String::from_utf8_lossy(&file.stdout).contains("a\\\"b.cfg\""),
+        String::from_utf8_lossy(&file.stdout).contains(escaped),
         "{}",
         String::from_utf8_lossy(&file.stdout)
     );

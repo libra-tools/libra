@@ -69,7 +69,7 @@ libra switch -c fix-123 abc1234        # New branch from specific commit
 libra switch -c release-2.0 main       # New branch from another branch
 ```
 
-**`-C / --force-create <name> [start-point]`**: Like `--create`, but if a branch named `<name>` already exists it is deleted and recreated from `<start-point>` (or HEAD). Refuses to delete the currently checked-out branch. On an unborn `HEAD` (a freshly initialized repository with no commits yet) without `<start-point>`, `libra switch -C <name>` re-points unborn `HEAD` to `refs/heads/<name>` while preserving the current index and worktree so the first commit lands on `<name>`.
+**`-C / --force-create <name> [start-point]`**: Like `--create`, but if a branch named `<name>` already exists its ref is reset in place to `<start-point>` (or HEAD), preserving branch configuration rather than deleting and recreating the branch. Refuses to reset the currently checked-out branch or a branch checked out in another worktree. On an unborn `HEAD` (a freshly initialized repository with no commits yet) without `<start-point>`, `libra switch -C <name>` re-points unborn `HEAD` to `refs/heads/<name>` while preserving the current index and worktree so the first commit lands on `<name>`.
 
 ```bash
 libra switch -C feature-x              # Reset feature-x to HEAD and switch (or rename unborn HEAD)

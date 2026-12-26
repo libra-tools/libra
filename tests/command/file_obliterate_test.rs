@@ -213,46 +213,6 @@ fn obliterate_recover_finishes_interrupted() {
     assert!(String::from_utf8_lossy(&fsck.stdout).contains("intentionally absent"));
 }
 
-/// Kills and reaps the lock holder on drop, including on an assertion unwind.
-#[cfg(feature = "storage-sqlite")]
-struct LockHolder(std::process::Child);
-
-#[cfg(feature = "storage-sqlite")]
-impl Drop for LockHolder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Hold the repository maintenance lock EXCLUSIVELY from another process —
-/// what a `gc` deletion phase does.
-#[cfg(feature = "storage-sqlite")]
-fn hold_exclusive_maintenance_lock(repo: &Path) -> LockHolder {
-    use std::io::{BufRead, BufReader};
-    let lock_path = repo.join(".libra").join("maintenance.lock");
-    let script = format!(
-        "import fcntl, sys, time\n\
-         f = open({path:?}, 'a+')\n\
-         fcntl.flock(f, fcntl.LOCK_EX)\n\
-         sys.stdout.write('locked\\n')\n\
-         sys.stdout.flush()\n\
-         time.sleep(600)\n",
-        path = lock_path.to_string_lossy().to_string()
-    );
-    let mut child = std::process::Command::new("python3")
-        .args(["-c", &script])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn the exclusive lock holder");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("holder ready");
-    assert_eq!(line.trim(), "locked");
-    LockHolder(child)
-}
-
 /// plan-20260714 §C.4.3: the maintenance lock is taken BEFORE anything else
 /// an obliteration does — before the borrower gate, before crash recovery,
 /// before the tombstone and the audit record.
@@ -292,7 +252,11 @@ fn obliterate_takes_the_maintenance_lock_before_recovering() {
     let audit_before = fs::read(&audit).unwrap_or_default();
 
     // A deletion phase is running. Recovery must not proceed underneath it.
-    let holder = hold_exclusive_maintenance_lock(p);
+    let holder = libra::internal::maintenance_lock::MaintenanceLock::exclusive_or_refuse(
+        &p.join(".libra"),
+        "test deletion",
+    )
+    .expect("hold the exclusive maintenance lock");
     let refused = run_libra_command(&["--json", "file", "obliterate", "--recover"], p);
     let combined = format!(
         "{}{}",

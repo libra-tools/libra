@@ -1743,7 +1743,7 @@ fn remove_routes_index_publish() {
 }
 
 fn setup_lf08a_rm_repo() -> tempfile::TempDir {
-    let repo = tempdir().expect("create lf08a rm tempdir");
+    let repo = super::case_sensitive_tempdir();
     let root = repo.path();
     init_repo_via_cli(root);
     configure_identity_via_cli(root);

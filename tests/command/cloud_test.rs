@@ -27,13 +27,13 @@ for kind in kinds:
     )
 conn.commit()
 "#;
-    let output = std::process::Command::new("python3")
+    let output = crate::command::sqlite_python_command()
         .arg("-c")
         .arg(script)
         .arg(&db)
         .args(kinds)
         .output()
-        .expect("python3 sqlite fixture");
+        .expect("run Python with sqlite3");
     assert!(
         output.status.success(),
         "fixture failed: {}",

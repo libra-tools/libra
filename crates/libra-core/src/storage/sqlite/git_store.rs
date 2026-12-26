@@ -2182,18 +2182,13 @@ impl GitStore for SqliteGitStore {
                 map_sqlite_db_err(DatabaseRole::Repository, "read destination branch row", err)
             })?;
         let destination_existed = existing_new.is_some();
-        if destination_existed {
-            if crate::internal::branch::is_locked_branch(&req.new_name) {
-                let _ = txn.rollback().await;
-                return Ok(RenameBranchOutcome::DestinationLocked);
-            }
-            if !req.force {
-                let _ = txn.rollback().await;
-                return Ok(RenameBranchOutcome::DestinationExists);
-            }
-        } else if !req.force && crate::internal::branch::is_locked_branch(&req.new_name) {
+        if crate::internal::branch::is_ai_managed_branch(&req.new_name) {
             let _ = txn.rollback().await;
             return Ok(RenameBranchOutcome::DestinationLocked);
+        }
+        if destination_existed && !req.force {
+            let _ = txn.rollback().await;
+            return Ok(RenameBranchOutcome::DestinationExists);
         }
 
         if let Some(conflicting) = crate::internal::branch::Branch::find_df_conflict_with_conn(
@@ -2233,7 +2228,7 @@ impl GitStore for SqliteGitStore {
                             worktree_id: wt,
                         });
                     }
-                } else if destination_existed && branch == &req.new_name {
+                } else if branch == &req.new_name {
                     let _ = txn.rollback().await;
                     if is_current_wt {
                         return Ok(RenameBranchOutcome::DestinationCheckedOutInCurrentWorktree);

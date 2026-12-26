@@ -478,8 +478,12 @@ impl From<CheckoutError> for CliError {
             .with_stable_code(StableErrorCode::CliInvalidTarget)
             .with_hint("check the branch name, commit hash, or tag and try again."),
             CheckoutError::BranchCreate { branch, detail } => {
-                CliError::fatal(format!("failed to create branch '{branch}': {detail}"))
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                crate::internal::branch::checked_out_elsewhere_cli_error(&detail).unwrap_or_else(
+                    || {
+                        CliError::fatal(format!("failed to create branch '{branch}': {detail}"))
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    },
+                )
             }
             #[cfg(test)]
             CheckoutError::RemoteHeadMissing => {
@@ -6365,14 +6369,6 @@ async fn create_and_switch_new_branch_with_options(
         if is_ai_managed_branch(new_branch) {
             return Err(CheckoutError::CreatingBranchBlocked(new_branch.to_string()));
         }
-        if crate::internal::branch::is_locked_branch(new_branch) && exists {
-            return Err(CheckoutError::DelegatedCli(
-                CliError::fatal(format!(
-                    "the '{new_branch}' branch is locked and cannot be modified"
-                ))
-                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
-            ));
-        }
         if exists {
             return Err(CheckoutError::DelegatedCli(
                 CliError::fatal(format!("a branch named '{new_branch}' already exists"))
@@ -6806,9 +6802,13 @@ async fn switch_unborn_head_for_checkout_create(
         .map_err(|error| map_checkout_branch_store_error("resolve HEAD", error))?;
     let same_branch = matches!(&previous_head, Head::Branch(current) if current == new_branch);
     ensure_branch_claimable_under_attach_lock(new_branch, same_branch, true, &attach_lock).await?;
-    switch::switch_head_to_unborn_branch(new_branch, switch::NavigationCommand::Checkout)
-        .await
-        .map_err(map_switch_error)?;
+    switch::switch_head_to_unborn_branch_under_attach_lock(
+        new_branch,
+        switch::NavigationCommand::Checkout,
+        &attach_lock,
+    )
+    .await
+    .map_err(map_switch_error)?;
     drop(attach_lock);
     Ok(())
 }
@@ -8982,6 +8982,29 @@ mod tests {
             rollback_cli.details().contains_key("rollback_conflicts"),
             "RollbackConflict CliError must expose structured rollback_conflicts detail"
         );
+    }
+
+    #[test]
+    fn checkout_branch_create_maps_checked_out_elsewhere_before_io_fallback() {
+        let checked_out = CliError::from(CheckoutError::BranchCreate {
+            branch: "topic".to_string(),
+            detail: BranchStoreError::CheckedOutElsewhere {
+                name: "topic".to_string(),
+                worktree: "wt1".to_string(),
+            }
+            .to_string(),
+        });
+        assert_eq!(
+            checked_out.stable_code(),
+            StableErrorCode::ConflictOperationBlocked
+        );
+        assert!(checked_out.message().contains("checked out at worktree"));
+
+        let io = CliError::from(CheckoutError::BranchCreate {
+            branch: "topic".to_string(),
+            detail: "database is locked".to_string(),
+        });
+        assert_eq!(io.stable_code(), StableErrorCode::IoWriteFailed);
     }
 
     #[test]

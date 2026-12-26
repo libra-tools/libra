@@ -104,7 +104,6 @@ fn identity_tests_preserve_inherited_environment() {
             .env(CHILD_CASE, case)
             .env(CHILD_READY, &ready)
             .env(CHILD_RETURNED, &returned)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("LIBRA_HOME", &libra_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", root.join("caller-global.db"))
             .env("LIBRA_CONFIG_SYSTEM_DB", root.join("caller-system.db"))
@@ -120,12 +119,14 @@ fn identity_tests_preserve_inherited_environment() {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        #[cfg(not(windows))]
+        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         #[cfg(windows)]
         {
             let child_tmp = root.join("child-tmp");
             std::fs::create_dir_all(&child_tmp).expect("create isolated child temp directory");
             command.env("TEMP", &child_tmp).env("TMP", &child_tmp);
-            for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+            for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "PATH"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
