@@ -3849,117 +3849,74 @@ fn rp01_sha256_verify_sha1_length() {
 
 #[cfg(unix)]
 #[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__msg() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        format!("fatal: Needed a single revision (could not resolve '{RP01_U}')")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__code() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr.lines().nth(1).unwrap_or(""),
-        "Error-Code: LBR-CLI-003"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__exit() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
-    assert_eq!(out.status.code(), Some(128));
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__stdout() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
-    assert!(out.stdout.is_empty(), "expected 0-byte stdout");
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__json() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(&["--json", "rev-parse", "--short=4", RP01_U], repo.path());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let actual: serde_json::Value = serde_json::from_str(&stderr).expect("parse --json stderr");
-    let expected = serde_json::json!({
-        "ok": false,
-        "error_code": "LBR-CLI-003",
-        "category": "cli",
-        "exit_code": 128,
-        "severity": "fatal",
-        "message": format!("Needed a single revision (could not resolve '{RP01_U}')"),
-    });
-    assert_eq!(actual, expected);
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__machine_exit() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(
-        &["--machine", "rev-parse", "--short=4", RP01_U],
-        repo.path(),
-    );
-    assert_eq!(out.status.code(), Some(1));
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__machine_stdout() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(
-        &["--machine", "rev-parse", "--short=4", RP01_U],
-        repo.path(),
-    );
-    assert!(out.stdout.is_empty(), "expected 0-byte stdout");
-}
-
-#[cfg(unix)]
-#[test]
-#[allow(non_snake_case)]
-fn rp01_short_unreadable_shard__machine_stderr() {
-    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
-        return;
-    };
-    let out = run_libra_command(
-        &["--machine", "rev-parse", "--short=4", RP01_U],
-        repo.path(),
-    );
-    assert!(out.stderr.is_empty(), "expected 0-byte stderr");
+fn rp01_short_unreadable_shard() {
+    let mut failures: Vec<String> = Vec::new();
+    let message = format!("Needed a single revision (could not resolve '{RP01_U}')");
+    for mode in [None, Some("--json"), Some("--machine")] {
+        let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+            continue;
+        };
+        let mut args = Vec::from(mode.as_slice());
+        args.extend(["rev-parse", "--short=4", RP01_U]);
+        let out = run_libra_command(&args, repo.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match mode {
+            None => {
+                let first = format!("fatal: {message}");
+                if stderr.lines().next() != Some(first.as_str()) {
+                    failures.push(format!("expected first stderr line {first:?}: {stderr}"));
+                }
+                if stderr.lines().nth(1) != Some("Error-Code: LBR-CLI-003") {
+                    failures.push(format!(
+                        "expected LBR-CLI-003 as the second stderr line: {stderr}"
+                    ));
+                }
+                if out.status.code() != Some(128) {
+                    failures.push(format!("expected exit 128, got {:?}", out.status.code()));
+                }
+                if !out.stdout.is_empty() {
+                    failures.push(format!(
+                        "expected empty stdout, got {:?}",
+                        String::from_utf8_lossy(&out.stdout)
+                    ));
+                }
+            }
+            Some("--machine") => {
+                if out.status.code() != Some(1) {
+                    failures.push(format!(
+                        "expected --machine exit 1, got {:?}",
+                        out.status.code()
+                    ));
+                }
+                if !out.stdout.is_empty() {
+                    failures.push(format!(
+                        "expected empty --machine stdout, got {:?}",
+                        String::from_utf8_lossy(&out.stdout)
+                    ));
+                }
+                if !out.stderr.is_empty() {
+                    failures.push(format!("expected empty --machine stderr: {stderr}"));
+                }
+            }
+            Some(_) => {
+                let expected = serde_json::json!({
+                    "ok": false, "error_code": "LBR-CLI-003", "category": "cli",
+                    "exit_code": 128, "severity": "fatal", "message": message,
+                });
+                match serde_json::from_str::<serde_json::Value>(&stderr) {
+                    Ok(value) if value == expected => {}
+                    Ok(value) => failures.push(format!("--json: expected {expected}, got {value}")),
+                    Err(err) => failures.push(format!("--json: invalid JSON ({err}): {stderr}")),
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        panic!(
+            "rev-parse unreadable shard gates failed:\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

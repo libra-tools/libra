@@ -2023,630 +2023,106 @@ fn gp_run_with_prefix(
     }
 }
 
+fn gp_collect_refusal(
+    run: impl Fn(&[&str]) -> std::process::Output,
+    first_line: &str,
+    code: &str,
+    exit: i32,
+    expected: &serde_json::Value,
+    hint: Option<&str>,
+) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    let plain = run(&[]);
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    if stderr.lines().next() != Some(first_line) {
+        failures.push(format!(
+            "expected first stderr line {first_line:?}: {stderr}"
+        ));
+    }
+    if stderr.lines().nth(1).unwrap_or("") != format!("Error-Code: {code}") {
+        failures.push(format!("expected error code {code}: {stderr}"));
+    }
+    if plain.status.code() != Some(exit) {
+        failures.push(format!(
+            "expected exit {exit}, got {:?}: {stderr}",
+            plain.status.code()
+        ));
+    }
+    if !plain.stdout.is_empty() {
+        failures.push(format!(
+            "expected empty stdout, got {:?}",
+            String::from_utf8_lossy(&plain.stdout)
+        ));
+    }
+    if let Some(hint) = hint {
+        let expected_line = format!("Hint: {hint}");
+        if stderr.lines().filter(|line| *line == expected_line).count() != 1 {
+            failures.push(format!("expected one {expected_line:?} line: {stderr}"));
+        }
+    }
+    for mode in ["--json", "--machine"] {
+        let out = run(&[mode]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let actual = if mode == "--machine" {
+            if stderr.lines().count() != 1 {
+                failures.push(format!("expected one {mode} stderr line: {stderr}"));
+            }
+            serde_json::from_str::<serde_json::Value>(stderr.trim())
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&out.stderr)
+        };
+        match actual {
+            Ok(value) if value == *expected => {}
+            Ok(value) => failures.push(format!("{mode}: expected {expected}, got {value}")),
+            Err(err) => failures.push(format!("{mode}: invalid JSON ({err}): {stderr}")),
+        }
+    }
+    failures
+}
+
 macro_rules! grep_refusal_gates {
-    (
-        U $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
-        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident;
-        code = $code:expr,
-        category = $cat:expr,
-        msg = $msg:expr,
-        argv = $argv:expr,
-        env = $env:expr,
-        setup = $setup:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert_eq!(out.status.code(), Some(2));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert!(out.stdout.is_empty(), "expected empty stdout");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 2,
-                "severity": "fatal",
-                "message": $msg
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let line = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 2,
-                "severity": "fatal",
-                "message": $msg
-            });
-            assert_eq!(actual, expected);
-        }
+    (X $test:ident; msg = $msg:expr, hint = $hint:expr, argv = $argv:expr, env = $env:expr, setup = $setup:expr) => {
+        grep_refusal_gates!(@test $test, $argv, $env, $setup, "error", "LBR-UNSUPPORTED-001", "internal", 2, $msg, $hint);
     };
-    (
-        U128 $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
-        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident;
-        code = $code:expr,
-        category = $cat:expr,
-        msg = $msg:expr,
-        argv = $argv:expr,
-        env = $env:expr,
-        setup = $setup:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert_eq!(out.status.code(), Some(128));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert!(out.stdout.is_empty(), "expected empty stdout");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let line = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg
-            });
-            assert_eq!(actual, expected);
-        }
+    ($class:ident $test:ident; code = $code:expr, category = $category:expr, msg = $msg:expr $(, hint = $hint:expr)?, argv = $argv:expr, env = $env:expr, setup = $setup:expr) => {
+        grep_refusal_gates!(@test $test, $argv, $env, $setup, "fatal", $code, $category,
+            grep_refusal_gates!(@exit $class), $msg $(, $hint)?);
     };
-    (
-        UH $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
-        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
-        code = $code:expr,
-        category = $cat:expr,
-        msg = $msg:expr,
-        hint = $hint:expr,
-        argv = $argv:expr,
-        env = $env:expr,
-        setup = $setup:expr
-    ) => {
+    (@exit U) => { 2 };
+    (@exit UH) => { 2 };
+    (@exit U128) => { 128 };
+    (@exit UH128) => { 128 };
+    (@test $test:ident, $argv:expr, $env:expr, $setup:expr, $severity:expr, $code:expr,
+        $category:expr, $exit:expr, $msg:expr $(, $hint:expr)?) => {
         #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert_eq!(out.status.code(), Some(2));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert!(out.stdout.is_empty(), "expected empty stdout");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+        fn $test() {
             let expected = serde_json::json!({
                 "ok": false,
                 "error_code": $code,
-                "category": $cat,
-                "exit_code": 2,
-                "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint]
+                "category": $category,
+                "exit_code": $exit,
+                "severity": $severity,
+                "message": $msg
+                $(, "hints": [$hint])?
             });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let line = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 2,
-                "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint]
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected_line = format!("Hint: {}", $hint);
-            assert_eq!(
-                stderr.lines().filter(|l| *l == expected_line).count(),
-                1,
-                "expected exact hint line in stderr:\n{stderr}"
+            let failures = gp_collect_refusal(
+                |prefix| {
+                    let root = tempdir().expect("create grep fixture directory");
+                    let repo = grep_fx(root.path());
+                    let setup: fn(&Path) = $setup;
+                    setup(&repo);
+                    gp_run_with_prefix(&repo, prefix, $argv, $env)
+                },
+                &format!("{}: {}", $severity, $msg), $code, $exit, &expected,
+                grep_refusal_gates!(@hint $($hint)?),
             );
+            if !failures.is_empty() {
+                panic!("grep refusal gates failed:\n{}", failures.join("\n"));
+            }
         }
     };
-    (
-        UH128 $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
-        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
-        code = $code:expr,
-        category = $cat:expr,
-        msg = $msg:expr,
-        hint = $hint:expr,
-        argv = $argv:expr,
-        env = $env:expr,
-        setup = $setup:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert_eq!(out.status.code(), Some(128));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert!(out.stdout.is_empty(), "expected empty stdout");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint]
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let line = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": $code,
-                "category": $cat,
-                "exit_code": 128,
-                "severity": "fatal",
-                "message": $msg,
-                "hints": [$hint]
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected_line = format!("Hint: {}", $hint);
-            assert_eq!(
-                stderr.lines().filter(|l| *l == expected_line).count(),
-                1,
-                "expected exact hint line in stderr:\n{stderr}"
-            );
-        }
-    };
-    (
-        X $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
-        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
-        msg = $msg:expr,
-        hint = $hint:expr,
-        argv = $argv:expr,
-        env = $env:expr,
-        setup = $setup:expr
-    ) => {
-        #[test]
-        #[allow(non_snake_case)]
-        fn $msg_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("");
-            assert_eq!(first, format!("error: {}", $msg), "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $code_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let second = stderr.lines().nth(1).unwrap_or("");
-            assert_eq!(second, "Error-Code: LBR-UNSUPPORTED-001", "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $exit_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert_eq!(out.status.code(), Some(2));
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $stdout_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            assert!(out.stdout.is_empty(), "expected empty stdout");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
-            let actual: serde_json::Value =
-                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 2,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint]
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_lines_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $machine_json_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
-            let line = String::from_utf8_lossy(&out.stderr);
-            let actual: serde_json::Value =
-                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
-            let expected = serde_json::json!({
-                "ok": false,
-                "error_code": "LBR-UNSUPPORTED-001",
-                "category": "internal",
-                "exit_code": 2,
-                "severity": "error",
-                "message": $msg,
-                "hints": [$hint]
-            });
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        #[allow(non_snake_case)]
-        fn $hint_fn() {
-            let root = tempdir().expect("tempdir");
-            let repo = grep_fx(root.path());
-            let setup_fn: fn(&Path) = $setup;
-            setup_fn(&repo);
-            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let expected_line = format!("Hint: {}", $hint);
-            assert_eq!(
-                stderr.lines().filter(|l| *l == expected_line).count(),
-                1,
-                "expected exact hint line in stderr:\n{stderr}"
-            );
-        }
-    };
+    (@hint) => { None };
+    (@hint $hint:expr) => { Some($hint) };
 }
 
 fn gp_noop_setup(_repo: &Path) {}
@@ -2660,9 +2136,7 @@ fn gp_write_untracked_head(repo: &Path) {
 }
 
 grep_refusal_gates!(
-    UH gp01_unknown_arg__msg, gp01_unknown_arg__code, gp01_unknown_arg__exit,
-       gp01_unknown_arg__stdout, gp01_unknown_arg__json, gp01_unknown_arg__machine_lines,
-       gp01_unknown_arg__machine_json, gp01_unknown_arg__hint;
+    UH gp01_unknown_arg_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "ambiguous argument 'nonexist': unknown revision or path not in the working tree.",
     hint = GP01_H1,
@@ -2672,9 +2146,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH128 gp01_untracked_missing__msg, gp01_untracked_missing__code, gp01_untracked_missing__exit,
-          gp01_untracked_missing__stdout, gp01_untracked_missing__json, gp01_untracked_missing__machine_lines,
-          gp01_untracked_missing__machine_json, gp01_untracked_missing__hint;
+    UH128 gp01_untracked_missing_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "nonexist: no such path in the working tree.",
     hint = GP01_H2,
@@ -2684,9 +2156,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH128 gp01_no_index_missing__msg, gp01_no_index_missing__code, gp01_no_index_missing__exit,
-          gp01_no_index_missing__stdout, gp01_no_index_missing__json, gp01_no_index_missing__machine_lines,
-          gp01_no_index_missing__machine_json, gp01_no_index_missing__hint;
+    UH128 gp01_no_index_missing_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "nonexist: no such path in the working tree.",
     hint = GP01_H2,
@@ -2696,9 +2166,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_ambiguous_rev_file__msg, gp01_ambiguous_rev_file__code, gp01_ambiguous_rev_file__exit,
-       gp01_ambiguous_rev_file__stdout, gp01_ambiguous_rev_file__json, gp01_ambiguous_rev_file__machine_lines,
-       gp01_ambiguous_rev_file__machine_json, gp01_ambiguous_rev_file__hint;
+    UH gp01_ambiguous_rev_file_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "ambiguous argument 'main': both revision and filename",
     hint = GP01_H1,
@@ -2708,9 +2176,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_unresolved_rev__msg, gp01_unresolved_rev__code, gp01_unresolved_rev__exit,
-      gp01_unresolved_rev__stdout, gp01_unresolved_rev__json, gp01_unresolved_rev__machine_lines,
-      gp01_unresolved_rev__machine_json;
+    U gp01_unresolved_rev_refusal;
     code = "LBR-CLI-003", category = "cli",
     msg = "unable to resolve revision: nosuchrev",
     argv = &["grep", "-e", "mmap", "nosuchrev", "--"],
@@ -2719,9 +2185,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp01_no_index_revs__msg, gp01_no_index_revs__code, gp01_no_index_revs__exit,
-         gp01_no_index_revs__stdout, gp01_no_index_revs__json, gp01_no_index_revs__machine_lines,
-         gp01_no_index_revs__machine_json;
+    U128 gp01_no_index_revs_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--no-index or --untracked cannot be used with revs",
     argv = &["grep", "--no-index", "-e", "mmap", "HEAD", "--"],
@@ -2730,9 +2194,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp01_untracked_revs__msg, gp01_untracked_revs__code, gp01_untracked_revs__exit,
-         gp01_untracked_revs__stdout, gp01_untracked_revs__json, gp01_untracked_revs__machine_lines,
-         gp01_untracked_revs__machine_json;
+    U128 gp01_untracked_revs_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--no-index or --untracked cannot be used with revs",
     argv = &["grep", "--untracked", "-e", "mmap", "HEAD", "--"],
@@ -2741,9 +2203,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_cached_revs__msg, gp01_cached_revs__code, gp01_cached_revs__exit,
-      gp01_cached_revs__stdout, gp01_cached_revs__json, gp01_cached_revs__machine_lines,
-      gp01_cached_revs__machine_json;
+    U gp01_cached_revs_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "both --cached and trees are given",
     argv = &["grep", "--cached", "-e", "mmap", "HEAD"],
@@ -2752,9 +2212,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_tree_with_revs__msg, gp01_tree_with_revs__code, gp01_tree_with_revs__exit,
-      gp01_tree_with_revs__stdout, gp01_tree_with_revs__json, gp01_tree_with_revs__machine_lines,
-      gp01_tree_with_revs__machine_json;
+    U gp01_tree_with_revs_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--tree cannot be used with revision arguments",
     argv = &["grep", "--tree", "HEAD", "-e", "mmap", "HEAD"],
@@ -2763,9 +2221,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_option_after_positional__msg, gp01_option_after_positional__code, gp01_option_after_positional__exit,
-      gp01_option_after_positional__stdout, gp01_option_after_positional__json, gp01_option_after_positional__machine_lines,
-      gp01_option_after_positional__machine_json;
+    U gp01_option_after_positional_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "option '-e' must come before non-option arguments",
     argv = &["grep", "mmap", "-e", "foo", "and.txt"],
@@ -2774,9 +2230,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_escaped_glob_missing__msg, gp01_escaped_glob_missing__code, gp01_escaped_glob_missing__exit,
-       gp01_escaped_glob_missing__stdout, gp01_escaped_glob_missing__json, gp01_escaped_glob_missing__machine_lines,
-       gp01_escaped_glob_missing__machine_json, gp01_escaped_glob_missing__hint;
+    UH gp01_escaped_glob_missing_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "ambiguous argument 'fi\\*': unknown revision or path not in the working tree.",
     hint = GP01_H1,
@@ -2786,9 +2240,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_top_magic_missing__msg, gp01_top_magic_missing__code, gp01_top_magic_missing__exit,
-       gp01_top_magic_missing__stdout, gp01_top_magic_missing__json, gp01_top_magic_missing__machine_lines,
-       gp01_top_magic_missing__machine_json, gp01_top_magic_missing__hint;
+    UH gp01_top_magic_missing_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "ambiguous argument ':/nonexist': unknown revision or path not in the working tree.",
     hint = GP01_H1,
@@ -2798,9 +2250,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_second_path_missing__msg, gp01_second_path_missing__code, gp01_second_path_missing__exit,
-       gp01_second_path_missing__stdout, gp01_second_path_missing__json, gp01_second_path_missing__machine_lines,
-       gp01_second_path_missing__machine_json, gp01_second_path_missing__hint;
+    UH gp01_second_path_missing_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "nonexist: no such path in the working tree.",
     hint = GP01_H2,
@@ -2810,9 +2260,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_rev_read_failure_dashdash__msg, gp01_rev_read_failure_dashdash__code, gp01_rev_read_failure_dashdash__exit,
-      gp01_rev_read_failure_dashdash__stdout, gp01_rev_read_failure_dashdash__json, gp01_rev_read_failure_dashdash__machine_lines,
-      gp01_rev_read_failure_dashdash__machine_json;
+    U gp01_rev_read_failure_dashdash_refusal;
     code = "LBR-REPO-002", category = "repo",
     msg = "failed to resolve revision 'HEAD': injected read failure (LIBRA_TEST_GREP_FAIL_REV_RESOLVE)",
     argv = &["grep", "-e", "mmap", "HEAD", "--", "file"],
@@ -2821,9 +2269,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_rev_read_failure_no_fallback__msg, gp01_rev_read_failure_no_fallback__code, gp01_rev_read_failure_no_fallback__exit,
-      gp01_rev_read_failure_no_fallback__stdout, gp01_rev_read_failure_no_fallback__json, gp01_rev_read_failure_no_fallback__machine_lines,
-      gp01_rev_read_failure_no_fallback__machine_json;
+    U gp01_rev_read_failure_no_fallback_refusal;
     code = "LBR-REPO-002", category = "repo",
     msg = "failed to resolve revision 'HEAD': injected read failure (LIBRA_TEST_GREP_FAIL_REV_RESOLVE)",
     argv = &["grep", "-e", "mmap", "HEAD"],
@@ -3598,9 +3044,7 @@ fn gp01_nested_tag_rev() {
 // ── GP-02: Pattern expressions ───────────────────────────────────────
 
 grep_refusal_gates!(
-    U128 gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
-         gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
-         gp02_and_not_preceded__machine_json;
+    U128 gp02_and_not_preceded_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not preceded by pattern expression",
     argv = &["grep", "--and", "-e", "bar", "and.txt"],
@@ -3609,9 +3053,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
-         gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
-         gp02_and_not_followed__machine_json;
+    U128 gp02_and_not_followed_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not followed by pattern expression",
     argv = &["grep", "-e", "foo", "--and", "and.txt"],
@@ -3620,9 +3062,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
-         gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
-         gp02_not_not_followed__machine_json;
+    U128 gp02_not_not_followed_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not not followed by pattern expression",
     argv = &["grep", "--not", "and.txt"],
@@ -3631,9 +3071,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
-         gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
-         gp02_not_non_pattern__machine_json;
+    U128 gp02_not_non_pattern_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not followed by non pattern expression",
     argv = &["grep", "--not", "--and", "-e", "foo", "and.txt"],
@@ -3642,9 +3080,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
-         gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
-         gp02_unmatched_open__machine_json;
+    U128 gp02_unmatched_open_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "unmatched ( for expression group",
     argv = &["grep", "(", "-e", "foo", "and.txt"],
@@ -3653,9 +3089,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
-         gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
-         gp02_stray_close__machine_json;
+    U128 gp02_stray_close_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "incomplete pattern expression group: )",
     argv = &["grep", "-e", "foo", ")", "and.txt"],
@@ -3664,9 +3098,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_operator_after_positional__msg, gp02_operator_after_positional__code, gp02_operator_after_positional__exit,
-      gp02_operator_after_positional__stdout, gp02_operator_after_positional__json, gp02_operator_after_positional__machine_lines,
-      gp02_operator_after_positional__machine_json;
+    U gp02_operator_after_positional_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "option '--and' must come before non-option arguments",
     argv = &["grep", "foo", "--and", "-e", "bar", "and.txt"],
@@ -5281,13 +4713,7 @@ fn gp04_cached_index_attr() {
 }
 
 grep_refusal_gates!(
-    U gp04_negated_last__msg,
-    gp04_negated_last__code,
-    gp04_negated_last__exit,
-    gp04_negated_last__stdout,
-    gp04_negated_last__json,
-    gp04_negated_last__machine_lines,
-    gp04_negated_last__machine_json;
+    U gp04_negated_last_refusal;
     code = "LBR-CLI-002",
     category = "cli",
     msg = "Last expression must not be negated: !foo",
@@ -5297,13 +4723,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp04_bad_funcname__msg,
-    gp04_bad_funcname__code,
-    gp04_bad_funcname__exit,
-    gp04_bad_funcname__stdout,
-    gp04_bad_funcname__json,
-    gp04_bad_funcname__machine_lines,
-    gp04_bad_funcname__machine_json;
+    U gp04_bad_funcname_refusal;
     code = "LBR-CLI-002",
     category = "cli",
     msg = "Invalid regexp to look for hunk header: ^(",
@@ -5996,13 +5416,7 @@ fn gp06_and_context() {
 }
 
 grep_refusal_gates!(
-    U128 gp06_bad_slot_value__msg,
-         gp06_bad_slot_value__code,
-         gp06_bad_slot_value__exit,
-         gp06_bad_slot_value__stdout,
-         gp06_bad_slot_value__json,
-         gp06_bad_slot_value__machine_lines,
-         gp06_bad_slot_value__machine_json;
+    U128 gp06_bad_slot_value_refusal;
     code = "LBR-CLI-002",
     category = "cli",
     msg = "invalid color value 'bogus' for 'color.grep.match'",
@@ -6012,13 +5426,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp06_bad_color_bool__msg,
-    gp06_bad_color_bool__code,
-    gp06_bad_color_bool__exit,
-    gp06_bad_color_bool__stdout,
-    gp06_bad_color_bool__json,
-    gp06_bad_color_bool__machine_lines,
-    gp06_bad_color_bool__machine_json;
+    U gp06_bad_color_bool_refusal;
     code = "LBR-CLI-002",
     category = "cli",
     msg = "bad boolean config value 'bogus' for 'color.grep'",
@@ -6466,9 +5874,7 @@ fn gp08_global_literal_keeps_depth() {
 // =========================================================================
 
 grep_refusal_gates!(
-    U128 gp09_cached__msg, gp09_cached__code, gp09_cached__exit,
-      gp09_cached__stdout, gp09_cached__json, gp09_cached__machine_lines,
-      gp09_cached__machine_json;
+    U128 gp09_cached_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--open-files-in-pager only works on the worktree",
     argv = &["grep", "--cached", "-O", "mmap"],
@@ -6477,9 +5883,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp09_rev__msg, gp09_rev__code, gp09_rev__exit,
-      gp09_rev__stdout, gp09_rev__json, gp09_rev__machine_lines,
-      gp09_rev__machine_json;
+    U128 gp09_rev_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--open-files-in-pager only works on the worktree",
     argv = &["grep", "-O", "mmap", "HEAD"],
@@ -6488,9 +5892,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U128 gp09_tree__msg, gp09_tree__code, gp09_tree__exit,
-      gp09_tree__stdout, gp09_tree__json, gp09_tree__machine_lines,
-      gp09_tree__machine_json;
+    U128 gp09_tree_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--open-files-in-pager only works on the worktree",
     argv = &["grep", "--tree", "HEAD", "-O", "mmap"],
@@ -6711,9 +6113,7 @@ fn gp10_populated_excluded() {
 }
 
 grep_refusal_gates!(
-    U gp10_untracked__msg, gp10_untracked__code, gp10_untracked__exit,
-      gp10_untracked__stdout, gp10_untracked__json, gp10_untracked__machine_lines,
-      gp10_untracked__machine_json;
+    U gp10_untracked_refusal;
     code = "LBR-CLI-002", category = "cli",
     msg = "--untracked not supported with --recurse-submodules",
     argv = &["grep", "--recurse-submodules", "--untracked", "text"],
