@@ -46,8 +46,12 @@ impl StreamingAtomicFile {
         if let Some(permissions) = permissions {
             builder.permissions(permissions);
         }
+        #[cfg(windows)]
+        let temporary = builder.tempfile_in(extended_absolute_path(staging_dir, 32)?)?;
+        #[cfg(not(windows))]
+        let temporary = builder.tempfile_in(staging_dir)?;
         Ok(Self {
-            temporary: builder.tempfile_in(staging_dir)?,
+            temporary,
             staging_dir: staging_dir.to_path_buf(),
             sync,
         })
@@ -182,47 +186,45 @@ fn persist_temporary(temporary: NamedTempFile, target: &Path, _sync: bool) -> io
 const TRANSIENT_REPLACE_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 100, 100, 100];
 
 #[cfg(windows)]
-fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io::Result<()> {
-    if !sync {
-        return retry_replace(temporary, target, |temporary| {
-            temporary
-                .persist(target)
-                .map(|_| ())
-                .map_err(|error| (error.error, error.file))
-        });
-    }
+fn extended_absolute_path(path: &Path, extra_units: usize) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    Ok(
+        crate::utils::path_ntfs::to_extended_length_path_if_needed_with_margin(
+            &absolute,
+            extra_units,
+        ),
+    )
+}
 
+#[cfg(windows)]
+fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         SetFileAttributesW,
     };
 
-    // NamedTempFile sets FILE_ATTRIBUTE_TEMPORARY. Clear it on the private
-    // staging path before the write-through move publishes the final file.
-    let source_path = temporary.path().to_path_buf();
+    // Both paths go directly to Win32 below. Extend them here so stock Windows
+    // installations with LongPathsEnabled=0 can replace files beyond MAX_PATH.
+    let source_path = extended_absolute_path(temporary.path(), 0)?;
+    let destination_path = extended_absolute_path(target, 0)?;
     let source_wide = crate::utils::windows_fs::wide(source_path.as_os_str())?;
+    let destination_wide = crate::utils::windows_fs::wide(destination_path.as_os_str())?;
+
+    // NamedTempFile sets FILE_ATTRIBUTE_TEMPORARY. Clear it on the private
+    // staging path before publishing the final file.
     // SAFETY: `source_wide` is NUL-terminated and names our private staging file.
     if unsafe { SetFileAttributesW(source_wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
         return Err(io::Error::last_os_error());
     }
+
+    let mut flags = MOVEFILE_REPLACE_EXISTING;
+    if sync {
+        flags |= MOVEFILE_WRITE_THROUGH;
+    }
     let temporary = temporary.into_temp_path();
-    retry_replace(temporary, target, |temporary| {
-        let source = match crate::utils::windows_fs::wide(temporary.as_os_str()) {
-            Ok(source) => source,
-            Err(error) => return Err((error, temporary)),
-        };
-        let destination = match crate::utils::windows_fs::wide(target.as_os_str()) {
-            Ok(destination) => destination,
-            Err(error) => return Err((error, temporary)),
-        };
+    retry_replace(temporary, &destination_path, |temporary| {
         // SAFETY: both buffers are NUL-terminated and live for the synchronous call.
-        let moved = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let moved = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), flags) };
         if moved == 0 {
             return Err((io::Error::last_os_error(), temporary));
         }
@@ -322,6 +324,103 @@ mod tests {
     use std::io::Write;
 
     use super::StreamingAtomicFile;
+
+    #[cfg(windows)]
+    fn long_test_directory(root: &std::path::Path, minimum_units: usize) -> std::path::PathBuf {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut directory = root.to_path_buf();
+        while directory.as_os_str().encode_wide().count() < minimum_units {
+            directory.push("atomic-stream-long-path");
+        }
+        std::fs::create_dir_all(&directory).expect("create long path directory");
+        directory
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_streaming_replace_handles_long_paths() {
+        use std::os::windows::ffi::OsStrExt;
+
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().expect("create long path test directory");
+            let staging = long_test_directory(temp.path(), 232);
+            let target_parent = long_test_directory(&staging, 252);
+            let target = target_parent
+                .join("created-shard")
+                .join("long-target-payload-file.bin");
+            assert!(
+                target.as_os_str().encode_wide().count() >= 275,
+                "test target must exceed MAX_PATH: {}",
+                target.display()
+            );
+
+            let mut writer = StreamingAtomicFile::new_in(&staging, sync)
+                .expect("create long-path streaming atomic writer");
+            writer
+                .write_all(b"first payload")
+                .expect("write initial long-path payload");
+            writer
+                .persist(&target)
+                .expect("publish initial long-path payload");
+            assert_eq!(
+                std::fs::read(&target).expect("read initial long-path payload"),
+                b"first payload",
+                "sync = {sync}"
+            );
+
+            let mut writer = StreamingAtomicFile::new_in(&staging, sync)
+                .expect("create second long-path streaming atomic writer");
+            writer
+                .write_all(b"replacement payload")
+                .expect("write replacement long-path payload");
+            writer
+                .persist(&target)
+                .expect("overwrite long-path payload");
+            assert_eq!(
+                std::fs::read(&target).expect("read replacement long-path payload"),
+                b"replacement payload",
+                "sync = {sync}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_streaming_replace_replaces_long_read_only_target() {
+        use std::os::windows::ffi::OsStrExt;
+
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().expect("create long readonly test directory");
+            let directory = long_test_directory(temp.path(), 252);
+            let target = directory.join("long-readonly-target-file.bin");
+            assert!(
+                target.as_os_str().encode_wide().count() >= 275,
+                "readonly target must exceed MAX_PATH: {}",
+                target.display()
+            );
+            std::fs::write(&target, b"old").expect("seed long readonly target");
+            let mut permissions = std::fs::metadata(&target)
+                .expect("stat long readonly target")
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&target, permissions).expect("mark long target read-only");
+
+            let mut writer = StreamingAtomicFile::new_in(&directory, sync)
+                .expect("create streaming atomic writer for long readonly target");
+            writer
+                .write_all(b"new")
+                .expect("write replacement payload for long readonly target");
+            writer
+                .persist(&target)
+                .expect("replace long read-only target atomically");
+            assert_eq!(
+                std::fs::read(&target).expect("read replaced long readonly target"),
+                b"new",
+                "sync = {sync}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]

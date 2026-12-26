@@ -141,6 +141,30 @@ pub fn sqlite_url_for_path_with_query(db_path: &Path, query: &str) -> String {
     }
 }
 
+/// Return the literal filename passed to SQLite.
+///
+/// On Windows, paths near the legacy Win32 limit are promoted to their
+/// extended-length spelling so SQLite can open the database together with its
+/// `-journal`, `-wal`, and `-shm` sidecars even when `LongPathsEnabled=0`.
+pub fn sqlite_filename_for_path(db_path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        const SQLITE_SIDECAR_MARGIN: usize = 16;
+        let absolute = match std::path::absolute(db_path) {
+            Ok(path) => path,
+            Err(_) => db_path.to_path_buf(),
+        };
+        crate::utils::path_ntfs::to_extended_length_path_if_needed_with_margin(
+            &absolute,
+            SQLITE_SIDECAR_MARGIN,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        db_path.to_path_buf()
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn sqlite_url_helpers_append_optional_query() {
@@ -315,7 +339,8 @@ pub(crate) async fn open_connection_without_schema_management_within(
         ));
     }
 
-    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
+    let filename = sqlite_filename_for_path(Path::new(db_path));
+    let mut option = ConnectOptions::new("sqlite://libra-core-database");
     option.sqlx_logging(false); // TODO use better option
     option.connect_timeout(open_timeout);
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
@@ -344,6 +369,7 @@ pub(crate) async fn open_connection_without_schema_management_within(
     // deliberately NOT done as a side effect of that fix.
     option.map_sqlx_sqlite_opts(move |sqlx_opts| {
         sqlx_opts
+            .filename(&filename)
             .busy_timeout(busy_timeout)
             .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
     });
@@ -1033,7 +1059,7 @@ pub async fn open_sqlite_readonly_checked_with_timeout(
     if !meta.is_file() {
         return None;
     }
-    let filename = std::path::absolute(db_path).ok()?;
+    let filename = sqlite_filename_for_path(db_path);
     filename.to_str()?;
     let mut options = ConnectOptions::new("sqlite://completion-readonly");
     options.max_connections(1);
@@ -1297,18 +1323,26 @@ pub async fn ensure_ai_runtime_contract_schema(conn: &DatabaseConnection) -> Res
 }
 
 async fn connect_database(db_path: &str) -> io::Result<DatabaseConnection> {
-    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
+    let filename = sqlite_filename_for_path(Path::new(db_path));
+    let mut option = ConnectOptions::new("sqlite://libra-core-database");
     option.sqlx_logging(false); // TODO use better option
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
+    option.map_sqlx_sqlite_opts(move |opts| opts.filename(&filename));
     Database::connect(option)
         .await
         .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
 }
 
 async fn connect_database_readonly(db_path: &str) -> io::Result<DatabaseConnection> {
-    let mut option = ConnectOptions::new(sqlite_readonly_url(db_path));
+    let filename = sqlite_filename_for_path(Path::new(db_path));
+    let mut option = ConnectOptions::new("sqlite://libra-core-database-readonly");
     option.sqlx_logging(false);
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
+    option.map_sqlx_sqlite_opts(move |opts| {
+        opts.filename(&filename)
+            .read_only(true)
+            .create_if_missing(false)
+    });
     Database::connect(option)
         .await
         .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
@@ -2488,5 +2522,126 @@ mod tests {
 
         let _ = conn.close().await;
         crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&dot_libra));
+    }
+
+    #[cfg(windows)]
+    fn long_sqlite_test_directory(root: &Path, minimum_units: usize) -> PathBuf {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut directory = root.to_path_buf();
+        while directory.as_os_str().encode_wide().count() < minimum_units {
+            directory.push("sqlite-long-path-segment");
+        }
+        fs::create_dir_all(&directory).expect("create long SQLite directory");
+        directory
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_filename_uses_extended_length_and_normalizes_windows_separators() {
+        assert_eq!(
+            sqlite_filename_for_path(Path::new(r"\\?\C:/repo/libra.db")),
+            PathBuf::from(r"\\?\C:\repo\libra.db")
+        );
+
+        let temp = tempfile::tempdir().expect("create SQLite filename test directory");
+        let directory = long_sqlite_test_directory(temp.path(), 260);
+        let db_path = directory.join("libra.db");
+        let filename = sqlite_filename_for_path(&db_path);
+        let rendered = filename.to_string_lossy();
+        assert!(
+            rendered.starts_with(r"\\?\"),
+            "long SQLite filename must use extended length: {rendered}"
+        );
+        assert!(
+            !rendered.contains('/'),
+            "extended SQLite filename must use backslashes: {rendered}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sqlite_long_path_database_bootstraps_reopens_writes_reads_and_opens_readonly() {
+        let temp = tempfile::tempdir().expect("create long-path SQLite test directory");
+        let directory = long_sqlite_test_directory(temp.path(), 260);
+        let db_path = directory.join("libra.db");
+        let db_path_text = db_path.to_str().expect("UTF-8 long SQLite path");
+
+        let writer = create_database_for_role(db_path_text, DatabaseRole::Repository)
+            .await
+            .expect("bootstrap SQLite database beyond MAX_PATH");
+        writer
+            .execute_unprepared("PRAGMA journal_mode = WAL")
+            .await
+            .expect("enable WAL on long-path database");
+        writer
+            .execute_unprepared("CREATE TABLE long_path_probe (value TEXT NOT NULL)")
+            .await
+            .expect("create long-path probe table");
+        writer
+            .execute_unprepared("INSERT INTO long_path_probe (value) VALUES ('persisted')")
+            .await
+            .expect("write long-path probe row");
+
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        assert!(
+            wal_path.is_file(),
+            "SQLite WAL sidecar must exist for long-path database: {}",
+            wal_path.display()
+        );
+        assert!(
+            shm_path.is_file(),
+            "SQLite SHM sidecar must exist for long-path database: {}",
+            shm_path.display()
+        );
+        writer
+            .close()
+            .await
+            .expect("cleanly close initial long-path SQLite connection");
+
+        let reopened = establish_connection_for_role(db_path_text, DatabaseRole::Repository)
+            .await
+            .expect("reopen SQLite database beyond MAX_PATH");
+        let row = reopened
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT value FROM long_path_probe LIMIT 1",
+            ))
+            .await
+            .expect("read long-path probe row")
+            .expect("long-path probe row exists");
+        let value: String = row
+            .try_get_by_index(0)
+            .expect("decode long-path probe value");
+        assert_eq!(value, "persisted");
+        reopened
+            .close()
+            .await
+            .expect("cleanly close reopened long-path SQLite connection");
+
+        let readonly = schema::open_readonly_connection_for_role(
+            &db_path,
+            Duration::from_secs(5),
+            DatabaseRole::Repository,
+        )
+        .await
+        .expect("open long-path SQLite database read-only");
+        let row = readonly
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "SELECT value FROM long_path_probe LIMIT 1",
+            ))
+            .await
+            .expect("read long-path probe row read-only")
+            .expect("long-path probe row exists read-only");
+        let value: String = row
+            .try_get_by_index(0)
+            .expect("decode read-only long-path probe value");
+        assert_eq!(value, "persisted");
+        readonly
+            .close()
+            .await
+            .expect("cleanly close read-only long-path SQLite connection");
     }
 }

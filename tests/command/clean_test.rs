@@ -2547,3 +2547,117 @@ fn test_clean_rejects_symlink_parent_and_escape_without_removing_outside_target(
         "external target behind symlink must remain completely intact"
     );
 }
+
+#[cfg(windows)]
+fn run_clean_cli_with_external_home(
+    repo: &Path,
+    home: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    fs::create_dir_all(home.join(".config")).expect("create isolated home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command
+        .args(args)
+        .current_dir(repo)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LIBRA_TEST", "1")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1")
+        .env_remove("RUST_LOG")
+        .env_remove("LIBRA_LOG");
+    command
+        .output()
+        .expect("execute libra clean fixture command")
+}
+
+#[cfg(windows)]
+#[test]
+fn clean_force_directory_preserves_tracked_case_aliases_and_removes_untracked_siblings() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_cli_success(
+        &run_clean_cli_with_external_home(&repo, &home, &["init"]),
+        "init case-alias repo",
+    );
+    assert_cli_success(
+        &run_clean_cli_with_external_home(
+            &repo,
+            &home,
+            &["config", "user.name", "Case Alias Tester"],
+        ),
+        "configure user.name",
+    );
+    assert_cli_success(
+        &run_clean_cli_with_external_home(
+            &repo,
+            &home,
+            &["config", "user.email", "case-alias@example.test"],
+        ),
+        "configure user.email",
+    );
+    assert_cli_success(
+        &run_clean_cli_with_external_home(&repo, &home, &["config", "core.ignorecase", "true"]),
+        "enable core.ignorecase",
+    );
+
+    fs::write(repo.join("README.md"), "tracked root\n").unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/File.txt"), "tracked nested\n").unwrap();
+    assert_cli_success(
+        &run_clean_cli_with_external_home(&repo, &home, &["add", "README.md", "sub/File.txt"]),
+        "add tracked case-alias fixtures",
+    );
+    assert_cli_success(
+        &run_clean_cli_with_external_home(&repo, &home, &["commit", "--no-verify", "-m", "base"]),
+        "commit tracked case-alias fixtures",
+    );
+
+    // NTFS treats case-only renames as no-ops unless the old name is moved aside first.
+    fs::rename(repo.join("README.md"), repo.join("README.case-tmp")).unwrap();
+    fs::rename(repo.join("README.case-tmp"), repo.join("readme.md")).unwrap();
+    fs::rename(repo.join("sub/File.txt"), repo.join("sub/File.case-tmp")).unwrap();
+    fs::rename(repo.join("sub/File.case-tmp"), repo.join("sub/file.txt")).unwrap();
+    fs::rename(repo.join("sub"), repo.join("sub.case-tmp")).unwrap();
+    fs::rename(repo.join("sub.case-tmp"), repo.join("Sub")).unwrap();
+    fs::write(repo.join("Sub/untracked.txt"), "untracked\n").unwrap();
+
+    assert_cli_success(
+        &run_clean_cli_with_external_home(&repo, &home, &["clean", "-f", "-d"]),
+        "clean -fd with tracked case aliases",
+    );
+
+    assert_eq!(
+        fs::read(repo.join("readme.md")).unwrap(),
+        b"tracked root\n",
+        "README.md case alias must survive clean -fd"
+    );
+    assert_eq!(
+        fs::read(repo.join("Sub/file.txt")).unwrap(),
+        b"tracked nested\n",
+        "sub/File.txt case alias must survive clean -fd"
+    );
+    assert!(
+        !repo.join("Sub/untracked.txt").exists(),
+        "genuinely untracked sibling must still be removed"
+    );
+    assert!(
+        fs::read_dir(&repo)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name() == std::ffi::OsStr::new("readme.md")),
+        "renamed README.md casing must remain on disk"
+    );
+    assert!(
+        fs::read_dir(repo.join("Sub"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name() == std::ffi::OsStr::new("file.txt")),
+        "renamed Sub/file.txt casing must remain on disk"
+    );
+}

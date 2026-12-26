@@ -157,8 +157,9 @@ async fn connect_sqlite_capture(
 ) -> StorageResult<DatabaseConnection> {
     crate::utils::util::check_protected_repository_path(db_path)
         .map_err(|err| StorageBackendError::io("open sqlite capture database", err))?;
-    let filename = std::path::absolute(db_path)
+    let absolute = std::path::absolute(db_path)
         .map_err(|err| StorageBackendError::io("resolve sqlite capture path", err))?;
+    let filename = crate::internal::db::sqlite_filename_for_path(&absolute);
     if filename.to_str().is_none() {
         return Err(StorageBackendError::BackendInternal {
             detail: "sqlite capture database path is not valid UTF-8".to_string(),
