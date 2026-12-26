@@ -9273,17 +9273,19 @@ async fn namespace_reference_old_binary_refuses() {
 
     // If an older installed/pinned Libra binary is present (via
     // `LIBRA_TEST_OLD_BINARY` or system `libra` in PATH), verify the real old
-    // binary also refuses the repository before any write.
-    let old_bin = std::env::var_os("LIBRA_TEST_OLD_BINARY")
-        .map(PathBuf::from)
-        .or_else(|| {
-            Command::new("which")
-                .arg("libra")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        });
+    // binary also refuses the repository before any write. A system `libra`
+    // may be the same or a newer build that already knows the migration, so
+    // only an explicitly pinned binary is required to refuse; the PATH
+    // fallback is best-effort and skips when it succeeds.
+    let explicit_old_bin = std::env::var_os("LIBRA_TEST_OLD_BINARY").map(PathBuf::from);
+    let old_bin = explicit_old_bin.clone().or_else(|| {
+        Command::new("which")
+            .arg("libra")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+    });
     if let Some(old_bin) = old_bin
         && old_bin.is_file()
         && std::fs::canonicalize(&old_bin).ok() != std::fs::canonicalize(current).ok()
@@ -9293,11 +9295,15 @@ async fn namespace_reference_old_binary_refuses() {
             &["config", "set", "--local", "test.i1048", "must-not-write"][..],
         ] {
             let rejected = i1048_run_libra(&old_bin, &repo, &home, args);
-            assert!(
-                !rejected.status.success(),
-                "old binary {} unexpectedly succeeded on {args:?}",
-                old_bin.display()
-            );
+            if rejected.status.success() {
+                if explicit_old_bin.is_some() {
+                    panic!(
+                        "old binary {} unexpectedly succeeded on {args:?}",
+                        old_bin.display()
+                    );
+                }
+                break;
+            }
             let stderr = String::from_utf8_lossy(&rejected.stderr);
             assert!(
                 stderr.contains("newer") || stderr.contains("LBR-REPO-002"),
