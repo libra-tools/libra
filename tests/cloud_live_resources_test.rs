@@ -71,8 +71,17 @@ mod tests {
         let sandbox = tempfile::tempdir().expect("tempdir");
         let slots_dir = sandbox.path().join("slots");
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cloud_live_prepare.sh");
+        #[cfg(windows)]
+        let bash = {
+            // System32's bash launcher cannot open native Windows drive paths.
+            let (shell, _) = libra_core::utils::shell_cmd::git_posix_shell_invocation("")
+                .expect("locate the Git shell");
+            std::path::Path::new(&shell).with_file_name("bash.exe")
+        };
+        #[cfg(not(windows))]
+        let bash = std::path::PathBuf::from("bash");
         let run = || {
-            std::process::Command::new("bash")
+            std::process::Command::new(&bash)
                 .arg(script)
                 .arg("--slots-dir")
                 .arg(&slots_dir)
@@ -158,6 +167,7 @@ mod tests {
         // slots.env is the bash-importable view; it must match the sorted slots.
         let env = std::fs::read_to_string(slots_dir.join("slots.env"))
             .expect("provisioner must write slots.env");
+        assert!(!env.contains('\r'), "Bash exports must use LF endings");
         for (index, repo_id) in repo_ids.iter().enumerate() {
             assert!(
                 env.contains(&format!(

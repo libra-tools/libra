@@ -96,8 +96,8 @@ manifest = {
     "writer_slots": slots,
 }
 
-# Env file (bash-importable).
-with open(os.path.join(slots_dir, "slots.env"), "w") as f:
+# Bash retains a CR in the exported value if Windows Python writes CRLF.
+with open(os.path.join(slots_dir, "slots.env"), "w", newline="\n") as f:
     for i, s in enumerate(slots):
         f.write(f"export LIBRA_CLOUD_LIVE_SLOT_{i}_REPO_ID={s['repo_id']}\n")
         f.write(f"export LIBRA_CLOUD_LIVE_SLOT_{i}_R2_PREFIX={s['r2_prefix']}\n")
