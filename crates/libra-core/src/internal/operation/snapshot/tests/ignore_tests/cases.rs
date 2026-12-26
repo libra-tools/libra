@@ -30,6 +30,8 @@ pub(super) async fn run(name: &str) {
             cache::invalid_utf8(true).await
         }
         "listing_consumes_original_deadline_before_ignore_lookup" => shared_deadline(),
+        "hash_deadline_leaves_partial_scan" => incomplete_hash(true).await,
+        "unfinished_hash_before_deadline_is_a_worker_error" => incomplete_hash(false).await,
         "late_epoch_isolation" => super::epoch::run(),
         #[cfg(unix)]
         "raw_cache_lock_isolation" => cache_lock::run().await,
@@ -135,6 +137,24 @@ async fn regular() {
         .await
         .expect("ordinary capture");
     assert_eq!(outcome.snapshot.completeness, Completeness::Full);
+}
+
+async fn incomplete_hash(expire: bool) {
+    let fixture = Fixture::open();
+    write_payloads(&fixture);
+    ready();
+    let deadline = Instant::now() + Duration::from_secs(if expire { 2 } else { 30 });
+    listing::interrupt_next_hash(expire.then_some(deadline));
+    let scan = fixture.snapshotter.scan_working_copy_until(deadline).await;
+    assert_eq!(fixture.snapshotter.scan_hash_submission_count(), 1);
+    if expire {
+        let partial = scan.expect("a hash deadline leaves a partial snapshot");
+        assert_eq!(partial.completeness, Completeness::Partial);
+        assert!(partial.tracked.is_empty() && partial.untracked.is_empty());
+        assert_eq!(partial.bytes, 0);
+    } else {
+        assert!(matches!(scan, Err(super::super::ScanError::Worker(_))));
+    }
 }
 
 fn shared_deadline() {
