@@ -118,8 +118,14 @@ pub async fn execute_safe(args: HydrateArgs, output: &OutputConfig) -> CliResult
         CliError::fatal(format!("failed to load tree {}: {e}", commit.tree_id))
             .with_stable_code(StableErrorCode::RepoStateInvalid)
     })?;
-    let tree_map: std::collections::HashMap<String, (ObjectHash, TreeItemMode)> = tree
-        .get_plain_items_with_mode()?
+    let workdir = util::working_dir();
+    let tree_items = tree.get_plain_items_with_mode()?;
+    let tree_guard_keys: Vec<String> = tree_items
+        .iter()
+        .map(|(path, _, _)| path.to_string_lossy().into_owned())
+        .collect();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &tree_guard_keys).await?;
+    let tree_map: std::collections::HashMap<String, (ObjectHash, TreeItemMode)> = tree_items
         .into_iter()
         .map(|(p, oid, mode)| (p.to_string_lossy().replace('\\', "/"), (oid, mode)))
         .collect();
@@ -165,7 +171,8 @@ pub async fn execute_safe(args: HydrateArgs, output: &OutputConfig) -> CliResult
     })?;
     let sparse_active = sparse.is_active() && !args.ignore_sparse;
 
-    let workdir = util::working_dir();
+    let target_keys: Vec<&str> = targets.iter().map(String::as_str).collect();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &target_keys).await?;
     let storage = ClientStorage::try_init(path::objects())?;
 
     // §C.4.3 AntiRoot: an obliterated object must never be re-materialized.

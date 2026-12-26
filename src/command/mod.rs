@@ -175,6 +175,7 @@ pub(crate) mod status_untracked_paths;
 pub mod switch;
 pub mod ui;
 pub mod upgrade;
+pub(crate) mod worktree_rollback;
 pub mod write_tree;
 
 use std::{

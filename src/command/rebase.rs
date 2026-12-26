@@ -1504,11 +1504,12 @@ async fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseErro
     rebuild_index_from_tree(&current_tree, &mut index, "")
         .map_err(|error| RebaseError::IndexRebuild(error.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
-    crate::utils::index_tx::publish(&index, &index_file)
-        .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
         .await
-        .map_err(|error| RebaseError::WorkdirReset(error.to_string()))
+        .map_err(|error| RebaseError::WorkdirReset(error.to_string()))?;
+    crate::utils::index_tx::publish(&index, &index_file)
+        .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
+    Ok(())
 }
 
 fn editor_error_to_cli(error: editor::EditorError) -> CliError {
@@ -5230,7 +5231,7 @@ async fn run_rebase_start(
             .map_err(RebaseError::IndexRebuild)?;
         crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
         rebase_worktree_guard_structured(&index, "fast-forward rebase").await?;
-        // The worktree is materialized AFTER the ref and index move below, so
+        // The worktree is materialized AFTER the ref move below, so
         // anything that materialization would refuse has to be caught here —
         // otherwise the branch ends up ahead of the working tree. Most visibly:
         // a submodule directory the upstream tree no longer declares
@@ -5380,11 +5381,11 @@ async fn run_rebase_start(
             }
         }
 
-        crate::utils::index_tx::publish(&index, &index_file)
-            .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
         reset_workdir_tracked_only(&current_index, &index)
             .await
             .map_err(RebaseError::WorkdirReset)?;
+        crate::utils::index_tx::publish(&index, &index_file)
+            .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
         run_advisory_repo_hook(
             RepoHook::PostCheckout,
             &[
@@ -7554,11 +7555,11 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
     rebuild_index_from_tree(&current_tree, &mut index, "")
         .map_err(|e| RebaseError::IndexRebuild(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
-    crate::utils::index_tx::publish(&index, &index_file)
-        .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
         .await
         .map_err(|e| RebaseError::WorkdirReset(e.to_string()))?;
+    crate::utils::index_tx::publish(&index, &index_file)
+        .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
 
     finish_replay_or_drive(
         &mut state,
@@ -7686,9 +7687,10 @@ fn prepare_rebase_workdir_target(workdir: &Path, path: &Path) -> Result<PathBuf,
         for component in parent.components() {
             cursor.push(component);
             if let Ok(meta) = fs::symlink_metadata(&cursor)
-                && !meta.file_type().is_dir()
+                && (!meta.file_type().is_dir()
+                    || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta))
             {
-                fs::remove_file(&cursor).map_err(|error| {
+                crate::utils::worktree_blob::remove_worktree_entry(&cursor).map_err(|error| {
                     format!(
                         "failed to replace blocking non-directory ancestor {}: {error}",
                         cursor.display()
@@ -7750,7 +7752,7 @@ fn write_workdir_symlink(workdir: &Path, path: &Path, target: &[u8]) -> Result<(
 
     let file_path = prepare_rebase_workdir_target(workdir, path)?;
     if fs::symlink_metadata(&file_path).is_ok() {
-        fs::remove_file(&file_path)
+        crate::utils::worktree_blob::remove_worktree_entry(&file_path)
             .map_err(|error| format!("failed to replace {}: {error}", file_path.display()))?;
     }
     std::os::unix::fs::symlink(
@@ -8513,6 +8515,15 @@ async fn rebase_worktree_guard_structured(
         });
     }
 
+    let guard_paths: Vec<String> = new_index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    libra_core::utils::path_ntfs::guard_worktree_paths(&util::working_dir(), &guard_paths)
+        .await
+        .map_err(|error| RebaseError::WorkdirReset(error.to_string()))?;
+
     Ok(())
 }
 
@@ -8571,10 +8582,12 @@ fn flatten_tree_for_favor_merge(
         format!("failed to load tree {tree_id} during rebase strategy-option merge: {error}")
     })?;
     for item in &tree.tree_items {
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name)
+            .map_err(|violation| format!("unsafe tree entry name {:?}: {violation}", item.name))?;
         let path = if prefix.as_os_str().is_empty() {
             PathBuf::from(&item.name)
         } else {
-            prefix.join(&item.name)
+            PathBuf::from(format!("{}/{}", prefix.display(), item.name))
         };
         match item.mode {
             TreeItemMode::Tree => {
@@ -9026,15 +9039,15 @@ async fn restore_replay_index_and_workdir(
         ));
     }
     crate::utils::index_ext::preserve_skip_worktree_from(current_index, &mut index);
-    if let Err(e) = crate::utils::index_tx::publish(&index, index_file) {
-        return Err(ReplayResult::internal(
-            ReplayErrorKind::IndexSave,
-            e.to_string(),
-        ));
-    }
     if let Err(e) = reset_workdir_tracked_only(current_index, &index).await {
         return Err(ReplayResult::internal(
             ReplayErrorKind::WorkdirReset,
+            e.to_string(),
+        ));
+    }
+    if let Err(e) = crate::utils::index_tx::publish(&index, index_file) {
+        return Err(ReplayResult::internal(
+            ReplayErrorKind::IndexSave,
             e.to_string(),
         ));
     }
@@ -9395,7 +9408,28 @@ async fn reset_workdir_tracked_only(
             conflict.display()
         ));
     }
-    let new_tracked_paths: HashSet<_> = new_index.tracked_files().into_iter().collect();
+
+    let mut guard_paths: Vec<String> = Vec::new();
+    for stage in 0u8..=3 {
+        guard_paths.extend(
+            current_index
+                .tracked_entries(stage)
+                .into_iter()
+                .map(|entry| entry.name.clone()),
+        );
+    }
+    guard_paths.extend(
+        new_index
+            .tracked_entries(0)
+            .into_iter()
+            .map(|entry| entry.name.clone()),
+    );
+    libra_core::utils::path_ntfs::guard_worktree_paths(&workdir, &guard_paths)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let new_files = new_index.tracked_files();
+    let new_tracked_paths: HashSet<_> = new_files.iter().cloned().collect();
 
     let mut dropped: Vec<PathBuf> = current_index
         .tracked_files()
@@ -9411,59 +9445,81 @@ async fn reset_workdir_tracked_only(
             .cmp(&a.components().count())
             .then_with(|| a.cmp(b))
     });
-    for path_buf in dropped {
-        // A submodule directory is not Libra's to unlink, and a gitlink can
-        // only leave the index through a decision the ADR-MG-01 guard has
-        // already refused.
-        if current_index
-            .get(path_to_index_key(&path_buf)?.as_ref(), 0)
-            .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
-        {
-            continue;
-        }
-        let full_path = workdir.join(&path_buf);
-        // Use `symlink_metadata` (not `exists()`), which does not follow
-        // symlinks and therefore also detects dangling symlinks that would
-        // otherwise block a symlink->directory transition.
-        if let Ok(meta) = fs::symlink_metadata(&full_path) {
-            if meta.file_type().is_dir() {
-                fs::remove_dir(&full_path).map_err(|e| e.to_string())?;
-            } else {
-                fs::remove_file(&full_path).map_err(|e| e.to_string())?;
-            }
-            let mut cursor = full_path.parent();
-            while let Some(parent) = cursor {
-                if parent == workdir || !parent.starts_with(&workdir) {
-                    break;
-                }
-                if fs::remove_dir(parent).is_err() {
-                    break;
-                }
-                cursor = parent.parent();
-            }
-        }
-    }
+    let rollback = crate::command::worktree_rollback::WorktreeRollback::capture(
+        &workdir,
+        dropped.iter().chain(new_files.iter()),
+    )
+    .map_err(|error| format!("failed to snapshot worktree before rebase: {error}"))?;
 
-    for path_buf in new_index.tracked_files() {
-        let path_str = path_to_index_key(&path_buf)?;
-        if let Some(entry) = new_index.get(path_str.as_ref(), 0) {
-            // Pass-through gitlink: nothing to materialize in the working tree.
-            if entry.mode & 0o170000 == 0o160000 {
+    let apply_result: Result<(), String> = async {
+        for path_buf in &dropped {
+            // A submodule directory is not Libra's to unlink, and a gitlink can
+            // only leave the index through a decision the ADR-MG-01 guard has
+            // already refused.
+            if current_index
+                .get(path_to_index_key(path_buf)?.as_ref(), 0)
+                .is_some_and(|entry| entry.mode & 0o170000 == 0o160000)
+            {
                 continue;
             }
-            let mode = index_mode_to_tree_item_mode(entry.mode)?;
-            write_rebase_workdir_entry(
-                &workdir,
-                &path_buf,
-                merge::MergeTreeEntry {
-                    hash: entry.hash,
-                    mode,
-                },
-            )
-            .await?;
+            let full_path = workdir.join(path_buf);
+            // Use `symlink_metadata` (not `exists()`), which does not follow
+            // symlinks and therefore also detects dangling symlinks that would
+            // otherwise block a symlink->directory transition.
+            if let Ok(meta) = fs::symlink_metadata(&full_path) {
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                {
+                    fs::remove_dir(&full_path).map_err(|e| e.to_string())?;
+                } else {
+                    crate::utils::worktree_blob::remove_worktree_entry(&full_path)
+                        .map_err(|e| e.to_string())?;
+                }
+                let mut cursor = full_path.parent();
+                while let Some(parent) = cursor {
+                    if parent == workdir || !parent.starts_with(&workdir) {
+                        break;
+                    }
+                    if fs::remove_dir(parent).is_err() {
+                        break;
+                    }
+                    cursor = parent.parent();
+                }
+            }
         }
-    }
 
+        for path_buf in &new_files {
+            let path_str = path_to_index_key(path_buf)?;
+            if let Some(entry) = new_index.get(path_str.as_ref(), 0) {
+                // Pass-through gitlink: nothing to materialize in the working tree.
+                if entry.mode & 0o170000 == 0o160000 {
+                    continue;
+                }
+                let mode = index_mode_to_tree_item_mode(entry.mode)?;
+                write_rebase_workdir_entry(
+                    &workdir,
+                    path_buf,
+                    merge::MergeTreeEntry {
+                        hash: entry.hash,
+                        mode,
+                    },
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = apply_result {
+        return match rollback.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{error}; rollback after failed rebase write also failed: {rollback_error}"
+            )),
+        };
+    }
     Ok(())
 }
 
@@ -9499,6 +9555,8 @@ fn rebuild_index_from_tree(
     prefix: &str,
 ) -> Result<(), String> {
     for item in &tree.tree_items {
+        libra_core::utils::path_ntfs::validate_tree_entry_name(&item.name)
+            .map_err(|violation| format!("unsafe tree entry name {:?}: {violation}", item.name))?;
         let full_path = if prefix.is_empty() {
             item.name.clone()
         } else {
