@@ -21,10 +21,15 @@
 //! matrix and PII detection are Phase 3 work — see
 //! `docs/development/commands/_general.md` section 8.
 
+#[doc(hidden)]
+pub mod streaming;
+
 use std::sync::Arc;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use once_cell::sync::Lazy;
 use regex::bytes::Regex;
+use regex_syntax::hir::{Hir, HirKind};
 use serde::{Deserialize, Serialize};
 
 /// Maximum detailed rule-hit samples retained in one redaction report.
@@ -34,6 +39,7 @@ use serde::{Deserialize, Serialize};
 /// unbounded allocation and checkpoint blob.  Counts remain exact while this
 /// bounded prefix provides enough detail to diagnose the rules involved.
 pub const MAX_REDACTION_MATCH_SAMPLES: usize = 256;
+const PREFIX_SCAN_CHUNK: usize = 64 * 1024;
 
 /// Bytes that have passed through a [`Redactor`].
 ///
@@ -177,6 +183,149 @@ const DEFAULT_RULE_INIT_FAILURE_PLACEHOLDER: &[u8] = b"<REDACTED:default-rule-in
 #[derive(Debug, Clone)]
 pub struct Redactor {
     rules: RedactionRuleSet,
+    prefilter: Option<&'static PrefixFilter>,
+}
+
+#[derive(Debug)]
+struct PrefixFilter {
+    matcher: AhoCorasick,
+    rule_indices: Vec<usize>,
+    covered: Vec<bool>,
+    overlap: usize,
+    absence_survives_placeholder: Vec<bool>,
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
+}
+
+impl PrefixFilter {
+    fn for_rules(rules: &[RedactionRule]) -> Option<Self> {
+        let mut literals = Vec::new();
+        let mut rule_indices = Vec::new();
+        let mut covered = vec![false; rules.len()];
+        let mut delimiter_bounded = vec![false; rules.len()];
+        for (index, rule) in rules.iter().enumerate() {
+            let Ok(hir) = regex_syntax::ParserBuilder::new()
+                .utf8(false)
+                .build()
+                .parse(rule.regex.as_str())
+            else {
+                continue;
+            };
+            let mut prefixes = Vec::new();
+            if required_start_literals(&hir, &mut prefixes) {
+                covered[index] = true;
+                delimiter_bounded[index] = cannot_consume_placeholder_delimiters(&hir);
+                rule_indices.extend(std::iter::repeat_n(index, prefixes.len()));
+                literals.extend(prefixes.into_iter().map(<[u8]>::to_vec));
+            }
+        }
+        let overlap = literals.iter().map(Vec::len).max()?.saturating_sub(1);
+        // A literal without either delimiter cannot cross a replacement's
+        // boundary. For prefixes inside a placeholder, require a delimiter-
+        // bounded validator and prove that it cannot match that placeholder.
+        // All alternative prefixes must qualify for a rule's negative cache.
+        let mut absence_survives_placeholder = covered.clone();
+        for (literal, &index) in literals.iter().zip(&rule_indices) {
+            if literal.contains(&b'<')
+                || literal.contains(&b'>')
+                || rules.iter().any(|replacement_rule| {
+                    let placeholder = format!("<REDACTED:{}>", replacement_rule.id);
+                    placeholder
+                        .as_bytes()
+                        .windows(literal.len())
+                        .any(|w| w == literal)
+                        && (!delimiter_bounded[index]
+                            || rules[index].regex.is_match(placeholder.as_bytes()))
+                })
+            {
+                absence_survives_placeholder[index] = false;
+            }
+        }
+        let matcher = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::DFA))
+            .build(literals)
+            .ok()?;
+        Some(Self {
+            matcher,
+            rule_indices,
+            covered,
+            overlap,
+            absence_survives_placeholder,
+            #[cfg(test)]
+            scans: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn earliest_candidates(&self, input: &[u8]) -> Vec<Option<usize>> {
+        #[cfg(test)]
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.earliest_candidates_in_chunks(input, PREFIX_SCAN_CHUNK)
+    }
+
+    fn earliest_candidates_in_chunks(&self, input: &[u8], chunk_size: usize) -> Vec<Option<usize>> {
+        let mut candidates = vec![None; self.covered.len()];
+        // Keep all overlapping prefixes, including identical prefixes owned
+        // by different rules. A leftmost/non-overlapping search can hide one.
+        for (index, chunk) in input.chunks(chunk_size).enumerate() {
+            let start = index * chunk_size;
+            let end = (start + chunk.len())
+                .saturating_add(self.overlap)
+                .min(input.len());
+            for hit in self.matcher.find_overlapping_iter(&input[start..end]) {
+                if hit.start() < chunk.len() {
+                    let offset = start + hit.start();
+                    let slot = &mut candidates[self.rule_indices[hit.pattern().as_usize()]];
+                    *slot = Some(slot.map_or(offset, |old: usize| old.min(offset)));
+                }
+            }
+        }
+        candidates
+    }
+}
+
+// If a regex cannot consume either delimiter, a match introduced inside a
+// placeholder cannot extend into the surrounding transcript. Assertions have
+// their original context because every possible match is strictly interior.
+fn cannot_consume_placeholder_delimiters(hir: &Hir) -> bool {
+    use regex_syntax::hir::Class;
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => true,
+        HirKind::Literal(literal) => !literal.0.contains(&b'<') && !literal.0.contains(&b'>'),
+        HirKind::Class(Class::Bytes(class)) => class
+            .iter()
+            .all(|range| b"<>".iter().all(|&c| c < range.start() || c > range.end())),
+        HirKind::Class(Class::Unicode(class)) => class.iter().all(|range| {
+            ['<', '>']
+                .iter()
+                .all(|&c| c < range.start() || c > range.end())
+        }),
+        HirKind::Capture(capture) => cannot_consume_placeholder_delimiters(&capture.sub),
+        HirKind::Repetition(repetition) => cannot_consume_placeholder_delimiters(&repetition.sub),
+        HirKind::Concat(parts) | HirKind::Alternation(parts) => {
+            parts.iter().all(cannot_consume_placeholder_delimiters)
+        }
+    }
+}
+
+// Only certify literals starting at the first consumed byte. Unknown forms
+// (including case-folded classes) keep the original regex path.
+fn required_start_literals<'a>(hir: &'a Hir, literals: &mut Vec<&'a [u8]>) -> bool {
+    match hir.kind() {
+        HirKind::Literal(literal) if !literal.0.is_empty() => {
+            literals.push(&literal.0);
+            true
+        }
+        HirKind::Capture(capture) => required_start_literals(&capture.sub, literals),
+        HirKind::Concat(parts) => parts
+            .iter()
+            .find(|part| !matches!(part.kind(), HirKind::Look(_) | HirKind::Empty))
+            .is_some_and(|part| required_start_literals(part, literals)),
+        HirKind::Alternation(parts) => parts
+            .iter()
+            .all(|part| required_start_literals(part, literals)),
+        _ => false,
+    }
 }
 
 /// Limits used only by the deadline-bound helper path.  The normal in-process
@@ -212,8 +361,22 @@ fn bounded_next_redaction_capacity(
 impl Redactor {
     /// Build a redactor with the v1 default rule set.
     pub fn new_default() -> Self {
+        Self::with_default_prefilter(
+            std::env::var_os("LIBRA_EXPERIMENTAL_REDACTION_PREFILTER")
+                .is_some_and(|value| value == "1"),
+        )
+    }
+
+    /// Build the default redactor with explicit control of the experimental
+    /// prefix filter. The regex rules and report format are identical.
+    pub fn with_default_prefilter(enabled: bool) -> Self {
         Self {
             rules: (*DEFAULT_RULES).clone(),
+            prefilter: if enabled {
+                DEFAULT_PREFIX_FILTER.as_ref()
+            } else {
+                None
+            },
         }
     }
 
@@ -221,6 +384,7 @@ impl Redactor {
     pub fn with_rules(rules: Vec<RedactionRule>) -> Self {
         Self {
             rules: RedactionRuleSet::Compiled(Arc::new(rules)),
+            prefilter: None,
         }
     }
 
@@ -312,7 +476,15 @@ impl Redactor {
             ..Default::default()
         };
 
-        for rule in rules.iter() {
+        // Outer None means unknown, Some(None) means proven absent. Positive
+        // offsets are invalidated after edits; certified negative results can
+        // survive without scanning a large transcript again.
+        let mut candidates: Vec<Option<Option<usize>>> = if self.prefilter.is_some() {
+            vec![None; rules.len()]
+        } else {
+            Vec::new()
+        };
+        for (index, rule) in rules.iter().enumerate() {
             // Re-scan after each rule because earlier replacements can shift
             // byte offsets. The cost is bounded — typical transcripts are
             // <16 MiB and the rule set is small.
@@ -330,14 +502,42 @@ impl Redactor {
             // a second full-capacity buffer for those passes; besides saving
             // work, this preserves the helper's two-buffer memory bound after
             // an earlier replacement expanded the current output.
-            let has_match = rule
-                .regex
-                .find_iter(&buffer)
-                .any(|matched| !buffer[matched.start()..matched.end()].starts_with(b"<REDACTED:"));
-            if !has_match {
+            let start = if let Some(filter) = self.prefilter.filter(|f| f.covered[index]) {
+                if candidates[index].is_none() {
+                    for (slot, found) in candidates
+                        .iter_mut()
+                        .zip(filter.earliest_candidates(&buffer))
+                    {
+                        *slot = Some(found);
+                    }
+                }
+                let Some(start) = candidates[index].flatten() else {
+                    output = buffer;
+                    continue;
+                };
+                Some(start)
+            } else {
+                None
+            };
+            let mut regex_matches = rule.regex.find_iter(&buffer);
+            let mut next_start = start;
+            let mut hits = std::iter::from_fn(|| {
+                if start.is_some() {
+                    // find_at sees the original bytes before the prefix, so
+                    // assertions (for example Unicode word boundaries) hold.
+                    // A certified prefix also guarantees non-empty matches.
+                    let hit = rule.regex.find_at(&buffer, next_start?)?;
+                    next_start = Some(hit.end());
+                    Some(hit)
+                } else {
+                    regex_matches.next()
+                }
+            })
+            .filter(|hit| !buffer[hit.start()..hit.end()].starts_with(b"<REDACTED:"));
+            let Some(first) = hits.next() else {
                 output = buffer;
                 continue;
-            }
+            };
 
             let next_capacity = match limits {
                 Some(limits) => bounded_next_redaction_capacity(limits, buffer_capacity)
@@ -363,15 +563,9 @@ impl Redactor {
             let placeholder = format!("<REDACTED:{}>", rule.id);
             let placeholder_bytes = placeholder.as_bytes();
 
-            for m in rule.regex.find_iter(&buffer) {
+            for m in std::iter::once(first).chain(hits) {
                 let start = m.start();
                 let end = m.end();
-                // Skip already-redacted spans so re-running the same rule is
-                // idempotent and rules don't recursively eat each other's
-                // placeholders.
-                if buffer[start..end].starts_with(b"<REDACTED:") {
-                    continue;
-                }
                 if !extend_redacted_with_limit(
                     &mut new_output,
                     &buffer[last_end..start],
@@ -403,6 +597,19 @@ impl Redactor {
                 return Err(RedactionLimitExceeded { bytes_scanned });
             }
             output = new_output;
+            // Replacements shift positive offsets. A negative result remains
+            // valid only when no prefix can occur inside or across a generated
+            // placeholder. Uncertified rules retain the full regex path.
+            if let Some(filter) = self.prefilter {
+                for (slot, &preserved) in candidates
+                    .iter_mut()
+                    .zip(&filter.absence_survives_placeholder)
+                {
+                    if !preserved || *slot != Some(None) {
+                        *slot = None;
+                    }
+                }
+            }
         }
 
         Ok((RedactedBytes::new_unchecked(output), report))
@@ -447,144 +654,84 @@ pub trait RedactedSink {
 /// Default rule set. Conservative on purpose — false positives on
 /// transcripts are very expensive (they make sessions unreadable) so each
 /// rule below is anchored to a high-signal prefix.
-static DEFAULT_RULES: Lazy<RedactionRuleSet> = Lazy::new(|| {
-    let raw: &[(&'static str, &'static str)] = &[
-        // AWS access keys: the `AKIA` / `ASIA` / `AGPA` family.
-        (
-            "aws-access-key-id",
-            r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[0-9A-Z]{16}\b",
-        ),
-        // GitHub PATs and OAuth tokens.
-        (
-            "github-token",
-            r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{36,251}\b",
-        ),
-        // GitHub fine-grained PATs (`github_pat_…`).
+static DEFAULT_PREFIX_FILTER: Lazy<Option<PrefixFilter>> = Lazy::new(|| match &*DEFAULT_RULES {
+    RedactionRuleSet::Compiled(rules) => PrefixFilter::for_rules(rules),
+    RedactionRuleSet::FailClosed => None,
+});
+
+mod defaults;
+use defaults::DEFAULT_RULE_PATTERNS;
+
+#[cfg(test)]
+pub(crate) fn positive_examples() -> [(&'static str, String); 26] {
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    [
+        ("aws-access-key-id", format!("AKIA{}", "A".repeat(16))),
+        ("github-token", format!("ghp_{}", "A".repeat(36))),
         (
             "github-fine-grained-pat",
-            r"\bgithub_pat_[0-9A-Za-z_]{20,}\b",
+            format!("github_pat_{}", "A".repeat(20)),
         ),
-        // AWS secret access key — appears next to `aws_secret_access_key`,
-        // `secret_access_key`, or as the second half of `access_key:secret`
-        // pairs. Keyed off the `aws_secret_access_key=…` / similar literal
-        // because a bare 40-char base64 string is far too noisy to redact
-        // unconditionally.
         (
             "aws-secret-access-key",
-            r"(?i)(?:aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key)\s*[:=]\s*[A-Za-z0-9/+=]{40}",
+            format!("aws_secret_access_key = {}", "A".repeat(40)),
         ),
-        // Slack bot/user/legacy tokens.
-        ("slack-token", r"\bxox[abprs]-[0-9A-Za-z-]{10,72}\b"),
-        // Google API keys.
-        ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-        // Anthropic API keys (`sk-ant-…`). MUST come BEFORE the bare
-        // `sk-…` OpenAI rule below — the OpenAI pattern is a strict
-        // superset of the Anthropic shape (both start `sk-`), so without
-        // this earlier rule Anthropic keys would be silently mistagged
-        // as `openai-api-key`.
-        ("anthropic-api-key", r"\bsk-ant-[0-9A-Za-z_-]{20,}\b"),
-        // OpenAI API keys (current "sk-..." family — both legacy and project keys).
-        ("openai-api-key", r"\bsk-[0-9A-Za-z_-]{20,}\b"),
-        // Generic JWTs (header.payload.signature).
+        ("slack-token", format!("xoxb-{}", "a".repeat(20))),
+        ("google-api-key", format!("AIza{}", "A".repeat(35))),
+        ("anthropic-api-key", format!("sk-ant-{}", "A".repeat(24))),
+        ("openai-api-key", format!("sk-{}", "A".repeat(24))),
         (
             "jwt",
-            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            format!(
+                "eyJ{}.{}.{}",
+                "a".repeat(12),
+                "b".repeat(12),
+                "c".repeat(12)
+            ),
         ),
-        // Postgres / MySQL connection URIs with embedded credentials.
         (
             "credential-uri",
-            r"(?i)\b(?:postgres|postgresql|mysql|mongodb|redis|amqp|amqps)://[^\s/@:]+:[^\s/@]+@[^\s]+",
+            "postgres://alice:secret@db.example/app".to_string(),
         ),
-        // Google service-account JSON `private_key` field. JSON pretty-
-        // printers escape the BEGIN/END markers; this rule catches both the
-        // raw and the JSON-escaped forms by anchoring on `\"private_key\"`.
-        // MUST come BEFORE the bare `private-key-pem` rule below — the
-        // bare PEM rule matches the inner armoured key first otherwise,
-        // which produces `<REDACTED:private-key-pem>` for the inner span
-        // and never gives this more-specific JSON-aware rule a chance.
         (
             "google-service-account-private-key",
-            r#""private_key"\s*:\s*"-----BEGIN [^"]*PRIVATE KEY-----[\s\S]*?-----END [^"]*PRIVATE KEY-----[^"]*""#,
+            format!("\"private_key\":\"{begin}\\nbody\\n{end}\\n\""),
         ),
-        // Private-key PEM headers — match the marker, not the body, so the
-        // replacement collapses the entire armoured key into a placeholder.
-        (
-            "private-key-pem",
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        ),
-        // Stripe live + test secrets (rk_, sk_, pk_ — pk is publishable but
-        // still high-signal in transcripts).
-        (
-            "stripe-key",
-            r"\b(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{20,}\b",
-        ),
-        // Twilio Account SID. The `AC`/`SK` prefix plus 32 hex is the
-        // documented format. The 32-hex-only Auth Token is intentionally
-        // NOT matched here — bare hex strings of that length are too noisy
-        // to redact unconditionally without a keyword anchor.
-        ("twilio-account-sid", r"\b(?:AC|SK)[0-9a-fA-F]{32}\b"),
-        // SendGrid API keys (`SG.<24>.<43>`).
+        ("private-key-pem", format!("{begin}\nbody\n{end}")),
+        ("stripe-key", format!("sk_live_{}", "A".repeat(24))),
+        ("twilio-account-sid", format!("AC{}", "a".repeat(32))),
         (
             "sendgrid-api-key",
-            r"\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{30,}\b",
+            format!("SG.{}.{}", "a".repeat(24), "b".repeat(43)),
         ),
-        // Mailgun keys (`key-<hex>` legacy style and the new `key-…`).
-        ("mailgun-api-key", r"\bkey-[0-9a-fA-F]{32}\b"),
-        // npm automation tokens — both legacy `npm_…` and `npm-…` shapes.
-        ("npm-token", r"\bnpm_[0-9A-Za-z]{32,}\b"),
-        // PyPI upload tokens (`pypi-…`).
-        ("pypi-token", r"\bpypi-[A-Za-z0-9_-]{32,}\b"),
-        // GitLab personal/access tokens — `glpat-` prefix is the modern PAT
-        // shape; older deploy tokens follow `gldt-`.
-        ("gitlab-pat", r"\b(?:glpat|gldt)-[0-9A-Za-z_-]{20,}\b"),
-        // Atlassian API tokens commonly start with `ATATT`. Conservative
-        // length bound to dodge stray words.
-        ("atlassian-api-token", r"\bATATT[0-9A-Za-z_-]{32,}\b"),
-        // Cloudflare API tokens — opaque random strings; we anchor off the
-        // common `Bearer <40 char>` shape inside `Authorization` headers
-        // because a bare token is too noisy to redact unconditionally.
+        ("mailgun-api-key", format!("key-{}", "a".repeat(32))),
+        ("npm-token", format!("npm_{}", "A".repeat(32))),
+        ("pypi-token", format!("pypi-{}", "A".repeat(32))),
+        ("gitlab-pat", format!("glpat-{}", "A".repeat(24))),
+        ("atlassian-api-token", format!("ATATT{}", "A".repeat(32))),
         (
             "cloudflare-bearer",
-            r"(?i)Authorization:\s*Bearer\s+[A-Za-z0-9_-]{40}\b",
+            format!("Authorization: Bearer {}", "A".repeat(40)),
         ),
-        // (`google-service-account-private-key` rule lives earlier, ahead
-        // of the bare `private-key-pem` rule, so the JSON wrapper takes
-        // precedence over the inner armoured key. Don't add a second copy
-        // here.)
-        // (Heroku API keys are UUID-shaped — too generic to redact safely
-        // without a lookaround. The `regex` crate does not support
-        // lookahead/lookbehind, so a naive `(?=heroku)` pattern would
-        // poison `DEFAULT_RULES` on first use. Skipped intentionally.)
-        // Hugging Face hub tokens (`hf_…`).
-        ("huggingface-token", r"\bhf_[A-Za-z0-9]{32,}\b"),
-        // DigitalOcean PATs (`dop_v1_…`).
-        ("digitalocean-pat", r"\bdop_v1_[A-Za-z0-9]{40,}\b"),
-        // Telegram bot tokens — `<numeric>:<35 alnum>`. We don't anchor on
-        // a leading `\b` because tokens commonly appear as URL substrings
-        // like `https://api.telegram.org/bot<token>/getMe`, where there
-        // is no word boundary between `bot` and the digits. The character
-        // class `[A-Za-z0-9_-]` is greedy so it stops naturally at the
-        // first non-class character (e.g. `/`).
-        ("telegram-bot-token", r"\d{8,11}:[A-Za-z0-9_-]{30,}"),
-        // Discord bot tokens — three dot-separated base64ish parts.
+        ("huggingface-token", format!("hf_{}", "A".repeat(32))),
+        ("digitalocean-pat", format!("dop_v1_{}", "A".repeat(40))),
+        ("telegram-bot-token", format!("12345678:{}", "A".repeat(32))),
         (
             "discord-bot-token",
-            r"\b[MN][A-Za-z\d]{23}\.[\w-]{6}\.[\w-]{27,}\b",
+            format!("{}.{}.{}", "M".repeat(24), "A".repeat(6), "a".repeat(29)),
         ),
-        // High-entropy `password` / `secret_key` literals in shell-style
-        // env files. Bound is 32+ chars rather than 16 to dodge benign
-        // 16-char tokens that show up in test fixtures, UUID-like names,
-        // and DB connection-pool defaults — Codex Phase 3 review flagged
-        // the previous {16,} as too aggressive.
         (
             "env-password-assignment",
-            r#"(?i)(?:password|passwd|secret_key|api_secret)\s*[:=]\s*['"]?[A-Za-z0-9._/+=-]{32,}['"]?"#,
+            format!("password='{}'", "a".repeat(36)),
         ),
-    ];
+    ]
+}
 
+static DEFAULT_RULES: Lazy<RedactionRuleSet> = Lazy::new(|| {
     // A malformed future literal must fail closed rather than poison this
     // process-wide Lazy (or let raw transcript bytes reach a durable sink).
-    compile_redaction_rule_set(raw).unwrap_or(RedactionRuleSet::FailClosed)
+    compile_redaction_rule_set(DEFAULT_RULE_PATTERNS).unwrap_or(RedactionRuleSet::FailClosed)
 });
 
 /// Whether an identifier may appear in a durable import redaction report.
@@ -645,6 +792,183 @@ fn redact_limit_fail_closed(input_len: usize) -> (RedactedBytes, RedactionReport
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_prefix_can_be_rejected_by_a_delimiter_bounded_validator() {
+        let rules = [
+            ("first", "SECRET"),
+            ("sid", "AC[0-9]{32}"),
+            ("unbounded", "AC[^ ]{32}"),
+        ]
+        .into_iter()
+        .map(|(id, pattern)| RedactionRule {
+            id,
+            regex: Regex::new(pattern).unwrap(),
+            replacement: id,
+        })
+        .collect::<Vec<_>>();
+        let filter = PrefixFilter::for_rules(&rules).unwrap();
+        // REDACTED contains AC, but cannot contain a 32-digit suffix. The
+        // negated class in the other rule could consume '>' and source bytes.
+        assert!(filter.absence_survives_placeholder[1]);
+        assert!(!filter.absence_survives_placeholder[2]);
+    }
+
+    #[test]
+    fn proven_absence_avoids_rescanning_after_a_replacement() {
+        let rules = [("first", "SECRET"), ("absent", "MISSING")]
+            .into_iter()
+            .map(|(id, pattern)| RedactionRule {
+                id,
+                regex: Regex::new(pattern).unwrap(),
+                replacement: id,
+            })
+            .collect::<Vec<_>>();
+        let filter = Box::leak(Box::new(PrefixFilter::for_rules(&rules).unwrap()));
+        let fast = Redactor {
+            rules: RedactionRuleSet::Compiled(Arc::new(rules.clone())),
+            prefilter: Some(filter),
+        };
+        let legacy = Redactor::with_rules(rules);
+        let input = b"SECRET ordinary output SECRET";
+        assert_eq!(fast.redact(input), legacy.redact(input));
+        assert_eq!(filter.scans.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn placeholder_created_prefixes_are_revalidated() {
+        let secret = Regex::new("SECRET").unwrap();
+        for pattern in ["REDACTED:first", "x<REDACTED", ">y", "first>y"] {
+            let rules = vec![
+                RedactionRule {
+                    id: "first",
+                    regex: secret.clone(),
+                    replacement: "unused",
+                },
+                RedactionRule {
+                    id: "probe",
+                    regex: Regex::new(pattern).unwrap(),
+                    replacement: "unused",
+                },
+            ];
+            let filter = Box::leak(Box::new(PrefixFilter::for_rules(&rules).unwrap()));
+            let fast = Redactor {
+                rules: RedactionRuleSet::Compiled(Arc::new(rules.clone())),
+                prefilter: Some(filter),
+            };
+            let legacy = Redactor::with_rules(rules);
+            let result = fast.redact(b"xSECRETy");
+            assert_eq!(result, legacy.redact(b"xSECRETy"), "{pattern}");
+            assert_eq!(result.1.match_count(), 2, "must exercise a new match");
+        }
+    }
+
+    #[test]
+    fn cached_absence_preserves_sequential_replacement_semantics() {
+        // Later rules can see text introduced by an earlier placeholder,
+        // including literals spanning either delimiter. Never cache those
+        // negatives, and never reuse positive offsets after a length change.
+        let rules = vec![
+            ("first", "SECRET"),
+            ("inside", "REDACTED:first"),
+            ("left", "x<REDACTED"),
+            ("right", ">y"),
+            ("shifted", "LATER"),
+            ("absent", "NEVER_PRESENT"),
+        ]
+        .into_iter()
+        .map(|(id, pattern)| RedactionRule {
+            id,
+            regex: Regex::new(pattern).unwrap(),
+            replacement: id,
+        })
+        .collect::<Vec<_>>();
+        let filter = Box::leak(Box::new(PrefixFilter::for_rules(&rules).unwrap()));
+        assert!(!filter.absence_survives_placeholder[1]);
+        assert!(!filter.absence_survives_placeholder[2]);
+        assert!(!filter.absence_survives_placeholder[3]);
+        assert!(filter.absence_survives_placeholder[5]);
+        let legacy = Redactor::with_rules(rules.clone());
+        let fast = Redactor {
+            rules: RedactionRuleSet::Compiled(Arc::new(rules)),
+            prefilter: Some(filter),
+        };
+        for input in [
+            b"xSECRET y LATER".as_slice(),
+            b"SECRET>y LATER SECRET",
+            b"xSECRET LATER SECRET LATER",
+            b"\xffSECRET\x00LATER\xfe",
+        ] {
+            assert_eq!(fast.redact(input), legacy.redact(input));
+        }
+    }
+
+    #[test]
+    fn absence_proof_covers_every_alternative_and_placeholder() {
+        let rules = vec![
+            RedactionRule {
+                id: "generated",
+                regex: Regex::new("SECRET").unwrap(),
+                replacement: "unused",
+            },
+            RedactionRule {
+                id: "alternatives",
+                regex: Regex::new("ABSENT|generated").unwrap(),
+                replacement: "unused",
+            },
+        ];
+        let filter = Box::leak(Box::new(PrefixFilter::for_rules(&rules).unwrap()));
+        assert!(!filter.absence_survives_placeholder[1]);
+        let fast = Redactor {
+            rules: RedactionRuleSet::Compiled(Arc::new(rules.clone())),
+            prefilter: Some(filter),
+        };
+        let legacy = Redactor::with_rules(rules);
+        assert_eq!(fast.redact(b"SECRET"), legacy.redact(b"SECRET"));
+    }
+
+    #[test]
+    fn prefix_filter_preserves_priority_boundaries_and_reports() {
+        let fast = Redactor::with_default_prefilter(true);
+        assert!(fast.prefilter.is_some());
+        let fallback = Redactor {
+            rules: fast.rules.clone(),
+            prefilter: None,
+        };
+        for input in [
+            "普通开发记录",
+            "前缀ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "sk-ant-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ sk-abcdefghijklmnopqrstuvwxyz",
+            "-----BEGIN PRIVATE KEY-----\nNOT A REAL KEY\n-----END PRIVATE KEY-----",
+            "Authorization:\nBearer fakefakefakefakefakefakefakefakefakefake",
+            "sk-xxxxx ghp_invalid 123456789:syntheticabcdefghijklmnopqrstuvwxyz",
+        ] {
+            assert_eq!(
+                fast.redact(input.as_bytes()),
+                fallback.redact(input.as_bytes())
+            );
+        }
+        let malformed_utf8 = b"\xff ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \xfe";
+        assert_eq!(fast.redact(malformed_utf8), fallback.redact(malformed_utf8));
+
+        let filter = fast.prefilter.unwrap();
+        let text =
+            "前缀 sk-ant-abcdefghijklmnopqrstuvwxyz ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let expected = filter.earliest_candidates(text.as_bytes());
+        assert!(expected.iter().flatten().count() >= 2);
+        for chunk_size in 1..=text.len() {
+            assert_eq!(
+                filter.earliest_candidates_in_chunks(text.as_bytes(), chunk_size),
+                expected,
+            );
+        }
+
+        let mut split = vec![b' '; PREFIX_SCAN_CHUNK - 2];
+        split.extend_from_slice(b"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let redacted = fast.redact(&split);
+        assert_eq!(redacted, fallback.redact(&split));
+        assert_eq!(redacted.1.match_count(), 1);
+    }
 
     fn redact_str(redactor: &Redactor, input: &str) -> (String, RedactionReport) {
         let (bytes, report) = redactor.redact(input.as_bytes());
@@ -1120,6 +1444,28 @@ mod tests {
     }
 
     #[test]
+    fn json_private_key_redaction_keeps_record_boundaries_and_escaped_quotes() {
+        let redactor = Redactor::new_default();
+        let begin = "-----BEGIN RSA PRIVATE KEY-----";
+        let end = "-----END RSA PRIVATE KEY-----";
+        let field = format!(r#""private_key":"{begin}body \"quoted\" tail{end}""#);
+        let input = format!("{{{field},\"ordinary\":1}}\n{{{field},\"ordinary\":2}}");
+        let (output, report) = redactor.redact(input.as_bytes());
+        let text = String::from_utf8(output.into_inner()).unwrap();
+        assert_eq!(report.match_count(), 2);
+        assert!(
+            report
+                .matches
+                .iter()
+                .all(|sample| sample.rule_id == "google-service-account-private-key")
+        );
+        assert_eq!(report.matches[0].end, 1 + field.len());
+        assert!(text.contains("\"ordinary\":1"));
+        assert!(text.contains("\"ordinary\":2"));
+        assert!(!text.contains("body"));
+    }
+
+    #[test]
     fn redacts_telegram_bot_token() {
         let r = Redactor::new_default();
         let token = "1234567890:AAEhBP0av28aaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1247,7 +1593,10 @@ mod tests {
             compile_redaction_rule_set(&[("valid", r"harmless"), ("invalid", r"(?=unsupported)")])
                 .unwrap_or(RedactionRuleSet::FailClosed);
         assert!(matches!(rules, RedactionRuleSet::FailClosed));
-        let redactor = Redactor { rules };
+        let redactor = Redactor {
+            rules,
+            prefilter: None,
+        };
         let secret = "harmless never-persist-this-secret";
         let (output, report) = redact_str(&redactor, secret);
 

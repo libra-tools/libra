@@ -57,6 +57,87 @@ impl Drop for TestHomeGuard {
     }
 }
 
+#[test]
+fn hook_field_filter_keeps_all_default_hits() {
+    use crate::observed_agents::redaction::{Redactor, positive_examples};
+    for (id, sample) in positive_examples() {
+        assert!(!hook_field_proven_clean(sample.as_bytes()), "{id}");
+        assert!(
+            !hook_field_proven_clean(format!("中文 {sample} 结束").as_bytes()),
+            "{id}"
+        );
+    }
+    let oracle = Redactor::new_default();
+    for value in [
+        "MySQL://x:y@z".to_owned(),
+        format!("PASSWORD={}", "a".repeat(32)),
+        format!("sk-{}", "b".repeat(20)),
+    ] {
+        assert!(!oracle.redact(value.as_bytes()).1.matches.is_empty());
+        assert!(!hook_field_proven_clean(value.as_bytes()));
+    }
+    assert!(hook_field_proven_clean(br#"{"command":"ls"}"#));
+    assert!(hook_field_proven_clean(b""));
+    assert!(!hook_field_proven_clean(&[b'a'; 4097]));
+}
+
+#[test]
+fn hook_field_report_matches_ordered_engine_for_text_and_json() {
+    use crate::observed_agents::{RedactionReport, Redactor};
+    let secret = format!("ghp_{}", "a".repeat(36));
+    let mut event = LifecycleEvent {
+        kind: LifecycleEventKind::ToolUse,
+        session_id: "test".into(),
+        timestamp: Utc::now(),
+        session_ref: Some("ref".into()),
+        prompt: Some("简短".into()),
+        assistant_message: Some(format!("token {secret}")),
+        model: Some(json!("model")),
+        source: Some(json!("origin")),
+        tool_name: Some("Bash".into()),
+        tool_input: Some(json!({"command":"ls"})),
+        tool_response: Some(json!({"value":secret})),
+    };
+    let oracle = Redactor::new_default();
+    let mut expected = RedactionReport::default();
+    let mut reference = |input: &[u8]| {
+        let (output, report) = oracle.redact(input);
+        expected.bytes_scanned += report.bytes_scanned;
+        expected.bytes_redacted += report.bytes_redacted;
+        expected.matches.extend(report.matches);
+        output.into_inner()
+    };
+    let text = [
+        event.prompt.as_ref().unwrap(),
+        event.assistant_message.as_ref().unwrap(),
+    ]
+    .map(|t| String::from_utf8(reference(t.as_bytes())).unwrap());
+    let values = [
+        event.tool_input.as_ref().unwrap(),
+        event.tool_response.as_ref().unwrap(),
+    ]
+    .map(|v| {
+        serde_json::from_slice::<serde_json::Value>(&reference(&serde_json::to_vec(v).unwrap()))
+            .unwrap()
+    });
+    assert_eq!(expected.matches.len(), 2);
+    assert_eq!(redact_lifecycle_event(&mut event), expected);
+    assert_eq!(
+        [event.prompt.unwrap(), event.assistant_message.unwrap()],
+        text
+    );
+    assert_eq!(
+        [event.tool_input.unwrap(), event.tool_response.unwrap()],
+        values
+    );
+    assert!(
+        event.model.is_none()
+            && event.source.is_none()
+            && event.tool_name.is_none()
+            && event.session_ref.is_none()
+    );
+}
+
 fn redacted_fixture(value: &str) -> crate::internal::ai::observed_agents::RedactedBytes {
     crate::internal::ai::observed_agents::Redactor::new_default()
         .redact(value.as_bytes())

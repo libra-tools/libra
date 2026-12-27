@@ -16,7 +16,13 @@ test-live-agent = ["libra-core/test-live-agent"]
 # Never alters production behavior, fault hooks, or batch constants.
 test-support = []
 
+[build-dependencies]
+regex = "1.12.3"
+regex-syntax = "0.8.11"
+
 [dependencies]
+aho-corasick = "1.1.4"
+regex-syntax = "0.8.11"
 libra-core = { path = "../libra-core", default-features = false }
 anyhow = "1.0.102"
 async-trait = "0.1.89"

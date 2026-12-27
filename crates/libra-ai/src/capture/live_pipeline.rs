@@ -2368,19 +2368,42 @@ async fn discover_subagents(
     }
 }
 
+// This negative check is valid only for the unmodified input. Any possible
+// match goes through the entire ordered rule set, including replacements
+// that could introduce a match for a later rule.
+fn hook_field_proven_clean(bytes: &[u8]) -> bool {
+    const REQUIREMENTS: &[(usize, u128)] =
+        include!(concat!(env!("OUT_DIR"), "/hook_requirements.rs"));
+    if bytes.len() > 4096 || REQUIREMENTS.is_empty() {
+        return false;
+    }
+    let present = bytes
+        .iter()
+        .filter(|b| b.is_ascii())
+        .fold(0u128, |mask, &b| mask | (1u128 << b));
+    REQUIREMENTS
+        .iter()
+        .all(|&(width, required)| bytes.len() < width || present & required != required)
+}
+
 fn redact_lifecycle_event(
     event: &mut LifecycleEvent,
 ) -> crate::internal::ai::observed_agents::RedactionReport {
     use crate::internal::ai::observed_agents::{RedactionMatch, Redactor};
 
-    let redactor = Redactor::new_default();
+    let redactor = std::cell::LazyCell::new(Redactor::new_default);
     let mut all_matches: Vec<RedactionMatch> = Vec::new();
     let mut bytes_scanned: usize = 0;
     let mut bytes_redacted: usize = 0;
     let mut dropped_matches: usize = 0;
     let mut redact_string = |value: &mut Option<String>| {
         if let Some(text) = value.take() {
-            let (redacted, report) = redactor.redact(text.as_bytes());
+            if hook_field_proven_clean(text.as_bytes()) {
+                bytes_scanned += text.len();
+                *value = Some(text);
+                return;
+            }
+            let (redacted, report) = redactor.redact_owned(text.into_bytes());
             *value = Some(String::from_utf8_lossy(redacted.bytes()).into_owned());
             bytes_scanned += report.bytes_scanned;
             bytes_redacted += report.bytes_redacted;
@@ -2398,7 +2421,12 @@ fn redact_lifecycle_event(
             let Ok(serialized) = serde_json::to_vec(&inner) else {
                 return;
             };
-            let (redacted, report) = redactor.redact(&serialized);
+            if hook_field_proven_clean(&serialized) {
+                bytes_scanned += serialized.len();
+                *value = serde_json::from_slice(&serialized).ok();
+                return;
+            }
+            let (redacted, report) = redactor.redact_owned(serialized);
             *value = serde_json::from_slice(redacted.bytes()).ok();
             bytes_scanned += report.bytes_scanned;
             bytes_redacted += report.bytes_redacted;

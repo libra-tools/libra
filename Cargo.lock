@@ -6397,6 +6397,7 @@ dependencies = [
 name = "libra-ai"
 version = "0.30.812"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "axum",
@@ -6419,6 +6420,7 @@ dependencies = [
  "portable-pty",
  "redb",
  "regex",
+ "regex-syntax",
  "reqwest 0.13.5",
  "ring",
  "sea-orm",
