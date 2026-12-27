@@ -10,7 +10,28 @@ use super::*;
 // Helper: create a repo with multiple commits and return the tmp dir
 // ---------------------------------------------------------------------------
 
+fn cached_format_patch_fixture(
+    name: &str,
+    inputs: &[&[u8]],
+    build: impl Fn() -> tempfile::TempDir,
+) -> tempfile::TempDir {
+    let mut sources = Vec::with_capacity(inputs.len() + 1);
+    sources.push(include_bytes!("format_patch_test.rs").as_slice());
+    sources.extend_from_slice(inputs);
+    fixture_cache::fixture(
+        name,
+        &sources,
+        libra::storage::backend::StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
 fn repo_with_commits(num: usize) -> tempfile::TempDir {
+    let name = format!("format-patch-commits-{num}");
+    cached_format_patch_fixture(&name, &[], || build_repo_with_commits(num))
+}
+
+fn build_repo_with_commits(num: usize) -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     for i in 1..=num {
         let file = format!("file{i}.txt");
@@ -25,6 +46,13 @@ fn repo_with_commits(num: usize) -> tempfile::TempDir {
 }
 
 fn repo_with_patch_subjects(subjects: &[&str]) -> tempfile::TempDir {
+    let inputs: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    cached_format_patch_fixture("format-patch-subjects", &inputs, || {
+        build_repo_with_patch_subjects(subjects)
+    })
+}
+
+fn build_repo_with_patch_subjects(subjects: &[&str]) -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     for (index, subject) in subjects.iter().enumerate() {
         let file = format!("patch-{index}.txt");
@@ -573,7 +601,7 @@ fn json_output_includes_cover_letter_record() {
 
 #[test]
 fn subject_header_sanitizes_control_characters() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("header.txt"), "header\n").unwrap();
     run_libra_command(&["add", "header.txt"], repo.path());
     let commit = run_libra_command(
@@ -711,7 +739,7 @@ fn in_reply_to_applies_to_first_patch() {
 
 #[test]
 fn keep_subject_retains_bracket_prefix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("test.txt"), "data\n").unwrap();
     run_libra_command(&["add", "test.txt"], repo.path());
     run_libra_command(
@@ -781,7 +809,7 @@ fn no_stat_suppresses_diffstat() {
 
 #[test]
 fn empty_range_succeeds_with_no_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     // An empty range yields no patches, which Git treats as success with no
     // output rather than an error (issues/529 scenario 1).
     let output = run_libra_command(&["format-patch", "HEAD..HEAD"], repo.path());
@@ -808,7 +836,7 @@ fn not_in_repo_reports_error() {
 
 #[test]
 fn invalid_revision_reports_error() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["format-patch", "nonexistent-branch..HEAD"], repo.path());
     assert!(!output.status.success(), "invalid revision should fail");
 }
@@ -845,7 +873,7 @@ fn start_number_offsets_file_names() {
 
 #[test]
 fn merge_commits_are_skipped() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     // Create a branch with its own commit, then merge it
     fs::write(repo.path().join("main.txt"), "main\n").unwrap();
     run_libra_command(&["add", "main.txt"], repo.path());
@@ -1111,7 +1139,7 @@ fn signature_file_sets_the_footer() {
 
 #[test]
 fn encode_email_headers_q_encodes_nonascii_subject() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("f.txt"), "x\n").unwrap();
     run_libra_command(&["add", "f.txt"], repo.path());
     run_libra_command(&["commit", "-m", "café résumé", "--no-verify"], repo.path());
@@ -1182,7 +1210,7 @@ fn encode_email_headers_q_encodes_nonascii_subject() {
 
 #[test]
 fn encode_email_headers_splits_long_words_under_75_chars() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("g.txt"), "x\n").unwrap();
     run_libra_command(&["add", "g.txt"], repo.path());
     // A long non-ASCII subject forces the Q-encoding across multiple words.
@@ -1347,7 +1375,7 @@ fn recipient_headers_to_and_cc() {
 
 #[test]
 fn from_header_rewrites_author() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // A second commit authored by someone other than the committer.
     fs::write(p.join("x.txt"), "x\n").unwrap();
@@ -1501,7 +1529,7 @@ fn base_multi_file_prerequisite_patch_id_matches_git() {
     // patch-id combiner (byte-wise add-with-carry, NOT XOR). The patch-id is
     // derived purely from the diff content, so the expected value is the one
     // `git patch-id --stable` produces for the same change (a->A, b->B).
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f1"), "a\n").unwrap();
     fs::write(p.join("f2"), "b\n").unwrap();
@@ -1532,7 +1560,7 @@ fn base_prerequisites_skip_merge_commits() {
     // base -> main2 -> merge(feat) -> tip. With base at the root and the series =
     // tip, the prerequisites are main2 + feat — the MERGE commit is skipped, like
     // git's non-merge (`max_parents = 1`) prerequisite walk.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f"), "1\n").unwrap();
     run_libra_command(&["add", "f"], p);
@@ -2397,7 +2425,7 @@ fn empty_series_succeeds_silently() {
     }
 
     // A repository without commits is still fatal, like Git.
-    let empty = create_committed_repo_via_cli();
+    let empty = fixture_cache::committed_repo();
     let unborn = tempfile::tempdir().unwrap();
     run_libra_command(&["init"], unborn.path());
     let output = run_libra_command(&["format-patch", "--stdout"], unborn.path());
@@ -2705,29 +2733,31 @@ fn fp03_cancelled_rfc_with_k() {
 // ---------------------------------------------------------------------------
 
 fn repo_with_pure_rename() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
-    fs::write(
-        repo.path().join("lorem"),
-        "lorem\nipsum\ndolor\nsit\namet\n",
-    )
-    .unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "lorem"], repo.path()),
-        "add lorem",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
-        "commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["mv", "lorem", "ipsum"], repo.path()),
-        "mv lorem ipsum",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "rename", "--no-verify"], repo.path()),
-        "commit rename",
-    );
-    repo
+    cached_format_patch_fixture("format-patch-pure-rename", &[], || {
+        let repo = create_committed_repo_via_cli();
+        fs::write(
+            repo.path().join("lorem"),
+            "lorem\nipsum\ndolor\nsit\namet\n",
+        )
+        .unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "lorem"], repo.path()),
+            "add lorem",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
+            "commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["mv", "lorem", "ipsum"], repo.path()),
+            "mv lorem ipsum",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "rename", "--no-verify"], repo.path()),
+            "commit rename",
+        );
+        repo
+    })
 }
 
 fn patch_body(stdout: &str) -> String {
@@ -2791,7 +2821,7 @@ fn stat_block_matches_libra_diff_stat() {
 
 #[test]
 fn partial_rename_is_detected_by_default() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let original: String = (1..=10).map(|n| format!("line{n}\n")).collect();
     fs::write(repo.path().join("alpha"), &original).unwrap();
     assert_cli_success(
@@ -2849,6 +2879,15 @@ fn diff_renames_false_disables_detection() {
 // ---------------------------------------------------------------------------
 
 fn repo_with_renamed_file(partial: bool) -> tempfile::TempDir {
+    let name = if partial {
+        "format-patch-renamed-partial"
+    } else {
+        "format-patch-renamed-exact"
+    };
+    cached_format_patch_fixture(name, &[], || build_repo_with_renamed_file(partial))
+}
+
+fn build_repo_with_renamed_file(partial: bool) -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     let body: String = (1..=20).map(|n| format!("line{n}\n")).collect();
     fs::write(repo.path().join("file"), &body).unwrap();
@@ -2960,12 +2999,14 @@ fn fp06_bare_m_before_revision() {
 }
 
 fn repo_with_rename_branch() -> tempfile::TempDir {
-    let repo = repo_with_renamed_file(false);
-    assert_cli_success(
-        &run_libra_command(&["branch", "lorem", "HEAD~1"], repo.path()),
-        "branch lorem",
-    );
-    repo
+    cached_format_patch_fixture("format-patch-rename-branch", &[], || {
+        let repo = build_repo_with_renamed_file(false);
+        assert_cli_success(
+            &run_libra_command(&["branch", "lorem", "HEAD~1"], repo.path()),
+            "branch lorem",
+        );
+        repo
+    })
 }
 
 refusal_gates_with_exit!(
@@ -2980,32 +3021,34 @@ refusal_gates_with_exit!(
 // ---------------------------------------------------------------------------
 
 fn repo_with_body_and_change() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("file.txt"), "one\ntwo\n").unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "file.txt"], repo.path()),
-        "add one",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["commit", "-m", "numstat base", "--no-verify"],
-            repo.path(),
-        ),
-        "commit base",
-    );
-    fs::write(repo.path().join("file.txt"), "one\ntwo\nthree\n").unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "file.txt"], repo.path()),
-        "add two",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["commit", "-m", "numstat change\n\nbody line", "--no-verify"],
-            repo.path(),
-        ),
-        "commit change",
-    );
-    repo
+    cached_format_patch_fixture("format-patch-body-and-change", &[], || {
+        let repo = create_committed_repo_via_cli();
+        fs::write(repo.path().join("file.txt"), "one\ntwo\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "file.txt"], repo.path()),
+            "add one",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", "numstat base", "--no-verify"],
+                repo.path(),
+            ),
+            "commit base",
+        );
+        fs::write(repo.path().join("file.txt"), "one\ntwo\nthree\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "file.txt"], repo.path()),
+            "add two",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", "numstat change\n\nbody line", "--no-verify"],
+                repo.path(),
+            ),
+            "commit change",
+        );
+        repo
+    })
 }
 
 fn body_section(stdout: &str) -> String {
@@ -3122,7 +3165,7 @@ fn numstat_lives_in_the_attach_text_part() {
 fn unified_context_lines() {
     use std::process::Command;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let body: String = (1..=20).map(|n| format!("{n}\n")).collect();
     fs::write(p.join("f.txt"), &body).unwrap();
@@ -3280,7 +3323,7 @@ fn cover_letter_mime_on_demand() {
     }
 
     // AC1: an all-ASCII series emits no cover-letter MIME headers.
-    let ascii = create_committed_repo_via_cli();
+    let ascii = fixture_cache::committed_repo();
     commit_file(ascii.path(), "a.txt", "a\n", "ascii one");
     commit_file(ascii.path(), "b.txt", "b\n", "ascii two");
     let out = run_libra_command(
@@ -3298,7 +3341,7 @@ fn cover_letter_mime_on_demand() {
     assert!(!cover.contains("MIME-Version"), "AC1 ASCII cover: {cover}");
 
     // AC2: only the second commit's committer name is non-ASCII.
-    let mixed = create_committed_repo_via_cli();
+    let mixed = fixture_cache::committed_repo();
     commit_file(mixed.path(), "a.txt", "a\n", "first");
     fs::write(mixed.path().join("b.txt"), "b\n").unwrap();
     assert_cli_success(
@@ -3437,7 +3480,7 @@ fn mbox_envelope_fixed_2001_timestamp() {
     );
 
     // AC4: the fixed-envelope mbox splits and applies with `libra am`.
-    let receiver = create_committed_repo_via_cli();
+    let receiver = fixture_cache::committed_repo();
     let applied = run_libra_command_with_stdin(&["am", "-"], receiver.path(), &mbox);
     assert_cli_success(&applied, "AC4 libra am");
     let subjects = String::from_utf8_lossy(
@@ -3454,7 +3497,7 @@ fn mbox_envelope_fixed_2001_timestamp() {
 /// invalid filter is refused with `LBR-CLI-002` and no stdout.
 #[test]
 fn diff_filter() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for (name, body) in [("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")] {
         fs::write(p.join(name), body).unwrap();
@@ -3516,7 +3559,7 @@ fn diff_filter() {
 /// revision parsing; bare `--from` uses the execution committer identity.
 #[test]
 fn from_invalid_ident_rejected() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "set", "user.name", "Bob"], p),
@@ -3627,7 +3670,7 @@ fn from_invalid_ident_rejected() {
 fn format_from_and_no_from() {
     use std::process::Command;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let lp = repo.path();
     fs::write(lp.join("f.txt"), "f\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add");
@@ -3776,7 +3819,7 @@ fn format_from_and_no_from() {
 fn from_and_no_from_override_config() {
     use std::process::Command;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let lp = repo.path();
     fs::write(lp.join("f.txt"), "f\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add");
@@ -4391,7 +4434,7 @@ fn format_cover_letter_auto_config() {
 /// placeholder stays in the `Subject:` header only (#905).
 #[test]
 fn cover_letter_body_template_matches_git() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("second.txt"), "second\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "second.txt"], p), "add");
@@ -4780,7 +4823,7 @@ fn rename_options_and_cover_inherit() {
 fn cover_letter_write_failure_leaves_no_partial_output() {
     use std::collections::BTreeSet;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("second.txt"), "second\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "second.txt"], p), "add");
@@ -5259,7 +5302,7 @@ fn thread_shallow_and_deep() {
 fn format_thread_default_off() {
     use std::process::Command;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let lp = repo.path();
     for i in 1..=2 {
         fs::write(lp.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -7238,7 +7281,7 @@ fn cover_letter_branch_description() {
 /// identity, not the patch author (#891).
 #[test]
 fn cover_letter_default_from_identity() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("second"), "second\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "second"], p), "add");
@@ -7489,7 +7532,7 @@ fn cover_from_description() {
 /// default mode, and is overridden by the CLI (#906).
 #[test]
 fn format_cover_from_description_config() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=2 {
         fs::write(p.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -7638,7 +7681,7 @@ fn format_cover_from_description_config() {
 /// revision behaviour (#895).
 #[test]
 fn attach_custom_boundary() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=2 {
         fs::write(p.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -7698,7 +7741,7 @@ fn attach_custom_boundary() {
 /// FPG-38: `format.attach` boundary/empty semantics and `--no-attach` (#912).
 #[test]
 fn format_attach_config() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("extra"), "extra\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "extra"], p), "add");
@@ -8033,7 +8076,7 @@ fn interdiff_single_patch_placement() {
 fn reroll_filename_prefix() {
     use std::{collections::BTreeSet, process::Command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=2 {
         fs::write(p.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -8199,7 +8242,7 @@ fn reroll_filename_prefix() {
 /// --quiet/--json/--stdout) (#901).
 #[test]
 fn generated_paths_on_stdout() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=2 {
         fs::write(p.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -8441,7 +8484,7 @@ fn reroll_non_integer() {
 /// generic `Interdiff:` title (#903).
 #[test]
 fn reroll_non_integer_subjects() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=2 {
         fs::write(p.join(format!("extra{i}")), format!("x{i}\n")).unwrap();
@@ -9005,27 +9048,29 @@ fn fp04_n_prefix_then_rfc() {
 // ---------------------------------------------------------------------------
 
 fn fp13_fixture_s() -> tempfile::TempDir {
-    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
-    fs::write(repo.path().join("subject.txt"), "subject\n").unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "subject.txt"], repo.path()),
-        "add subject",
-    );
-    let env = [
-        ("GIT_AUTHOR_NAME", "A U Thor"),
-        ("GIT_AUTHOR_EMAIL", "author@example.com"),
-        ("GIT_COMMITTER_NAME", "A U Thor"),
-        ("GIT_COMMITTER_EMAIL", "author@example.com"),
-    ];
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &["commit", "-m", "This is a subject", "--no-verify"],
-            repo.path(),
-            &env,
-        ),
-        "commit subject",
-    );
-    repo
+    cached_format_patch_fixture("format-patch-fp13-s", &[], || {
+        let repo = build_repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+        fs::write(repo.path().join("subject.txt"), "subject\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "subject.txt"], repo.path()),
+            "add subject",
+        );
+        let env = [
+            ("GIT_AUTHOR_NAME", "A U Thor"),
+            ("GIT_AUTHOR_EMAIL", "author@example.com"),
+            ("GIT_COMMITTER_NAME", "A U Thor"),
+            ("GIT_COMMITTER_EMAIL", "author@example.com"),
+        ];
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", "This is a subject", "--no-verify"],
+                repo.path(),
+                &env,
+            ),
+            "commit subject",
+        );
+        repo
+    })
 }
 
 fn fp13_strip_envelope(output: &str) -> String {
@@ -10193,16 +10238,18 @@ const FP11_COMMITTER_ENV: &[(&str, &str)] = &[
 ];
 
 fn fp11_repo() -> tempfile::TempDir {
-    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
-    assert_cli_success(
-        &run_libra_command(&["config", "user.name", "T"], repo.path()),
-        "fp11 set user.name",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "user.email", "t@e"], repo.path()),
-        "fp11 set user.email",
-    );
-    repo
+    cached_format_patch_fixture("format-patch-fp11", &[], || {
+        let repo = build_repo_with_patch_subjects(&["3", "4", "rename"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], repo.path()),
+            "fp11 set user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], repo.path()),
+            "fp11 set user.email",
+        );
+        repo
+    })
 }
 
 fn fp11_header_lines(mail: &str) -> Vec<&str> {
@@ -13467,7 +13514,7 @@ fn format_signature_file_config() {
 fn multiline_subject_join() {
     let msg = "first line\nsecond line\n\nbody para";
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "user.name", "Patch Author"], root),
@@ -13544,7 +13591,7 @@ fn multiline_subject_join() {
 
     // AC3: `libra am` restores the joined subject and body.
     {
-        let recv = create_committed_repo_via_cli();
+        let recv = fixture_cache::committed_repo();
         let patch_file = recv.path().join("ml.patch");
         fs::write(&patch_file, &patch_out.stdout).expect("write ml.patch");
         let am = run_libra_command(
@@ -13734,7 +13781,7 @@ fn extract_folded_header(patch: &str, header_name: &str) -> String {
 fn encode_email_headers_default_on() {
     use std::process::Command;
 
-    let libra_repo = create_committed_repo_via_cli();
+    let libra_repo = fixture_cache::committed_repo();
     let lp = libra_repo.path();
 
     let git_repo = tempdir().expect("git tempdir");
@@ -13937,7 +13984,7 @@ fn encode_email_headers_default_on() {
 fn subject_header_folding() {
     use std::process::Command;
 
-    let libra_repo = create_committed_repo_via_cli();
+    let libra_repo = fixture_cache::committed_repo();
     let lp = libra_repo.path();
 
     let git_repo = tempdir().expect("git tempdir");
@@ -13992,7 +14039,7 @@ fn subject_header_folding() {
         assert_eq!(l_subj, g_subj, "AC1 folded Subject must match Git verbatim");
 
         // AC5: apply folded patch in a fresh receiving Libra repo and verify exact subject.
-        let recv = create_committed_repo_via_cli();
+        let recv = fixture_cache::committed_repo();
         let patch_file = recv.path().join("folded.patch");
         fs::write(&patch_file, &l_patch).expect("write folded.patch");
         assert_cli_success(
@@ -14484,7 +14531,7 @@ fn from_header_folding_no_encode_and_ascii() {
 
     use unicode_width::UnicodeWidthStr;
 
-    let libra_repo = create_committed_repo_via_cli();
+    let libra_repo = fixture_cache::committed_repo();
     let lp = libra_repo.path();
 
     let git_repo = tempdir().expect("git tempdir");
@@ -14966,7 +15013,7 @@ fn cover_letter_and_patch_emit_diffstat_summary_lines() {
 /// patch files, while all valid modes work via config and CLI.
 #[test]
 fn invalid_cover_from_description_exits_128_with_no_writes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("a.txt"), "a\n").expect("write a");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
@@ -15507,7 +15554,7 @@ line5_edited
 
 #[test]
 fn dfp01_base_in_revision_list_exits_128_with_git_message() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for (file, content, msg) in [
         ("a.txt", "one\n", "commit one"),
@@ -15589,7 +15636,7 @@ fn dfp01_root_commit_hunk_header_canonicalized() {
 
 #[test]
 fn dfp01_format_patch_all_enumerates_branches_and_tags() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -15645,7 +15692,7 @@ fn dfp01_format_patch_all_enumerates_branches_and_tags() {
 
 #[test]
 fn dfp01_fp12_tc0072_format_patch_rename_to_detached_am() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("orig.txt"), "line1\nline2\nline3\nline4\n").expect("write orig");
     assert_cli_success(&run_libra_command(&["add", "orig.txt"], p), "add orig");

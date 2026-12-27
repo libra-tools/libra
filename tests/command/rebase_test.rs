@@ -28,7 +28,7 @@ fn test_rebase_cli_outside_repository_returns_fatal_128() {
 
 #[test]
 fn test_rebase_cli_missing_upstream_returns_usage_129() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["rebase"], repo.path());
     assert_eq!(output.status.code(), Some(129));
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -38,7 +38,7 @@ fn test_rebase_cli_missing_upstream_returns_usage_129() {
 
 #[test]
 fn test_rebase_cli_invalid_upstream_returns_fatal_128() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["rebase", "nonexistent-upstream"], repo.path());
     assert_eq!(output.status.code(), Some(129));
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -55,7 +55,7 @@ fn test_rebase_cli_invalid_upstream_returns_fatal_128() {
 
 #[test]
 fn test_rebase_json_no_state_subcommands_return_repo_state_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     for flag in ["--continue", "--abort", "--skip"] {
         let output = run_libra_command(&["--json", "rebase", flag], repo.path());
@@ -87,7 +87,7 @@ fn test_rebase_json_no_state_subcommands_return_repo_state_code() {
 async fn test_rebase_json_abort_outputs_restored_branch() {
     use libra::{command::rebase::RebaseState, internal::head::Head};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_path = repo.path();
     let _guard = ChangeDirGuard::new(repo_path);
     let head = Head::current_commit()
@@ -130,7 +130,7 @@ async fn test_rebase_json_abort_outputs_restored_branch() {
 
 #[test]
 fn test_rebase_machine_no_state_subcommands_return_repo_state_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     for flag in ["--continue", "--abort", "--skip"] {
         let output = run_libra_command(&["--machine", "rebase", flag], repo.path());
@@ -161,7 +161,7 @@ fn test_rebase_machine_no_state_subcommands_return_repo_state_code() {
 fn test_rebase_machine_abort_outputs_restored_branch() {
     use libra::{command::rebase::RebaseState, internal::head::Head};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_path = repo.path();
     let _guard = ChangeDirGuard::new(repo_path);
     let runtime = tokio::runtime::Runtime::new().expect("failed to create runtime");
@@ -244,7 +244,18 @@ fn commit_file_via_cli(repo: &Path, path: &str, contents: &str, message: &str) {
     assert_cli_success(&output, "failed to commit test file");
 }
 
+fn cached_rebase_fixture(name: &str, build: impl Fn() -> tempfile::TempDir) -> tempfile::TempDir {
+    fixture_cache::standard_fixture(name, include_bytes!("rebase_test.rs"), build)
+}
+
 fn create_cli_rebase_conflict_ready_repo() -> tempfile::TempDir {
+    cached_rebase_fixture(
+        "rebase-conflict-ready",
+        build_cli_rebase_conflict_ready_repo,
+    )
+}
+
+fn build_cli_rebase_conflict_ready_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("failed to create temp repo");
     let repo_path = repo.path();
     init_repo_via_cli(repo_path);
@@ -277,7 +288,11 @@ fn create_cli_rebase_conflict_ready_repo() -> tempfile::TempDir {
 }
 
 fn create_cli_rebase_conflict_repo() -> tempfile::TempDir {
-    let repo = create_cli_rebase_conflict_ready_repo();
+    cached_rebase_fixture("rebase-conflict", build_cli_rebase_conflict_repo)
+}
+
+fn build_cli_rebase_conflict_repo() -> tempfile::TempDir {
+    let repo = build_cli_rebase_conflict_ready_repo();
     let repo_path = repo.path();
 
     let output = run_libra_command(&["rebase", "main"], repo_path);
@@ -292,6 +307,10 @@ fn create_cli_rebase_conflict_repo() -> tempfile::TempDir {
 }
 
 fn create_cli_rebase_success_repo() -> tempfile::TempDir {
+    cached_rebase_fixture("rebase-success", build_cli_rebase_success_repo)
+}
+
+fn build_cli_rebase_success_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("failed to create temp repo");
     let repo_path = repo.path();
     init_repo_via_cli(repo_path);
@@ -319,10 +338,8 @@ fn create_cli_rebase_success_repo() -> tempfile::TempDir {
 /// treating the change as a delete plus an unrelated add.
 #[test]
 fn test_rebase_rename_uses_shared_tree_engine() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
 
     let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
     let feature_edit = "line1\nfeature edit\nline3\nline4\nline5\nline6\nline7\nline8\n";
@@ -370,10 +387,8 @@ fn test_rebase_rename_uses_shared_tree_engine() {
 /// driver makes an otherwise overlapping replay clean and preserves both sides.
 #[test]
 fn test_rebase_driver_uses_shared_tree_engine() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
 
     fs::write(root.join("driver.txt"), "top\nbase\nbottom\n").expect("write driver base");
     fs::write(root.join(".gitattributes"), "*.txt merge=union\n").expect("write driver attributes");
@@ -428,10 +443,8 @@ fn test_rebase_driver_uses_shared_tree_engine() {
 /// recursive virtual ancestor correctly exposes a conflict.
 #[test]
 fn test_rebase_recursive_uses_all_merge_parents() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
     commit_file_via_cli(root, "shared.txt", "base\n", "root");
     assert_cli_success(
         &run_libra_command(&["branch", "target"], root),
@@ -544,10 +557,8 @@ fn test_rebase_preserves_executable_mode_in_rewritten_commit() {
     };
     use libra::{command::load_object, internal::head::Head, utils::object_ext::TreeExt};
 
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, ".libraignore", "", "Track ignore file");
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
@@ -646,10 +657,8 @@ fn create_cli_rebase_ahead_repo() -> tempfile::TempDir {
 
 #[test]
 fn test_rebase_autosquash_folds_fixup_commit() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -697,10 +706,8 @@ fn test_rebase_autosquash_folds_fixup_commit() {
 #[test]
 fn test_rebase_autosquash_on_up_to_date_branch_matrix() {
     let linear_fixup = |name: &str| -> tempfile::TempDir {
-        let repo = tempdir().expect("failed to create temp repo");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         commit_file_via_cli(p, "base.txt", "base\n", "init");
         let output = run_libra_command(&["switch", "-c", name], p);
         assert_cli_success(&output, "create topic");
@@ -710,10 +717,8 @@ fn test_rebase_autosquash_on_up_to_date_branch_matrix() {
     };
 
     let linear_plain = || -> tempfile::TempDir {
-        let repo = tempdir().expect("failed to create temp repo");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         commit_file_via_cli(p, "base.txt", "base\n", "init");
         let output = run_libra_command(&["switch", "-c", "topic"], p);
         assert_cli_success(&output, "create topic");
@@ -850,19 +855,15 @@ fn test_rebase_autosquash_on_up_to_date_branch_matrix() {
 #[test]
 fn test_rebase_root_matrix() {
     let linear_plain = || -> tempfile::TempDir {
-        let repo = tempdir().expect("failed to create temp repo");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         commit_file_via_cli(p, "base.txt", "base\n", "init");
         commit_file_via_cli(p, "a.txt", "A\n", "A");
         repo
     };
     let linear_fixup = || -> tempfile::TempDir {
-        let repo = tempdir().expect("failed to create temp repo");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         commit_file_via_cli(p, "base.txt", "base\n", "init");
         commit_file_via_cli(p, "a.txt", "A\n", "A");
         commit_file_via_cli(p, "a.txt", "A\nfixup\n", "fixup! A");
@@ -910,10 +911,8 @@ fn test_rebase_root_matrix() {
     assert_eq!(rev_parse_cli(p, "HEAD~1"), init_before, "R2 init hash");
 
     // R3: `--root --onto other` replays the full history onto other.
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     commit_file_via_cli(p, "base.txt", "base\n", "init");
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "other"], p),
@@ -975,10 +974,8 @@ fn test_rebase_root_matrix() {
 
     // R5: `--root --onto other` add/add conflict, then --continue / --abort.
     let conflict_repo = || -> tempfile::TempDir {
-        let repo = tempdir().expect("failed to create temp repo");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         commit_file_via_cli(p, "base.txt", "base\n", "init");
         assert_cli_success(
             &run_libra_command(&["switch", "-c", "other"], p),
@@ -1031,10 +1028,8 @@ fn test_rebase_root_matrix() {
 
 #[test]
 fn test_rebase_autosquash_keeps_unmatched_fixup_as_pick() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1078,10 +1073,8 @@ fn test_rebase_autosquash_keeps_unmatched_fixup_as_pick() {
 
 #[test]
 fn test_rebase_autosquash_keeps_unmatched_fixup_at_original_position() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1126,10 +1119,8 @@ fn test_rebase_autosquash_keeps_unmatched_fixup_at_original_position() {
 
 #[test]
 fn test_rebase_autosquash_peels_stacked_fixup_markers() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1173,10 +1164,8 @@ fn test_rebase_autosquash_peels_stacked_fixup_markers() {
 
 #[test]
 fn test_rebase_autosquash_prefers_exact_target_before_prefix_target() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1225,10 +1214,8 @@ fn test_rebase_autosquash_prefers_exact_target_before_prefix_target() {
 
 #[test]
 fn test_rebase_autosquash_does_not_fold_into_later_target() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1271,10 +1258,8 @@ fn test_rebase_autosquash_does_not_fold_into_later_target() {
 
 #[test]
 fn test_rebase_autosquash_skip_target_keeps_dependent_fixup_as_pick() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "conflict.txt", "base\n", "Base");
 
@@ -1323,10 +1308,8 @@ fn test_rebase_autosquash_skip_target_keeps_dependent_fixup_as_pick() {
 
 #[test]
 fn test_rebase_autosquash_skip_fixup_preserves_later_fixup_action() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "conflict.txt", "base\n", "Base");
 
@@ -1388,10 +1371,8 @@ fn test_rebase_autosquash_amend_replaces_target_message() {
     use git_internal::internal::object::commit::Commit;
     use libra::{command::load_object, internal::head::Head};
 
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -1565,7 +1546,7 @@ fn rebase_rerere_autoupdate_flags_override_configured_staging() {
 
 #[test]
 fn rebase_rerere_autoupdate_off_survives_conflict_resume() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for path in ["first.txt", "second.txt"] {
         commit_file_via_cli(p, path, "base\n", &format!("base {path}"));
@@ -6823,6 +6804,23 @@ fn log_messages_cli(repo: &Path) -> Vec<String> {
 /// `(repo, A_oid, B_oid)`. Leaves `topic` checked out. The `A..topic` range is
 /// `{T1, T2}`; `B` is the newbase candidate.
 fn create_cli_rebase_onto_repo() -> (tempfile::TempDir, String, String) {
+    let repo = cached_rebase_fixture("rebase-onto", build_cli_rebase_onto_repo);
+    let revisions = libra_stdout(&["rev-parse", "main^", "main"], repo.path());
+    let mut revisions = revisions.lines();
+    let a = revisions
+        .next()
+        .expect("onto fixture A OID")
+        .trim()
+        .to_owned();
+    let b = revisions
+        .next()
+        .expect("onto fixture B OID")
+        .trim()
+        .to_owned();
+    (repo, a, b)
+}
+
+fn build_cli_rebase_onto_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("failed to create temp repo");
     let p = repo.path();
     init_repo_via_cli(p);
@@ -6830,7 +6828,6 @@ fn create_cli_rebase_onto_repo() -> (tempfile::TempDir, String, String) {
 
     commit_file_via_cli(p, "base.txt", "base\n", "base");
     commit_file_via_cli(p, "a.txt", "a\n", "A");
-    let a = rev_parse_cli(p, "HEAD");
 
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "topic"], p),
@@ -6841,10 +6838,9 @@ fn create_cli_rebase_onto_repo() -> (tempfile::TempDir, String, String) {
 
     assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
     commit_file_via_cli(p, "b.txt", "b\n", "B");
-    let b = rev_parse_cli(p, "HEAD");
 
     assert_cli_success(&run_libra_command(&["switch", "topic"], p), "switch topic");
-    (repo, a, b)
+    repo
 }
 
 #[test]
@@ -6905,10 +6901,8 @@ fn test_rebase_without_onto_lands_on_upstream() {
 
 #[test]
 fn test_rebase_onto_empty_range_does_not_move_branch() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     commit_file_via_cli(p, "base.txt", "base\n", "base");
     commit_file_via_cli(p, "a.txt", "a\n", "A");
     let a = rev_parse_cli(p, "HEAD");
@@ -6945,10 +6939,8 @@ fn test_rebase_onto_empty_range_does_not_move_branch() {
 
 #[test]
 fn test_rebase_onto_conflict_then_continue() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     commit_file_via_cli(p, "conflict.txt", "base\n", "base");
     commit_file_via_cli(p, "a.txt", "a\n", "A");
     let a = rev_parse_cli(p, "HEAD");
@@ -7051,7 +7043,7 @@ fn test_rebase_onto_unresolvable_newbase_fails() {
 
 #[test]
 fn test_rebase_help_lists_onto_and_examples() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["rebase", "--help"], repo.path());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -7069,7 +7061,7 @@ fn test_rebase_keep_empty_is_accepted_noop_and_preserves_empty_commit() {
     // Libra's rebase keeps empty commits by default, so `--keep-empty` (which
     // explicitly requests that default) is an accepted no-op: it must not error,
     // and the empty commit must survive the rebase.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // dev branch: an empty commit followed by a real one.
@@ -7131,7 +7123,7 @@ fn test_rebase_no_keep_empty_drops_start_empty_commits() {
     // `--no-keep-empty` drops commits that are already empty in the source history
     // (no change vs their parent), while a real commit is still replayed. The
     // default (and `--keep-empty`) keeps the empty commit.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // dev: an empty commit followed by a real one.
@@ -7195,7 +7187,7 @@ fn test_rebase_no_keep_empty_all_empty_range_moves_branch_to_base() {
     // When `--no-keep-empty` drops EVERY commit in the range (all start-empty),
     // the branch must still be rebased onto the advanced upstream — not left at
     // its old tip with the empty commits silently retained.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // dev: only empty commits.
@@ -7259,33 +7251,35 @@ fn test_rebase_no_keep_empty_all_empty_range_moves_branch_to_base() {
 /// `main` (both add the identical change) plus a genuinely new commit. Leaves
 /// HEAD on `topic`, with `main` as the rebase upstream.
 fn build_become_empty_rebase_repo() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "topic"], p),
-        "branch topic",
-    );
-    std::fs::write(p.join("shared.txt"), "X\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add topic X");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "topic adds X", "--no-verify"], p),
-        "commit topic X",
-    );
-    std::fs::write(p.join("shared.txt"), "X\nY\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add topic Y");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "topic adds Y", "--no-verify"], p),
-        "commit topic Y",
-    );
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
-    std::fs::write(p.join("shared.txt"), "X\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main X");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "main adds X", "--no-verify"], p),
-        "commit main X",
-    );
-    assert_cli_success(&run_libra_command(&["switch", "topic"], p), "switch topic");
-    repo
+    cached_rebase_fixture("rebase-become-empty", || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], p),
+            "branch topic",
+        );
+        std::fs::write(p.join("shared.txt"), "X\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add topic X");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic adds X", "--no-verify"], p),
+            "commit topic X",
+        );
+        std::fs::write(p.join("shared.txt"), "X\nY\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add topic Y");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "topic adds Y", "--no-verify"], p),
+            "commit topic Y",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::write(p.join("shared.txt"), "X\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main X");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main adds X", "--no-verify"], p),
+            "commit main X",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "topic"], p), "switch topic");
+        repo
+    })
 }
 
 /// `--empty=drop` skips a commit that becomes empty after replay (its change is
@@ -7361,7 +7355,7 @@ fn test_rebase_empty_invalid_mode_rejected() {
 /// the resume reaches it (not replayed as an empty commit).
 #[test]
 fn test_rebase_empty_drop_survives_conflict_resume() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // topic: f1 conflicts on conflict.txt; f2 adds shared.txt=S (will become empty).
     assert_cli_success(
@@ -7458,10 +7452,8 @@ fn test_rebase_empty_drop_survives_conflict_resume() {
 /// survive while the committer becomes whoever ran the rebase.
 #[test]
 fn test_rebase_preserves_original_author_and_stamps_current_committer() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -7519,10 +7511,8 @@ fn test_rebase_preserves_original_author_and_stamps_current_committer() {
 /// not the folded commit's, and not a hardcoded placeholder.
 #[test]
 fn test_rebase_autosquash_keeps_target_author_and_current_committer() {
-    let repo = tempdir().expect("failed to create temp repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
@@ -7599,10 +7589,8 @@ fn test_rebase_autosquash_keeps_target_author_and_current_committer() {
 fn test_rebase_clears_executable_bit_in_rewritten_commit() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = tempdir().expect("repo");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
     commit_file_via_cli(repo_path, "base.txt", "base\n", "Base");
 
     let script = repo_path.join("script.sh");
@@ -7662,7 +7650,7 @@ fn test_rebase_clears_executable_bit_in_rewritten_commit() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_rebase_unrelated_histories_replays_from_root() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _guard = ChangeDirGuard::new(p);
     let current = run_libra_command(&["branch", "--show-current"], p);
@@ -7706,6 +7694,10 @@ async fn test_rebase_unrelated_histories_replays_from_root() {
 /// A diverged history: `main` (c1 → main2) and `topic` (c1 → topic1), so a
 /// rebase actually replays a commit.
 fn diverged_rebase_repo() -> tempfile::TempDir {
+    cached_rebase_fixture("rebase-diverged", build_diverged_rebase_repo)
+}
+
+fn build_diverged_rebase_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     let root = repo.path();
     init_repo_via_cli(root);
@@ -10147,10 +10139,8 @@ fn rebase_routes_index_publish() {
 ///   `"need exactly one merge base"` without mutating HEAD or worktree.
 #[test]
 fn rebase_onto_threedot_and_multi_base_tc2274_tc2279() {
-    let repo = tempdir().expect("csr2-10 rebase threedot tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     // Build DAG:
     //   A - B - C (main)
@@ -10348,10 +10338,8 @@ fn rebase_onto_threedot_and_multi_base_tc2274_tc2279() {
 /// diff, and same-commit `checkout --detach <same>` preserves staged changes.
 #[test]
 fn rebase_t3437_detach_sync_and_same_commit_preserve() {
-    let repo = tempdir().expect("csr2-12 t3437 tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     commit_file_via_cli(p, "a.txt", "A1\n", "A1");
     commit_file_via_cli(p, "a.txt", "A2\n", "A2");
@@ -10414,10 +10402,8 @@ fn rebase_t3437_detach_sync_and_same_commit_preserve() {
 /// preserving staged/unstaged state.
 #[test]
 fn rebase_t3424_empty_drop_and_same_commit_checkout_b() {
-    let repo = tempdir().expect("csr2-12 t3424 tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     commit_file_via_cli(p, "numbers", "1\n2\n3\n", "base numbers");
     assert_cli_success(
@@ -10485,10 +10471,8 @@ fn rebase_t3424_empty_drop_and_same_commit_checkout_b() {
 /// and deterministic `--apply` refusal (`LBR-UNSUPPORTED-001`).
 #[test]
 fn saa08_rebase_cli_flags_strategy_options_and_show_current_patch_t3400_31() {
-    let repo = tempdir().expect("saa08 cli tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     // 1. `--help` advertises `-f`/`--force-rebase`, `-s`/`--strategy`, `-X`/`--strategy-option`,
     //    `-r`/`--rebase-merges`, `--show-current-patch`, and `--signoff` is long-only.
@@ -10616,10 +10600,8 @@ fn saa08_rebase_cli_flags_strategy_options_and_show_current_patch_t3400_31() {
 /// pauses on conflict, supports `--show-current-patch` and `--continue`/`--abort`.
 #[test]
 fn saa08_rebase_merges_non_interactive_conflict_continue_and_abort() {
-    let repo = tempdir().expect("saa08 -r tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     commit_file_via_cli(p, "f.txt", "base\n", "base");
     assert_cli_success(
@@ -11156,10 +11138,8 @@ fn saa08_rebase_sign_failure_skip_and_interactive_rewrite_recovery() {
 #[test]
 fn rebase_conflict_emits_git_diagnostics_mp208() {
     for mode in [vec!["rebase", "main"], vec!["rebase", "-m", "main"]] {
-        let repo = tempdir().expect("tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         fs::write(p.join("conflict.txt"), "base\n").unwrap();
         assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add base");
         assert_cli_success(
@@ -11217,10 +11197,8 @@ fn rebase_conflict_emits_git_diagnostics_mp208() {
 #[test]
 fn rebase_across_mode_change_dir_symlink_t3433_csr214() {
     let make_dir_to_symlink_repo = || {
-        let repo = tempdir().expect("tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
 
         fs::create_dir_all(p.join("DS")).unwrap();
         fs::write(p.join("DS/file1"), "f1\n").unwrap();
@@ -11289,10 +11267,8 @@ fn rebase_across_mode_change_dir_symlink_t3433_csr214() {
 
     // Reverse: symlink -> directory AND directory -> regular file.
     for (label, replace_with_dir) in [("symlink->dir", true), ("dir->file", false)] {
-        let repo = tempdir().expect("tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
 
         if replace_with_dir {
             std::os::unix::fs::symlink("target", p.join("item")).unwrap();
@@ -11356,10 +11332,8 @@ fn rebase_across_mode_change_dir_symlink_t3433_csr214() {
 #[test]
 fn rebase_apply_continue_skip_abort_reflog() {
     let setup_conflict = || {
-        let dir = tempdir().expect("tempdir");
+        let dir = fixture_cache::initialized_repo();
         let p = dir.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         fs::write(p.join("f.txt"), "base\n").unwrap();
         assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
         assert_cli_success(
@@ -11540,10 +11514,8 @@ fn rebase_apply_continue_skip_abort_reflog() {
     for mode in ["--merge", "--apply"] {
         use std::os::unix::fs::PermissionsExt;
 
-        let repo = tempdir().expect("hook tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         fs::write(p.join("a.txt"), "1\n").unwrap();
         assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
         assert_cli_success(
@@ -11608,10 +11580,8 @@ fn rebase_apply_continue_skip_abort_reflog() {
 /// transcodes cleanly to UTF-8 when `i18n.commitEncoding` is unset.
 #[test]
 fn csn04_tc2333_rebase_i18n_encoding_preservation_and_conflict_continue() {
-    let repo = tempfile::tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     fs::write(p.join("f.txt"), "base\n").expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");

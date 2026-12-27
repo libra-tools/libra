@@ -65,6 +65,35 @@ pub(super) fn standard_fixture(name: &str, source: &[u8], build: impl Fn() -> Te
     )
 }
 
+/// Shared cached single-commit CLI repo (`create_committed_repo_via_cli`).
+/// Do not call inside another `fixture_cache` builder closure to avoid taking
+/// a nested stripe lock during cache publication.
+pub(super) fn committed_repo() -> TempDir {
+    fixture(
+        "shared-committed-repo",
+        &[],
+        StorageBackendKind::compiled_default(),
+        crate::command::create_committed_repo_via_cli,
+    )
+}
+
+/// Shared cached empty initialized CLI repo with configured test identity.
+/// Do not call inside another `fixture_cache` builder closure to avoid taking
+/// a nested stripe lock during cache publication.
+pub(super) fn initialized_repo() -> TempDir {
+    fixture(
+        "shared-initialized-repo",
+        &[],
+        StorageBackendKind::compiled_default(),
+        || {
+            let repo = tempfile::tempdir().expect("failed to create repository root");
+            crate::command::init_repo_via_cli(repo.path());
+            crate::command::configure_identity_via_cli(repo.path());
+            repo
+        },
+    )
+}
+
 fn is_true(value: Option<&OsStr>) -> bool {
     value.and_then(OsStr::to_str).is_some_and(|value| {
         ["1", "true", "yes", "on"]
