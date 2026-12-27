@@ -60,49 +60,71 @@ fn test_log_cli_empty_repository_returns_fatal_128() {
     );
 }
 
+fn cached_log_fixture(
+    name: &str,
+    inputs: &[&[u8]],
+    build: impl Fn() -> tempfile::TempDir,
+) -> tempfile::TempDir {
+    let mut sources = Vec::with_capacity(inputs.len() + 1);
+    sources.push(include_bytes!("log_test.rs").as_slice());
+    sources.extend_from_slice(inputs);
+    fixture_cache::fixture(
+        name,
+        &sources,
+        libra::storage::backend::StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
 fn lo_f1_repo() -> tempfile::TempDir {
     lo_f1_repo_with_dates("2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z")
 }
 
 fn lo_f1_repo_with_dates(author_timestamp: &str, committer_timestamp: &str) -> tempfile::TempDir {
-    lo_f1_repo_with_dates_and_committers(author_timestamp, committer_timestamp, None)
+    cached_log_fixture(
+        "log-lo-f1",
+        &[author_timestamp.as_bytes(), committer_timestamp.as_bytes()],
+        || build_lo_f1_repo_with_dates_and_committers(author_timestamp, committer_timestamp, None),
+    )
 }
 
 fn lo_f1_repo_with_distinct_committers() -> tempfile::TempDir {
-    let repo = lo_f1_repo_with_dates_and_committers(
-        "2026-01-02T03:04:05Z",
-        "2026-01-02T03:04:05Z",
-        Some(["Xx Committer", "A U Thor", "A U Thor", "A U Thor"]),
-    );
+    cached_log_fixture("log-lo-f1-distinct-committers", &[], || {
+        let repo = build_lo_f1_repo_with_dates_and_committers(
+            "2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05Z",
+            Some(["Xx Committer", "A U Thor", "A U Thor", "A U Thor"]),
+        );
 
-    fs::OpenOptions::new()
-        .append(true)
-        .open(repo.path().join("file"))
-        .expect("open file")
-        .write_all(b"a\n")
-        .expect("append file");
-    assert_cli_success(
-        &run_libra_command(&["add", "file"], repo.path()),
-        "add unmatched committer commit",
-    );
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &["commit", "-m", "unmatched", "--no-verify"],
-            repo.path(),
-            &[
-                ("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z"),
-                ("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z"),
-                ("GIT_COMMITTER_NAME", "Other Committer"),
-                ("GIT_COMMITTER_EMAIL", "other@example.com"),
-            ],
-        ),
-        "commit with unmatched committer",
-    );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join("file"))
+            .expect("open file")
+            .write_all(b"a\n")
+            .expect("append file");
+        assert_cli_success(
+            &run_libra_command(&["add", "file"], repo.path()),
+            "add unmatched committer commit",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", "unmatched", "--no-verify"],
+                repo.path(),
+                &[
+                    ("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z"),
+                    ("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z"),
+                    ("GIT_COMMITTER_NAME", "Other Committer"),
+                    ("GIT_COMMITTER_EMAIL", "other@example.com"),
+                ],
+            ),
+            "commit with unmatched committer",
+        );
 
-    repo
+        repo
+    })
 }
 
-fn lo_f1_repo_with_dates_and_committers(
+fn build_lo_f1_repo_with_dates_and_committers(
     author_timestamp: &str,
     committer_timestamp: &str,
     committer_names: Option<[&str; 4]>,
@@ -161,6 +183,10 @@ fn lo_f1_repo_with_dates_and_committers(
 }
 
 fn lo_f2_repo() -> tempfile::TempDir {
+    cached_log_fixture("log-lo-f2", &[], build_lo_f2_repo)
+}
+
+fn build_lo_f2_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     init_repo_via_cli(repo.path());
 
@@ -1108,9 +1134,9 @@ fn lo00_date_format_fuller_header() {
 
 #[test]
 fn test_log_first_parent_skips_merged_branch_commits() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // main: a unique commit.
     std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
@@ -1172,9 +1198,9 @@ fn test_log_first_parent_skips_merged_branch_commits() {
 
 #[test]
 fn test_log_pickaxe_s_finds_commit_that_changes_string_count() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // A commit that does NOT touch the needle string.
     std::fs::write(repo.path().join("plain.txt"), "nothing special here\n").unwrap();
@@ -1219,9 +1245,9 @@ fn test_log_pickaxe_s_finds_commit_that_changes_string_count() {
 
 #[test]
 fn test_log_pickaxe_g_matches_diff_line_regex() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // A commit whose added line does NOT match the regex.
     std::fs::write(repo.path().join("a.txt"), "plain content\n").unwrap();
@@ -1260,9 +1286,9 @@ fn test_log_pickaxe_g_matches_diff_line_regex() {
 
 #[test]
 fn test_log_skip_omits_leading_commits() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     for tag in ["SK_A", "SK_B", "SK_C"] {
         let file = format!("{tag}.txt");
         std::fs::write(repo.path().join(&file), "x\n").unwrap();
@@ -1298,7 +1324,7 @@ fn test_log_skip_omits_leading_commits() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_corrupt_head_reference_returns_repo_corrupt() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
 
     let db = get_db_conn_instance().await;
@@ -1331,7 +1357,7 @@ async fn test_log_corrupt_head_reference_returns_repo_corrupt() {
 
 #[test]
 fn test_log_json_output_includes_commit_list() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "log", "-n", "1"], repo.path());
     assert!(
@@ -1353,7 +1379,7 @@ async fn test_log_quiet_does_not_initialize_pager() {
         return;
     }
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempdir().unwrap();
     let _path = test::ScopedEnvVar::set("PATH", missing_bin_dir.path());
@@ -1380,7 +1406,7 @@ async fn test_log_quiet_does_not_initialize_pager() {
 /// existing paths or carry pathspec syntax stay silent pathspecs (Git parity).
 #[test]
 fn test_log_unresolvable_revision_fails() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let fixture = create_ambiguous_prefix_fixture(repo.path());
     let prefix = fixture.prefix.clone();
 
@@ -1435,7 +1461,7 @@ fn test_log_unresolvable_revision_fails() {
 
 #[test]
 fn test_log_invalid_since_uses_command_usage_error() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["log", "--since", "not-a-date"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -1451,7 +1477,7 @@ fn test_log_invalid_since_uses_command_usage_error() {
 
 #[test]
 fn test_log_invalid_decorate_uses_command_usage_error() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "log", "--decorate=bogus"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -1484,7 +1510,7 @@ fn test_log_invalid_decorate_uses_command_usage_error() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_decorate_no_skips_corrupt_reference_map() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let create_branch = run_libra_command(&["branch", "topic"], repo.path());
     assert!(
@@ -1524,7 +1550,7 @@ async fn test_log_decorate_no_skips_corrupt_reference_map() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_patch_fails_when_commit_blob_is_missing() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let tracked_blob = {
         let _guard = ChangeDirGuard::new(repo.path());
@@ -1560,7 +1586,7 @@ async fn test_log_patch_fails_when_commit_blob_is_missing() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_quiet_patch_fails_when_commit_blob_is_missing() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let tracked_blob = {
         let _guard = ChangeDirGuard::new(repo.path());
@@ -1596,7 +1622,7 @@ async fn test_log_quiet_patch_fails_when_commit_blob_is_missing() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_quiet_stat_respects_selected_history_range() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     std::fs::write(repo.path().join("tracked.txt"), "tracked\nsecond\n").unwrap();
     let add_second = run_libra_command(&["add", "tracked.txt"], repo.path());
@@ -1688,7 +1714,7 @@ async fn test_log_quiet_stat_respects_selected_history_range() {
 
 #[test]
 fn test_log_json_total_reflects_filtered_scope() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let name_output = run_libra_command(&["config", "user.name", "Other User"], repo.path());
     assert!(
@@ -3074,7 +3100,7 @@ async fn test_log_short_number_flag_with_double_dash_before_subcommand() {
 
 #[test]
 fn test_log_machine_output_is_single_line_json() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--machine", "log", "-n", "1"], repo.path());
     assert!(
@@ -3099,7 +3125,7 @@ fn test_log_machine_output_is_single_line_json() {
 
 #[test]
 fn test_log_json_root_commit_has_empty_parents_and_added_files() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "log", "-n", "1"], repo.path());
     assert!(
@@ -3136,7 +3162,7 @@ fn test_log_json_root_commit_has_empty_parents_and_added_files() {
 
 #[test]
 fn test_log_json_since_filter_restricts_results() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // The committed repo has one commit. Querying with --since far in the future
     // should return zero commits.
@@ -3159,7 +3185,7 @@ fn test_log_json_since_filter_restricts_results() {
 
 #[test]
 fn test_log_json_oneline_flag_does_not_alter_schema() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let plain = run_libra_command(&["--json", "log", "-n", "1"], repo.path());
     let with_oneline = run_libra_command(&["--json", "log", "-n", "1", "--oneline"], repo.path());
@@ -3794,9 +3820,9 @@ async fn test_log_line_range_flag_accepted() {
 
 #[test]
 fn log_shortstat_shows_summary_line_without_per_file_bars() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // Modify the tracked file and add a new one, then commit.
@@ -3830,9 +3856,9 @@ fn log_shortstat_shows_summary_line_without_per_file_bars() {
 
 #[test]
 fn log_format_is_alias_for_pretty() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // `--format=<x>` renders identically to `--pretty=<x>`.
@@ -3873,9 +3899,9 @@ fn log_format_is_alias_for_pretty() {
 fn log_parents_and_children_annotate_commit_lines() {
     use std::fs;
 
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let head = |s: &str| {
         let out = run_libra_command(&["rev-parse", s], p);
@@ -3943,9 +3969,9 @@ fn log_parents_and_children_annotate_commit_lines() {
 
 #[test]
 fn log_grep_ignore_case_and_invert_grep() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for msg in ["Fix alpha", "add beta", "FIX gamma"] {
         assert_cli_success(
@@ -3998,7 +4024,7 @@ fn log_grep_ignore_case_and_invert_grep() {
 
 #[test]
 fn test_log_author_date_order_lists_all_commits() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=3 {
         std::fs::write(p.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
@@ -4028,7 +4054,7 @@ fn test_log_author_date_order_lists_all_commits() {
 
 #[test]
 fn test_log_date_order_selects_default_and_conflicts() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for i in 1..=3 {
         std::fs::write(p.join(format!("g{i}.txt")), format!("{i}\n")).unwrap();
@@ -4059,7 +4085,7 @@ fn test_log_date_order_selects_default_and_conflicts() {
 
 #[test]
 fn log_no_expand_tabs_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("t.txt"), "x\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "t.txt"], p), "stage t.txt");
@@ -4083,7 +4109,7 @@ fn log_no_expand_tabs_flag_is_accepted_noop() {
 
 #[test]
 fn log_no_notes_flag_hides_default_notes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // ADR-LG-03: built-in formats show notes by default, so `--no-notes` is no
     // longer a no-op — it suppresses the block that plain `log` now displays.
@@ -4113,7 +4139,7 @@ fn log_no_notes_flag_hides_default_notes() {
 
 #[test]
 fn log_no_mailmap_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let plain = run_libra_command(&["log"], p);
     assert_cli_success(&plain, "log");
@@ -4130,7 +4156,7 @@ fn log_no_mailmap_flag_is_accepted_noop() {
 
 #[test]
 fn log_no_show_signature_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let plain = run_libra_command(&["log"], p);
     assert_cli_success(&plain, "log");
@@ -4149,9 +4175,9 @@ fn log_no_show_signature_flag_is_accepted_noop() {
 fn test_log_pretty_named_presets() {
     use std::fs;
 
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Add a commit with a subject and a body to exercise body display.
     fs::write(p.join("x.txt"), "x").expect("write x");
@@ -4486,30 +4512,32 @@ fn test_log_positional_parent_dir_path_not_misclassified() {
 /// with -s + --trailer combined (regression: must form ONE trailer block), one
 /// with no trailers.
 fn trailer_repo() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    let commit_with = |file: &str, args: &[&str]| {
-        std::fs::write(p.join(file), file).unwrap();
-        assert_cli_success(&run_libra_command(&["add", file], p), "add");
-        let mut argv = vec!["commit", "--no-verify"];
-        argv.extend_from_slice(args);
-        assert_cli_success(&run_libra_command(&argv, p), "commit");
-    };
-    commit_with(
-        "a.txt",
-        &[
-            "-m",
-            "add a",
-            "--trailer",
-            "Reviewed-by: Alice <alice@example.com>",
-        ],
-    );
-    commit_with(
-        "b.txt",
-        &["-m", "add b", "-s", "--trailer", "Change-Id: I12345"],
-    );
-    commit_with("c.txt", &["-m", "add c"]);
-    repo
+    cached_log_fixture("log-trailer", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let commit_with = |file: &str, args: &[&str]| {
+            std::fs::write(p.join(file), file).unwrap();
+            assert_cli_success(&run_libra_command(&["add", file], p), "add");
+            let mut argv = vec!["commit", "--no-verify"];
+            argv.extend_from_slice(args);
+            assert_cli_success(&run_libra_command(&argv, p), "commit");
+        };
+        commit_with(
+            "a.txt",
+            &[
+                "-m",
+                "add a",
+                "--trailer",
+                "Reviewed-by: Alice <alice@example.com>",
+            ],
+        );
+        commit_with(
+            "b.txt",
+            &["-m", "add b", "-s", "--trailer", "Change-Id: I12345"],
+        );
+        commit_with("c.txt", &["-m", "add c"]);
+        repo
+    })
 }
 
 #[test]
@@ -4723,7 +4751,7 @@ fn test_log_pathspec_globs_match_via_shared_engine() {
 
 #[test]
 fn log_grep_signed_commit_uses_message_only() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let tree_output = run_libra_command(&["rev-parse", "HEAD^{tree}"], p);
     assert_cli_success(&tree_output, "resolve fixture tree");
@@ -4826,35 +4854,54 @@ fn log_grep_signed_commit_uses_message_only() {
 }
 
 fn two_commit_shallow_repo(delete_parent: bool) -> (tempfile::TempDir, String, String) {
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("second.txt"), "second\n").expect("write second");
-    assert_cli_success(
-        &run_libra_command(&["add", "second.txt"], repo.path()),
-        "add second",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "second", "--no-verify"], repo.path()),
-        "second commit",
-    );
-    let log = run_libra_command(&["log", "--pretty=%H"], repo.path());
-    assert_cli_success(&log, "log hashes");
-    let hashes: Vec<String> = String::from_utf8_lossy(&log.stdout)
+    let name = if delete_parent {
+        "log-two-commit-shallow-pruned"
+    } else {
+        "log-two-commit-shallow-complete"
+    };
+    let repo = cached_log_fixture(name, &[], || {
+        let repo = create_committed_repo_via_cli();
+        fs::write(repo.path().join("second.txt"), "second\n").expect("write second");
+        assert_cli_success(
+            &run_libra_command(&["add", "second.txt"], repo.path()),
+            "add second",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "second", "--no-verify"], repo.path()),
+            "second commit",
+        );
+        let log = run_libra_command(&["log", "--pretty=%H"], repo.path());
+        assert_cli_success(&log, "log hashes");
+        let hashes: Vec<String> = String::from_utf8_lossy(&log.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(hashes.len() >= 2, "expected two commits: {hashes:?}");
+        let child = &hashes[0];
+        let parent = &hashes[1];
+        if delete_parent {
+            fs::remove_file(loose_object_path(repo.path(), parent)).expect("delete parent");
+        }
+        fs::write(
+            repo.path().join(".libra").join("shallow"),
+            format!("{child}\n"),
+        )
+        .expect("write shallow");
+        repo
+    });
+    let child = fs::read_to_string(repo.path().join(".libra").join("shallow"))
+        .expect("read shallow boundary")
+        .trim()
+        .to_owned();
+    let head_obj = libra_stdout(&["cat-file", "-p", "HEAD"], repo.path());
+    let parent = head_obj
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    assert!(hashes.len() >= 2, "expected two commits: {hashes:?}");
-    let child = hashes[0].clone();
-    let parent = hashes[1].clone();
-    if delete_parent {
-        fs::remove_file(loose_object_path(repo.path(), &parent)).expect("delete parent");
-    }
-    fs::write(
-        repo.path().join(".libra").join("shallow"),
-        format!("{child}\n"),
-    )
-    .expect("write shallow");
+        .find_map(|line| line.strip_prefix("parent "))
+        .expect("HEAD commit parent header")
+        .trim()
+        .to_owned();
     (repo, child, parent)
 }
 
@@ -4937,7 +4984,7 @@ fn test_log_missing_parent_without_shallow_fails() {
 /// M-WALK W5: a complete repository is unchanged.
 #[test]
 fn test_log_complete_repo_still_walks_parents() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("second.txt"), "second\n").expect("write second");
     assert_cli_success(
         &run_libra_command(&["add", "second.txt"], repo.path()),
@@ -4957,6 +5004,10 @@ fn test_log_complete_repo_still_walks_parents() {
 }
 
 fn fresh_repo() -> tempfile::TempDir {
+    fixture_cache::initialized_repo()
+}
+
+fn build_fresh_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     init_repo_via_cli(repo.path());
     configure_identity_via_cli(repo.path());
@@ -5051,139 +5102,146 @@ fn log_subjects(repo: &std::path::Path, extra: &[&str]) -> Vec<String> {
 }
 
 fn linear_history(n: usize) -> tempfile::TempDir {
-    let repo = fresh_repo();
-    for i in 1..=n {
-        commit_at(
-            repo.path(),
-            "f.txt",
-            &format!("v{i}\nFINDME {i}\n"),
-            &format!("m{i}"),
-            1_900_000_000 + i as u64,
-            1_900_000_000 + i as u64,
-        );
-    }
-    assert_eq!(rev_list_count(repo.path(), &["HEAD"]), n as u64);
-    repo
+    let name = format!("log-linear-history-{n}");
+    cached_log_fixture(&name, &[], || {
+        let repo = build_fresh_repo();
+        for i in 1..=n {
+            commit_at(
+                repo.path(),
+                "f.txt",
+                &format!("v{i}\nFINDME {i}\n"),
+                &format!("m{i}"),
+                1_900_000_000 + i as u64,
+                1_900_000_000 + i as u64,
+            );
+        }
+        assert_eq!(rev_list_count(repo.path(), &["HEAD"]), n as u64);
+        repo
+    })
 }
 
 /// Merge with strictly increasing committer times, so the date-priority walk
 /// matches a global newest-first sort. Subjects newest-first: G, M2, S, R.
 fn monotonic_merge_repo() -> tempfile::TempDir {
-    let repo = fresh_repo();
-    commit_at(
-        repo.path(),
-        "r.txt",
-        "r\n",
-        "R",
-        1_910_000_001,
-        1_910_000_001,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "side"], repo.path()),
-        "switch side",
-    );
-    commit_at(
-        repo.path(),
-        "s.txt",
-        "s\n",
-        "S",
-        1_910_000_002,
-        1_910_000_002,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "main"], repo.path()),
-        "switch main",
-    );
-    commit_at(
-        repo.path(),
-        "m.txt",
-        "m\n",
-        "M2",
-        1_910_000_003,
-        1_910_000_003,
-    );
-    let stamp = "1910000004 +0000";
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &["merge", "side", "-m", "G", "--no-edit", "--no-verify"],
+    cached_log_fixture("log-monotonic-merge", &[], || {
+        let repo = build_fresh_repo();
+        commit_at(
             repo.path(),
-            &[("GIT_COMMITTER_DATE", stamp), ("GIT_AUTHOR_DATE", stamp)],
-        ),
-        "merge side",
-    );
-    repo
+            "r.txt",
+            "r\n",
+            "R",
+            1_910_000_001,
+            1_910_000_001,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side"], repo.path()),
+            "switch side",
+        );
+        commit_at(
+            repo.path(),
+            "s.txt",
+            "s\n",
+            "S",
+            1_910_000_002,
+            1_910_000_002,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], repo.path()),
+            "switch main",
+        );
+        commit_at(
+            repo.path(),
+            "m.txt",
+            "m\n",
+            "M2",
+            1_910_000_003,
+            1_910_000_003,
+        );
+        let stamp = "1910000004 +0000";
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["merge", "side", "-m", "G", "--no-edit", "--no-verify"],
+                repo.path(),
+                &[("GIT_COMMITTER_DATE", stamp), ("GIT_AUTHOR_DATE", stamp)],
+            ),
+            "merge side",
+        );
+        repo
+    })
 }
 
 /// Clock-skewed history from ADR-BRL-02: M(10), P2(9), P1(5), B(5), A(5).
 /// Same-second commits are ordered by discovery ordinal.
 fn skew_repo() -> tempfile::TempDir {
-    let repo = fresh_repo();
-    commit_at(
-        repo.path(),
-        "a.txt",
-        "a\n",
-        "A",
-        1_920_000_005,
-        1_920_000_005,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "--orphan", "side"], repo.path()),
-        "orphan side",
-    );
-    commit_at(
-        repo.path(),
-        "b.txt",
-        "b\n",
-        "B",
-        1_920_000_005,
-        1_920_000_005,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "main"], repo.path()),
-        "switch main",
-    );
-    commit_at(
-        repo.path(),
-        "p1.txt",
-        "p1\n",
-        "P1",
-        1_920_000_005,
-        1_920_000_005,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "side"], repo.path()),
-        "switch side",
-    );
-    commit_at(
-        repo.path(),
-        "p2.txt",
-        "p2\n",
-        "P2",
-        1_920_000_009,
-        1_920_000_009,
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "main"], repo.path()),
-        "switch main for merge",
-    );
-    let stamp = "1920000010 +0000";
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &[
-                "merge",
-                "side",
-                "-m",
-                "M",
-                "--no-edit",
-                "--no-verify",
-                "--allow-unrelated-histories",
-            ],
+    cached_log_fixture("log-skew", &[], || {
+        let repo = build_fresh_repo();
+        commit_at(
             repo.path(),
-            &[("GIT_COMMITTER_DATE", stamp), ("GIT_AUTHOR_DATE", stamp)],
-        ),
-        "merge unrelated side",
-    );
-    repo
+            "a.txt",
+            "a\n",
+            "A",
+            1_920_000_005,
+            1_920_000_005,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "--orphan", "side"], repo.path()),
+            "orphan side",
+        );
+        commit_at(
+            repo.path(),
+            "b.txt",
+            "b\n",
+            "B",
+            1_920_000_005,
+            1_920_000_005,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], repo.path()),
+            "switch main",
+        );
+        commit_at(
+            repo.path(),
+            "p1.txt",
+            "p1\n",
+            "P1",
+            1_920_000_005,
+            1_920_000_005,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "side"], repo.path()),
+            "switch side",
+        );
+        commit_at(
+            repo.path(),
+            "p2.txt",
+            "p2\n",
+            "P2",
+            1_920_000_009,
+            1_920_000_009,
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], repo.path()),
+            "switch main for merge",
+        );
+        let stamp = "1920000010 +0000";
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &[
+                    "merge",
+                    "side",
+                    "-m",
+                    "M",
+                    "--no-edit",
+                    "--no-verify",
+                    "--allow-unrelated-histories",
+                ],
+                repo.path(),
+                &[("GIT_COMMITTER_DATE", stamp), ("GIT_AUTHOR_DATE", stamp)],
+            ),
+            "merge unrelated side",
+        );
+        repo
+    })
 }
 
 fn oneline_lines(stdout: &[u8]) -> Vec<String> {
@@ -6071,7 +6129,7 @@ fn lo08_detached_head_filtered_out() {
 #[test]
 #[serial(cwd)]
 fn test_log_grep_pattern_types_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Four commits whose subjects exercise the matrix.
     for (file, message) in [
@@ -6182,7 +6240,7 @@ fn test_log_grep_pattern_types_matrix() {
 #[test]
 #[serial(cwd)]
 fn test_log_displays_notes_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // N1: a default-ref note is displayed by the built-in format.
@@ -6255,7 +6313,7 @@ fn test_log_displays_notes_matrix() {
 #[test]
 #[serial(cwd)]
 fn test_t3301_notes_display_ports() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "Reviewed-by: Alice"], p),
@@ -6285,7 +6343,7 @@ fn test_t3301_notes_display_ports() {
 #[test]
 #[serial(cwd)]
 fn test_log_default_layout_matches_git() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Rewrite the base commit with a single-digit day so the padding rule is
     // observable (`Fri Jan 2 ...`, not `Fri Jan 02 ...`).
@@ -6337,7 +6395,7 @@ fn test_log_default_layout_matches_git() {
 #[test]
 #[serial(cwd)]
 fn test_log_format_last_one_wins() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let full_hash = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -6382,7 +6440,7 @@ fn test_log_format_last_one_wins() {
 #[test]
 #[serial(cwd)]
 fn test_log_graph_matches_git_fixtures() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit = |file: &str, content: &str, message: &str, date: &str| {
         fs::write(p.join(file), content).unwrap();
@@ -6472,7 +6530,7 @@ fn test_log_graph_matches_git_fixtures() {
 #[test]
 #[serial(cwd)]
 fn test_log_graph_octopus_fixture() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit = |file: &str, content: &str, message: &str, date: &str| {
         fs::write(p.join(file), content).unwrap();
@@ -6549,7 +6607,7 @@ fn test_log_graph_octopus_fixture() {
 #[test]
 #[serial(cwd)]
 fn test_log_perl_regexp_grep() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for (file, message) in [
         ("a.txt", "init"),
@@ -6681,7 +6739,7 @@ fn decorate_nested_annotated_tags() {
             .unwrap_or_else(|| panic!("tag {name} missing from show-ref"))
     }
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "vault.signing", "false"], p),
@@ -6775,9 +6833,9 @@ fn decorate_nested_annotated_tags() {
 
 #[test]
 fn test_log_decorate_config_boolean_and_raw_suppression() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["tag", "-m", "v1", "v1"], p),
@@ -6880,9 +6938,9 @@ fn first_subject(line: &str) -> String {
 
 #[test]
 fn log_exclude_decoration_config() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["tag", "-m", "v", "v1"], p),
@@ -6948,7 +7006,7 @@ fn log_exclude_decoration_config() {
     );
 
     // AC4: an empty value is Git's empty exclusion pattern (HEAD survives).
-    let empty = create_committed_repo_via_cli();
+    let empty = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(
             &["config", "set", "log.excludeDecoration", ""],
@@ -7160,9 +7218,9 @@ fn simplify_by_decoration() {
 
 #[test]
 fn log_clear_decorations_and_initial_decoration_set() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -9929,23 +9987,26 @@ fn setup_i979_log_repo(subjects: &[&str]) -> tempfile::TempDir {
         assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
     };
 
-    let repo = tempfile::tempdir().expect("tempdir");
-    init_repo_via_cli(repo.path());
-    configure_identity_via_cli(repo.path());
-    for (idx, subject) in subjects.iter().enumerate() {
-        let name = if idx == 0 {
-            "f".to_string()
-        } else {
-            format!("f{idx}")
-        };
-        std::fs::write(repo.path().join(&name), format!("line{idx}\n")).expect("write file");
-        assert_cli_success(&run_libra_command(&["add", &name], repo.path()), "add");
-        assert_cli_success(
-            &run_libra_command(&["commit", "-m", subject, "--no-verify"], repo.path()),
-            "commit",
-        );
-    }
-    repo
+    let inputs: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    cached_log_fixture("log-i979", &inputs, || {
+        let repo = tempfile::tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+        for (idx, subject) in subjects.iter().enumerate() {
+            let name = if idx == 0 {
+                "f".to_string()
+            } else {
+                format!("f{idx}")
+            };
+            std::fs::write(repo.path().join(&name), format!("line{idx}\n")).expect("write file");
+            assert_cli_success(&run_libra_command(&["add", &name], repo.path()), "add");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", subject, "--no-verify"], repo.path()),
+                "commit",
+            );
+        }
+        repo
+    })
 }
 
 #[test]
@@ -10177,30 +10238,32 @@ fn pretty_format_has_no_trailing_newline() {
 fn i1040_setup_two_commit_repo() -> tempfile::TempDir {
     use super::{assert_cli_success, init_repo_via_cli, run_libra_command};
 
-    let repo = tempfile::tempdir().expect("create i1040 repo");
-    let p = repo.path();
-    init_repo_via_cli(p);
-    assert_cli_success(
-        &run_libra_command(&["config", "user.name", "Reflog Committer"], p),
-        "config user.name",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "user.email", "reflog@example.com"], p),
-        "config user.email",
-    );
-    std::fs::write(p.join("a.txt"), "first\n").expect("write first");
-    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add first");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "first", "--no-verify"], p),
-        "commit first",
-    );
-    std::fs::write(p.join("a.txt"), "second\n").expect("write second");
-    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add second");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
-        "commit second",
-    );
-    repo
+    cached_log_fixture("log-i1040-two-commit", &[], || {
+        let repo = tempfile::tempdir().expect("create i1040 repo");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Reflog Committer"], p),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "reflog@example.com"], p),
+            "config user.email",
+        );
+        std::fs::write(p.join("a.txt"), "first\n").expect("write first");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add first");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "first", "--no-verify"], p),
+            "commit first",
+        );
+        std::fs::write(p.join("a.txt"), "second\n").expect("write second");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add second");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+            "commit second",
+        );
+        repo
+    })
 }
 
 fn i1040_reflog_summaries(repo: &std::path::Path, ref_arg: Option<&str>) -> Vec<String> {
@@ -10724,6 +10787,14 @@ fn i1040_commit_at(
 }
 
 fn i1040_init_repo_with_branch(initial_branch: &str) -> tempfile::TempDir {
+    cached_log_fixture(
+        "log-i1040-init-branch",
+        &[initial_branch.as_bytes()],
+        || build_i1040_init_repo_with_branch(initial_branch),
+    )
+}
+
+fn build_i1040_init_repo_with_branch(initial_branch: &str) -> tempfile::TempDir {
     use super::{assert_cli_success, run_libra_command};
 
     let repo = tempfile::tempdir().expect("create i1040 graph repo");
@@ -10746,7 +10817,7 @@ fn i1040_init_repo_with_branch(initial_branch: &str) -> tempfile::TempDir {
 fn i1040_setup_t6016_repo() -> tempfile::TempDir {
     use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
-    let repo = i1040_init_repo_with_branch("A");
+    let repo = build_i1040_init_repo_with_branch("A");
     let p = repo.path();
     let base: u64 = 1_700_000_000;
 
@@ -10854,47 +10925,49 @@ fn log_issue1040_graph_linear() {
 fn i1040_setup_two_parent_merge_repo() -> tempfile::TempDir {
     use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
-    let repo = i1040_init_repo_with_branch("main");
-    let p = repo.path();
-    let base: u64 = 1_700_000_000;
-    i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "side"], p),
-        "checkout side",
-    );
-    i1040_commit_at(
-        p,
-        "side.txt",
-        "side\n",
-        "side1\n\nside body",
-        base + 120,
-        None,
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "main"], p),
-        "checkout main",
-    );
-    i1040_commit_at(
-        p,
-        "main.txt",
-        "main\n",
-        "main1\n\nmain body",
-        base + 180,
-        None,
-    );
-    let ts_merge = format!("{} +0000", base + 240);
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &["merge", "--no-ff", "side", "-m", "merge2", "--no-verify"],
+    cached_log_fixture("log-i1040-two-parent-merge", &[], || {
+        let repo = build_i1040_init_repo_with_branch("main");
+        let p = repo.path();
+        let base: u64 = 1_700_000_000;
+        i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "side"], p),
+            "checkout side",
+        );
+        i1040_commit_at(
             p,
-            &[
-                ("GIT_AUTHOR_DATE", &ts_merge),
-                ("GIT_COMMITTER_DATE", &ts_merge),
-            ],
-        ),
-        "merge side",
-    );
-    repo
+            "side.txt",
+            "side\n",
+            "side1\n\nside body",
+            base + 120,
+            None,
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], p),
+            "checkout main",
+        );
+        i1040_commit_at(
+            p,
+            "main.txt",
+            "main\n",
+            "main1\n\nmain body",
+            base + 180,
+            None,
+        );
+        let ts_merge = format!("{} +0000", base + 240);
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["merge", "--no-ff", "side", "-m", "merge2", "--no-verify"],
+                p,
+                &[
+                    ("GIT_AUTHOR_DATE", &ts_merge),
+                    ("GIT_COMMITTER_DATE", &ts_merge),
+                ],
+            ),
+            "merge side",
+        );
+        repo
+    })
 }
 
 #[test]
@@ -11054,40 +11127,42 @@ fn log_issue1040_graph_parent_after_child() {
 fn i1040_setup_interleaved_merge_repo() -> tempfile::TempDir {
     use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
-    let repo = i1040_init_repo_with_branch("main");
-    let p = repo.path();
-    let base: u64 = 1_700_000_000;
+    cached_log_fixture("log-i1040-interleaved-merge", &[], || {
+        let repo = build_i1040_init_repo_with_branch("main");
+        let p = repo.path();
+        let base: u64 = 1_700_000_000;
 
-    i1040_commit_at(p, "root.txt", "root\n", "Root", base + 60, Some("Root"));
-    i1040_commit_at(p, "a.txt", "a1\n", "A1", base + 120, Some("A1"));
+        i1040_commit_at(p, "root.txt", "root\n", "Root", base + 60, Some("Root"));
+        i1040_commit_at(p, "a.txt", "a1\n", "A1", base + 120, Some("A1"));
 
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "side", "Root"], p),
-        "checkout side from Root",
-    );
-    i1040_commit_at(p, "b.txt", "b1\n", "B1", base + 180, Some("B1"));
-    i1040_commit_at(p, "b.txt", "b2\n", "B2", base + 240, Some("B2"));
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "side", "Root"], p),
+            "checkout side from Root",
+        );
+        i1040_commit_at(p, "b.txt", "b1\n", "B1", base + 180, Some("B1"));
+        i1040_commit_at(p, "b.txt", "b2\n", "B2", base + 240, Some("B2"));
 
-    assert_cli_success(
-        &run_libra_command(&["checkout", "main"], p),
-        "checkout main",
-    );
-    i1040_commit_at(p, "a.txt", "a2\n", "A2", base + 300, Some("A2"));
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], p),
+            "checkout main",
+        );
+        i1040_commit_at(p, "a.txt", "a2\n", "A2", base + 300, Some("A2"));
 
-    let ts_merge = format!("{} +0000", base + 360);
-    assert_cli_success(
-        &run_libra_command_with_env(
-            &["merge", "--no-ff", "side", "-m", "M", "--no-verify"],
-            p,
-            &[
-                ("GIT_AUTHOR_DATE", &ts_merge),
-                ("GIT_COMMITTER_DATE", &ts_merge),
-            ],
-        ),
-        "merge side into main as M",
-    );
-    assert_cli_success(&run_libra_command(&["tag", "M"], p), "tag M");
-    repo
+        let ts_merge = format!("{} +0000", base + 360);
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["merge", "--no-ff", "side", "-m", "M", "--no-verify"],
+                p,
+                &[
+                    ("GIT_AUTHOR_DATE", &ts_merge),
+                    ("GIT_COMMITTER_DATE", &ts_merge),
+                ],
+            ),
+            "merge side into main as M",
+        );
+        assert_cli_success(&run_libra_command(&["tag", "M"], p), "tag M");
+        repo
+    })
 }
 
 /// Extract commit subjects from `log --graph --format=%s` output (skipping
@@ -15682,7 +15757,7 @@ fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
 /// `--decorate=short` / `--decorate=full`.
 #[test]
 fn rbt01_decorate_nested_annotated_tags_tc1713() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     assert_cli_success(
@@ -15746,7 +15821,7 @@ fn rbt01_decorate_nested_annotated_tags_tc1713() {
 /// `refs/replace` and custom `GIT_REPLACE_REF_BASE`.
 #[test]
 fn lsd15_log_replace_ref_base_and_grafted_color_tc1735_tc1736() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     std::fs::write(p.join("f.txt"), "v2\n").unwrap();

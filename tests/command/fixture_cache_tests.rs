@@ -365,3 +365,114 @@ fn cached_cli_repos_preserve_backend_vault_and_write_isolation() {
         assert_eq!(cli(pristine.path(), &["tag", "-l"]), b"template\n");
     }
 }
+
+#[test]
+fn expanded_family_sources_and_parameters_invalidate_keys() {
+    let binary = blake3::hash(b"cli");
+    let families: [(&str, &[u8]); 4] = [
+        ("rebase-success", include_bytes!("rebase_test.rs")),
+        (
+            "format-patch-subjects",
+            include_bytes!("format_patch_test.rs"),
+        ),
+        (
+            "cherry-pick-conflict",
+            include_bytes!("cherry_pick_test.rs"),
+        ),
+        ("log-lo-f1", include_bytes!("log_test.rs")),
+    ];
+    for (name, source) in families {
+        let mut mutated = source.to_vec();
+        mutated.push(b'\n');
+        let base = fixture_key(
+            name,
+            &[source, b"a", b"bc"],
+            StorageBackendKind::Sqlite,
+            binary,
+        );
+        assert_ne!(
+            base,
+            fixture_key(
+                name,
+                &[&mutated, b"a", b"bc"],
+                StorageBackendKind::Sqlite,
+                binary
+            )
+        );
+        // Framed inputs prevent boundary collisions (`["a", "bc"]` vs `["ab", "c"]`).
+        assert_ne!(
+            base,
+            fixture_key(
+                name,
+                &[source, b"ab", b"c"],
+                StorageBackendKind::Sqlite,
+                binary
+            )
+        );
+        assert_ne!(
+            base,
+            fixture_key(
+                name,
+                &[source, b"a", b"bc"],
+                StorageBackendKind::Redb,
+                binary
+            )
+        );
+    }
+}
+
+#[test]
+fn shared_base_fixtures_preserve_isolation_and_backend() {
+    let (_parent, cache) = test_cache();
+    for backend in [StorageBackendKind::Sqlite, StorageBackendKind::Redb]
+        .into_iter()
+        .filter(|backend| backend.is_compiled())
+    {
+        let cli = |repo: &Path, args: &[&str]| {
+            let output = run_libra_command_with_env(
+                args,
+                repo,
+                &[("LIBRA_STORAGE_BACKEND", backend.as_str())],
+            );
+            assert_cli_success(&output, &format!("{backend} {args:?}"));
+            output.stdout
+        };
+        let key = fixture_key("shared-committed-repo", &[], backend, blake3::hash(b"base"));
+        let built = cache
+            .materialize("shared-committed-repo", &key, backend, || {
+                let repo = tempfile::tempdir().unwrap();
+                cli(repo.path(), &["init"]);
+                cli(repo.path(), &["config", "user.name", "Test User"]);
+                cli(repo.path(), &["config", "user.email", "test@example.com"]);
+                fs::write(repo.path().join("tracked.txt"), "tracked\n").unwrap();
+                cli(repo.path(), &["add", "tracked.txt"]);
+                cli(repo.path(), &["commit", "-m", "base", "--no-verify"]);
+                repo
+            })
+            .unwrap();
+        let copy_a = cache
+            .materialize("shared-committed-repo", &key, backend, || {
+                panic!("expected warm hit for shared-committed-repo")
+            })
+            .unwrap();
+        let copy_b = cache
+            .materialize("shared-committed-repo", &key, backend, || {
+                panic!("expected warm hit for shared-committed-repo")
+            })
+            .unwrap();
+        validate_layout(copy_a.path(), backend).unwrap();
+        validate_layout(copy_b.path(), backend).unwrap();
+        assert_eq!(
+            cli(copy_a.path(), &["rev-parse", "HEAD"]),
+            cli(built.path(), &["rev-parse", "HEAD"])
+        );
+        fs::write(copy_a.path().join("extra.txt"), "only in a\n").unwrap();
+        cli(copy_a.path(), &["add", "extra.txt"]);
+        cli(copy_a.path(), &["commit", "-m", "only a", "--no-verify"]);
+        assert_ne!(
+            cli(copy_a.path(), &["rev-parse", "HEAD"]),
+            cli(copy_b.path(), &["rev-parse", "HEAD"])
+        );
+        assert!(!copy_b.path().join("extra.txt").exists());
+    }
+}

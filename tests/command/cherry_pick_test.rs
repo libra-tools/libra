@@ -17,7 +17,7 @@ use super::*;
 
 #[test]
 fn cherry_pick_driver_union_resolves_overlapping_change() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     fs::write(root.join("driver.txt"), "top\nbase\nbottom\n").unwrap();
     fs::write(root.join(".gitattributes"), "*.txt merge=union\n").unwrap();
@@ -73,7 +73,7 @@ fn cherry_pick_driver_union_resolves_overlapping_change() {
 
 #[test]
 fn cherry_pick_driver_default_union_resolves_add_add() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "merge.default", "union"], root),
@@ -127,7 +127,7 @@ fn cherry_pick_driver_binary_preserves_surviving_modify_delete_side() {
         (Some("*.txt -merge\n"), None, "binary attribute"),
         (None, Some("binary"), "binary default"),
     ] {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let root = repo.path();
         fs::write(root.join("driver.txt"), "base\n").unwrap();
         let mut paths = vec!["driver.txt"];
@@ -883,7 +883,7 @@ async fn test_cherry_pick_errors() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_cherry_pick_x_appends_source_line_to_commit_message() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
 
     let output = run_libra_command(&["switch", "-c", "feature"], repo.path());
@@ -929,7 +929,7 @@ async fn test_cherry_pick_x_appends_source_line_to_commit_message() {
 
 #[test]
 fn test_cherry_pick_invalid_commit_returns_cli_invalid_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["cherry-pick", "nonexistent"], repo.path());
     assert_eq!(output.status.code(), Some(129));
@@ -946,7 +946,7 @@ fn test_cherry_pick_invalid_commit_returns_cli_invalid_target() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_cherry_pick_merge_commit_rejection_uses_invalid_arguments_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
 
     let head = Head::current_commit().await.expect("expected HEAD commit");
@@ -973,7 +973,7 @@ async fn test_cherry_pick_merge_commit_rejection_uses_invalid_arguments_code() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_cherry_pick_json_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
 
     let output = run_libra_command(&["switch", "-c", "feature"], repo.path());
@@ -1221,23 +1221,46 @@ fn cp_raw_head_commit(repo: &std::path::Path) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+fn cached_cherry_pick_fixture(
+    name: &str,
+    inputs: &[&[u8]],
+    build: impl Fn() -> tempfile::TempDir,
+) -> tempfile::TempDir {
+    let mut sources = Vec::with_capacity(inputs.len() + 1);
+    sources.push(include_bytes!("cherry_pick_test.rs").as_slice());
+    sources.extend_from_slice(inputs);
+    fixture_cache::fixture(
+        name,
+        &sources,
+        libra::storage::backend::StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
 /// Fresh repo with a `feature` branch holding one commit that adds `file`=`content`
 /// (message `msg`). Returns `(repo, feature_oid)` with HEAD back on `main`.
 fn repo_with_feature_commit(file: &str, content: &str, msg: &str) -> (tempfile::TempDir, String) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "feature"], p),
-        "switch -c feature",
+    let repo = cached_cherry_pick_fixture(
+        "cherry-pick-feature-commit",
+        &[file.as_bytes(), content.as_bytes(), msg.as_bytes()],
+        || {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            assert_cli_success(
+                &run_libra_command(&["switch", "-c", "feature"], p),
+                "switch -c feature",
+            );
+            std::fs::write(p.join(file), content).unwrap();
+            assert_cli_success(&run_libra_command(&["add", file], p), "add feature file");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], p),
+                "feature commit",
+            );
+            assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+            repo
+        },
     );
-    std::fs::write(p.join(file), content).unwrap();
-    assert_cli_success(&run_libra_command(&["add", file], p), "add feature file");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", msg, "--no-verify"], p),
-        "feature commit",
-    );
-    let oid = cp_rev_parse(p, "HEAD");
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    let oid = cp_rev_parse(repo.path(), "feature");
     (repo, oid)
 }
 
@@ -1342,7 +1365,7 @@ fn cherry_pick_cleanup_strip_then_verbatim() {
 /// resumed commit's message.
 #[test]
 fn cherry_pick_cleanup_survives_conflict_resume() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // feature: a commit touching shared.txt with a verbatim (messy) message.
@@ -1508,7 +1531,7 @@ fn cherry_pick_x_and_signoff_ordering() {
 /// `-n c1 c2` no longer errors and accumulates both changes into the index.
 #[test]
 fn cherry_pick_multiple_with_no_commit_accumulates_index() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "feature"], p),
@@ -1549,7 +1572,7 @@ fn cherry_pick_multiple_with_no_commit_accumulates_index() {
 /// A commit whose own change set is empty is blocked without `--allow-empty`.
 #[test]
 fn cherry_pick_originally_empty_blocked_without_allow_empty() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "feature"], p),
@@ -1574,7 +1597,7 @@ fn cherry_pick_originally_empty_blocked_without_allow_empty() {
 /// `--allow-empty` lets an originally-empty commit through.
 #[test]
 fn cherry_pick_allow_empty_creates_commit() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "feature"], p),
@@ -1606,7 +1629,7 @@ fn cherry_pick_allow_empty_creates_commit() {
 /// `--keep-redundant-commits`.
 #[test]
 fn cherry_pick_redundant_blocked_then_kept() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // feature adds dup.txt=same
     assert_cli_success(
@@ -1785,71 +1808,87 @@ fn cherry_pick_subject_label(oid: &str, subject: &str) -> String {
 }
 
 fn conflict_repo() -> (tempfile::TempDir, String) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    std::fs::write(p.join("shared.txt"), "base\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base shared", "--no-verify"], p),
-        "commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "feature"], p),
-        "branch",
-    );
-    std::fs::write(p.join("shared.txt"), "feature side\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add feat");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "feature edit", "--no-verify"], p),
-        "commit feat",
-    );
-    let feat = cp_rev_parse(p, "HEAD");
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
-    std::fs::write(p.join("shared.txt"), "main side\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
-        "commit main",
-    );
+    let repo = cached_cherry_pick_fixture("cherry-pick-conflict", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        std::fs::write(p.join("shared.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base shared", "--no-verify"], p),
+            "commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "feature"], p),
+            "branch",
+        );
+        std::fs::write(p.join("shared.txt"), "feature side\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add feat");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "feature edit", "--no-verify"], p),
+            "commit feat",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::write(p.join("shared.txt"), "main side\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+            "commit main",
+        );
+        repo
+    });
+    let feat = cp_rev_parse(repo.path(), "feature");
     (repo, feat)
 }
 
 /// Two-commit feature sequence onto a conflicting main: `f1` conflicts on
 /// `shared.txt`, `f2` cleanly adds `extra.txt`. Returns (repo, f1, f2).
 fn conflict_sequence_repo() -> (tempfile::TempDir, String, String) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    std::fs::write(p.join("shared.txt"), "base\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base shared", "--no-verify"], p),
-        "commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "feature"], p),
-        "branch",
-    );
-    std::fs::write(p.join("shared.txt"), "feature side\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add f1");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "f1 edit", "--no-verify"], p),
-        "commit f1",
-    );
-    let f1 = cp_rev_parse(p, "HEAD");
-    std::fs::write(p.join("extra.txt"), "extra\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add f2");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "f2 add extra", "--no-verify"], p),
-        "commit f2",
-    );
-    let f2 = cp_rev_parse(p, "HEAD");
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
-    std::fs::write(p.join("shared.txt"), "main side\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
-        "commit main",
-    );
+    let repo = cached_cherry_pick_fixture("cherry-pick-conflict-sequence", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        std::fs::write(p.join("shared.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base shared", "--no-verify"], p),
+            "commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "feature"], p),
+            "branch",
+        );
+        std::fs::write(p.join("shared.txt"), "feature side\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add f1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "f1 edit", "--no-verify"], p),
+            "commit f1",
+        );
+        std::fs::write(p.join("extra.txt"), "extra\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add f2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "f2 add extra", "--no-verify"], p),
+            "commit f2",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        std::fs::write(p.join("shared.txt"), "main side\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+            "commit main",
+        );
+        repo
+    });
+    let revisions = libra_stdout(&["rev-parse", "feature~1", "feature"], repo.path());
+    let mut revisions = revisions.lines();
+    let f1 = revisions
+        .next()
+        .expect("conflict sequence f1 OID")
+        .trim()
+        .to_owned();
+    let f2 = revisions
+        .next()
+        .expect("conflict sequence f2 OID")
+        .trim()
+        .to_owned();
     (repo, f1, f2)
 }
 
@@ -1989,7 +2028,7 @@ fn cherry_pick_conflict_style_invalid_rejected_before_mutation() {
 
 #[test]
 fn cherry_pick_invalid_conflict_style_does_not_block_clean_content_merge() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     fs::write(root.join("shared.txt"), "one\ntwo\nthree\nfour\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add base");
@@ -2344,7 +2383,7 @@ fn cherry_pick_skip_advances() {
 /// RepoStateInvalid — except `--quit`, which is idempotent in Git (issues/528).
 #[test]
 fn cherry_pick_continue_without_state_errors() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     for flag in ["--continue", "--skip", "--abort"] {
         let out = run_libra_command(&["cherry-pick", flag], repo.path());
         assert_eq!(out.status.code(), Some(128), "{flag} with no state");
@@ -2371,7 +2410,7 @@ fn cherry_pick_continue_without_state_errors() {
 /// clap's native exit 2.
 #[test]
 fn cherry_pick_continue_and_abort_clap_conflict() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let out = run_libra_command(&["cherry-pick", "--continue", "--abort"], repo.path());
     assert_eq!(
         out.status.code(),
@@ -2464,44 +2503,47 @@ async fn cherry_pick_malformed_todo_oid_errors_not_panics() {
 ///   `-m 1` brings `other_only.txt`; `-m 2` brings `main_only.txt`.
 /// Returns (repo, merge_oid). HEAD left on `target`.
 fn merge_commit_repo() -> (tempfile::TempDir, String) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    let c0 = cp_rev_parse(p, "HEAD");
-    assert_cli_success(
-        &run_libra_command(&["branch", "other", &c0], p),
-        "branch other",
-    );
-    // main side
-    std::fs::write(p.join("main_only.txt"), "m\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "main_only.txt"], p), "add main");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
-        "commit main",
-    );
-    // other side
-    assert_cli_success(&run_libra_command(&["switch", "other"], p), "switch other");
-    std::fs::write(p.join("other_only.txt"), "o\n").unwrap();
-    assert_cli_success(
-        &run_libra_command(&["add", "other_only.txt"], p),
-        "add other",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "other edit", "--no-verify"], p),
-        "commit other",
-    );
-    // merge other into main → 2-parent merge commit
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
-    assert_cli_success(&run_libra_command(&["merge", "other"], p), "merge other");
-    let merge_oid = cp_rev_parse(p, "HEAD");
-    // target branch at the common base
-    assert_cli_success(
-        &run_libra_command(&["branch", "target", &c0], p),
-        "branch target",
-    );
-    assert_cli_success(
-        &run_libra_command(&["switch", "target"], p),
-        "switch target",
-    );
+    let repo = cached_cherry_pick_fixture("cherry-pick-merge-commit", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let c0 = cp_rev_parse(p, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["branch", "other", &c0], p),
+            "branch other",
+        );
+        // main side
+        std::fs::write(p.join("main_only.txt"), "m\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "main_only.txt"], p), "add main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main edit", "--no-verify"], p),
+            "commit main",
+        );
+        // other side
+        assert_cli_success(&run_libra_command(&["switch", "other"], p), "switch other");
+        std::fs::write(p.join("other_only.txt"), "o\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "other_only.txt"], p),
+            "add other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "other edit", "--no-verify"], p),
+            "commit other",
+        );
+        // merge other into main → 2-parent merge commit
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        assert_cli_success(&run_libra_command(&["merge", "other"], p), "merge other");
+        // target branch at the common base
+        assert_cli_success(
+            &run_libra_command(&["branch", "target", &c0], p),
+            "branch target",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "target"], p),
+            "switch target",
+        );
+        repo
+    });
+    let merge_oid = cp_rev_parse(repo.path(), "main");
     (repo, merge_oid)
 }
 
@@ -2575,7 +2617,7 @@ fn cherry_pick_mainline_on_non_merge_errors() {
 /// `--ff` fast-forwards HEAD to a direct child without a new commit (no hash drift).
 #[test]
 fn cherry_pick_ff_advances_head() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let c0 = cp_rev_parse(p, "HEAD");
     std::fs::write(p.join("ff.txt"), "x\n").unwrap();
@@ -2733,7 +2775,7 @@ fn cherry_pick_continue_retains_gpg_sign() {
 /// a follow-up `--skip` correctly drops just that commit and finishes.
 #[test]
 fn cherry_pick_resume_nonconflict_error_keeps_accurate_state() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("shared.txt"), "base\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
@@ -2815,7 +2857,7 @@ fn cherry_pick_resume_nonconflict_error_keeps_accurate_state() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_cherry_pick_empty_modes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _guard = ChangeDirGuard::new(p);
 
@@ -2905,7 +2947,7 @@ async fn test_cherry_pick_empty_modes() {
 /// is dropped (not stopped on) when the resume reaches it.
 #[test]
 fn cherry_pick_empty_drop_survives_conflict_resume() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("shared.txt"), "base\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
@@ -2999,7 +3041,7 @@ fn cherry_pick_empty_drop_survives_conflict_resume() {
 /// line of each side inside the markers).
 #[test]
 fn cherry_pick_conflict_is_line_level() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("shared.txt"), "top\nl1\nl2\nl3\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add base");
@@ -3509,7 +3551,7 @@ fn test_cherry_pick_untracked_overwrite_on_ff_and_sequences() {
     }
 
     // U14: a fresh two-commit pick whose second commit collides.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "feature"], p),
@@ -3566,23 +3608,32 @@ fn test_cherry_pick_untracked_overwrite_on_ff_and_sequences() {
 /// A repository whose `feature` branch adds each file in its own commit (the
 /// first on top of `main`); returns the commit ids with `main` checked out.
 fn feature_commits_repo(files: &[&str]) -> (tempfile::TempDir, Vec<String>) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "feature"], p),
-        "branch",
-    );
-    let mut ids = Vec::new();
-    for file in files {
-        std::fs::write(p.join(file), format!("{file}\n")).unwrap();
-        assert_cli_success(&run_libra_command(&["add", file], p), "add");
+    let inputs: Vec<&[u8]> = files.iter().map(|f| f.as_bytes()).collect();
+    let repo = cached_cherry_pick_fixture("cherry-pick-feature-commits", &inputs, || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
         assert_cli_success(
-            &run_libra_command(&["commit", "-m", &format!("adds {file}"), "--no-verify"], p),
-            "commit",
+            &run_libra_command(&["switch", "-c", "feature"], p),
+            "branch",
         );
-        ids.push(cp_rev_parse(p, "HEAD"));
-    }
-    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        for file in files {
+            std::fs::write(p.join(file), format!("{file}\n")).unwrap();
+            assert_cli_success(&run_libra_command(&["add", file], p), "add");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", &format!("adds {file}"), "--no-verify"], p),
+                "commit",
+            );
+        }
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        repo
+    });
+    let ids: Vec<String> = libra_stdout(&["rev-list", "--reverse", "main..feature"], repo.path())
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(ids.len(), files.len(), "feature_commits_repo commit count");
     (repo, ids)
 }
 
@@ -4034,7 +4085,7 @@ fn test_cherry_pick_sequence_state_edge_cases() {
     );
 
     // X6: the final pick of a fresh run is dropped by `--empty=drop`.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "feature"], p),
@@ -4796,34 +4847,35 @@ fn test_cherry_pick_materializes_executable_bit_including_conflicts() {
 /// Fixture: `main` has `ours` on `f.txt`; `side` has `theirs` on the same line.
 /// Returns (repo, theirs_commit).
 fn detached_conflict_fixture() -> (tempfile::TempDir, String) {
-    let repo = create_committed_repo_via_cli();
-    let root = repo.path();
-    fs::write(root.join("f.txt"), "base\n").expect("write base");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage base");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
-        "commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "side"], root),
-        "side",
-    );
-    fs::write(root.join("f.txt"), "theirs\n").expect("write theirs");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage theirs");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
-        "commit theirs",
-    );
-    let theirs = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
-        .trim()
-        .to_string();
-    assert_cli_success(&run_libra_command(&["checkout", "main"], root), "main");
-    fs::write(root.join("f.txt"), "ours\n").expect("write ours");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage ours");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
-        "commit ours",
-    );
+    let repo = cached_cherry_pick_fixture("cherry-pick-detached-conflict", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let root = repo.path();
+        fs::write(root.join("f.txt"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+            "commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "side"], root),
+            "side",
+        );
+        fs::write(root.join("f.txt"), "theirs\n").expect("write theirs");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage theirs");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
+            "commit theirs",
+        );
+        assert_cli_success(&run_libra_command(&["checkout", "main"], root), "main");
+        fs::write(root.join("f.txt"), "ours\n").expect("write ours");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage ours");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
+            "commit ours",
+        );
+        repo
+    });
+    let theirs = cp_rev_parse(repo.path(), "side");
     (repo, theirs)
 }
 
@@ -4832,7 +4884,7 @@ fn detached_conflict_fixture() -> (tempfile::TempDir, String) {
 /// HEAD`).
 #[test]
 fn cherry_pick_on_detached_head_moves_the_detached_ref() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["checkout", "-b", "side"], root),
@@ -4979,7 +5031,7 @@ fn cherry_pick_empty_stop_message_exit_and_state() {
     }
 
     // AC1/AC2/AC5: human message, exit code 1, and the stop row.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let picked = cp_rev_parse(p, "HEAD");
     let out = run_libra_command(&["cherry-pick", "HEAD"], p);
@@ -4996,7 +5048,7 @@ fn cherry_pick_empty_stop_message_exit_and_state() {
     assert_eq!(current_oid(p), None, "AC7");
 
     // AC3: `--json` reports the same error on a fresh copy.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let out = run_libra_command(&["--json", "cherry-pick", "HEAD"], p);
     assert_eq!(out.status.code(), Some(1), "AC3 exit");
@@ -5011,7 +5063,7 @@ fn cherry_pick_empty_stop_message_exit_and_state() {
     assert_eq!(json["exit_code"], 1, "AC3 exit_code");
 
     // AC4: `--machine` emits exactly one matching JSON line.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let out = run_libra_command(&["--machine", "cherry-pick", "HEAD"], p);
     assert_eq!(out.status.code(), Some(1), "AC4 exit");
@@ -5030,7 +5082,7 @@ fn cherry_pick_empty_stop_message_exit_and_state() {
 /// SA-01b: `--keep-redundant-commits` cannot be combined with control options.
 #[test]
 fn cherry_pick_keep_redundant_rejected_with_controls_tc0426() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Start from the empty-stop state the control options would act on.
     let stopped = run_libra_command(&["cherry-pick", "HEAD"], p);
@@ -5057,7 +5109,7 @@ fn cherry_pick_keep_redundant_rejected_with_controls_tc0426() {
 /// records the expanded commit and `--continue` finalizes it.
 #[test]
 fn cherry_pick_range_conflict_stop_then_continue() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["switch", "-c", "side"], p), "side");
     std::fs::write(p.join("f"), "1\n").unwrap();
@@ -5132,7 +5184,7 @@ fn cherry_pick_range_conflict_stop_then_continue() {
 /// expanded commit (labels must not index the original argument list).
 #[test]
 fn cherry_pick_range_later_untracked_overwrite_stops_cleanly() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["switch", "-c", "side"], p), "side");
     std::fs::write(p.join("f"), "1\n").unwrap();
@@ -5201,57 +5253,76 @@ fn sequence_current_oid(repo: &std::path::Path) -> Option<String> {
 /// Build the `t3504` rerere fixture and pre-record the `foo` resolution.
 /// Returns (repo, foo_oid, foo_main_oid, bar_main_oid).
 fn rerere_range_fixture() -> (tempfile::TempDir, String, String, String) {
-    let repo = create_committed_repo_via_cli();
-    let p = repo.path();
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "rerere.enabled", "true"], p),
-        "rerere",
-    );
-    std::fs::write(p.join("foo"), "foo\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "foo", "--no-verify"], p),
-        "foo",
-    );
-    let foo_oid = cp_rev_parse(p, "HEAD");
-    std::fs::write(p.join("foo"), "foo-main\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo-main");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "foo-main", "--no-verify"], p),
-        "foo-main",
-    );
-    let foo_main = cp_rev_parse(p, "HEAD");
-    std::fs::write(p.join("bar"), "bar\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "bar"], p), "add bar");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "bar-main", "--no-verify"], p),
-        "bar-main",
-    );
-    let bar_main = cp_rev_parse(p, "HEAD");
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "dev", &foo_oid], p),
-        "dev",
-    );
-    std::fs::write(p.join("foo"), "foo-dev\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo-dev");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "foo-dev", "--no-verify"], p),
-        "foo-dev",
-    );
-    std::fs::write(p.join("bar"), "bar-dev\n").unwrap();
-    assert_cli_success(&run_libra_command(&["add", "bar"], p), "add bar-dev");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "bar-dev", "--no-verify"], p),
-        "bar-dev",
-    );
-    // Pre-record the resolution: conflict on foo-main, resolve, rerere record.
-    let _ = run_libra_command(&["cherry-pick", &foo_main], p);
-    std::fs::write(p.join("foo"), "foo-resolved\n").unwrap();
-    assert_cli_success(&run_libra_command(&["rerere"], p), "rerere record");
-    assert_cli_success(
-        &run_libra_command(&["cherry-pick", "--abort"], p),
-        "abort recording",
-    );
+    let repo = cached_cherry_pick_fixture("cherry-pick-rerere-range", &[], || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "rerere.enabled", "true"], p),
+            "rerere",
+        );
+        std::fs::write(p.join("foo"), "foo\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "foo", "--no-verify"], p),
+            "foo",
+        );
+        let foo_oid = cp_rev_parse(p, "HEAD");
+        std::fs::write(p.join("foo"), "foo-main\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo-main");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "foo-main", "--no-verify"], p),
+            "foo-main",
+        );
+        let foo_main = cp_rev_parse(p, "HEAD");
+        std::fs::write(p.join("bar"), "bar\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "bar"], p), "add bar");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "bar-main", "--no-verify"], p),
+            "bar-main",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "dev", &foo_oid], p),
+            "dev",
+        );
+        std::fs::write(p.join("foo"), "foo-dev\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo-dev");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "foo-dev", "--no-verify"], p),
+            "foo-dev",
+        );
+        std::fs::write(p.join("bar"), "bar-dev\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "bar"], p), "add bar-dev");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "bar-dev", "--no-verify"], p),
+            "bar-dev",
+        );
+        // Pre-record the resolution: conflict on foo-main, resolve, rerere record.
+        let _ = run_libra_command(&["cherry-pick", &foo_main], p);
+        std::fs::write(p.join("foo"), "foo-resolved\n").unwrap();
+        assert_cli_success(&run_libra_command(&["rerere"], p), "rerere record");
+        assert_cli_success(
+            &run_libra_command(&["cherry-pick", "--abort"], p),
+            "abort recording",
+        );
+        repo
+    });
+    let revisions = libra_stdout(&["rev-parse", "main~2", "main~1", "main"], repo.path());
+    let mut revisions = revisions.lines();
+    let foo_oid = revisions
+        .next()
+        .expect("rerere fixture foo OID")
+        .trim()
+        .to_owned();
+    let foo_main = revisions
+        .next()
+        .expect("rerere fixture foo-main OID")
+        .trim()
+        .to_owned();
+    let bar_main = revisions
+        .next()
+        .expect("rerere fixture bar-main OID")
+        .trim()
+        .to_owned();
     (repo, foo_oid, foo_main, bar_main)
 }
 
@@ -5591,7 +5662,7 @@ fn cherry_pick_ff_root_commit_matches_git_oid_tc0512() {
 fn cherry_pick_unborn_ff_refuses_staged_entries() {
     use sha2::{Digest, Sha256};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let first = cp_rev_parse(p, "HEAD");
     assert_cli_success(
@@ -6786,7 +6857,7 @@ fn cherry_pick_empty_keep_show_message_matches_git() {
 /// `--continue`, `--skip`, `--abort`, and `--quit` at parse time (exit 129).
 #[test]
 fn saa03_empty_conflicts_with_sequencer_controls_tc0427() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for mode in ["stop", "drop", "keep"] {
         for control in ["--continue", "--skip", "--abort", "--quit"] {
@@ -6816,7 +6887,7 @@ fn saa03_empty_conflicts_with_sequencer_controls_tc0427() {
 /// sequencer state, and cleanly supports follow-up `--skip` and `--abort`.
 #[test]
 fn saa03_explicit_empty_stop_detached_fork_t3505_15_tc0522() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("file2"), "same\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "file2"], p), "add main file2");
@@ -6872,7 +6943,7 @@ fn saa03_explicit_empty_stop_detached_fork_t3505_15_tc0522() {
 #[test]
 fn saa03_multi_commit_empty_stop_recovery_defer_sa_11() {
     let setup = || {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         assert_cli_success(
             &run_libra_command(&["switch", "-c", "feature"], p),
@@ -6957,7 +7028,7 @@ fn saa03_multi_commit_empty_stop_recovery_defer_sa_11() {
 /// (interleaved & equal timestamps) and supports `..B`, `A..`, `A...B`, `^A B`.
 #[test]
 fn saa04_non_linear_range_order_and_syntax_matches_git() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     let commit_at = |ts: &str, msg: &str, file: &str, content: &str| -> String {
@@ -7058,7 +7129,7 @@ fn saa04_non_linear_range_order_and_syntax_matches_git() {
 /// range containing single-parent and merge commits succeeds cleanly.
 #[test]
 fn saa04_merge_in_range_and_mixed_mainline() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let root = cp_rev_parse(p, "HEAD");
 
@@ -7132,7 +7203,7 @@ fn saa04_merge_in_range_and_mixed_mainline() {
 /// `--skip`, `--abort`, `--quit`).
 #[test]
 fn saa04_rerere_autoupdate_conflicts_with_all_controls() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for flag in ["--rerere-autoupdate", "--no-rerere-autoupdate"] {
         for control in ["--continue", "--skip", "--abort", "--quit"] {
@@ -7268,7 +7339,7 @@ fn saa04_rerere_range_t3504_4_5_6_tc0442_0444() {
 /// inside a `rebase --continue` flow (TC-2332 / `t3430#28`).
 #[test]
 fn saa04_range_combinations_t3508_8_9_and_t3430_28() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let first = cp_rev_parse(p, "HEAD");
     for (name, content) in [
@@ -7390,7 +7461,7 @@ fn saa04_range_combinations_t3508_8_9_and_t3430_28() {
 /// non-`--ff` `<root>`, non-`--ff` `<non-root>`, and `-n <commit>` all work.
 #[test]
 fn saa06_unborn_general_cherry_pick_modes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let c1 = cp_rev_parse(p, "HEAD");
     std::fs::write(p.join("f2.txt"), "two\n").unwrap();
@@ -7466,7 +7537,7 @@ fn saa06_unborn_general_cherry_pick_modes() {
 /// `ORIG_HEAD` when `head_orig` is all-zero, and passes `libra gc` safely.
 #[test]
 fn saa06_unborn_conflict_lifecycle_orig_head_and_gc() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let c1 = cp_rev_parse(p, "HEAD");
     std::fs::write(p.join("f2.txt"), "two\n").unwrap();
@@ -7592,7 +7663,7 @@ fn saa06_unborn_conflict_lifecycle_orig_head_and_gc() {
 /// `reset --hard`, while preserving unstaged edits on untouched files.
 #[test]
 fn saa06_born_ff_protects_staged_entries_and_preserves_untouched_edits() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let c1 = cp_rev_parse(p, "HEAD");
     std::fs::write(p.join("f2.txt"), "two\n").unwrap();
@@ -7672,7 +7743,7 @@ fn saa06_born_ff_protects_staged_entries_and_preserves_untouched_edits() {
 /// stages 1/2/3, and persisted state resumable through `add` + `--continue` + `blame`.
 #[test]
 fn mp2_21_cherry_pick_conflict_exits_1_tc3030_t8003() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("uno"), "uno\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "uno"], p), "add uno");
@@ -7786,7 +7857,7 @@ fn mp2_21_cherry_pick_and_no_commit_conflict_json_exit_1() {
 ///    when the previous-checkout navigation record is corrupt.
 #[test]
 fn saa05_t3501_orphan_non_ff_detach_signoff_dash_and_error_passthrough() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("a.txt"), "initial\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add initial");
@@ -7846,7 +7917,7 @@ fn saa05_t3501_orphan_non_ff_detach_signoff_dash_and_error_passthrough() {
     );
 
     // DEFER-SA-23: missing previous-checkout navigation passes through `LBR-CLI-003`.
-    let repo_bad = create_committed_repo_via_cli();
+    let repo_bad = fixture_cache::committed_repo();
     let p_bad = repo_bad.path();
     let missing_out = run_libra_command(&["cherry-pick", "-"], p_bad);
     assert!(
@@ -7867,7 +7938,7 @@ fn saa05_t3501_orphan_non_ff_detach_signoff_dash_and_error_passthrough() {
 async fn saa05_cherry_pick_dash_corrupt_navigation_preserves_repo_corrupt_code() {
     use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["switch", "-c", "topic"], p), "topic");
     let db_url = format!("sqlite://{}?mode=rwc", p.join(".libra/libra.db").display());
@@ -7900,7 +7971,7 @@ fn cherry_pick_conflict_io_failure_rolls_back_index_and_worktree() {
     // ZERO unmerged entries in the index, restore `clean.txt`, and leave no
     // active cherry-pick sequence state.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         std::fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
@@ -7994,7 +8065,7 @@ fn cherry_pick_conflict_io_failure_rolls_back_index_and_worktree() {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
@@ -8085,7 +8156,7 @@ fn cherry_pick_conflict_io_failure_rolls_back_index_and_worktree() {
     // Sub-case C: `cherry-pick --no-commit` I/O failure rolls back both index
     // and previously-written worktree files.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         std::fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
@@ -8199,7 +8270,7 @@ fn cherry_pick_rejects_unsafe_tree_paths_without_mutation() {
         types::ObjectType,
     };
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let head_oid = cp_rev_parse(p, "HEAD");
 
@@ -8308,7 +8379,7 @@ fn cherry_pick_refuses_symlinked_parent_dir_for_write_and_delete() {
 
     // Sub-case A: picked commit writes `dir/file` while `dir` is an ignored symlink -> outside.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         let outside = tempdir().expect("outside tempdir");
         let outside_file = outside.path().join("file");
@@ -8378,7 +8449,7 @@ fn cherry_pick_refuses_symlinked_parent_dir_for_write_and_delete() {
     // Sub-case B: picked commit deletes tracked `dir/file` while `dir` on disk was
     // replaced with a symlink -> outside containing `file`.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         let outside = tempdir().expect("outside tempdir");
         let outside_file = outside.path().join("file");
@@ -8448,7 +8519,7 @@ fn cherry_pick_refuses_symlinked_parent_dir_for_write_and_delete() {
 /// unstaged edit overlaps a file modified or removed by the picked commit.
 #[test]
 fn cherry_pick_preserves_unrelated_unstaged_edits_and_refuses_dirty_overlap() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     fs::write(p.join("unrelated.txt"), "unrelated-base\n").expect("write unrelated");
@@ -8585,7 +8656,7 @@ fn cherry_pick_rollback_preserves_preexisting_empty_dir_and_cleans_created_dirs(
     // restored from spilled backup, spill dir cleaned up, and unchanged tracked
     // file keeps exact inode (never rewritten).
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         let large_base = vec![b'A'; 96 * 1024];
@@ -8694,7 +8765,7 @@ fn cherry_pick_rollback_preserves_preexisting_empty_dir_and_cleans_created_dirs(
             types::ObjectType,
         };
 
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         fs::write(p.join("clean.txt"), "clean-base\n").expect("write clean.txt");
         assert_cli_success(&run_libra_command(&["add", "clean.txt"], p), "add clean");
@@ -8940,7 +9011,7 @@ fn cherry_pick_rolls_back_index_and_worktree_when_ref_update_fails() {
     // deleted, newly added nested file + dir, pre-existing empty dir) and index
     // both roll back completely to HEAD.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         fs::write(p.join("tracked.txt"), "base-tracked\n").expect("write tracked");
@@ -9053,7 +9124,7 @@ fn cherry_pick_rolls_back_index_and_worktree_when_ref_update_fails() {
     // worktree stay at `c1`, sequence pauses cleanly at `c2` without stale
     // `ff_landing` / `pending_advance`, and `--continue` finishes `c2`!
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         assert_cli_success(
@@ -9210,7 +9281,7 @@ fn cherry_pick_continue_rejects_unsafe_index_paths() {
     };
 
     for bad_path in ["../evil.txt", ".libra/evil"] {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         fs::write(p.join("conflict.txt"), "base\n").expect("write base conflict.txt");
@@ -9366,7 +9437,7 @@ fn cherry_pick_rejects_symlink_index() {
 
     // Sub-case B: paused `cherry-pick --continue` refuses symlink `.libra/index`.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         let outside = tempdir().expect("outside tempdir");
         let external_index = outside.path().join("resolved.index");
@@ -9444,7 +9515,7 @@ fn cherry_pick_rejects_symlink_index() {
 fn cherry_pick_rejects_concurrent_ref_update_and_rolls_back() {
     // Sub-case A: normal cherry-pick rejects concurrent branch advance on SQLite & Redb.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         fs::write(p.join("base.txt"), "base\n").expect("write base");
@@ -9532,7 +9603,7 @@ fn cherry_pick_rejects_concurrent_ref_update_and_rolls_back() {
 
     // Sub-case B: `--ff` cherry-pick rejects concurrent branch advance and rolls back.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         assert_cli_success(
@@ -9650,7 +9721,7 @@ fn cherry_pick_rejects_concurrent_ref_update_and_rolls_back() {
     // (even when the original branch tip is unchanged) and rolls back without
     // mutating the old branch or the new branch.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         let main_before = cp_rev_parse(p, "HEAD");
         assert_cli_success(
@@ -9775,7 +9846,7 @@ fn cherry_pick_rolls_back_index_on_post_replace_publish_error() {
 /// untouched cherry-pick writes.
 #[test]
 fn cherry_pick_rollback_preserves_concurrent_worktree_edits() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     fs::write(p.join("existing.txt"), "base-existing\n").expect("write existing");
@@ -10071,7 +10142,7 @@ fn cherry_pick_conditional_apply_preserves_concurrent_worktree_creation_and_edit
 
     // Sub-case B: tracked file modified concurrently after snapshot (both write and remove!).
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
 
         fs::write(p.join("modified.txt"), "base-mod\n").expect("write modified.txt");
@@ -10254,7 +10325,7 @@ fn cherry_pick_rejects_checkout_away_and_back_aba() {
 
     // Sub-case B: `--ff` single-commit cherry-pick.
     {
-        let repo = create_committed_repo_via_cli();
+        let repo = fixture_cache::committed_repo();
         let p = repo.path();
         let main_before = cp_rev_parse(p, "HEAD");
         assert_cli_success(
@@ -10484,7 +10555,7 @@ fn cherry_pick_serializes_with_checkout_via_branch_attach_lock() {
 
 #[test]
 fn plm07_conflict_advice_no_commit_and_selective_skip() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     assert_cli_success(
@@ -10591,7 +10662,7 @@ fn plm07_conflict_advice_no_commit_and_selective_skip() {
 
 #[test]
 fn plm07_unborn_abort_refuses_branch_yet_to_be_born_tc0470() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     fs::write(p.join("tracked.txt"), "mod\n").unwrap();
@@ -10635,7 +10706,7 @@ fn plm07_unborn_abort_refuses_branch_yet_to_be_born_tc0470() {
 
 #[test]
 fn plm07_continue_nil_patch_and_option_persistence() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     assert_cli_success(
@@ -10706,7 +10777,7 @@ fn plm07_continue_nil_patch_and_option_persistence() {
 
 #[test]
 fn plm07_dash_x_and_signoff_footer_formatting_t3511() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     assert_cli_success(
