@@ -1595,6 +1595,40 @@ fn run_isolated_git(
     cmd.output().expect("failed to execute system git")
 }
 
+/// Git before c3df27f347 (2.56) reserves a mark column even when no
+/// line has a mark. Request the equivalent width from those versions
+/// for these small, collision-free fixtures. Compare the raw bytes.
+fn git_blame_display(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+    let git = run_isolated_git(args, cwd, &[]);
+    if !super::windows_git_before(2, 56)
+        || !git.status.success()
+        || args
+            .iter()
+            .any(|a| matches!(*a, "-l" | "--porcelain" | "--line-porcelain"))
+        || git
+            .stdout
+            .split(|b| *b == b'\n')
+            .any(|line| matches!(line.first(), Some(b'^' | b'?' | b'*')))
+    {
+        return git;
+    }
+
+    let mut adjusted = args.to_vec();
+    let abbrev;
+    if let Some(flag) = adjusted.iter_mut().find(|a| a.starts_with("--abbrev=")) {
+        let digits: usize = flag["--abbrev=".len()..].parse().expect("abbrev width");
+        // Preserve full, clamped and minimum-width requests.
+        if !(5..40).contains(&digits) {
+            return git;
+        }
+        abbrev = format!("--abbrev={}", digits - 1);
+        *flag = &abbrev;
+    } else {
+        adjusted.insert(1, "--abbrev=6");
+    }
+    run_isolated_git(&adjusted, cwd, &[])
+}
+
 /// Initialize a paired `(libra_dir, git_dir)` with identical user identity so
 /// commits created with identical files, messages, and fixed timestamps share
 /// the exact same commit OIDs for byte-for-byte parity checks.
@@ -2537,7 +2571,7 @@ fn issue_548_excluded_boundary() {
     ];
 
     for (label, args) in &parity_cases {
-        let g = run_isolated_git(args, git_repo.path(), &[]);
+        let g = git_blame_display(args, git_repo.path());
         let l = run_libra_command(args, libra_repo.path());
         assert_cli_success(&l, label);
         assert_eq!(l.status.code(), g.status.code(), "{label} exit code");
@@ -4845,7 +4879,7 @@ fn issue_548_annotate_format() {
     ];
 
     for (label, args) in parity_cases {
-        let g = run_isolated_git(args, git_repo.path(), &[]);
+        let g = git_blame_display(args, git_repo.path());
         let l = run_libra_command(args, libra_repo.path());
         assert_cli_success(&l, label);
         assert_eq!(l.status.code(), g.status.code(), "{label} exit code");
@@ -5136,10 +5170,9 @@ fn issue_548_ignore_revisions() {
         "1700000300 +0000",
     );
     assert_eq!(ins_l, ins_g, "pure-insert OID parity");
-    let g_new = run_isolated_git(
+    let g_new = git_blame_display(
         &["blame", "--ignore-rev", &ins_g, "new_in_ins.txt"],
         git_repo.path(),
-        &[],
     );
     let l_new = run_libra_command(
         &["blame", "--ignore-rev", &ins_l, "new_in_ins.txt"],
@@ -5704,7 +5737,7 @@ fn issue_548_ignore_file_object_kinds() {
     fs::write(&l_tree_file, format!("{tree_oid_l}\n")).unwrap();
     fs::write(&g_tree_file, format!("{tree_oid_g}\n")).unwrap();
 
-    let g_tree = run_isolated_git(
+    let g_tree = git_blame_display(
         &[
             "blame",
             "--ignore-revs-file",
@@ -5712,7 +5745,6 @@ fn issue_548_ignore_file_object_kinds() {
             "file",
         ],
         gp,
-        &[],
     );
     let l_tree = run_libra_command(
         &[
@@ -5988,7 +6020,7 @@ fn issue_548_first_parent() {
         &["blame", "--first-parent", "side_only.txt"][..],
         &["blame", "--first-parent", "--porcelain", "side_only.txt"][..],
     ] {
-        let g = run_isolated_git(args, gp, &[]);
+        let g = git_blame_display(args, gp);
         let l = run_libra_command(args, lp);
         assert_cli_success(&l, &format!("AC1 {args:?}"));
         assert_eq!(
@@ -6603,7 +6635,7 @@ fn assert_reverse_modifier_matches_git(
     let mut args = vec!["blame", "--reverse"];
     args.extend_from_slice(flag_args);
     args.extend_from_slice(&["A0..A3", "--", "file.t"]);
-    let g = run_isolated_git(&args, git_path, &[]);
+    let g = git_blame_display(&args, git_path);
     let l = run_libra_command(&args, libra_path);
     assert!(
         g.status.success(),
@@ -6848,7 +6880,7 @@ fn issue_548_reverse_contract_rejections() {
     let lp = libra_repo.path();
     let gp = git_repo.path();
 
-    let g = run_isolated_git(&["blame", "--reverse", "A0..A3", "--", "file.t"], gp, &[]);
+    let g = git_blame_display(&["blame", "--reverse", "A0..A3", "--", "file.t"], gp);
     let out = run_libra_command(&["blame", "--reverse", "A0..A3", "--", "file.t"], lp);
     assert!(g.status.success(), "git --reverse merge DAG");
     assert_cli_success(&out, "libra --reverse merge DAG");
@@ -7291,7 +7323,7 @@ fn issue_548_reverse_output_contract() {
             "--",
             "file.t",
         ];
-        let g = run_isolated_git(args, gp, &[]);
+        let g = git_blame_display(args, gp);
         let l = run_libra_command(args, lp);
         assert!(
             g.status.success(),
@@ -7890,7 +7922,7 @@ fn lsd01_ignore_revs_file_config_cascade_and_reset() {
     );
 
     // Passing `--ignore-revs-file ""` clears the configured `blame.ignoreRevsFile`.
-    let g_reset = run_isolated_git(&["blame", "--ignore-revs-file", "", "file"], gp, &[]);
+    let g_reset = git_blame_display(&["blame", "--ignore-revs-file", "", "file"], gp);
     let l_reset = run_libra_command(&["blame", "--ignore-revs-file", "", "file"], lp);
     assert_cli_success(&l_reset, "blame --ignore-revs-file '' reset");
     assert_eq!(

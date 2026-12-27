@@ -973,6 +973,26 @@ fn git_output(repo: &Path, args: &[&str]) -> Output {
         .unwrap_or_else(|error| panic!("spawn git {}: {error}", args.join(" ")))
 }
 
+/// Some Windows images ship Git 2.52. Select the oracle by Git release,
+/// never by whether Libra's output happens to match.
+fn windows_git_before(major: u32, minor: u32) -> bool {
+    static VERSION: LazyLock<(u32, u32)> = LazyLock::new(|| {
+        let out = Command::new("git").arg("--version").output().expect("git");
+        assert!(out.status.success(), "git --version: {out:?}");
+        let text = std::str::from_utf8(&out.stdout).expect("git version");
+        let mut parts = text.split_whitespace().nth(2).expect("version").split('.');
+        let mut number = || {
+            parts
+                .next()
+                .expect("version component")
+                .parse()
+                .expect("number")
+        };
+        (number(), number())
+    });
+    cfg!(windows) && *VERSION < (major, minor)
+}
+
 fn git_success(repo: &Path, args: &[&str]) {
     let output = git_output(repo, args);
     assert!(
