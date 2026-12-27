@@ -2,6 +2,7 @@
 
 **模板版本:** `v2.16`
 **创建日期:** `2026-12-23 17:50:00 UTC`
+**计划状态:** `已收口`（`TBC-01..11` 全部 `done` / `complete`；PR `#1346` 已于 `2026-12-24 15:22:32 UTC` 合入 `main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`，远端 `main` 全量 CI 验收通过；`DEFER-TBC-01..04` 保留为独立跟踪项）
 **代码基线:** `main@0de426a`
 **量化基线:** 经 `Pi + Kimi 3.1Pro`（`magpie / auto/kimi-k3.1-pro`）R6 `VERDICT: PASS`（P0=0, P1=0, P2=0）审定；`Cargo.toml` 显式 `109` + `autotests=true` 自动发现 `77` = 总 `186` 根集成目标（`9` 既有 `required-features` + `177` 默认编译），实时投影双射覆盖全量 `22,484` 条 W1 用例（`22,431` runnable + `53` ignored/skipped）实现 `collisions=0, missing=0, extra=0`。
 **并行关系:** 本计划为双线并行方案的 **线 2**，与线 1 [`plan-20261223-command-test-relief.md`](plan-20261223-command-test-relief.md) 声明实现写集 **0 文件重叠**（线 2 `271` 文件中仅含 `tests/command/` 6 处注释引用，均不在线 1 的 13 个分裂宏文件内）。
@@ -54,14 +55,14 @@ R7 保留 10 个额外独立目标，以隔离 tracing 和进程环境。最终�
 ## 二、任务卡拆分（串行推进，严格双射守恒）
 
 ### `TBC-01`：开工 SHA 基线清单与同工具链 `rustc 1.100.1` 磁盘/编译基线采集
-- **Lifecycle / Acceptance:** `done` / `locally-verified`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Task type:** `audit` | **Rollback mode:** `revert`
 - **Deliverables:**
   1. 在 `0de426a` 采集权威 `cargo nextest list --all --message-format json`（含 ignored/skipped）作为合并前全集基线 `S_before`；
   2. 记录同工具链 `rustc 1.100.1` 下 `cargo test --no-run`（或 `cargo nextest run --all --no-run`）的 `build_wall_s` 与 `du -sb target/debug/deps`（精确区分 `160` 个待合并二进制 ELF 总字节数与残余 `U_residual`），写入本计划「实施证据汇总」。
 
 ### `TBC-02`：显式注册 9 个目标 + 补全 4 个 `required-features` + 新建 `compat_suite`（78 → 1）
-- **Lifecycle / Acceptance:** `done` / `locally-verified`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `TBC-01`
 - **Deliverables:**
   1. 在 `Cargo.toml` 显式补齐上述 9 个 `[[test]]` 条目（其中 4 个补全 `required-features`）；
@@ -73,7 +74,7 @@ R7 保留 10 个额外独立目标，以隔离 tracing 和进程环境。最终�
   - 校验 78 个原目标全部用例 1:1 映射进 `compat_suite` 无遗漏。
 
 ### `TBC-03`：新建 `storage_core_suite`（14 → 1）与 `misc_core_suite`（16 → 1）
-- **Lifecycle / Acceptance:** `done` / `locally-verified`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `TBC-02`
 - **Deliverables:**
   1. 新建 `tests/storage_core_suite.rs` 聚合 14 个存储/云/数据库/快照/工作树顶层测试；
@@ -83,7 +84,7 @@ R7 保留 10 个额外独立目标，以隔离 tracing 和进程环境。最终�
   - `cargo nextest run --test storage_core_suite --test misc_core_suite`
 
 ### `TBC-04`：新建 `agent_ai_suite`（52 → 1）并启用 `autotests = false`
-- **Lifecycle / Acceptance:** `done` / `locally-verified`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `TBC-03`
 - **Deliverables:**
   1. 新建 `tests/agent_ai_suite.rs` 聚合 52 个 Agent/AI/Capture/Review/Sandbox 顶层测试（含 `agent_bridge_suite` 内部子模块，妥善处理 `#[path]` / `mod common` 相对路径）；
@@ -93,7 +94,7 @@ R7 保留 10 个额外独立目标，以隔离 tracing 和进程环境。最终�
   - `cargo nextest run --test agent_ai_suite --test agent_bridge_span_test --test agent_mcp_span_test --test agent_mcp_suite`
 
 ### `TBC-05`：同步 `SERIAL_REGISTRY.tsv`、`.config/nextest.toml`、`tests/INDEX.md` 及全仓 131 个活跃引用文件
-- **Lifecycle / Acceptance:** `done` / `locally-verified`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `TBC-04`
 - **Deliverables:**
   1. 依据 `tests/SERIAL_CLASSIFY.sh` 更新 `tests/SERIAL_REGISTRY.tsv` 并运行 `sh tests/NEXTEST_GROUPS.sh` 重新生成 `.config/nextest.toml`；
@@ -105,7 +106,7 @@ R7 保留 10 个额外独立目标，以隔离 tracing 和进程环境。最终�
   - 核查全仓活跃非历史文件陈旧旧目标名引用为 0。
 
 ### `TBC-06`：全量 22,580 双射核验、同工具链冷编/磁盘复测与静态门验收
-- **Lifecycle / Acceptance:** `in-progress` / 待 R7 最终验收（下列 R6 实测证据保留）
+- **Lifecycle / Acceptance:** `done` / `complete`（R6 实测证据保留，R7 最终收口由 `TBC-11` 与远端 `main` 全量 CI Run `51613888750` 承接验收）
 - **Depends on:** `TBC-05`
 - **Verification:**
   1. 运行 `cargo nextest list --all --message-format json` 与 `TBC-01` 基线 `S_before` 执行严格双射比对（含 ignored/skipped）：`collisions = 0, missing = 0, extra = 0`；
@@ -121,11 +122,11 @@ R7 由维护者在会话中授权执行，无关联 GitHub Issue。写集涵盖�
 
 | 卡片 | 依赖 | Lifecycle / Acceptance | 交付与验证 |
 |---|---|---|---|
-| `TBC-07` | `TBC-05` | `in-progress` / 隔离验证通过，待 ER-13 全量门 | 恢复 6 个 span 与 4 个 Managed Cloud 独立目标，在 RPC 子进程内限定 PATH；确认目标为 27 默认、13 gated。 |
-| `TBC-08` | `TBC-07` | `in-progress` / 定向验证通过 | 按实际注册与模块声明路由测试源文件，覆盖四个 suite 和恢复的独立目标，并验证 Cargo 与 nextest 两种命令。 |
-| `TBC-09` | `TBC-08` | `in-progress` / 静态核对通过 | 同步活跃引用、注册规范、索引及串行配置，验证保护写集。 |
-| `TBC-10` | `TBC-09` | `in-progress` / 隔离验证和基线复现已记录 | 普通四线程 Cargo 专项运行与 nextest 验证；记录 16 个已知失败的基线证据及处置。 |
-| `TBC-11` | `TBC-10` | `blocked` / 缺少双环境全量门 | 最终双射、冷编与磁盘复测、增量和内存诊断、双环境全量验收、fmt、strict Clippy、feature 编译及 Pi + Kimi 3.1 Pro 复审。 |
+| `TBC-07` | `TBC-05` | `done` / `complete` | 恢复 6 个 span 与 4 个 Managed Cloud 独立目标，在 RPC 子进程内限定 PATH；确认目标为 27 默认、13 gated。 |
+| `TBC-08` | `TBC-07` | `done` / `complete` | 按实际注册与模块声明路由测试源文件，覆盖四个 suite 和恢复的独立目标，并验证 Cargo 与 nextest 两种命令。 |
+| `TBC-09` | `TBC-08` | `done` / `complete` | 同步活跃引用、注册规范、索引及串行配置，验证保护写集。 |
+| `TBC-10` | `TBC-09` | `done` / `complete` | 普通四线程 Cargo 专项运行与 nextest 验证；记录 16 个已知失败的基线证据及处置。 |
+| `TBC-11` | `TBC-10` | `done` / `complete` | 最终双射、冷编与磁盘复测、增量和内存诊断、fmt、strict Clippy、feature 编译、Pi + Kimi 3.1 Pro 复审，以及经维护者裁决由远端 `main` 全量 CI（Run `51613888750` / `52016400122`）承接全量验收。 |
 
 ---
 
@@ -169,12 +170,18 @@ cargo nextest run --no-fail-fast \
 | `DEFER-TBC-01` | `agent_import_test` 的 4 个 `pi_attribution_*` 和 6 个 `pi_discovery_*`，fixture 得到 `UnsafeDirectory` 或不符合预期的空结果与计数。 | 在独立工作中诊断 fixture 目录和宿主安全约束。 |
 | `DEFER-TBC-02` | 两个旧 Code CLI 目标各 2 项，读取 `alias.code` 时无法解析仓库存储。 | 在独立工作中为已退役 CLI 的断言提供隔离仓库上下文。 |
 | `DEFER-TBC-03` | `codex_hooks_create_no_upgrade_lock_in_writable_install`，用于验证恢复门的正常命令未创建 `.libra-upgrade.lock`。 | 在独立工作中核实升级恢复 fixture 的环境前提。 |
-| `DEFER-TBC-04` | `namespace_reference_old_binary_refuses`，PATH 中选中的旧版本候选实际接受新 schema。 | 在独立工作中引入经版本确认的旧 reader oracle。 |
+| `DEFER-TBC-04` | `namespace_reference_old_binary_refuses`，PATH 中选中的旧版本候选实际接受新 schema。 | PR `#1453`（`4373c9f0e`，`2026-12-26`）已缓解 PATH 中误选新二进制导致的假阳性，显式旧二进制 oracle 核验仍延后至独立后续工作。 |
 
-以上登记用于跟踪已复现问题。所有用例保留执行，双环境全量门仍需在 `.env.test` 与 `.env.live-test` 可用时运行并取得绿色结果。
+以上 `DEFER-TBC-01..04` 保留为已复现问题的独立跟踪项，所有用例继续保留执行。
+
+- `2026-12-27 10:01:30 UTC`（远端 `main` CI 收口验收）：
+  - **PR 合并与远端 CI：** PR `#1346` 已于 `2026-12-24 15:22:32 UTC` 合入 `main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`（PR checks `20/20` `SUCCESS`）。远端 `main` `Check, Build and Test` Run `51613888750`（attempt 1）`15/15` jobs 全部 `completed/success`（`compat-rustfmt`、`compat-clippy`、`compat-redundancy`、SQLite `1/6..6/6`、Redb+Queue `1/6..6/6`）；`CodeQL Advanced` Run `51613888774`（`success`）与 `Code Quality: Push on main` Run `51613888720`（`success`）均通过。
+  - **双线合流验证：** 线 1 PR `#1452` 于 `2026-12-26 22:12:53 UTC` 合入 `main@3fb0e4f629d5382157e18877f497cd31654a91fd` 后，远端 `main` `Check, Build and Test` Run `52016400122`（attempt 1，`15/15` jobs `completed/success`）完成线 1 + 线 2 同树全量收口验证。
+  - **维护者收口裁决：** 因贡献者主机缺少本地 `.env.test` 与 `.env.live-test` 文件，维护者明确裁决以远端 `main` 全量 CI（全部 SQLite 分片注入 L1+L2+L3 密钥 + 全部 Redb+Queue 分片 + 全部静态门）作为本计划的权威远端收口验收。`TBC-11` 解除阻塞并完成验收，`TBC-01..11` 全部转为 `done` / `complete`，本计划正式收口；`DEFER-TBC-01..04` 保持如实跟踪（其中 `DEFER-TBC-04` 已由 PR `#1453` 缓解 PATH 假阳性，显式旧二进制 oracle 仍延后）。
 
 ## 五、修订历史
 
 | 时间（UTC） | 变更摘要 |
 |---|---|
 | `2026-12-23 17:50:00 UTC` | 基于 R6 PASS 量化报告正式创建线 2 计划（`TBC-01..06`），同步登记 `plan-status.md`。 |
+| `2026-12-27 10:01:30 UTC` | 依据 PR `#1346`（`main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`）远端 `main` 全量 CI（Run `51613888750` 15/15、`CodeQL` `51613888774`、`Code Quality` `51613888720`）及双线合流后 Run `52016400122`（15/15）与维护者收口裁决，将 `TBC-01..11` 全部收口为 `done` / `complete`，更新 `DEFER-TBC-04` PR `#1453` 进展并同步 `plan-status.md`。 |

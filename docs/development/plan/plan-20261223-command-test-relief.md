@@ -2,6 +2,7 @@
 
 **模板版本:** `v2.16`
 **创建日期:** `2026-12-23 17:50:00 UTC`
+**计划状态:** `已收口`（`CTR-01..05` 全部 `done` / `complete`；PR `#1452` 已于 `2026-12-26 22:12:53 UTC` 合入 `main@3fb0e4f629d5382157e18877f497cd31654a91fd`，远端 `main` 全量 CI 验收通过）
 **代码基线:** `main@0de426a`
 **量化基线:** 经 `Pi + Kimi 3.1Pro`（`magpie / auto/kimi-k3.1-pro`）R6 `VERDICT: PASS`（P0=0, P1=0, P2=0）审定；原始遥测源自 `MEM16-06` 组C（`721d20b`，`12G/14G/1G` cgroup，`rustc 1.100.1`，首跑去重 `22,431` runnable / `75,958.36s` = `21.10` 测试核时，`command_test` 占 `12,802` 条 / `65,915.82s` = `18.31` 核时 / **`86.78%`**）。
 **并行关系:** 本计划为双线并行方案的 **线 1**，与线 2 [`plan-20261223-test-binary-consolidation.md`](plan-20261223-test-binary-consolidation.md) 声明实现写集 **0 文件重叠**（`13` 个 `tests/command/*_test.rs` vs 线 2 的 `271` 文件）。
@@ -53,7 +54,7 @@
 ## 三、任务卡拆分（串行推进，逐卡聚焦验证）
 
 ### `CTR-01`：引入统一错误收集辅助 + 合并第一批高频只读拒绝宏（`reset_test`、`rev_list_rl538_test`、`update_index_test`）
-- **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Task type:** `implementation` | **Rollback mode:** `revert` | **Full-suite trigger:** `N/A（focused + compat_serial_registry）`
 - **Implementation write set:** `tests/command/reset_test.rs`、`tests/command/rev_list_rl538_test.rs`、`tests/command/update_index_test.rs`
 - **Deliverables:**
@@ -66,7 +67,7 @@
   - 记录合并前后用例数与耗时对比。
 
 ### `CTR-02`：合并第二批分裂宏（`tag_test`、`cat_file_test`、`grep_test`）
-- **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `CTR-01`
 - **Implementation write set:** `tests/command/tag_test.rs`、`tests/command/cat_file_test.rs`、`tests/command/grep_test.rs`
 - **Deliverables:**
@@ -77,7 +78,7 @@
   - `cargo nextest run --test command_test -E 'test(/tag_test|cat_file_test|grep_test/)'`
 
 ### `CTR-03`：合并第三批分裂宏（`pull_test`、`format_patch_test`、`push_test`、`clone_test`、`log_test`、`fetch_test`、`rev_parse_test`）
-- **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `CTR-02`
 - **Implementation write set:** `tests/command/pull_test.rs`、`tests/command/format_patch_test.rs`、`tests/command/push_test.rs`、`tests/command/clone_test.rs`、`tests/command/log_test.rs`、`tests/command/fetch_test.rs`、`tests/command/rev_parse_test.rs`
 - **Deliverables:**
@@ -88,7 +89,7 @@
   - `cargo nextest run --test command_test -E 'test(/pull_test|format_patch_test|push_test|clone_test|log_test|fetch_test|rev_parse_test/)'`
 
 ### `CTR-04`：1A 全量聚焦回归、静态门与实测收益核验
-- **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `CTR-03`
 - **Implementation write set:** `docs/development/plan/plan-20261223-command-test-relief.md`、`docs/development/plan/plan-status.md`
 - **Verification:**
@@ -99,7 +100,7 @@
   5. 校验全部 `13` 文件无任何 `unwrap()` 回归、无短路断言、外部活跃引用为 0。
 
 ### `CTR-05`（独立标定，不阻塞 1A 交付）：1B `fixture_cache` 扩展池抽样微基准
-- **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+- **Lifecycle / Acceptance:** `done` / `complete`
 - **Depends on:** `CTR-04`
 - **Deliverables:** 对未接入 `fixture_cache` 的前 10 个高耗时 `tests/command/*_test.rs` 抽样实测 `setup_ms / total_ms` 与可缓存比例，将 Go/No-Go 数据写入本计划「实施证据汇总」。
 
@@ -172,8 +173,16 @@
 
 **Go** 进入小范围缓存试点，先验证 `rebase`、`format-patch`、`cherry-pick`、`log` 的单仓夹具，按冷构建、暖命中和独立副本分别计时。**No-Go** 直接复用 `branch` 和 `push` 样本的完整准备状态，因为仓库配置绑定了临时绝对远端路径。标定和 CTR-04 的卡内验证均已本地通过。
 
+### 远端 `main` CI 验收与计划收口
+
+- `2026-12-27 10:01:30 UTC`（远端 `main` CI 收口验收）：
+  - **PR 合并与双线合流：** PR `#1452` 已于 `2026-12-26 22:12:53 UTC` 合入 `main@3fb0e4f629d5382157e18877f497cd31654a91fd`，完成线 1（`CTR-01..05`）与线 2（`TBC-01..11`，PR `#1346`）在 `main` 上的同树合流。
+  - **远端 `main` 全量 CI：** `Check, Build and Test` Run `52016400122`（attempt 1）`15/15` jobs 全部 `completed/success`（含 `compat-offline-core-4/6`、全部 6 个注入 L1+L2+L3 密钥的 SQLite 分片、全部 6 个 Redb+Queue 分片，以及 `compat-rustfmt`、`compat-clippy`、`compat-redundancy` 3 项静态门）；`CodeQL Advanced` Run `52016399893`（`success`）与 `Code Quality: Push on main` Run `52016398998`（`success`）均通过。
+  - **维护者收口裁决：** 因贡献者主机缺少本地 `.env.test` 与 `.env.live-test` 文件，维护者明确裁决以远端 `main` 全量 CI（全部 SQLite 分片注入 L2/L3 密钥 + 全部 Redb+Queue 分片 + 全部静态门）作为本计划与双线合流的权威远端收口验收。`CTR-01..05` 全部由 `in-progress` / `locally-accepted` 转为 `done` / `complete`，本计划正式收口。
+
 ## 六、修订历史
 
 | 时间（UTC） | 变更摘要 |
 |---|---|
 | `2026-12-23 17:50:00 UTC` | 基于 R6 PASS 量化报告正式创建线 1 计划（`CTR-01..05`），同步登记 `plan-status.md`。 |
+| `2026-12-27 10:01:30 UTC` | 依据 PR `#1452`（`main@3fb0e4f629d5382157e18877f497cd31654a91fd`）远端 `main` 全量 CI（Run `52016400122` 15/15、`CodeQL` `52016399893`、`Code Quality` `52016398998`）与维护者收口裁决，将 `CTR-01..05` 全部收口为 `done` / `complete`，同步更新 `plan-status.md`。 |
