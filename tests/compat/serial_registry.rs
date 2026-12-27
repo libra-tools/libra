@@ -2330,7 +2330,7 @@ fn src_serial_registry_matches_src_classifier() {
     let fixture_root = fixture_dir.path();
     std::fs::write(fixture_root.join("COMPATIBILITY.md"), "# fixture\n")
         .expect("write fixture COMPATIBILITY.md");
-    std::fs::create_dir_all(fixture_root.join(".libra")).expect("create fixture .libra");
+    // A source archive has neither .git nor .libra.
     std::fs::create_dir_all(fixture_root.join("src")).expect("create fixture src");
     std::fs::create_dir_all(fixture_root.join("tests")).expect("create fixture tests");
     std::fs::copy(
@@ -2363,6 +2363,7 @@ fn src_serial_registry_matches_src_classifier() {
     let fixture_out = Command::new("sh")
         .arg(fixture_root.join("tests/SERIAL_CLASSIFY.sh"))
         .current_dir(fixture_root)
+        .env_remove("SERIAL_CLASSIFY_ROOT")
         .env("SERIAL_CLASSIFY_TREE", "src")
         .output()
         .expect("run SERIAL_CLASSIFY.sh on workspace fixture");
