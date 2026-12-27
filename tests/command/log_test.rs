@@ -13964,6 +13964,41 @@ fn lsd_init_pair() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf
     (work, lp, gp)
 }
 
+/// Before Git 2.54 (86e986f166), -L bypassed the diff pipeline. Use
+/// the exact stdout captured with Git 2.56.0.windows.1 on those Windows
+/// hosts. Recheck the fixture against live Git on current Windows hosts.
+fn line_log_expected(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let git = lsd_run_git(dir, args);
+    let legacy = super::windows_git_before(2, 54);
+    if legacy
+        && args.iter().any(|arg| {
+            matches!(
+                *arg,
+                "--raw" | "--name-only" | "--name-status" | "--summary"
+            )
+        })
+    {
+        assert_eq!(git.status.code(), Some(128), "git {args:?}: {git:?}");
+        assert!(git.stdout.is_empty());
+        assert_eq!(
+            git.stderr,
+            b"fatal: -L does not yet support diff formats besides -p and -s\n"
+        );
+    } else {
+        assert!(git.status.success(), "git {args:?}: {git:?}");
+    }
+    if cfg!(windows) {
+        let cases: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../fixtures/git-2.56/line-log.json")).unwrap();
+        let expected = cases[&args.join(" ")].as_bytes();
+        if legacy {
+            return expected.to_vec();
+        }
+        assert_eq!(git.stdout, expected, "Git fixture drift for {args:?}");
+    }
+    git.stdout
+}
+
 #[test]
 fn log_diff_format_options_and_summary_with_line_log_tc1749_tc1794() {
     use super::{assert_cli_success, run_libra_command};
@@ -14085,12 +14120,10 @@ fn log_diff_format_options_and_summary_with_line_log_tc1749_tc1794() {
         ),
     ] {
         let l = run_libra_command(&args, &lp);
-        let g = lsd_run_git(&gp, &args);
+        let g = line_log_expected(&gp, &args);
         assert_cli_success(&l, label);
-        assert!(g.status.success(), "git {label}");
         let l_out = String::from_utf8_lossy(&l.stdout);
-        let g_out = String::from_utf8_lossy(&g.stdout);
-        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert_eq!(l.stdout, g, "{label} must match Git byte-for-byte");
         assert!(
             !l_out.contains("other.txt"),
             "{label} leaked other.txt:\n{l_out}"
@@ -14209,12 +14242,10 @@ fn log_word_diff_with_line_log_no_prefix_and_root_tc1765_tc1776() {
         ),
     ] {
         let l = run_libra_command(&args, &lp);
-        let g = lsd_run_git(&gp, &args);
+        let g = line_log_expected(&gp, &args);
         assert_cli_success(&l, label);
-        assert!(g.status.success(), "git {label}");
         let l_out = String::from_utf8_lossy(&l.stdout);
-        let g_out = String::from_utf8_lossy(&g.stdout);
-        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert_eq!(l.stdout, g, "{label} must match Git byte-for-byte");
         assert!(
             l_out.contains("{+") && l_out.contains("+}"),
             "{label} markers:\n{l_out}"
@@ -14388,14 +14419,9 @@ fn log_diff_output_options_indicators_full_diff_and_line_log_tc1766_tc3475() {
         ),
     ] {
         let l = run_libra_command(&args, &lp);
-        let g = lsd_run_git(&gp, &args);
+        let g = line_log_expected(&gp, &args);
         assert_cli_success(&l, label);
-        assert!(g.status.success(), "git {label}");
-        assert_eq!(
-            String::from_utf8_lossy(&l.stdout),
-            String::from_utf8_lossy(&g.stdout),
-            "{label} must match Git byte-for-byte"
-        );
+        assert_eq!(l.stdout, g, "{label} must match Git byte-for-byte");
     }
 
     // `--line-prefix` prepends the prefix to every output line (both `-L` and `-p --oneline`).
@@ -14404,9 +14430,8 @@ fn log_diff_output_options_indicators_full_diff_and_line_log_tc1766_tc3475() {
         &lp,
     );
     assert_cli_success(&l_lp, "-L --line-prefix");
-    let g_base = lsd_run_git(&gp, &["log", "-L:func2:file.c", "--format="]);
-    assert!(g_base.status.success());
-    let expected_lp: String = String::from_utf8_lossy(&g_base.stdout)
+    let g_base = line_log_expected(&gp, &["log", "-L:func2:file.c", "--format="]);
+    let expected_lp: String = String::from_utf8_lossy(&g_base)
         .split_inclusive('\n')
         .map(|line| format!("> {line}"))
         .collect();
@@ -14818,12 +14843,10 @@ fn log_diff_reverse_modified_add_delete_and_line_log_tc1781() {
 
     // AC2 (TC-1781 / t4211#79): `-L:func2:file.c -R --format= -1` matches Git byte-for-byte.
     let l_lr = run_libra_command(&["log", "-L:func2:file.c", "-R", "--format=", "-1"], &lp);
-    let g_lr = lsd_run_git(&gp, &["log", "-L:func2:file.c", "-R", "--format=", "-1"]);
+    let g_lr = line_log_expected(&gp, &["log", "-L:func2:file.c", "-R", "--format=", "-1"]);
     assert_cli_success(&l_lr, "TC-1781 -L -R");
-    assert!(g_lr.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&l_lr.stdout),
-        String::from_utf8_lossy(&g_lr.stdout),
+        l_lr.stdout, g_lr,
         "TC-1781 -L -R must match Git byte-for-byte"
     );
 }
@@ -14899,17 +14922,15 @@ fn log_color_moved_zebra_blocks_dimmed_and_no_ws_tc1782() {
         "-1",
     ];
     let l_zebra = run_libra_command(&tc1782_args, &lp);
-    let g_zebra = lsd_run_git(&gp, &tc1782_args);
+    let g_zebra = line_log_expected(&gp, &tc1782_args);
     assert_cli_success(&l_zebra, "TC-1782 -L --color-moved=zebra");
-    assert!(g_zebra.status.success());
     let l_zebra_out = String::from_utf8_lossy(&l_zebra.stdout);
-    let g_zebra_out = String::from_utf8_lossy(&g_zebra.stdout);
     assert!(
         l_zebra_out.contains("\x1b[1;35m") && l_zebra_out.contains("\x1b[1;36m"),
         "expected BOLD;MAGENTA and BOLD;CYAN:\n{l_zebra_out:?}"
     );
     assert_eq!(
-        l_zebra_out, g_zebra_out,
+        l_zebra.stdout, g_zebra,
         "TC-1782 -L --color-moved=zebra must match Git byte-for-byte"
     );
 
@@ -14926,14 +14947,9 @@ fn log_color_moved_zebra_blocks_dimmed_and_no_ws_tc1782() {
             "-1",
         ];
         let l = run_libra_command(&args, &lp);
-        let g = lsd_run_git(&gp, &args);
+        let g = line_log_expected(&gp, &args);
         assert_cli_success(&l, &format!("-L {flag}"));
-        assert!(g.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&l.stdout),
-            String::from_utf8_lossy(&g.stdout),
-            "log -L {flag} must match Git byte-for-byte"
-        );
+        assert_eq!(l.stdout, g, "log -L {flag} must match Git byte-for-byte");
     }
 
     // `--no-color-moved-ws` cancels earlier `--color-moved-ws=ignore-all-space`,
@@ -15096,12 +15112,10 @@ fn log_diff_filter_per_file_line_log_and_diagnostics_tc1789_tc1790() {
             "--no-patch",
         ];
         let l = run_libra_command(&args, &lp);
-        let g = lsd_run_git(&gp, &args);
+        let g = line_log_expected(&gp, &args);
         assert_cli_success(&l, &format!("-L {filter_flag}"));
-        assert!(g.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&l.stdout),
-            String::from_utf8_lossy(&g.stdout),
+            l.stdout, g,
             "TC-1789/1790 -L {filter_flag} must match Git byte-for-byte"
         );
     }
