@@ -116,6 +116,10 @@ jobs:
       - name: Ensure Rust toolchain is available
         run: bash .github/scripts/ensure-rust-toolchain.sh
 
+      - name: Install stable Rust toolchain
+        run: |
+          rustup toolchain install stable --component clippy --no-self-update
+
       - name: Run cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
