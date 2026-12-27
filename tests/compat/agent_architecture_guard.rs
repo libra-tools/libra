@@ -23,6 +23,16 @@ fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Caller baselines use repository-relative paths with forward slashes.
+fn caller_path(path: &Path) -> String {
+    path.strip_prefix(repo_root())
+        .expect("source under repository")
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Parse one repository-owned Rust source file.  The architecture checks below
 /// intentionally work on syntax rather than comments or formatting so a
 /// refactor cannot bypass a boundary merely by wrapping or reflowing a call.
@@ -9962,15 +9972,11 @@ fn og26_sealed_candidate_callers_are_closed() {
         Some(&vec!["prepare_ordinary_authorized_source".to_owned()])
     );
     for path in workspace_sources::collect_workspace_rust_files(repo_root()) {
-        let relative = path
-            .strip_prefix(repo_root())
-            .expect("source path under repo");
+        let relative = caller_path(&path);
         if matches!(
-            relative.to_str(),
-            Some(
-                "crates/libra-ai/src/observed_agents/reasoning.rs"
-                    | "crates/libra-ai/src/observed_agents/opencode_reasoning.rs"
-            )
+            relative.as_str(),
+            "crates/libra-ai/src/observed_agents/reasoning.rs"
+                | "crates/libra-ai/src/observed_agents/opencode_reasoning.rs"
         ) {
             continue;
         }
@@ -9994,8 +10000,7 @@ fn og26_sealed_candidate_callers_are_closed() {
                 && scan.sealed_paths.is_empty()
                 && !scan.references.contains_key("with_opencode_candidates")
                 && !scan.references.contains_key("OpenCodeCandidate"),
-            "an unregistered module may not construct an OpenCode candidate or disposition: {}",
-            relative.display()
+            "an unregistered module may not construct an OpenCode candidate or disposition: {relative}"
         );
     }
 }
@@ -10067,21 +10072,13 @@ fn reasoning_bound_identity_accessor_has_closed_adapter_caller() {
             continue;
         }
         let scan = reasoning_scan(&source);
+        let path = caller_path(&entry_path);
         for (name, owners) in scan.references {
             if expected.iter().any(|(expected, _)| *expected == name) {
                 actual
                     .entry(name)
                     .or_default()
-                    .extend(owners.into_iter().map(|owner| {
-                        (
-                            entry_path
-                                .strip_prefix(repo_root())
-                                .unwrap()
-                                .display()
-                                .to_string(),
-                            owner,
-                        )
-                    }));
+                    .extend(owners.into_iter().map(|owner| (path.clone(), owner)));
             }
         }
         if !entry_path.ends_with("observed_agents/reasoning.rs") {
@@ -10260,11 +10257,7 @@ fn import_reasoning_production_references(name: &str) -> BTreeSet<(String, Strin
         let ast = syn::parse_file(&source).expect("parse production Rust source");
         let mut scan = ReasoningPortScan::default();
         scan.visit_file(&ast);
-        let path = entry_path
-            .strip_prefix(repo_root())
-            .expect("source under repository")
-            .display()
-            .to_string();
+        let path = caller_path(&entry_path);
         for owner in scan.references.get(name).into_iter().flatten() {
             references.insert((path.clone(), owner.clone()));
         }
@@ -10399,11 +10392,7 @@ fn import_key_factory_production_references(name: &str) -> BTreeSet<(String, Str
         let ast = syn::parse_file(&source).expect("parse production Rust source");
         let mut scan = ImportTransportKeyCallScan::default();
         scan.visit_file(&ast);
-        let path = entry_path
-            .strip_prefix(repo_root())
-            .expect("source under repository")
-            .display()
-            .to_string();
+        let path = caller_path(&entry_path);
         for owner in scan.references.get(name).into_iter().flatten() {
             references.insert((path.clone(), owner.clone()));
         }
@@ -11496,11 +11485,7 @@ fn opencode_verified_partial_live_permit_and_provenance_have_closed_owners() {
         std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
     let mut partial_provenance_owners = BTreeSet::new();
     for entry_path in workspace_sources::collect_workspace_rust_files(repo_root()) {
-        let path = entry_path
-            .strip_prefix(repo_root())
-            .unwrap()
-            .display()
-            .to_string();
+        let path = caller_path(&entry_path);
         let source = fs::read_to_string(&entry_path).expect("read partial capability source");
         let scan = reasoning_scan(&source);
         for (name, _, _) in calls {
