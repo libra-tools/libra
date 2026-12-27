@@ -601,14 +601,14 @@ static STDIO_INHERIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Temporarily clears `HANDLE_FLAG_INHERIT` on the parent's standard handles so
 /// `CreateProcessW` cannot pass caller pipes to the detached maintenance worker.
 #[cfg(windows)]
-struct NonInheritableStdioGuard {
+pub(crate) struct NonInheritableStdioGuard {
     restored_handles: Vec<windows_sys::Win32::Foundation::HANDLE>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(windows)]
 impl NonInheritableStdioGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use windows_sys::Win32::{
             Foundation::{
                 GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,

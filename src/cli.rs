@@ -8776,6 +8776,11 @@ async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintena
         cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
     }
 
+    // With null stdio, inherited commit pipes become extra handles in the launcher.
+    // Its own stdio guard cannot see them when it spawns the detached worker.
+    #[cfg(windows)]
+    let _stdio_guard = detach.then(command::maintenance::NonInheritableStdioGuard::new);
+
     if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
         tracing::debug!(
             program = %program.display(),

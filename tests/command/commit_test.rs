@@ -13334,9 +13334,16 @@ async fn commit_auto_maintenance_detach_and_spawn_failure() {
 
         // AC1: `commit` returns with exit code 0 while `<p>` still exists.
         wait_for_child_with_timeout(&mut commit_child, Duration::from_secs(30));
-        let commit_out = commit_child
-            .wait_with_output()
-            .expect("collect detached commit output");
+        // Process exit alone does not guarantee EOF if the worker inherited a pipe.
+        // Bound the drain so a regression fails before the worker's safety timeout.
+        let commit_out = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || commit_child.wait_with_output()),
+        )
+        .await
+        .expect("AC1: commit output pipes must close while the worker is paused")
+        .expect("join detached commit output reader")
+        .expect("collect detached commit output");
         assert_cli_success(
             &commit_out,
             "AC1 detached commit must return 0 without deleting pause file",
