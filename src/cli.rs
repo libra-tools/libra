@@ -563,19 +563,19 @@ enum AliasExpansionOutcome {
     Shell(crate::internal::config::ShellAliasInvocation),
 }
 
-async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<AliasExpansionOutcome> {
+async fn expand_git_aliases(
+    mut argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> CliResult<AliasExpansionOutcome> {
     use crate::internal::config::{
         prepare_shell_alias_invocation, resolve_alias_value_with_git_fallback,
     };
 
-    let command = <Cli as clap::CommandFactory>::command();
-    let builtins: std::collections::HashSet<String> = command
-        .get_subcommands()
-        .flat_map(|sub| {
-            std::iter::once(sub.get_name().to_string())
-                .chain(sub.get_all_aliases().map(str::to_string))
-        })
-        .collect();
+    let is_builtin = |name: &str| {
+        root_cmd
+            .get_subcommands()
+            .any(|sub| sub.get_name() == name || sub.get_all_aliases().any(|alias| alias == name))
+    };
 
     // Collect any inline leading `-c <key>=<value>` specs before the subcommand so
     // `libra -c alias.foo='!echo hi' foo` resolves before clap parses `cli_config_overrides`.
@@ -605,7 +605,7 @@ async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<Alia
             break;
         };
         if name.starts_with('-')
-            || builtins.contains(name)
+            || is_builtin(name)
             || lookup_declined_top_level_command(name).is_some()
         {
             break;
@@ -636,7 +636,7 @@ async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<Alia
     if let Some((cmd_idx, false)) = find_subcommand_index(&argv)
         && let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str())
         && !name.starts_with('-')
-        && !builtins.contains(name)
+        && !is_builtin(name)
         && lookup_declined_top_level_command(name).is_none()
         && resolve_alias(name).await.ok().flatten().is_some()
     {
@@ -776,8 +776,8 @@ fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
 
 fn extract_git_dir_and_work_tree_overrides(
     mut argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
 ) -> CliResult<Vec<std::ffi::OsString>> {
-    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut git_dir = None;
     let mut work_tree = None;
     let mut index = 1;
@@ -839,7 +839,7 @@ fn extract_git_dir_and_work_tree_overrides(
             };
             continue;
         }
-        if root_option_takes_separate_value(&root_cmd, &text) {
+        if root_option_takes_separate_value(root_cmd, &text) {
             index = (index + 2).min(argv.len());
             continue;
         }
@@ -929,7 +929,7 @@ pub fn build_cli_command() -> clap::Command {
     after_help = ROOT_AFTER_HELP,
     arg_required_else_help = true,
 )]
-pub(crate) struct Cli {
+pub(crate) struct RootArgs<C: Subcommand> {
     /// Change to this directory before running the command (Git's leading `-C`).
     #[arg(short = 'C', value_name = "PATH", action = clap::ArgAction::Append)]
     current_dir: Vec<std::path::PathBuf>,
@@ -1078,7 +1078,29 @@ pub(crate) struct Cli {
     namespace: Option<String>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: C,
+}
+
+pub(crate) type Cli = RootArgs<Commands>;
+
+// Installed callbacks always start with the literal `hooks`. Reuse the
+// complete root options and provider grammar without constructing every
+// unrelated subcommand. Global prefixes and aliases use the full grammar.
+#[derive(Subcommand)]
+enum HookEntry {
+    #[command(
+        about = "Compatibility entry for hook configurations installed by `libra agent enable`",
+        hide = true
+    )]
+    Hooks(command::hooks::HooksArgs),
+}
+
+fn invocation_command(argv: &[std::ffi::OsString]) -> clap::Command {
+    if argv.get(1).is_some_and(|arg| arg == "hooks") {
+        RootArgs::<HookEntry>::command()
+    } else {
+        Cli::command()
+    }
 }
 
 /// The Commands enum represents the subcommands that can be used with the CLI.
@@ -1091,7 +1113,7 @@ pub(crate) struct Cli {
     clippy::large_unopt_stack_frames
 )]
 #[derive(Subcommand, Debug)]
-enum Commands {
+pub(crate) enum Commands {
     // Each variant of the enum represents a subcommand.
     // The about attribute provides a brief description of the subcommand.
     // The arguments of the subcommand are defined in the command module.
@@ -1851,6 +1873,14 @@ pub fn parse(args: Option<&[&str]>) -> CliResult<()> {
         // its SQLite thread. Explicit sizing also overrides the inherited
         // TOKIO_WORKER_THREADS value; ordinary CLI/server sizing is unchanged.
         runtime_builder.worker_threads(2);
+    } else if env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && argv.get(1).is_some_and(|arg| {
+            arg == "hooks" || arg == crate::internal::ai::capture::spool::DRAIN_ARG
+        })
+    {
+        // One short callback or one serialized queue writer per process.
+        // Avoid starting a host-sized pool for each concurrent publisher.
+        runtime_builder.worker_threads(2);
     }
     let runtime = runtime_builder
         .build()
@@ -1862,11 +1892,11 @@ pub fn parse(args: Option<&[&str]>) -> CliResult<()> {
     // feature+endpoint gated, and the fmt layer excludes this target so
     // LIBRA_LOG output is byte-unchanged. Library embedders calling
     // parse_async/exec_async directly bypass it (documented).
-    let command_name = canonical_command_name(args);
+    // Resolve the telemetry name lazily only when this span is enabled.
     let span = tracing::info_span!(
         target: "libra::telemetry",
         "libra.command",
-        libra.command = command_name.as_deref().unwrap_or("<none>"),
+        libra.command = canonical_command_name(args).as_deref().unwrap_or("<none>"),
         otel.status_code = tracing::field::Empty,
         libra.error_code = tracing::field::Empty,
     );
@@ -2141,7 +2171,7 @@ fn canonical_command_name_from_argv(
     argv: &[std::ffi::OsString],
     root_cmd: &clap::Command,
 ) -> Option<String> {
-    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    let (index, after_double_dash) = find_subcommand_with_root(argv, root_cmd)?;
     if after_double_dash {
         return None;
     }
@@ -3105,6 +3135,11 @@ fn ui_config_override_error() -> CliError {
 /// configuration overrides, return a fixed operand-free usage refusal before
 /// the process main thread can enter the GUI launch branch (CO-31).
 pub fn ui_config_override_rejection(args: &[std::ffi::OsString]) -> Option<CliError> {
+    // `ui` has no aliases or abbreviated spelling. Clap remains authoritative
+    // when the literal occurs anywhere, including as an option value.
+    if !args.iter().skip(1).any(|arg| arg == "ui") {
+        return None;
+    }
     match Cli::try_parse_from(args.to_vec()) {
         Ok(cli) if matches!(cli.command, Commands::Ui(_)) && !cli.config_overrides.is_empty() => {
             Some(ui_config_override_error())
@@ -3123,6 +3158,11 @@ pub fn ui_config_override_rejection(args: &[std::ffi::OsString]) -> Option<CliEr
 /// The process entry point uses this to open the window on the main thread
 /// instead of the CLI worker thread.
 pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
+    // `ui` has no aliases or abbreviated spelling. Clap remains authoritative
+    // when the literal occurs anywhere, including as an option value.
+    if !args.iter().skip(1).any(|arg| arg == "ui") {
+        return false;
+    }
     match Cli::try_parse_from(args.to_vec()) {
         Ok(cli) => matches!(cli.command, Commands::Ui(_)) && cli.config_overrides.is_empty(),
         Err(_) => false,
@@ -3314,8 +3354,10 @@ fn redact_protected_values(mut text: String, protected_values: &[String]) -> Str
 /// Only leading root options before the subcommand or `--` are inspected;
 /// subcommand-local `-c` options are untouched, and override values are never
 /// copied into error messages.
-fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliResult<()> {
-    let root_cmd = <Cli as clap::CommandFactory>::command();
+fn reject_protected_root_config_overrides(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> CliResult<()> {
     let mut i = 1;
     while i < argv.len() {
         let raw = &argv[i];
@@ -3349,7 +3391,7 @@ fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliRes
                     continue;
                 }
             }
-            if is_joined_non_utf8_root_option(&root_cmd, raw) {
+            if is_joined_non_utf8_root_option(root_cmd, raw) {
                 i += 1;
                 continue;
             }
@@ -3369,7 +3411,7 @@ fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliRes
             continue;
         }
         if arg.starts_with("--") {
-            if root_option_takes_separate_value(&root_cmd, arg) {
+            if root_option_takes_separate_value(root_cmd, arg) {
                 i = (i + 2).min(argv.len());
             } else {
                 i += 1;
@@ -3429,14 +3471,26 @@ fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliRes
 /// - Returns `None` when no non-flag token exists (e.g. argv is `["libra"]` or
 ///   `["libra", "--help"]`).
 fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
+    // Most calls start with a bare subcommand. No root option can consume
+    // this token. Only build the full grammar when a flag needs inspection.
+    if !args.get(1)?.as_encoded_bytes().starts_with(b"-") {
+        return Some((1, false));
+    }
     let root_cmd = <Cli as clap::CommandFactory>::command();
+    find_subcommand_with_root(args, &root_cmd)
+}
+
+fn find_subcommand_with_root(
+    args: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<(usize, bool)> {
     let mut i = 1;
     while i < args.len() {
         // A token that is not valid UTF-8 is either a joined root option
         // carrying non-UTF-8 bytes (`-c<bytes>`, `-C<bytes>`, `--opt=<bytes>`)
         // or the first non-flag token — the subcommand position.
         let Some(arg) = args[i].to_str() else {
-            if is_joined_non_utf8_root_option(&root_cmd, &args[i]) {
+            if is_joined_non_utf8_root_option(root_cmd, &args[i]) {
                 i += 1;
                 continue;
             }
@@ -3473,7 +3527,7 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
         if !arg.starts_with('-') {
             return Some((i, false));
         }
-        if root_option_takes_separate_value(&root_cmd, arg) {
+        if root_option_takes_separate_value(root_cmd, arg) {
             i = (i + 2).min(args.len());
             continue;
         }
@@ -6661,8 +6715,11 @@ fn utf8_argv_view(argv: &[std::ffi::OsString]) -> Vec<String> {
 ///
 /// Only the selected `code` subcommand is scanned, and tokens after `--` are
 /// ignored so pathspecs like `libra add code -- -control` stay valid.
-fn reject_unsupported_single_dash_control(argv: &[std::ffi::OsString]) -> CliResult<()> {
-    let Some((index, after_separator)) = find_subcommand_index(argv) else {
+fn reject_unsupported_single_dash_control(
+    argv: &[std::ffi::OsString],
+    cli: &clap::Command,
+) -> CliResult<()> {
+    let Some((index, after_separator)) = find_subcommand_with_root(argv, cli) else {
         return Ok(());
     };
     // Tokens after a top-level `--` are pathspecs, not the `code` subcommand.
@@ -6672,7 +6729,6 @@ fn reject_unsupported_single_dash_control(argv: &[std::ffi::OsString]) -> CliRes
     let Some(token) = argv.get(index).and_then(|arg| arg.to_str()) else {
         return Ok(());
     };
-    let cli = <Cli as clap::CommandFactory>::command();
     let Some(code_cmd) = cli
         .get_subcommands()
         .find(|candidate| candidate.get_name() == "code")
@@ -6979,9 +7035,9 @@ fn scan_legacy_config_key(
 /// using the compiled `Cli` / `ConfigArgs` clap metadata (ADR-CG-01).
 pub(crate) fn inspect_legacy_config_raw_argv(
     raw_argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
 ) -> Option<LegacyConfigRawInspection> {
-    let root_cmd = build_cli_command();
-    let start = find_config_subcommand_start(raw_argv, &root_cmd)?;
+    let start = find_config_subcommand_start(raw_argv, root_cmd)?;
     let config_cmd = root_cmd.find_subcommand("config")?;
 
     let mut info = LegacyConfigRawInspection::default();
@@ -7002,7 +7058,7 @@ pub(crate) fn inspect_legacy_config_raw_argv(
             && tok.starts_with('-')
             && tok != "-"
         {
-            let arity = legacy_clap_option_arity(config_cmd, &root_cmd, tok)?;
+            let arity = legacy_clap_option_arity(config_cmd, root_cmd, tok)?;
             if tok == "--file"
                 || tok == "-f"
                 || tok.starts_with("--file=")
@@ -7080,7 +7136,7 @@ pub(crate) fn inspect_legacy_config_raw_argv(
                 || tok.starts_with("--blob=")
             {
                 info.has_file_or_blob = true;
-                i += match legacy_clap_option_arity(config_cmd, &root_cmd, tok) {
+                i += match legacy_clap_option_arity(config_cmd, root_cmd, tok) {
                     Some(LegacyConfigOptionArity::One) => 2,
                     _ => 1,
                 };
@@ -7479,9 +7535,10 @@ async fn parse_async_scoped_inner(
     // Reject reserved/protected `-c <key>=<value>` overrides on the raw argv
     // BEFORE alias expansion, rewrites, clap parsing, or any persistent config/
     // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28, CO-15).
-    reject_protected_root_config_overrides(&argv)?;
+    let mut root_cmd = invocation_command(&argv);
+    reject_protected_root_config_overrides(&argv, &root_cmd)?;
     let argv_before_alias = argv.clone();
-    let argv = match expand_git_aliases(argv).await? {
+    let argv = match expand_git_aliases(argv, &root_cmd).await? {
         AliasExpansionOutcome::Argv(expanded) => expanded,
         AliasExpansionOutcome::Shell(inv) => return execute_shell_alias(inv),
     };
@@ -7491,7 +7548,7 @@ async fn parse_async_scoped_inner(
         utils::trace::emit_builtin_trace_if_not_emitted(&argv);
     }
     remember_error_render_argv(&argv);
-    let argv = extract_git_dir_and_work_tree_overrides(argv)?;
+    let argv = extract_git_dir_and_work_tree_overrides(argv, &root_cmd)?;
     let argv = rewrite_short_number_args(argv, "log");
     let argv = rewrite_short_number_args(argv, "reflog");
     // `format-patch -<n>` is Git's "last n commits" shorthand (the same numeric
@@ -7513,12 +7570,11 @@ async fn parse_async_scoped_inner(
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
     // `--find-renames` grammar survives clap and the three rename spellings
     // obey true last-one-wins via the occurrence list.
-    let root_cmd = <Cli as clap::CommandFactory>::command();
     let argv = rewrite_rev_list_count_args(argv, &root_cmd);
     let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
     let grep_resolution =
         command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
-    let archive_subcommand = find_subcommand_index(&grep_resolution.argv);
+    let archive_subcommand = find_subcommand_with_root(&grep_resolution.argv, &root_cmd);
     let archive_projection = command::archive::argv::project_archive_argv(
         grep_resolution.argv.clone(),
         archive_subcommand,
@@ -7527,18 +7583,32 @@ async fn parse_async_scoped_inner(
     let (argv, log_identity_filters) = normalize_log_identity_patterns(argv);
     // Same reasoning as above, for the consumers below that inspect argv.
     let utf8_argv = utf8_argv_view(&argv);
-    reject_unsupported_single_dash_control(&argv)?;
+    reject_unsupported_single_dash_control(&argv, &root_cmd)?;
     prepare_cli_invocation_state();
     if is_error_codes_help_topic(&argv) {
         return print_error_codes_help();
     }
     let argv = strip_empty_leading_dash_c(argv);
     let raw_before_normalize = argv.clone();
-    command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
+    command::config::check_upgrade_raw_argv(&raw_before_normalize, &root_cmd)?;
     let argv = normalize_legacy_config_argv(argv, &root_cmd);
     let argv = prepare_config_argv_for_clap(argv, &root_cmd);
     remember_error_render_argv(&argv);
-    let mut args = match Cli::try_parse_from(argv.clone()) {
+    // Reuse the grammar for normalization, parsing and the bare worktree guard.
+    let canonical = canonical_command_name_from_argv(&argv, &root_cmd);
+    let parsed = root_cmd
+        .try_get_matches_from_mut(argv.clone())
+        .and_then(|mut matches| {
+            <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
+                .map_err(|error| error.format(&mut Cli::command()))
+        });
+    // Error text, help, and spelling suggestions must use the public grammar.
+    let parsed = if parsed.is_err() && argv.get(1).is_some_and(|arg| arg == "hooks") {
+        Cli::try_parse_from(argv.clone())
+    } else {
+        parsed
+    };
+    let mut args = match parsed {
         Ok(args) => args,
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp
@@ -7552,7 +7622,7 @@ async fn parse_async_scoped_inner(
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
-    if let Some(cmd_name) = canonical_command_name_from_argv(&argv, &root_cmd) {
+    if let Some(cmd_name) = canonical {
         trace2_session.emit_cmd_name(&cmd_name);
     }
     if matches!(args.command, Commands::Ui(_)) && !args.config_overrides.is_empty() {
@@ -7579,7 +7649,7 @@ async fn parse_async_scoped_inner(
         // `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--glob`,
         // `--exclude`, and RL-05 implicit-path ordering preserve exact argv order.
         if let Commands::RevList(ref mut rev_list_args) = args.command {
-            let mut built = root_cmd.clone();
+            let mut built = Cli::command();
             built.build();
             if let Some((rev_list_idx, _)) = find_subcommand_index(&argv)
                 && let Some(rev_list_cmd) = built.find_subcommand("rev-list")
@@ -10863,6 +10933,69 @@ mod tests {
         assert!(mut_preflight.set_hash_kind);
     }
 
+    #[test]
+    fn hook_entry_uses_the_shared_grammar_and_defaults() {
+        for provider in ["claude", "codex", "gemini"] {
+            for tail in [
+                vec!["tool-use", "--capture-budget-ms", "29000"],
+                vec!["session-start"],
+                vec!["stop", "--machine", "--offline"],
+                vec!["--capture-budget-ms=1", "observe"],
+                vec!["stop", "--capture-budget-ms", "0"],
+                vec!["unknown"],
+                vec!["tool-use", "-c", "bad"],
+            ] {
+                let argv = os_argv(&[vec!["libra", "hooks", provider], tail].concat());
+                let full = Cli::try_parse_from(&argv);
+                let short = invocation_command(&argv)
+                    .try_get_matches_from(&argv)
+                    .and_then(|mut m| <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut m));
+                match (full, short) {
+                    (Ok(a), Ok(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+                    (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind()),
+                    _ => panic!("hook parser mismatch: {argv:?}"),
+                }
+            }
+        }
+        for prefix in ["-c", "-C", "--json", "agent", "--"] {
+            assert!(
+                invocation_command(&os_argv(&["libra", prefix, "hooks"]))
+                    .find_subcommand("config")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn bare_subcommand_shortcut_agrees_with_the_root_grammar() {
+        let root = Cli::command();
+        let ui = root.find_subcommand("ui").unwrap();
+        assert_eq!(ui.get_all_aliases().count(), 0);
+        assert!(!matches!(
+            Cli::try_parse_from(["libra", "u"]),
+            Ok(Cli {
+                command: Commands::Ui(_),
+                ..
+            })
+        ));
+        for tail in [
+            "agent",
+            "hooks",
+            "__capture-spool-drain",
+            "",
+            "--",
+            "-c",
+            "--progress",
+            "ui",
+        ] {
+            let argv = ["libra", tail, "clone", "ui"].map(std::ffi::OsString::from);
+            assert_eq!(
+                find_subcommand_index(&argv),
+                find_subcommand_with_root(&argv, &root)
+            );
+        }
+    }
+
     /// Scenario: the main-thread window launch must accept `ui` together with
     /// any global flag, on either side of the subcommand. Global flags are
     /// `global = true` in clap, so refusing `libra ui --no-pager` would send it
@@ -11383,7 +11516,8 @@ mod tests {
     #[test]
     fn extract_git_dir_leaves_subcommand_git_dir_flag_intact() {
         let argv = os_argv(&["libra", "rev-parse", "--git-dir"]);
-        let out = extract_git_dir_and_work_tree_overrides(argv.clone()).expect("rev-parse");
+        let out = extract_git_dir_and_work_tree_overrides(argv.clone(), &Cli::command())
+            .expect("rev-parse");
         assert_eq!(out, argv);
     }
 

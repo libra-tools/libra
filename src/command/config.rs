@@ -1051,8 +1051,11 @@ fn parse_read_operands(
 /// slice before legacy config normalization and `Cli::try_parse_from`, so
 /// conflicting action spellings or unsupported flags targeting `upgrade.*`
 /// fail closed on the caller's original spelling rather than after rewriting.
-pub(crate) fn check_upgrade_raw_argv(raw_argv: &[std::ffi::OsString]) -> CliResult<()> {
-    let Some(info) = crate::cli::inspect_legacy_config_raw_argv(raw_argv) else {
+pub(crate) fn check_upgrade_raw_argv(
+    raw_argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> CliResult<()> {
+    let Some(info) = crate::cli::inspect_legacy_config_raw_argv(raw_argv, root_cmd) else {
         return Ok(());
     };
     let Some(first_key) = info.first_positional.as_deref() else {
