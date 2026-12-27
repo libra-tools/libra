@@ -4367,7 +4367,12 @@ fn format_cover_letter_auto_config() {
             "HEAD~1",
             "--no-thread",
             "--no-signature",
-            "--commit-list-format=shortlog",
+            // Shortlog is the default list on older Git.
+            if super::windows_git_before(2, 54) {
+                "--cover-letter"
+            } else {
+                "--commit-list-format=shortlog"
+            },
         ])
         .current_dir(gp)
         .env("HOME", gp)
@@ -5716,6 +5721,37 @@ fn thread_cli_overrides_config() {
     let _ = run_libra_command(&["config", "unset", "format.thread"], lp);
 }
 
+/// Git before 2.54 rejects the CLI option and ignores the corresponding
+/// config. Check the rejection separately from Libra's cover list.
+fn check_git_list_status(git: &std::process::Output, explicit_format: bool) {
+    if explicit_format && super::windows_git_before(2, 54) {
+        assert_eq!(git.status.code(), Some(128), "{git:?}");
+        assert!(git.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&git.stderr)
+                .contains("unrecognized argument: --commit-list-format="),
+            "{git:?}"
+        );
+    } else {
+        assert!(git.status.success(), "{git:?}");
+    }
+}
+
+/// List segments captured with Git 2.56.0.windows.1 from these same
+/// repositories. Keep checking the capture against every supported host.
+fn git_cover_list(label: &str, live: impl FnOnce() -> String) -> String {
+    if !cfg!(windows) {
+        return live();
+    }
+    let cases: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../fixtures/git-2.56/cover-lists.json")).unwrap();
+    let expected = &cases[label];
+    if !super::windows_git_before(2, 54) {
+        assert_eq!(live(), *expected, "Git fixture drift for {label}");
+    }
+    expected.clone()
+}
+
 /// FPG-14: `%(count)`/`%(total)` atoms, padding, and the `log:` prefix match
 /// Git; a literal format without `%` is rejected (#899).
 #[test]
@@ -5790,7 +5826,7 @@ fn commit_list_format_git_atoms() {
             .current_dir(gp)
             .env("HOME", gp);
         let out = cmd.output().expect("git");
-        assert!(out.status.success(), "git {flags:?}: {out:?}");
+        check_git_list_status(&out, true);
         String::from_utf8_lossy(&out.stdout).to_string()
     };
     let compare = |label: &str, format: &str, extra: &[&str]| {
@@ -5801,7 +5837,7 @@ fn commit_list_format_git_atoms() {
         let git = git_run(&flags);
         assert_eq!(
             segment(&String::from_utf8_lossy(&libra.stdout)),
-            segment(&git),
+            git_cover_list(label, || segment(&git)),
             "{label}"
         );
     };
@@ -5831,7 +5867,7 @@ fn commit_list_format_git_atoms() {
         .env("HOME", gp)
         .output()
         .expect("git");
-    assert!(git_files.status.success(), "{git_files:?}");
+    check_git_list_status(&git_files, true);
     let libra_files = run_libra_command(
         &[
             "format-patch",
@@ -5847,7 +5883,9 @@ fn commit_list_format_git_atoms() {
     assert_cli_success(&libra_files, "AC4");
     assert_eq!(
         segment(&fs::read_to_string(lp.join("patches/0000-cover-letter.patch")).unwrap()),
-        segment(&fs::read_to_string(gp.join("patches/0000-cover-letter.patch")).unwrap()),
+        git_cover_list("AC4 log: prefix", || segment(
+            &fs::read_to_string(gp.join("patches/0000-cover-letter.patch")).unwrap()
+        )),
         "AC4 log: prefix"
     );
 
@@ -6284,14 +6322,20 @@ fn commit_list_format_config_and_full() {
         let mut cmd = Command::new("git");
         cmd.args(&libra_args).current_dir(gp).env("HOME", gp);
         let git = cmd.output().expect("git");
-        assert!(git.status.success(), "{label}: {git:?}");
+        check_git_list_status(
+            &git,
+            flags.iter().any(|f| f.starts_with("--commit-list-format=")),
+        );
         (lp.join("patches"), gp.join("patches"))
     };
     let compare_cover = |label: &str, flags: &[&str]| {
         let (lpatches, gpatches) = run_both(label, flags);
         let libra = fs::read_to_string(lpatches.join("0000-cover-letter.patch")).unwrap();
-        let git = fs::read_to_string(gpatches.join("0000-cover-letter.patch")).unwrap();
-        assert_eq!(segment(&libra), segment(&git), "{label}");
+        let expected = git_cover_list(label, || {
+            let git = fs::read_to_string(gpatches.join("0000-cover-letter.patch")).unwrap();
+            segment(&git)
+        });
+        assert_eq!(segment(&libra), expected, "{label}");
     };
     let names = |dir: &std::path::Path| -> BTreeSet<String> {
         fs::read_dir(dir)
@@ -14034,9 +14078,11 @@ fn multiline_subject_join() {
             "--no-thread",
             "--no-signature",
         ]);
-        assert!(g_out.status.success(), "AC7 git");
+        check_git_list_status(&g_out, true);
         let l_list = extract_cover_commit_list(&String::from_utf8(l_out.stdout).expect("utf8"));
-        let g_list = extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"));
+        let g_list = git_cover_list("AC7 multiline modern", || {
+            extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"))
+        });
         assert_eq!(l_list, "[1/1] first line second line", "AC7 modern format");
         assert_eq!(l_list, g_list, "AC7 cover-letter modern must match Git");
     }
@@ -14065,9 +14111,11 @@ fn multiline_subject_join() {
             "--no-thread",
             "--no-signature",
         ]);
-        assert!(g_out.status.success(), "AC8 git");
+        check_git_list_status(&g_out, true);
         let l_list = extract_cover_commit_list(&String::from_utf8(l_out.stdout).expect("utf8"));
-        let g_list = extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"));
+        let g_list = git_cover_list("AC8 multiline %s", || {
+            extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"))
+        });
         assert_eq!(l_list, "first line second line", "AC8 %s format");
         assert_eq!(l_list, g_list, "AC8 cover-letter %s must match Git");
     }
@@ -14970,6 +15018,12 @@ fn from_header_folding_no_encode_and_ascii() {
             lp,
         );
         assert_cli_success(&l_cover, "AC1 cover libra");
+        // Before a8e89346a7 Git always used the committer for the cover.
+        // Supply the same identity so live Git still folds the full header.
+        let legacy_committer = [
+            ("GIT_COMMITTER_NAME", long_nonascii.as_str()),
+            ("GIT_COMMITTER_EMAIL", "a@b"),
+        ];
         let g_cover = run_git(
             &[
                 "format-patch",
@@ -14980,7 +15034,11 @@ fn from_header_folding_no_encode_and_ascii() {
                 &from_arg,
                 "HEAD",
             ],
-            &[],
+            if super::windows_git_before(2, 54) {
+                &legacy_committer
+            } else {
+                &[]
+            },
         );
         assert!(g_cover.status.success(), "AC1 cover git");
         let l_cover_from =

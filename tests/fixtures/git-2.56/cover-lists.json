@@ -1,0 +1,14 @@
+{
+  "AC1 count": "*** BLURB HERE ***\n\n[1] This is a subject 10\n[2] This is a subject 11",
+  "AC2 config log atoms": "*** BLURB HERE ***\n\n[1/2] This is a subject 2 (A U Thor)\n[2/2] This is a subject 3 (A U Thor)",
+  "AC2 total": "*** BLURB HERE ***\n\n[2] This is a subject 10\n[2] This is a subject 11",
+  "AC3 combined": "*** BLURB HERE ***\n\n[1/2] This is a subject 10 (A U Thor)\n[2/2] This is a subject 11 (A U Thor)",
+  "AC3 config modern": "*** BLURB HERE ***\n\n[1/2] This is a subject 2\n[2/2] This is a subject 3",
+  "AC4 config shortlog": "*** BLURB HERE ***\n\nA U Thor (2):\n  This is a subject 2\n  This is a subject 3",
+  "AC4 log: prefix": "*** BLURB HERE ***\n\n[1/1] This is a subject 11 (A U Thor)",
+  "AC5 CLI wins": "*** BLURB HERE ***\n\n[1] This is a subject 2\n[2] This is a subject 3",
+  "AC6 padded count": "*** BLURB HERE ***\n\n[01/10] This is a subject 2\n[02/10] This is a subject 3\n[03/10] This is a subject 4\n[04/10] This is a subject 5\n[05/10] This is a subject 6\n[06/10] This is a subject 7\n[07/10] This is a subject 8\n[08/10] This is a subject 9\n[09/10] This is a subject 10\n[10/10] This is a subject 11",
+  "AC7 multiline modern": "[1/1] first line second line",
+  "AC7 start number": "*** BLURB HERE ***\n\n[1/2] This is a subject 10\n[2/2] This is a subject 11",
+  "AC8 multiline %s": "first line second line"
+}
