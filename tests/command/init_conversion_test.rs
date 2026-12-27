@@ -231,34 +231,99 @@ fn init_bare_conversion_failure_preserves_existing_target_contents() {
 #[cfg(windows)]
 #[test]
 fn init_bare_conversion_close_failure_keeps_recovery_marker() {
+    use libra::storage::{STORAGE_FORMAT_MANIFEST_FILE, StorageBackendKind};
+
     let root = tempfile::tempdir().expect("tempdir");
     let source = git_source(root.path());
     let target = target_dir(root.path(), false);
     let source_arg = source.to_string_lossy().to_string();
     let target_arg = target.to_string_lossy().to_string();
-    let failed = run_libra_command_with_env(
-        &[
-            "init",
-            "--bare",
-            "--vault",
-            "false",
-            "--from-git-repository",
-            &source_arg,
-            &target_arg,
-        ],
-        root.path(),
-        &[
-            ("LIBRA_TEST_INIT_CONVERT_FAIL_AT", "after-database"),
-            ("LIBRA_TEST_INIT_CONVERT_CLOSE_FAIL", "1"),
-        ],
-    );
+    let args = [
+        "init",
+        "--bare",
+        "--vault",
+        "false",
+        "--from-git-repository",
+        &source_arg,
+        &target_arg,
+    ];
+    let redb = StorageBackendKind::compiled_default() == StorageBackendKind::Redb;
+    let failed = if redb {
+        // Redb has no SQLite pool to close. Hold the published manifest open
+        // without FILE_SHARE_DELETE through the failed conversion's rollback.
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let resume = root.path().join("resume");
+        let manifest = target.join(STORAGE_FORMAT_MANIFEST_FILE);
+        let mut child = super::spawn_libra_command_with_env(
+            &args,
+            root.path(),
+            &[
+                ("LIBRA_TEST_INIT_CONVERT_PAUSE_AT", "after-database"),
+                (
+                    "LIBRA_TEST_INIT_CONVERT_RESUME_FILE",
+                    resume.to_str().unwrap(),
+                ),
+                ("LIBRA_TEST_INIT_CONVERT_FAIL_AT", "after-setup"),
+            ],
+        );
+        let ready = wait_for_condition(PAUSE_WAIT_TIMEOUT, || {
+            manifest.is_file() || child.try_wait().unwrap().is_some()
+        });
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&manifest)
+            .and_then(|file| fs::write(&resume, []).map(|()| file));
+        if !ready || locked.is_err() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "could not hold the Redb manifest and resume conversion: {locked:?}, {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let output = child.wait_with_output().unwrap();
+        drop(locked);
+        output
+    } else {
+        run_libra_command_with_env(
+            &args,
+            root.path(),
+            &[
+                ("LIBRA_TEST_INIT_CONVERT_FAIL_AT", "after-database"),
+                ("LIBRA_TEST_INIT_CONVERT_CLOSE_FAIL", "1"),
+            ],
+        )
+    };
     let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert!(!failed.status.success(), "close failure must be reported");
+    assert_eq!(failed.status.code(), Some(128), "{stderr}");
     assert!(stderr.contains("LBR-REPO-003"), "{stderr}");
     assert!(
         stderr.contains("injected Git conversion failure"),
         "{stderr}"
     );
+    assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep\n");
+    let marker = libra::command::init_conversion::read_marker(&target)
+        .expect("conversion marker retained")
+        .expect("valid recovery marker");
+    if redb {
+        assert!(
+            stderr.contains("rolling back the partially converted repository failed")
+                && stderr.contains(STORAGE_FORMAT_MANIFEST_FILE),
+            "{stderr}"
+        );
+        assert!(target.join(STORAGE_FORMAT_MANIFEST_FILE).is_file());
+        assert!(
+            marker
+                .created
+                .iter()
+                .any(|entry| Path::new(&entry.path).ends_with(STORAGE_FORMAT_MANIFEST_FILE))
+        );
+        return;
+    }
     assert!(
         stderr.contains("injected database close failure"),
         "{stderr}"
@@ -782,12 +847,12 @@ fn git_source_with_ignores(root: &Path) -> std::path::PathBuf {
     source
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const PAUSE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 #[cfg(unix)]
 const CHILD_WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wait_for_condition(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
