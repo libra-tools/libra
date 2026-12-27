@@ -1,5 +1,5 @@
 #!/bin/sh
-# install.sh smoke harness — twenty-four scenarios (plan-20260821 A1-05).
+# install.sh smoke harness — 35 scenarios (plan-20260821 A1-05).
 #
 #   bash tests/data/install-smoke/run.sh
 #
@@ -22,7 +22,11 @@ FIXTURES="$SMOKE_DIR/fixtures"
 WORK=$(mktemp -d)
 SERVER_PID=""
 cleanup() {
-    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+    if [ -n "$SERVER_PID" ]; then
+        # Windows keeps the server's working directory locked until it exits.
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" || true
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -85,7 +89,8 @@ curl -fsS -o /dev/null "$BASE/libra/releases/v9.9.9/libra-linux-amd64" \
 python3 - "$INSTALLER" "$WORK/install-copy.sh" "$BASE" <<'EOF'
 import re, sys
 src_path, dst_path, base = sys.argv[1:4]
-src = open(src_path).read()
+with open(src_path, encoding="utf-8") as f:
+    src = f.read()
 
 PROD_PEM = """-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAaKoA6pNY1FVkUBDYEdQHArP2fOxL3/UtPU+4EHr67tM=
@@ -125,7 +130,9 @@ replace('api_url="https://api.github.com/repos/libra-tools/libra/releases/latest
 # stay untouched: signed URLs are production-form by contract, and the copy
 # re-bases only the FETCH through the rewritten origin constant.
 
-open(dst_path, "w").write(src)
+# Native Windows Python otherwise uses the system code page and emits CRLF.
+with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(src)
 EOF
 chmod +x "$WORK/install-copy.sh"
 
@@ -137,6 +144,16 @@ chmod +x "$WORK/no-openssl/openssl"
 # ── scenario runner ─────────────────────────────────────────────────────────
 
 SCENARIOS_RUN=0
+
+installed_executable() {
+    if [ -n "${MSYS_FIXTURE_BIN:-}" ]; then
+        # On noacl mounts Git Bash infers -x from the file header. Our signed
+        # text fixture has no shebang. Require the exact file chmod +x succeeded on.
+        [ -f "$1" ] && [ "$1" -ef "$home/chmod-target" ]
+    else
+        [ -x "$1" ]
+    fi
+}
 
 # run_scenario <name> <manifest|-none-> <expect: ok|fail> <expect-installed: yes|no> \
 #              <required-output-substring> [extra env assignments...]
@@ -163,7 +180,7 @@ run_scenario() {
     if [ "$expect" = "fail" ] && [ "$rc" -eq 0 ]; then
         fail "$name: expected failure, exited 0"
     fi
-    if [ "$expect_installed" = "yes" ] && [ ! -x "$home/.libra/bin/libra" ]; then
+    if [ "$expect_installed" = "yes" ] && ! installed_executable "$home/.libra/bin/libra"; then
         fail "$name: expected an installed binary at \$LIBRA_HOME/bin/libra"
     fi
     if [ "$expect_installed" = "no" ] && [ -e "$home/.libra/bin/libra" ]; then
@@ -175,11 +192,30 @@ run_scenario() {
     echo "ok: $name"
 }
 
-# Host platform (must be in the release matrix for the harness to run).
+# Select a signed artifact from the shell installer's release matrix.
+MSYS_FIXTURE_BIN=""
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)            HOST_PLATFORM=linux-amd64 ;;
     Linux-aarch64|Linux-arm64) HOST_PLATFORM=linux-arm64 ;;
     Darwin-arm64)            HOST_PLATFORM=darwin-arm64 ;;
+    MINGW*-x86_64|MSYS*-x86_64)
+        # Git Bash runs the real shell installer against an inert Linux fixture.
+        # The Windows installer has its own run.ps1 scenarios.
+        HOST_PLATFORM=linux-amd64
+        MSYS_FIXTURE_BIN="$WORK/msys-bin"
+        mkdir -p "$MSYS_FIXTURE_BIN"
+        cat > "$MSYS_FIXTURE_BIN/uname" <<'EOF'
+#!/bin/sh
+if [ "$1" = -s ]; then echo Linux; else exec /usr/bin/uname "$@"; fi
+EOF
+        cat > "$MSYS_FIXTURE_BIN/chmod" <<'EOF'
+#!/bin/sh
+/usr/bin/chmod "$@" || exit 1
+if [ "$1" = +x ]; then ln "$2" "$HOME/chmod-target"; fi
+EOF
+        chmod +x "$MSYS_FIXTURE_BIN/uname" "$MSYS_FIXTURE_BIN/chmod"
+        PATH="$MSYS_FIXTURE_BIN:$PATH"
+        ;;
     *) fail "unsupported harness platform $(uname -s)-$(uname -m)" ;;
 esac
 
@@ -324,7 +360,7 @@ run_channel_scenario() {
     if [ "$expect" = "fail" ] && [ "$rc" -eq 0 ]; then
         fail "$name: expected failure, exited 0"
     fi
-    if [ "$expect_installed" = "yes" ] && [ ! -x "$home/.libra/bin/libra" ]; then
+    if [ "$expect_installed" = "yes" ] && ! installed_executable "$home/.libra/bin/libra"; then
         fail "$name: expected an installed binary at \$LIBRA_HOME/bin/libra"
     fi
     if [ "$expect_installed" = "no" ] && [ -e "$home/.libra/bin/libra" ]; then

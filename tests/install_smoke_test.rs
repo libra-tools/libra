@@ -1,6 +1,6 @@
 //! CI carrier for the installer verification smoke (plan-20260821 A1-05).
 //!
-//! Drives `tests/data/install-smoke/run.sh`: twenty-four scenarios covering the
+//! Drives `tests/data/install-smoke/run.sh`: 35 scenarios covering beta and the
 //! signed stable channel (verified install, tampered signature and tampered
 //! payload, sha256 and size mismatches, expired / paused / revoked policy
 //! branches, the stale-replay anti-downgrade floor, zero-size and
@@ -76,7 +76,19 @@ fn smoke_openssl() -> SmokeOpenssl {
 
 #[test]
 fn install_sh_smoke_scenarios() {
+    #[cfg(windows)]
+    let bash = {
+        // Bare "bash" can select the System32 launcher before Git for Windows.
+        let (shell, _) = libra_core::utils::shell_cmd::git_posix_shell_invocation("")
+            .expect("locate the Git shell");
+        let bash = Path::new(&shell).with_file_name("bash.exe");
+        assert!(bash.is_file(), "install-smoke needs Git for Windows Bash");
+        bash
+    };
+    #[cfg(not(windows))]
+    let bash = PathBuf::from("bash");
     for (tool, arg) in [
+        #[cfg(not(windows))]
         ("bash", "--version"),
         ("python3", "--version"),
         ("openssl", "version"),
@@ -100,7 +112,9 @@ fn install_sh_smoke_scenarios() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/install-smoke/run.sh"
     );
-    let mut command = Command::new("bash");
+    let mut command = Command::new(bash);
+    #[cfg(windows)]
+    let harness = harness.replace('\\', "/");
     command.arg(harness);
     if let Some(dir) = &prefix {
         let mut path = OsString::from(dir);
