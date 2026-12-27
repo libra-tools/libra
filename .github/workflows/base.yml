@@ -116,6 +116,9 @@ jobs:
       - name: Ensure Rust toolchain is available
         run: bash .github/scripts/ensure-rust-toolchain.sh
 
+      - name: Ensure native Windows Perl for OpenSSL
+        run: bash .github/scripts/ensure-windows-perl.sh
+
       - name: Install stable Rust toolchain
         run: |
           rustup toolchain install stable --component clippy --no-self-update
