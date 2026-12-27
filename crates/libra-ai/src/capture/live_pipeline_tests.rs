@@ -1555,6 +1555,11 @@ async fn expired_host_budget_still_persists_a_terminal_pending_receipt() {
     .await
     .expect("expired terminal host budget must settle as pending, not drop the event");
 
+    // Prove the pending receipt survives the writer's lifetime.
+    conn.close().await.expect("close terminal writer");
+    let conn = db::open_database_without_migrations(&repo_path.join(crate::utils::util::DATABASE))
+        .await
+        .expect("reopen terminal fixture");
     let backend = conn.get_database_backend();
     let row = conn
         .query_one_raw(Statement::from_sql_and_values(
@@ -1621,8 +1626,9 @@ async fn terminal_deadline_elapsed_after_ingress_still_settles_before_checkpoint
     .await
     .expect("start deadline-transition fixture");
 
-    let _delay = test_support::delay_ingress_before_redaction(50);
-    let deadline = CaptureDeadline::from_budget_millis(20)
+    // Allow setup to reach the selected boundary even on a busy Windows host.
+    // The hook waits for actual expiry before the unchanged settlement grace.
+    let deadline = CaptureDeadline::from_budget_millis(1_000)
         .expect("establish paired ingress transition deadline");
     let deadline_millis = deadline.absolute_millis();
     let end = ingest_envelope(
@@ -1630,18 +1636,21 @@ async fn terminal_deadline_elapsed_after_ingress_still_settles_before_checkpoint
         session,
         json!({"prompt": "this content must be discarded after the deadline transition"}),
     );
-    ingest_agent_traces_payload_with_stable_scope_and_deadline(
-        &end,
-        ProviderHookCommand::SessionEnd,
-        LifecycleEventKind::SessionEnd,
-        claude_provider(),
-        &conn,
-        StableScopeIngestOptions {
-            stable_repo_path: &repo_path,
-            checkpoint_repo_path: Some(&repo_path),
-            deadline: Some(deadline),
-            binding: None,
-        },
+    test_support::with_terminal_expiry(
+        test_support::TerminalExpiry::AfterIngress,
+        ingest_agent_traces_payload_with_stable_scope_and_deadline(
+            &end,
+            ProviderHookCommand::SessionEnd,
+            LifecycleEventKind::SessionEnd,
+            claude_provider(),
+            &conn,
+            StableScopeIngestOptions {
+                stable_repo_path: &repo_path,
+                checkpoint_repo_path: Some(&repo_path),
+                deadline: Some(deadline),
+                binding: None,
+            },
+        ),
     )
     .await
     .expect("late terminal deadline must settle a receipt instead of starting checkpoint work");
@@ -1684,7 +1693,16 @@ async fn terminal_deadline_elapsed_after_ingress_still_settles_before_checkpoint
 }
 
 #[tokio::test]
+async fn terminal_expiry_at_catalog_apply_settles_pending() {
+    assert_terminal_reservation_expiry(test_support::TerminalExpiry::AtReservation).await;
+}
+
+#[tokio::test]
 async fn terminal_deadline_after_primary_reservation_resumes_only_pending_finalizer() {
+    assert_terminal_reservation_expiry(test_support::TerminalExpiry::AfterReservation).await;
+}
+
+async fn assert_terminal_reservation_expiry(point: test_support::TerminalExpiry) {
     let (dir, conn) = ingest_fresh_conn().await;
     let repo_path = dir.path().to_path_buf();
     let session = "S-terminal-finalizer-handoff-deadline";
@@ -1701,10 +1719,9 @@ async fn terminal_deadline_after_primary_reservation_resumes_only_pending_finali
     .await
     .expect("start finalizer-handoff fixture");
 
-    // The delay is deliberately after the primary lifecycle reservation:
-    // the recovery route must not let the old reservation's expired port
-    // strand a terminal receipt without finalizer evidence.
-    let deadline = CaptureDeadline::from_budget_millis(20)
+    // Whether apply rejects the primary deadline or the reservation already
+    // exists, settlement must advance the lifecycle exactly once.
+    let deadline = CaptureDeadline::from_budget_millis(1_000)
         .expect("establish paired terminal finalizer handoff deadline");
     let deadline_millis = deadline.absolute_millis();
     let end = ingest_envelope(
@@ -1712,8 +1729,8 @@ async fn terminal_deadline_after_primary_reservation_resumes_only_pending_finali
         session,
         json!({"prompt": "must not reach source work after finalizer handoff deadline"}),
     );
-    let result = test_support::with_terminal_finalizer_after_reservation_delay(
-        Duration::from_millis(60),
+    let result = test_support::with_terminal_expiry(
+        point,
         ingest_agent_traces_payload_with_stable_scope_and_deadline(
             &end,
             ProviderHookCommand::SessionEnd,
@@ -1729,7 +1746,7 @@ async fn terminal_deadline_after_primary_reservation_resumes_only_pending_finali
         ),
     )
     .await;
-    result.expect("elapsed post-reservation terminal must retain a pending finalizer");
+    result.expect("terminal expiry at reservation must retain a pending finalizer");
 
     let backend = conn.get_database_backend();
     let row = conn
@@ -6414,18 +6431,19 @@ mod codex_terminal_local {
     #[ignore = "operator-local Codex acceptance; never run in CI"]
     async fn codex_terminal_after_ingress_expiry_keeps_paired_deadline_and_pending() {
         let (dir, conn) = setup().await;
-        let delay = test_support::delay_ingress_before_redaction(80);
         let deadline = CaptureDeadline::from_budget_millis(30).unwrap();
-        deliver(
-            &conn,
-            dir.path(),
-            ProviderHookCommand::SessionEnd,
-            deadline,
-            None,
+        test_support::with_terminal_expiry(
+            test_support::TerminalExpiry::AfterIngress,
+            deliver(
+                &conn,
+                dir.path(),
+                ProviderHookCommand::SessionEnd,
+                deadline,
+                None,
+            ),
         )
         .await
         .unwrap();
-        drop(delay);
         assert_pending(&state(&conn).await, deadline);
     }
 
@@ -6434,8 +6452,8 @@ mod codex_terminal_local {
     async fn codex_terminal_finalizer_handoff_uses_only_original_settlement_slice() {
         let (dir, conn) = setup().await;
         let deadline = CaptureDeadline::from_budget_millis(200).unwrap();
-        test_support::with_terminal_finalizer_after_reservation_delay(
-            Duration::from_millis(240),
+        test_support::with_terminal_expiry(
+            test_support::TerminalExpiry::AfterReservation,
             deliver(
                 &conn,
                 dir.path(),

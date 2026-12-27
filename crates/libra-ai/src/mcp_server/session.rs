@@ -3323,6 +3323,10 @@ mod redb_mcp_store {
         super::super::lock::ensure_private_dir(&mcp_dir).map_err(|err| {
             ToolInvokeError::internal(format!("MCP redb store directory check failed: {err}"))
         })?;
+        open_in_private_dir(storage)
+    }
+
+    fn open_in_private_dir(storage: &Path) -> Result<Database, ToolInvokeError> {
         let path = store_path(storage);
         create_redb_writable(
             &path,
@@ -4704,6 +4708,16 @@ mod redb_mcp_store {
         target_oid: &str,
         ts: i64,
     ) -> Result<(), ToolInvokeError> {
+        // The read-only conformance fixture owns an isolated repository. Prepare
+        // its private store without enabling unsupported Windows MCP write locks.
+        #[cfg(windows)]
+        let db = {
+            crate::storage::ensure_private_directory_windows(&storage.join("mcp")).map_err(
+                |err| ToolInvokeError::internal(format!("secure MCP fixture directory: {err}")),
+            )?;
+            open_in_private_dir(storage)?
+        };
+        #[cfg(not(windows))]
         let db = open_rw(storage)?;
         let wtx =
             begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
