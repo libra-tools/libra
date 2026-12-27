@@ -1605,6 +1605,8 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
+| [`plan-20261223-command-test-relief.md`](plan-20261223-command-test-relief.md) | CI 测试减负（线 1：`command_test` 分裂宏合并与 1B 标定） | 已收口 | `2026-12-27 10:01:30 UTC`：`CTR-01..05` 全部 `done / complete`。PR `#1452` 已于 `2026-12-26 22:12:53 UTC` 合入 `main@3fb0e4f629d5382157e18877f497cd31654a91fd`（与线 2 在 `main` 合流）；远端 `main` `Check, Build and Test` Run `52016400122`（attempt 1，15/15 全部 `completed/success`，含 `compat-offline-core-4/6`、6 个注入 L1+L2+L3 密钥的 SQLite 分片、6 个 Redb+Queue 分片及 3 项静态门）、`CodeQL Advanced` Run `52016399893` 与 `Code Quality: Push on main` Run `52016398998` 均 `success`。维护者裁决因贡献者主机缺少本地 `.env.test`/`.env.live-test`，以远端 `main` 全量 CI 作为权威远端收口验收。 |
+| [`plan-20261223-test-binary-consolidation.md`](plan-20261223-test-binary-consolidation.md) | CI 测试减负（线 2：R7 根测试二进制合并） | 已收口 | `2026-12-27 10:01:30 UTC`：`TBC-01..11` 全部 `done / complete`。PR `#1346` 已于 `2026-12-24 15:22:32 UTC` 合入 `main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`（PR checks 20/20 `SUCCESS`）；远端 `main` `Check, Build and Test` Run `51613888750`（attempt 1，15/15 全部 `completed/success`）、`CodeQL Advanced` Run `51613888774` 与 `Code Quality: Push on main` Run `51613888720` 均 `success`，并随 `#1452` 合流后 Run `52016400122`（15/15）复验全绿。维护者裁决因贡献者主机缺少本地 `.env.test`/`.env.live-test`，以远端 `main` 全量 CI 作为权威远端收口验收。保留 `DEFER-TBC-01..04` 为独立跟踪项（其中 `DEFER-TBC-04` 的 PATH 假阳性已由 PR `#1453` / `4373c9f0e` 缓解，显式旧二进制 oracle 核验仍延后）。 |
 | [plan-20261222-traces-snapshot-reuse.md](plan-20261222-traces-snapshot-reuse.md) | Transcript 快照分片复用 | 实施中 | 2026-12-25 20:47:55 UTC · v0.9 · #1316 已发布 v0.30.811。用户指定其余八卡仅合入 main，取消 #1403 的 812 增量。当前核验至 LTS-05，最终远端验收待执行。 R2 仅覆盖原方案，v0.9 以当次复审为准。 |
 | [`issues/1268.md`](issues/1268.md) | Git 兼容（`checkout` 非法组合与 path 冲突诊断） | 实施中 | **2026-12-19 07:37:39 UTC：** 单卡 `I1268-01` 为 `in-progress`，Acceptance 为空；基线固定 `2408fe88ddaf981e21289545dc8ced0510aa872b`。已用 Git `2.52.0.windows.1` 独立 scratch 仓库实测 detach+paths、orphan+tracking、track/branch+paths 与非法 `-b`/`-B` start-point 的 exit/stdout/stderr 及全状态不变；本地实现与 focused/Cargo/build/全量验证由主 Agent 串行核对，未提交、未发布、未验收。 |
 | [`plan-20261129-release-channel-split.md`](plan-20261129-release-channel-split.md) | 发行通道拆分（SQLite 默认 `stable` / Redb `beta`，方案 A） | 已收口 | **2026-11-29 15:17:42 UTC 全计划正式收口（`26/26` 活动卡全部 `done / complete`）：** `DEP-CH-01`/`CH-01`/`CH-01b`（`../libra-backend` `cf` `0fdeba4` + `9886a98`、Vitest 51/51、Workers Builds `141293683446` & `141391451054` `success`）、`CH-03`..`CH-07c`（`v0.30.754`/`v0.30.758`/`v0.30.759`）、`REL-CH-01`（`CH-08`/`CH-09`/`CH-09b` → `CH-10` 首版双通道同 tag 发布 **`v0.30.767`**，`release.yml` Run `46271175724` 全部 9 Job `success`）及 Phase 3（`CH-11`/`CH-11c`/`CH-11b`/`CH-12`：线上双 manifest Ed25519 验签 `stable` rev `279` / `beta` rev `1`、4 平台 SHA-256 互异、实机双通道安装与双向切换全绿、4 个官网文档页 HTTP 200）全部完成并通过 Codex `PASS`；终态纯文档提交 D 组 CI 按 `v2.14` 预登记协议于下次例行同步补记。 |
@@ -1869,9 +1871,14 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ## 三、实施中的计划、待退役的历史方案与当前卡
 
-### [plan-20261223-test-binary-consolidation.md](plan-20261223-test-binary-consolidation.md)（R7 根测试二进制合并）
+### [plan-20261223-test-binary-consolidation.md](plan-20261223-test-binary-consolidation.md)（R7 根测试二进制合并 — 已收口）
 
-- `2026-12-24 03:25:21 UTC`，`feat/track2-bin-consolidation`，R7 实现与专项验证已取得证据。`TBC-07..10` 待计划验收，`TBC-11` 因缺少 `.env.test` 和 `.env.live-test` 阻塞。Pi + Kimi K3.1 Pro 定向复审通过；16 项 focused 失败均在 `0de426a` 基线复现，登记 `DEFER-TBC-01..04`。R6 的 `TBC-06` 保持开放，等待 ER-13 全量门。
+- `2026-12-27 10:01:30 UTC`：**已收口**（`TBC-01..11` 全部 `done / complete`）。PR `#1346` 于 `2026-12-24 15:22:32 UTC` 合入 `main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`（PR checks 20/20 `SUCCESS`）；远端 `main` `Check, Build and Test` Run `51613888750`（15/15 `completed/success`）、`CodeQL Advanced` Run `51613888774`（`success`）与 `Code Quality: Push on main` Run `51613888720`（`success`）全绿，且与线 1 `#1452` 合流后 Run `52016400122`（15/15 `completed/success`）复验通过。维护者裁决因贡献者主机缺少 `.env.test`/`.env.live-test`，以远端 `main` 全量 CI 作为权威远端收口验收。`DEFER-TBC-01..04` 保留为独立跟踪项（`DEFER-TBC-04` 的 PATH 假阳性已由 PR `#1453` / `4373c9f0e` 缓解，显式旧二进制 oracle 仍延后）。
+- （历史快照）`2026-12-24 03:25:21 UTC`，`feat/track2-bin-consolidation`，R7 实现与专项验证已取得证据。`TBC-07..10` 待计划验收，`TBC-11` 因缺少 `.env.test` 和 `.env.live-test` 阻塞。Pi + Kimi K3.1 Pro 定向复审通过；16 项 focused 失败均在 `0de426a` 基线复现，登记 `DEFER-TBC-01..04`。R6 的 `TBC-06` 保持开放，等待 ER-13 全量门。
+
+### [plan-20261223-command-test-relief.md](plan-20261223-command-test-relief.md)（`command_test` 内部测试减负 — 已收口）
+
+- `2026-12-27 10:01:30 UTC`：**已收口**（`CTR-01..05` 全部 `done / complete`）。PR `#1452` 于 `2026-12-26 22:12:53 UTC` 合入 `main@3fb0e4f629d5382157e18877f497cd31654a91fd`（与线 2 在 `main` 合流）；远端 `main` `Check, Build and Test` Run `52016400122`（attempt 1，15/15 `completed/success`，含 `compat-offline-core-4/6`、全部 6 个注入 L1+L2+L3 密钥的 SQLite 分片、全部 6 个 Redb+Queue 分片及 3 项静态门）、`CodeQL Advanced` Run `52016399893`（`success`）与 `Code Quality: Push on main` Run `52016398998`（`success`）全绿。维护者裁决因贡献者主机缺少 `.env.test`/`.env.live-test`，以远端 `main` 全量 CI 作为权威远端收口验收。
 
 按执行窗口排序；当前执行与并行工作树见「四、当前执行指针」。
 
