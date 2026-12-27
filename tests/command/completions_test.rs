@@ -1461,7 +1461,7 @@ fn completions_static_alias_lba_invocation_completes_in_shells() {
 
     // Bash runtime fixture: source `lba` script, verify `complete -p lba`,
     // and invoke `_lba` completion for subcommand, flag, fixed-value, and `--bin-name`.
-    if Command::new("bash").arg("--version").output().is_ok() {
+    if completion_bash().arg("--version").output().is_ok() {
         let probe = r#"
 set -eo pipefail
 command -v lba >/dev/null
@@ -1488,7 +1488,7 @@ COMP_CWORD=2
 _lba lba "--bin" "completions"
 printf 'BINFLAG:%s\n' "${COMPREPLY[*]}"
 "#;
-        let res = Command::new("bash")
+        let res = completion_bash()
             .args(["--noprofile", "--norc", "-c", probe])
             .current_dir(dir.path())
             .env("HOME", dir.path())
@@ -1528,7 +1528,23 @@ printf 'BINFLAG:%s\n' "${COMPREPLY[*]}"
     if pwsh_available() {
         let probe = r#"
 $ErrorActionPreference = 'Stop'
-$script = (& lba completions powershell --bin-name lba) -join "`n"
+if ($IsWindows) {
+    # OEM decoding can break escaped smart quotes in UTF-8 help. Set the
+    # encoding on this child stream without changing the shared console.
+    $info = [Diagnostics.ProcessStartInfo]::new('lba', 'completions powershell --bin-name lba')
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $script = $child.StandardOutput.ReadToEnd()
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 0) { throw "lba completions exited $($child.ExitCode)" }
+    } finally {
+        $child.Dispose()
+    }
+} else {
+    $script = (& lba completions powershell --bin-name lba) -join "`n"
+}
 Invoke-Expression $script
 $r1 = TabExpansion2 -inputScript 'lba count-' -cursorColumn 10
 Write-Output ("SUBCMD:" + (($r1.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' '))
