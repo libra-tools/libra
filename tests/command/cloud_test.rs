@@ -1305,23 +1305,54 @@ fn commit_index_failure_respects_zero_retry_budget() {
     let commit = run_libra_command_with_env(
         &["commit", "--no-verify", "-m", "zero budget commit"],
         root,
-        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0")],
+        &[
+            ("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0"),
+            #[cfg(windows)]
+            ("LIBRA_LOG", "libra_core::utils::client_storage=debug"),
+            #[cfg(windows)]
+            ("LIBRA_LOG_FILE", ".libra/zero-budget.log"),
+        ],
     );
     let elapsed = start.elapsed();
     assert_cli_success(&commit, "commit with zero budget");
+    #[cfg(not(windows))]
     assert!(
         elapsed < std::time::Duration::from_secs(4),
         "zero retry budget must avoid multi-second retry backoff, took {elapsed:?}"
     );
+    #[cfg(windows)]
+    {
+        // Whole-process time includes Windows startup and signing. Once the child
+        // exits, check the actual retry decisions for replay and live writes.
+        let trace = std::fs::read_to_string(root.join(".libra/zero-budget.log"))
+            .expect("read commit retry trace");
+        assert!(
+            !trace.contains("delay_ms="),
+            "unexpected backoff during {elapsed:?} commit: {trace}"
+        );
+        let mut rejected = false;
+        for line in trace.lines().filter(|line| line.contains("attempts=")) {
+            rejected |= line.contains("test object-index write rejection");
+            for field in ["attempts=1", "elapsed_ms=0", "budget_ms=0"] {
+                assert!(
+                    line.split_whitespace().any(|value| value == field),
+                    "expected {field} in {line}"
+                );
+            }
+        }
+        assert!(rejected, "missing rejected object-index attempt: {trace}");
+    }
 
     let repair_dir = root.join(".libra").join("object-index-repair");
-    let marker_count = std::fs::read_dir(&repair_dir)
+    let markers = std::fs::read_dir(&repair_dir)
         .expect("read repair marker dir")
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-        .count();
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
+    // A blob marker left by `add` alone cannot prove the commit is repairable.
+    #[cfg(windows)]
+    let markers = markers.filter(|e| e.file_name().to_string_lossy().ends_with(".commit.json"));
     assert!(
-        marker_count > 0,
+        markers.count() > 0,
         "durable repair markers must remain on disk when budget is exhausted"
     );
 }
