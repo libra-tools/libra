@@ -411,6 +411,16 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
         discipline: "compiled built-in redaction rule set; input-independent constant",
     },
     ProcessCacheSurface {
+        source_path: "crates/libra-ai/src/observed_agents/redaction.rs",
+        static_name: "DEFAULT_PREFIX_FILTER",
+        discipline: "prefix filter derived solely from the compiled built-in redaction rules",
+    },
+    ProcessCacheSurface {
+        source_path: "crates/libra-ai/src/observed_agents/redaction/streaming.rs",
+        static_name: "DEFAULT",
+        discipline: "compiled built-in streaming redaction rules; independent of input and repository",
+    },
+    ProcessCacheSurface {
         source_path: "crates/libra-ai/src/session/jsonl.rs",
         static_name: "CURRENT_PROCESS_OWNER_IDENTITY",
         discipline: "process-lifetime own pid/starttime/boot_id identity for the session \

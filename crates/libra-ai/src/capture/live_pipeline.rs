@@ -2372,18 +2372,21 @@ async fn discover_subagents(
 // match goes through the entire ordered rule set, including replacements
 // that could introduce a match for a later rule.
 fn hook_field_proven_clean(bytes: &[u8]) -> bool {
-    const REQUIREMENTS: &[(usize, u128)] =
-        include!(concat!(env!("OUT_DIR"), "/hook_requirements.rs"));
-    if bytes.len() > 4096 || REQUIREMENTS.is_empty() {
+    const REQUIREMENTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hook_requirements.bin"));
+    const RECORD_SIZE: usize = 8 + 16;
+    let (records, remainder) = REQUIREMENTS.as_chunks::<RECORD_SIZE>();
+    if bytes.len() > 4096 || records.is_empty() || !remainder.is_empty() {
         return false;
     }
     let present = bytes
         .iter()
         .filter(|b| b.is_ascii())
         .fold(0u128, |mask, &b| mask | (1u128 << b));
-    REQUIREMENTS
-        .iter()
-        .all(|&(width, required)| bytes.len() < width || present & required != required)
+    records.iter().all(|record| {
+        let width = u64::from_le_bytes(record[..8].try_into().expect("eight-byte width"));
+        let required = u128::from_le_bytes(record[8..].try_into().expect("sixteen-byte mask"));
+        (bytes.len() as u64) < width || present & required != required
+    })
 }
 
 fn redact_lifecycle_event(

@@ -60,9 +60,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/observed_agents/redaction/defaults.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
-    std::fs::write(
-        out.join("hook_requirements.rs"),
-        format!("&{:?}", hook_requirements()),
-    )
-    .expect("write hook rule requirements");
+    // Fixed-width little-endian records keep host and target layouts independent.
+    let mut records = Vec::new();
+    for (width, mask) in hook_requirements() {
+        records.extend_from_slice(&(width as u64).to_le_bytes());
+        records.extend_from_slice(&mask.to_le_bytes());
+    }
+    std::fs::write(out.join("hook_requirements.bin"), records)
+        .expect("write hook rule requirements");
 }
