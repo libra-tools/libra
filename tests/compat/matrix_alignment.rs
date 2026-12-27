@@ -27,7 +27,7 @@ fn self_hosted_ci_jobs_pin_os_labels_and_bash_shell() {
     let workflow = read_repo_file(".github/workflows/base.yml");
     let lines = workflow.lines().collect::<Vec<_>>();
     assert!(
-        lines.iter().any(|line| *line == "    shell: bash"),
+        lines.contains(&"    shell: bash"),
         ".github/workflows/base.yml must set workflow-level run.shell to bash"
     );
     assert_eq!(
@@ -53,7 +53,7 @@ fn self_hosted_ci_jobs_pin_os_labels_and_bash_shell() {
         "self-hosted jobs must not use an OS-ambiguous runner label"
     );
     assert!(
-        lines.iter().any(|line| *line == "  windows-clippy:"),
+        lines.contains(&"  windows-clippy:"),
         "the Windows self-hosted quality gate must remain present"
     );
 }
