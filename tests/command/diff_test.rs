@@ -26,7 +26,7 @@ fn test_diff_cli_outside_repository_returns_fatal_128() {
 
 #[test]
 fn test_diff_json_output_includes_file_stats() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let output = run_libra_command(&["--json", "diff"], repo.path());
@@ -45,7 +45,7 @@ fn test_diff_json_output_includes_file_stats() {
 
 #[test]
 fn test_diff_two_dot_range_positional() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     fs::write(p.join("a.txt"), "one\n").unwrap();
@@ -84,7 +84,7 @@ fn test_diff_two_dot_range_positional() {
 
 #[test]
 fn test_diff_machine_output_is_single_line_json() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let output = run_libra_command(&["--machine", "diff"], repo.path());
@@ -106,7 +106,7 @@ fn test_diff_machine_output_is_single_line_json() {
 
 #[test]
 fn test_diff_reports_tracked_files_inside_ignored_directories() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join(".libraignore"), "target/\n").unwrap();
     fs::create_dir_all(repo.path().join("target")).unwrap();
     fs::write(repo.path().join("target/tracked.txt"), "tracked\n").unwrap();
@@ -145,7 +145,7 @@ fn test_diff_human_scan_progress_is_deferred_and_tty_gated() {
     // startup noise. A fast (~30 ms) scan must print nothing — even on a TTY
     // under auto/text — and redirected stderr (CI/`2>&1`) must never receive
     // it, matching git's output conventions.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     // Default auto mode with stderr captured (the run_libra_command pipe is
@@ -214,7 +214,7 @@ fn test_diff_sha256_stat_miss_on_blocking_scan_reports_clean() {
 
 #[test]
 fn test_diff_progress_none_suppresses_scan_progress() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let output = run_libra_command(&["--progress=none", "diff", "--name-only"], repo.path());
@@ -229,7 +229,7 @@ fn test_diff_progress_none_suppresses_scan_progress() {
 
 #[test]
 fn test_diff_non_default_algorithm_executes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let output = run_libra_command(&["diff", "--algorithm", "patience"], repo.path());
@@ -248,7 +248,7 @@ async fn test_diff_empty_output_does_not_initialize_pager() {
         return;
     }
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempdir().unwrap();
     let _path = test::ScopedEnvVar::set("PATH", missing_bin_dir.path());
@@ -266,7 +266,7 @@ async fn test_diff_empty_output_does_not_initialize_pager() {
 
 #[test]
 fn test_diff_name_only_and_name_status_flags_render_cli_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let name_only = run_libra_command(&["diff", "--name-only"], repo.path());
@@ -286,7 +286,7 @@ fn test_diff_name_only_and_name_status_flags_render_cli_output() {
 
 #[test]
 fn test_diff_numstat_and_stat_flags_render_cli_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let numstat = run_libra_command(&["diff", "--numstat"], repo.path());
@@ -312,7 +312,7 @@ fn test_diff_numstat_and_stat_flags_render_cli_output() {
 
 #[test]
 fn test_diff_quiet_uses_exit_code_to_signal_changes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
 
     let output = run_libra_command(&["--quiet", "diff"], repo.path());
@@ -331,7 +331,7 @@ fn test_diff_quiet_uses_exit_code_to_signal_changes() {
 
 #[test]
 fn test_diff_quiet_with_output_file_still_returns_exit_code_1() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
     let output_file = repo.path().join("captured.diff");
     let output_path = output_file.to_str().unwrap();
@@ -352,7 +352,7 @@ fn test_diff_quiet_with_output_file_still_returns_exit_code_1() {
 
 #[test]
 fn test_diff_json_ignores_output_file_flag() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
     let output_file = repo.path().join("ignored.diff");
     let output_path = output_file.to_str().unwrap();
@@ -370,7 +370,7 @@ fn test_diff_json_ignores_output_file_flag() {
 
 #[test]
 fn test_diff_status_detection_ignores_patch_body_text() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(
         repo.path().join("tracked.txt"),
         "tracked\nnew file mode 100644\ndeleted file mode 100644\n",
@@ -393,7 +393,7 @@ fn test_diff_status_detection_ignores_patch_body_text() {
 
 #[test]
 fn test_diff_stats_count_hunk_lines_that_start_with_header_prefixes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     fs::write(repo.path().join("tracked.txt"), "tracked\n---gone\n").unwrap();
     let add_output = run_libra_command(&["add", "tracked.txt"], repo.path());
     assert_cli_success(&add_output, "add tracked.txt");
@@ -433,7 +433,7 @@ fn test_diff_stats_count_hunk_lines_that_start_with_header_prefixes() {
 
 #[test]
 fn test_diff_added_and_deleted_files_use_dev_null_headers() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // Since P1-03 the default diff matches Git: untracked files are NOT part
     // of it. A staged new file shows the /dev/null old header via --staged.
@@ -1145,7 +1145,7 @@ async fn test_diff_algorithms() {
 
 #[test]
 fn test_diff_summary_lists_creates_and_deletes() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Commit a file we will later delete.
     std::fs::write(p.join("old.txt"), "old\n").unwrap();
@@ -1176,7 +1176,7 @@ fn test_diff_summary_lists_creates_and_deletes() {
 
 #[test]
 fn test_diff_shortstat_exit_code_and_no_patch() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("tracked.txt"), "tracked\nupdated line\n").unwrap();
 
@@ -1234,7 +1234,7 @@ fn test_diff_shortstat_exit_code_and_no_patch() {
 
 #[test]
 fn test_diff_z_nul_terminates_name_outputs() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("tracked.txt"), "tracked\nchanged\n").unwrap();
 
@@ -1267,7 +1267,7 @@ fn test_diff_z_nul_terminates_name_outputs() {
 
 #[test]
 fn test_diff_check_reports_whitespace_errors() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("ws.txt"), "clean\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "ws.txt"], p), "add base");
@@ -1309,7 +1309,7 @@ fn test_diff_check_reports_whitespace_errors() {
 
 #[test]
 fn test_diff_reverse_swaps_sides() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("r.txt"), "line1\nline2\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "r.txt"], p), "add base");
@@ -1337,7 +1337,7 @@ fn test_diff_reverse_swaps_sides() {
 
 #[test]
 fn diff_text_flag_forces_content_for_binary() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // Stage a change including a NUL byte (Git/Libra call this "binary").
     std::fs::write(p.join("data.bin"), b"line\x00\x01\x02\n").unwrap();
@@ -1390,7 +1390,7 @@ fn diff_text_flag_forces_content_for_binary() {
 
 #[test]
 fn diff_no_ext_diff_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("e.txt"), "x\ny\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "e.txt"], p), "stage e.txt");
@@ -1410,7 +1410,7 @@ fn diff_no_ext_diff_flag_is_accepted_noop() {
 
 #[test]
 fn diff_no_color_moved_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("m.txt"), "a\nb\nc\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "m.txt"], p), "stage m.txt");
@@ -1430,7 +1430,7 @@ fn diff_no_color_moved_flag_is_accepted_noop() {
 
 #[test]
 fn diff_rename_relative_indent_noop_flags_are_accepted() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("n.txt"), "x\ny\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "n.txt"], p), "stage n.txt");
@@ -1455,7 +1455,7 @@ fn diff_rename_relative_indent_noop_flags_are_accepted() {
 
 #[test]
 fn diff_no_textconv_flag_is_accepted_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("t.txt"), "x\ny\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "t.txt"], p), "stage t.txt");
@@ -1476,7 +1476,7 @@ fn diff_no_textconv_flag_is_accepted_noop() {
 #[test]
 fn test_diff_unified_context_controls_surrounding_lines() {
     // `-U<n>` sets the number of context lines around each change in the patch.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let ten: String = (1..=10).map(|i| format!("line{i}\n")).collect();
     std::fs::write(p.join("f.txt"), &ten).unwrap();
@@ -1537,7 +1537,7 @@ fn test_diff_unified_zero_context_anchors_pure_insert_delete() {
     // At -U0 there are no context lines, so a pure insert/delete produces a hunk
     // with a zero-count side; its header must anchor at the adjacent line, exactly
     // as Git does (`@@ -k,0 …` / `… +k,0 @@`, and `-0,0` / `+0,0` at start of file).
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit_f = |content: &str, msg: &str| {
         std::fs::write(p.join("f.txt"), content).unwrap();
@@ -1613,7 +1613,7 @@ fn test_diff_ignore_all_space_drops_whitespace_only_and_rediffs() {
     // `-w` ignores whitespace when comparing: a whitespace-only change is not
     // reported (file drops out), context lines come from the new side, and
     // counts/name/numstat all reflect the whitespace-ignored re-diff.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit_f = |content: &str, msg: &str| {
         std::fs::write(p.join("f.txt"), content).unwrap();
@@ -1686,7 +1686,7 @@ fn test_diff_ignore_space_change_and_ignore_space_at_eol() {
     // `-b` ignores changes in the AMOUNT of whitespace (runs collapse to one
     // space, trailing dropped) but the PRESENCE of whitespace still matters;
     // `--ignore-space-at-eol` ignores only trailing whitespace.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit_f = |content: &str, msg: &str| {
         std::fs::write(p.join("f.txt"), content).unwrap();
@@ -1816,7 +1816,7 @@ fn test_diff_ignore_blank_lines() {
     // a blank far from any real change is suppressed (with the kept hunk's line
     // numbers shifted by it), a blank near a real change rides along, a blank-only
     // change drops the file, and a whitespace-only line is NOT treated as blank.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit_f = |content: &str, msg: &str| {
         fs::write(p.join("f.txt"), content).unwrap();
@@ -1897,7 +1897,7 @@ fn test_diff_ignore_blank_lines_keeps_added_blank_only_file() {
     // file-level change (in --name-only and --stat, with zero counts and no hunk),
     // matching `git diff --ignore-blank-lines` — only a modification with no
     // surviving change disappears.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("blankonly.txt"), "\n\n\n").unwrap();
     assert_cli_success(
@@ -1933,7 +1933,7 @@ fn test_diff_ignore_blank_lines_modification_with_header_like_content_is_dropped
     // A MODIFICATION whose only surviving change is blank lines must drop out, even
     // when its content contains header-like text such as "new file mode 100644".
     // Guards against classifying it as an add/delete via a raw substring scan.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(
         p.join("m.txt"),
@@ -1979,10 +1979,8 @@ fn test_diff_ignore_blank_lines_modification_with_header_like_content_is_dropped
 /// from displayed paths (matching Git), while `--no-relative` keeps full paths.
 #[test]
 fn test_diff_relative_filters_and_strips_prefix() {
-    let repo = tempdir().unwrap();
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     fs::create_dir_all(p.join("sub/deep")).unwrap();
     fs::create_dir_all(p.join("other")).unwrap();
     fs::write(p.join("sub/f.txt"), "a\n").unwrap();
@@ -2058,10 +2056,8 @@ fn test_diff_relative_filters_and_strips_prefix() {
 /// `diff --git`/`---`/`+++` headers stay consistent.
 #[test]
 fn test_diff_relative_strips_space_containing_path() {
-    let repo = tempdir().unwrap();
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     fs::create_dir_all(p.join("sub")).unwrap();
     fs::write(p.join("sub/a b.txt"), "x\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "."], p), "add");
@@ -2087,10 +2083,8 @@ fn test_diff_relative_strips_space_containing_path() {
 /// over-large files, so the patch output is consistent with `file.path`/`--stat`.
 #[test]
 fn test_diff_relative_strips_large_file_marker() {
-    let repo = tempdir().unwrap();
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     fs::create_dir_all(p.join("sub")).unwrap();
     // > MAX_DIFF_LINES (10k) across both sides triggers the large-file marker.
     let base: String = (0..7000).map(|i| format!("{i}\n")).collect();
@@ -2122,7 +2116,7 @@ fn test_diff_relative_strips_large_file_marker() {
 fn test_diff_word_diff_modes() {
     use std::fs;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     fs::write(p.join("w.txt"), "alpha beta gamma\n").expect("write w");
@@ -2345,7 +2339,7 @@ fn test_diff_word_diff_modes() {
 fn test_diff_external_driver_replaces_patch() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f.txt"), "l1\nl2\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
@@ -2421,7 +2415,7 @@ fn test_diff_external_driver_replaces_patch() {
 fn test_diff_external_driver_gating_and_failure() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f.txt"), "l1\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
@@ -2479,7 +2473,7 @@ fn test_diff_external_driver_gating_and_failure() {
 /// `old => new` path (with Git's directory brace-compaction).
 #[test]
 fn test_diff_rename_detection_surfaces() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::create_dir_all(p.join("src")).unwrap();
     fs::write(p.join("src/old.txt"), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n").unwrap();
@@ -2545,7 +2539,7 @@ fn test_diff_rename_detection_surfaces() {
 /// `--no-renames` countermands `-M`, restoring the separate add + delete.
 #[test]
 fn test_diff_rename_threshold_and_no_renames() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("old.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "old.txt"], p), "add old");
@@ -2603,7 +2597,7 @@ fn test_diff_rename_threshold_and_no_renames() {
 #[cfg(unix)]
 #[test]
 fn test_diff_textconv() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // `*.dat` files diff through the `upper` driver, which uppercases content.
     fs::write(p.join(".libra_attributes"), "*.dat diff=upper\n").unwrap();
@@ -2785,7 +2779,7 @@ fn test_diff_textconv() {
 #[cfg(unix)]
 #[test]
 fn test_diff_textconv_literal_largefile_content() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join(".libra_attributes"), "*.dat diff=upper\n").unwrap();
     assert_cli_success(
@@ -2816,7 +2810,7 @@ fn test_diff_textconv_literal_largefile_content() {
 /// chunks) under `--binary`.
 #[test]
 fn test_diff_binary() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("b.bin"), b"A\x00B\x00C\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "b.bin"], p), "add");
@@ -2926,7 +2920,7 @@ fn test_diff_binary() {
 /// was reconstructed via lossy UTF-8, so detection scans the actual blob bytes.
 #[test]
 fn test_diff_binary_rename() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // 10 non-UTF-8 lines; rename + change one line → high similarity.
     let mut old = Vec::new();
@@ -3019,7 +3013,7 @@ fn test_diff_binary_rename() {
 /// invalid mode is a usage error.
 #[test]
 fn test_diff_color_moved() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f.txt"), "keepA\nkeepB\nblock1\nblock2\nblock3\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
@@ -3103,7 +3097,7 @@ fn test_diff_color_moved() {
 /// not just the new path — so no header keeps the stripped prefix.
 #[test]
 fn test_diff_rename_relative_strips_both_sides() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::create_dir_all(p.join("sub")).unwrap();
     fs::write(p.join("sub/old.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
@@ -3144,7 +3138,7 @@ fn test_diff_rename_relative_strips_both_sides() {
 /// shows as a plain add or delete.
 #[test]
 fn test_diff_rename_relative_boundary_is_not_a_rename() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::create_dir_all(p.join("sub")).unwrap();
     // old.txt (outside sub) renamed to sub/new.txt (inside sub).
@@ -3172,7 +3166,7 @@ fn test_diff_rename_relative_boundary_is_not_a_rename() {
 /// Git), while `-M100%` is exact-only and leaves it as add + delete.
 #[test]
 fn test_diff_rename_full_similarity_non_identical() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("old.txt"), "a\nb\nc\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "old.txt"], p), "add old");
@@ -3209,7 +3203,7 @@ fn test_diff_ignore_cr_at_eol() {
     // `--ignore-cr-at-eol` (lore.md §1.4): a CRLF↔LF-only change drops out;
     // trailing-space or mid-line `\r` changes still show; stronger whitespace
     // flags take precedence.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let commit_f = |content: &str, msg: &str| {
         std::fs::write(p.join("f.txt"), content).unwrap();
@@ -3316,7 +3310,7 @@ fn test_diff_ignore_cr_at_eol_composes_with_ignore_blank_lines() {
     // all-whitespace line counts as blank — so with --ignore-cr-at-eol both a
     // "\r"-terminated blank line AND a space-only line count as blank, and a
     // change adding only such lines drops out.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("f.txt"), "top\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f");
@@ -3352,32 +3346,58 @@ fn test_diff_ignore_cr_at_eol_composes_with_ignore_blank_lines() {
 // `diff [<revision>...] [--] [<path>...]` grammar.
 // ---------------------------------------------------------------------------
 
+fn cached_diff_fixture(name: &str, build: impl Fn() -> tempfile::TempDir) -> tempfile::TempDir {
+    fixture_cache::standard_fixture(name, include_bytes!("diff_test.rs"), build)
+}
+
+fn diff_rev_parse_many(repo: &Path, specs: &[&str]) -> Vec<String> {
+    let mut args = Vec::with_capacity(specs.len() + 1);
+    args.push("rev-parse");
+    args.extend_from_slice(specs);
+    let out = run_libra_command(&args, repo);
+    assert_cli_success(&out, &format!("libra rev-parse {specs:?}"));
+    let oids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        oids.len(),
+        specs.len(),
+        "expected {} OIDs from rev-parse {specs:?}, got {oids:?}",
+        specs.len()
+    );
+    oids
+}
+
 /// Two commits diverging on f.txt; returns (repo, c1, c2) with a dirty worktree
 /// change on top.
 fn positional_diff_repo() -> (tempfile::TempDir, String, String) {
+    let repo = cached_diff_fixture("diff-positional", build_positional_diff_repo);
+    let mut oids = diff_rev_parse_many(repo.path(), &["HEAD~1", "HEAD"]).into_iter();
+    let c1 = oids.next().expect("c1");
+    let c2 = oids.next().expect("c2");
+    (repo, c1, c2)
+}
+
+fn build_positional_diff_repo() -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
-    let rev = |spec: &str| {
-        let out = run_libra_command(&["rev-parse", spec], p);
-        assert_cli_success(&out, "rev-parse");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
     fs::write(p.join("f.txt"), "one\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f1");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
         "commit c1",
     );
-    let c1 = rev("HEAD");
     fs::write(p.join("f.txt"), "two\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f2");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
         "commit c2",
     );
-    let c2 = rev("HEAD");
     fs::write(p.join("f.txt"), "three\n").unwrap(); // dirty worktree
-    (repo, c1, c2)
+    repo
 }
 
 #[test]
@@ -3510,7 +3530,7 @@ fn test_diff_ambiguous_and_unknown_arguments() {
 #[test]
 fn test_diff_three_dot_positional_and_no_merge_base() {
     // Fork: base -> (main: c-main) and (feature: c-feat).
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("f.txt"), "base\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
@@ -3555,7 +3575,7 @@ fn test_diff_three_dot_positional_and_no_merge_base() {
 /// the worktree diff, is absent from `--cached`, and appears in `diff HEAD`.
 #[test]
 fn test_diff_intent_to_add_as_new_file() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     fs::write(root.join("new.txt"), "new\n").expect("write new");
     assert_cli_success(
@@ -3601,7 +3621,7 @@ fn test_diff_intent_to_add_as_new_file() {
 /// same threshold/cumulative parameters.
 #[test]
 fn diff_dirstat_by_file_matches_the_files_parameter() {
-    let repo = super::create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     fs::create_dir_all(root.join("d1")).expect("mkdir d1");
     fs::write(root.join("d1/a"), "a\n").expect("write a");
@@ -3654,7 +3674,7 @@ fn diff_dirstat_by_file_matches_the_files_parameter() {
 /// `LBR-UNSUPPORTED-001` diagnostic instead of clap's unknown-option error.
 #[test]
 fn diff_unimplemented_options_are_classified() {
-    let repo = super::create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     let args = ["diff", "--cc", "--raw"];
     let out = run_libra_command(&args, root);
@@ -3675,7 +3695,7 @@ fn diff_unimplemented_options_are_classified() {
 /// and must not swallow the subcommand, matching Git's `--color[=<when>]`.
 #[test]
 fn diff_bare_color_flag_means_always() {
-    let repo = super::create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     fs::write(root.join("tracked.txt"), "changed\n").expect("dirty tracked.txt");
 
@@ -4052,7 +4072,7 @@ fn i861_failure_index_read_is_not_quiet_success_or_deletion() {
 #[test]
 #[serial(cwd)]
 fn test_diff_hunk_headers_match_git_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // H4: single-line modification -> `@@ -1 +1 @@`.
@@ -4109,7 +4129,7 @@ fn test_diff_hunk_headers_match_git_matrix() {
 #[test]
 #[serial(cwd)]
 fn test_diff_dirstat_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let write = |path: &str, content: &str| {
         fs::create_dir_all(p.join(path).parent().unwrap()).unwrap();
@@ -4166,7 +4186,7 @@ fn test_diff_dirstat_matrix() {
 #[test]
 #[serial(cwd)]
 fn test_diff_hunk_header_function_context() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let mut content = String::new();
     for number in 1..=8 {
@@ -4190,7 +4210,7 @@ fn test_diff_hunk_header_function_context() {
 /// `diff.renames = true` (bounded MCP diff disabling renames does not alter CLI).
 #[test]
 fn cli_rename_detection_unchanged() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "diff.renames", "true"], p),
@@ -4809,39 +4829,41 @@ fn diff08_base_plain() -> String {
 }
 
 fn diff08_init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("libra repo");
-    let git_repo = tempdir().expect("git repo");
     let fc = diff08_base_fc();
     let plain = diff08_base_plain();
-
-    assert_cli_success(
-        &run_libra_command(&["init", "."], libra_repo.path()),
-        "libra init",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "user.name", "Test"], libra_repo.path()),
-        "libra user.name",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "user.email", "test@example.com"],
-            libra_repo.path(),
-        ),
-        "libra user.email",
-    );
-    fs::write(libra_repo.path().join("f.c"), fc).expect("write libra f.c");
-    fs::write(libra_repo.path().join("plain.txt"), &plain).expect("write libra plain.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "f.c", "plain.txt"], libra_repo.path()),
-        "libra add",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["commit", "-m", "initial", "--no-verify"],
-            libra_repo.path(),
-        ),
-        "libra commit",
-    );
+    let libra_repo = cached_diff_fixture("diff-f08-libra", || {
+        let libra_repo = tempdir().expect("libra repo");
+        assert_cli_success(
+            &run_libra_command(&["init", "."], libra_repo.path()),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "user.name", "Test"], libra_repo.path()),
+            "libra user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", "user.email", "test@example.com"],
+                libra_repo.path(),
+            ),
+            "libra user.email",
+        );
+        fs::write(libra_repo.path().join("f.c"), fc).expect("write libra f.c");
+        fs::write(libra_repo.path().join("plain.txt"), &plain).expect("write libra plain.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "f.c", "plain.txt"], libra_repo.path()),
+            "libra add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", "initial", "--no-verify"],
+                libra_repo.path(),
+            ),
+            "libra commit",
+        );
+        libra_repo
+    });
+    let git_repo = tempdir().expect("git repo");
 
     let run_git = |args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -5089,9 +5111,7 @@ fn function_context_with_ignore_blank_lines() {
 }
 
 fn diff09_init_pair(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempfile::tempdir().expect("libra tempdir");
-    init_repo_via_cli(libra_repo.path());
-    configure_identity_via_cli(libra_repo.path());
+    let libra_repo = fixture_cache::initialized_repo();
     let git_repo = tempfile::tempdir().expect("git tempdir");
 
     for (name, content) in files {
@@ -5707,10 +5727,8 @@ fn hunk_header_includes_function_context() {
 
     // AC1 (fixture F11): A..F -> A..I produces `@@ -4,3 +4,6 @@ C`.
     {
-        let libra_repo = tempdir().expect("libra F11 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
         assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
         assert_cli_success(
@@ -5754,10 +5772,8 @@ fn hunk_header_includes_function_context() {
 
     // AC5 (subcase E): change on line 1 (`A` -> `Z`) has no preceding header.
     {
-        let libra_repo = tempdir().expect("libra subcase E tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
         assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
         assert_cli_success(
@@ -5806,10 +5822,8 @@ fn hunk_header_includes_function_context() {
         let py_v1 = "def target():\n    a = 1\nmarker = 0\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    f = 6\n";
         let py_v2 = "def target():\n    a = 1\nmarker = 0\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    f = 60\n";
 
-        let libra_repo = tempdir().expect("libra subcase P tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join(".gitattributes"), "*.py diff=py\n").expect("write libra .gitattributes");
         fs::write(lp.join("m.py"), py_v1).expect("write libra m.py v1");
         assert_cli_success(
@@ -5887,68 +5901,74 @@ fn build_f12_merge_repos() -> (
     String,
     String,
 ) {
-    let libra_repo = tempdir().expect("libra F12 tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    let l_rev = |spec: &str| -> String {
-        let out = run_libra_command(&["rev-parse", spec], lp);
-        assert_cli_success(&out, &format!("libra rev-parse {spec}"));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    let libra_repo = cached_diff_fixture("diff-f12-merge-libra", || {
+        let libra_repo = tempdir().expect("libra F12 tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
 
-    fs::write(lp.join("both.txt"), "b\n").expect("write both");
-    fs::write(lp.join("x.txt"), "a\n").expect("write x");
-    fs::write(lp.join("keep.txt"), "k\n").expect("write keep");
-    assert_cli_success(
-        &run_libra_command(&["add", "both.txt", "x.txt", "keep.txt"], lp),
-        "libra add B",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "B", "--no-verify"], lp),
-        "libra commit B",
-    );
-    let lb = l_rev("HEAD");
+        fs::write(lp.join("both.txt"), "b\n").expect("write both");
+        fs::write(lp.join("x.txt"), "a\n").expect("write x");
+        fs::write(lp.join("keep.txt"), "k\n").expect("write keep");
+        assert_cli_success(
+            &run_libra_command(&["add", "both.txt", "x.txt", "keep.txt"], lp),
+            "libra add B",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "B", "--no-verify"], lp),
+            "libra commit B",
+        );
+        let lb_out = run_libra_command(&["rev-parse", "HEAD"], lp);
+        assert_cli_success(&lb_out, "libra rev-parse HEAD");
+        let lb = String::from_utf8_lossy(&lb_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
 
-    assert_cli_success(&run_libra_command(&["switch", "-c", "p1"], lp), "switch p1");
-    fs::write(lp.join("both.txt"), "p1\n").expect("write p1");
-    assert_cli_success(&run_libra_command(&["add", "both.txt"], lp), "add p1");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "P1", "--no-verify"], lp),
-        "commit p1",
-    );
-    let lp1 = l_rev("HEAD");
+        assert_cli_success(&run_libra_command(&["switch", "-c", "p1"], lp), "switch p1");
+        fs::write(lp.join("both.txt"), "p1\n").expect("write p1");
+        assert_cli_success(&run_libra_command(&["add", "both.txt"], lp), "add p1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "P1", "--no-verify"], lp),
+            "commit p1",
+        );
 
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "p2", &lb], lp),
-        "switch p2",
-    );
-    fs::write(lp.join("both.txt"), "p2\n").expect("write p2");
-    fs::write(lp.join("x.txt"), "b\n").expect("write x p2");
-    assert_cli_success(
-        &run_libra_command(&["add", "both.txt", "x.txt"], lp),
-        "add p2",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "P2", "--no-verify"], lp),
-        "commit p2",
-    );
-    let lp2 = l_rev("HEAD");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "p2", &lb], lp),
+            "switch p2",
+        );
+        fs::write(lp.join("both.txt"), "p2\n").expect("write p2");
+        fs::write(lp.join("x.txt"), "b\n").expect("write x p2");
+        assert_cli_success(
+            &run_libra_command(&["add", "both.txt", "x.txt"], lp),
+            "add p2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "P2", "--no-verify"], lp),
+            "commit p2",
+        );
 
-    assert_cli_success(&run_libra_command(&["switch", "p1"], lp), "switch back p1");
-    let merge_out = run_libra_command(&["merge", "p2"], lp);
-    assert!(!merge_out.status.success(), "libra merge p2 must conflict");
-    fs::write(lp.join("both.txt"), "m\n").expect("resolve both");
-    fs::write(lp.join("x.txt"), "b\n").expect("resolve x");
-    assert_cli_success(
-        &run_libra_command(&["add", "both.txt", "x.txt"], lp),
-        "add merge",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "M", "--no-verify"], lp),
-        "commit M",
-    );
-    let lm = l_rev("HEAD");
+        assert_cli_success(&run_libra_command(&["switch", "p1"], lp), "switch back p1");
+        let merge_out = run_libra_command(&["merge", "p2"], lp);
+        assert!(!merge_out.status.success(), "libra merge p2 must conflict");
+        fs::write(lp.join("both.txt"), "m\n").expect("resolve both");
+        fs::write(lp.join("x.txt"), "b\n").expect("resolve x");
+        assert_cli_success(
+            &run_libra_command(&["add", "both.txt", "x.txt"], lp),
+            "add merge",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "M", "--no-verify"], lp),
+            "commit M",
+        );
+        libra_repo
+    });
+    let mut l_oids = diff_rev_parse_many(libra_repo.path(), &["HEAD^1", "p2", "HEAD"]).into_iter();
+    let lp1 = l_oids.next().expect("lp1");
+    let lp2 = l_oids.next().expect("lp2");
+    let lm = l_oids.next().expect("lm");
 
     let git_repo = tempdir().expect("git F12 tempdir");
     let gp = git_repo.path();
@@ -6110,10 +6130,8 @@ fn diff_combine_name_only_tree_order_t4056() {
         fs::write(root.join("d.txt"), format!("d{suffix}\n")).expect("write d.txt");
     };
 
-    let libra_repo = tempdir().expect("libra t4056 tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     write_files(lp, "0");
     assert_cli_success(
         &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
@@ -6297,10 +6315,8 @@ fn combined_raw_for_multiple_revisions() {
     );
 
     // AC7: unmerged index with `libra diff --cc` -> LBR-UNSUPPORTED-001.
-    let conflict_repo = tempdir().expect("DIFF-13 AC7 tempdir");
+    let conflict_repo = fixture_cache::initialized_repo();
     let cp = conflict_repo.path();
-    init_repo_via_cli(cp);
-    configure_identity_via_cli(cp);
     fs::write(cp.join("u.txt"), "base\n").expect("write base");
     assert_cli_success(&run_libra_command(&["add", "u.txt"], cp), "add base");
     assert_cli_success(
@@ -6337,10 +6353,8 @@ fn combined_raw_for_multiple_revisions() {
 /// records prefixed with `::::` matching upstream `t4038-diff-combined.sh:106-121`.
 #[test]
 fn combined_raw_four_parents_t4038() {
-    let libra_repo = tempdir().expect("libra t4038 tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
 
     let git_repo = tempdir().expect("git t4038 tempdir");
     let gp = git_repo.path();
@@ -6477,10 +6491,8 @@ fn break_rewrites_b_flag() {
     let old_body: String = (101..=200).map(|i| format!("{i}\n")).collect();
     let new_body: String = (200..=300).map(|i| format!("{i}\n")).collect();
 
-    let libra_repo = tempdir().expect("libra f14 tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("a.txt"), &old_body).expect("libra write old a.txt");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
     assert_cli_success(
@@ -6608,10 +6620,8 @@ fn break_rewrites_rename_pairing() {
     let orig: String = (1..=40).map(|i| format!("rename line {i:02}\n")).collect();
     let fresh: String = (1..=40).map(|i| format!("fresh line {i:02}\n")).collect();
 
-    let libra_repo = tempdir().expect("libra f14r tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("r.txt"), &orig).expect("libra write r.txt");
     assert_cli_success(&run_libra_command(&["add", "r.txt"], lp), "libra add r");
     assert_cli_success(
@@ -6678,10 +6688,8 @@ fn break_rewrites_rename_pairing() {
 fn find_renames_does_not_consume_revision() {
     // --- AC1 dedicated repo (t4016-diff-quote.sh:59 without HT/LF) ---
     {
-        let libra_repo = tempdir().expect("libra f15 ac1 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("pathname.0"), "P0.0\n").unwrap();
         fs::write(lp.join("pathname.2"), "P0.2\n").unwrap();
         assert_cli_success(
@@ -6766,10 +6774,8 @@ fn find_renames_does_not_consume_revision() {
         modified.push_str(&format!("changed text {i:02}\n"));
     }
 
-    let libra_repo = tempdir().expect("libra f15 main tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("a.txt"), &orig).unwrap();
     fs::write(lp.join("50"), "x\n").unwrap();
     assert_cli_success(
@@ -6860,10 +6866,8 @@ fn find_renames_does_not_consume_revision() {
 /// `d/f/e` -> `d/f/f/e` prints `d/f/{ => f}/e`), matching Git `pprint_rename`.
 #[test]
 fn rename_pretty_print_factors_common_prefix_and_suffix() {
-    let libra_repo = tempdir().expect("libra f16 tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
 
     let git_repo = tempdir().expect("git f16 tempdir");
     let gp = git_repo.path();
@@ -7006,10 +7010,8 @@ fn ignore_all_space_rename_keeps_index_line() {
     let old_body = "111111\n222222\n333333\n444444\n555555\n666666\n777777\n888888\n999999\n";
     let new_body = "111111\n222222\n333333\n444444\n 555555\n666666\n777777\n888888\n999999\n";
 
-    let libra_repo = tempdir().expect("libra f18 main tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("x"), old_body).expect("libra write x");
     assert_cli_success(&run_libra_command(&["add", "x"], lp), "libra add x");
     assert_cli_success(
@@ -7099,10 +7101,8 @@ fn ignore_space_change_and_eol_rename_keep_index_line() {
         let new_body =
             "111111\n222222\n333333\n444444\n555   555\n666666\n777777\n888888\n999999\n";
 
-        let libra_repo = tempdir().expect("libra f18 subcase B tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("bx"), old_body).expect("libra write bx");
         assert_cli_success(&run_libra_command(&["add", "bx"], lp), "libra add bx");
         assert_cli_success(
@@ -7164,10 +7164,8 @@ fn ignore_space_change_and_eol_rename_keep_index_line() {
         let old_body = "111111\n222222\n333333\n444444\n555555\n666666\n777777\n888888\n999999\n";
         let new_body = "111111\n222222\n333333\n444444\n555555  \n666666\n777777\n888888\n999999\n";
 
-        let libra_repo = tempdir().expect("libra f18 subcase E tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("ex"), old_body).expect("libra write ex");
         assert_cli_success(&run_libra_command(&["add", "ex"], lp), "libra add ex");
         assert_cli_success(
@@ -7239,10 +7237,8 @@ fn orderfile_option_t4056() {
         fs::write(root.join("d.txt"), body).expect("write d.txt");
     };
 
-    let libra_repo = tempdir().expect("libra f19 tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     write_tree(lp, "1\n");
     assert_cli_success(
         &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
@@ -7444,10 +7440,8 @@ fn orderfile_option_t4056() {
 fn rotate_to_rotates_file_order() {
     // AC1: upstream `t4056-diff-order.sh:145` fixture (`sample1.t`..`sample4.t`)
     {
-        let libra_repo = tempdir().expect("libra f20 ac1 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         for i in 1..=4 {
             fs::write(lp.join(format!("sample{i}.t")), format!("v1 {i}\n")).expect("write sample");
         }
@@ -7522,10 +7516,8 @@ fn rotate_to_rotates_file_order() {
     }
 
     // AC2 & AC3: F20 main fixture (`a`, `b`, `c`, `d` C1 -> C2)
-    let libra_repo = tempdir().expect("libra f20 main tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     for name in ["a", "b", "c", "d"] {
         fs::write(lp.join(name), format!("{name}1\n")).expect("write c1");
     }
@@ -7644,10 +7636,8 @@ fn rotate_to_rotates_file_order() {
 fn skip_to_omits_preceding_files() {
     // AC1: upstream `t4056-diff-order.sh:151` fixture (`sample1.t`..`sample4.t`)
     {
-        let libra_repo = tempdir().expect("libra f21 ac1 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         for i in 1..=4 {
             fs::write(lp.join(format!("sample{i}.t")), format!("v1 {i}\n")).expect("write sample");
         }
@@ -7717,10 +7707,8 @@ fn skip_to_omits_preceding_files() {
     }
 
     // AC2 & AC3: F21 main fixture (`a`, `b`, `c`, `d` C1 -> C2)
-    let libra_repo = tempdir().expect("libra f21 main tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     for name in ["a", "b", "c", "d"] {
         fs::write(lp.join(name), format!("{name}1\n")).expect("write c1");
     }
@@ -8042,20 +8030,23 @@ fn setup_f22_repos() -> (tempfile::TempDir, tempfile::TempDir) {
         }
     }
 
-    let libra_repo = tempdir().expect("libra f22 tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("file0"), &seq50).expect("libra write file0");
-    assert_cli_success(&run_libra_command(&["add", "file0"], lp), "libra add file0");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
-        "libra commit initial",
-    );
-    fs::write(lp.join("file0"), &file0_mod).expect("libra modify file0");
-    fs::write(lp.join("file1"), &seq50).expect("libra write file1");
-    assert_cli_success(&run_libra_command(&["add", "file1"], lp), "libra add file1");
-    fs::write(lp.join("file1"), &file1_mod).expect("libra modify file1");
+    let libra_repo = cached_diff_fixture("diff-f22-libra", || {
+        let libra_repo = tempdir().expect("libra f22 tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("file0"), &seq50).expect("libra write file0");
+        assert_cli_success(&run_libra_command(&["add", "file0"], lp), "libra add file0");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
+            "libra commit initial",
+        );
+        fs::write(lp.join("file0"), &file0_mod).expect("libra modify file0");
+        fs::write(lp.join("file1"), &seq50).expect("libra write file1");
+        assert_cli_success(&run_libra_command(&["add", "file1"], lp), "libra add file1");
+        fs::write(lp.join("file1"), &file1_mod).expect("libra modify file1");
+        libra_repo
+    });
 
     let git_repo = tempdir().expect("git f22 tempdir");
     let gp = git_repo.path();
@@ -8310,10 +8301,8 @@ fn ignore_matching_lines_ignore_matching_file_t4013() {
 /// committed `old.txt` (`y1\ny2\n`), staged addition `new.txt` (`x1\nx2\n`),
 /// staged deletion `old.txt`.
 fn setup_f49a_repos() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("libra f49a tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("old.txt"), "y1\ny2\n").expect("libra write old.txt");
     assert_cli_success(
         &run_libra_command(&["add", "old.txt"], lp),
@@ -8439,10 +8428,8 @@ fn ignore_matching_lines_keeps_deleted_file_in_stat_and_name_only() {
 /// `--quiet -I'.*'`.
 #[test]
 fn ignore_matching_lines_ignore_all_content_changes_t4013() {
-    let libra_repo = tempdir().expect("libra f49u tempdir");
+    let libra_repo = fixture_cache::initialized_repo();
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
     fs::write(lp.join("init"), "init\n").expect("libra write init");
     assert_cli_success(&run_libra_command(&["add", "init"], lp), "libra add init");
     assert_cli_success(
@@ -8600,10 +8587,8 @@ fn ignore_matching_lines_ignore_all_content_changes_t4013() {
 fn pickaxe_regex_modifies_s_search() {
     // AC1-AC3 fixture: C1 -> C2
     {
-        let libra_repo = tempdir().expect("libra f23 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("a.txt"), "foo1\nx\n").expect("libra write a.txt c1");
         fs::write(lp.join("b.txt"), "y\n").expect("libra write b.txt c1");
         assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c1");
@@ -8734,10 +8719,8 @@ fn pickaxe_regex_modifies_s_search() {
     // AC4: replicate Git `t4062-diff-pickaxe.sh:24` (4096 zeroes).
     {
         let zeroes = "0".repeat(4096);
-        let libra_repo = tempdir().expect("libra f23 t4062 tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("initial"), "initial\n").expect("libra write initial");
         assert_cli_success(
             &run_libra_command(&["add", "initial"], lp),
@@ -8856,10 +8839,7 @@ fn diff_p6_git_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> std
 }
 
 fn diff_p6_init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("libra p6 tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
+    let libra_repo = fixture_cache::initialized_repo();
 
     let git_repo = tempdir().expect("git p6 tempdir");
     let gp = git_repo.path();
@@ -8911,11 +8891,7 @@ fn setup_t4047_dirstat_repos() -> (tempfile::TempDir, tempfile::TempDir) {
         fs::write(&full, lines.concat()).expect("write t4047 file");
     }
 
-    let (libra_repo, git_repo) = diff_p6_init_pair();
-    let lp = libra_repo.path();
-    let gp = git_repo.path();
-
-    for root in [lp, gp] {
+    fn write_initial_tree(root: &Path) {
         write_ten_lines(root, "unchanged/text", "unchanged      ", false, None);
         write_ten_lines(root, "changed/text", "changed        ", false, None);
         write_ten_lines(root, "rearranged/text", "rearranged     ", false, None);
@@ -8962,19 +8938,8 @@ fn setup_t4047_dirstat_repos() -> (tempfile::TempDir, tempfile::TempDir) {
             None,
         );
     }
-    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add init");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
-        "libra commit init",
-    );
-    assert!(diff_p6_git(gp, &["add", "."]).status.success());
-    assert!(
-        diff_p6_git(gp, &["commit", "-q", "-m", "initial"])
-            .status
-            .success()
-    );
 
-    for root in [lp, gp] {
+    fn write_changed_tree(root: &Path) {
         write_ten_lines(
             root,
             "changed/text",
@@ -9026,26 +8991,66 @@ fn setup_t4047_dirstat_repos() -> (tempfile::TempDir, tempfile::TempDir) {
             None,
         );
     }
-    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add changes");
-    for rm_dir in [
-        "src/move/unchanged",
-        "src/move/changed",
-        "src/move/rearranged",
-    ] {
-        assert_cli_success(
-            &run_libra_command(&["rm", "-r", rm_dir], lp),
-            "libra rm src/move",
-        );
-    }
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "changes", "--no-verify"], lp),
-        "libra commit changes",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "diff.renames", "false"], lp),
-        "libra config diff.renames false",
-    );
 
+    let libra_repo = cached_diff_fixture("diff-t4047-dirstat-libra", || {
+        let libra_repo = tempdir().expect("libra t4047 tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        write_initial_tree(lp);
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add init");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
+            "libra commit init",
+        );
+        write_changed_tree(lp);
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add changes");
+        for rm_dir in [
+            "src/move/unchanged",
+            "src/move/changed",
+            "src/move/rearranged",
+        ] {
+            assert_cli_success(
+                &run_libra_command(&["rm", "-r", rm_dir], lp),
+                "libra rm src/move",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "changes", "--no-verify"], lp),
+            "libra commit changes",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "diff.renames", "false"], lp),
+            "libra config diff.renames false",
+        );
+        libra_repo
+    });
+
+    let git_repo = tempdir().expect("git t4047 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff_p6_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    write_initial_tree(gp);
+    assert!(diff_p6_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "initial"])
+            .status
+            .success()
+    );
+    write_changed_tree(gp);
     assert!(diff_p6_git(gp, &["add", "."]).status.success());
     for rm_dir in [
         "src/move/unchanged",
@@ -10459,10 +10464,8 @@ fn unmerged_combined_diff_emits_parent_deletions_matching_git() {
 #[cfg(unix)]
 #[test]
 fn unmerged_diff_headers_quote_esc_and_newline_paths() {
-    let repo = tempdir().expect("create unmerged quoting tempdir");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
 
     let dangerous = "esc\x1b[31mred\nline.txt";
     let expected_quoted = "\"esc\\033[31mred\\nline.txt\"";
@@ -10548,7 +10551,7 @@ fn unmerged_diff_headers_quote_esc_and_newline_paths() {
 
 #[test]
 fn cfg32_diff_mode() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // Invalid override fails closed before emitting diff output.
@@ -15342,10 +15345,8 @@ fn external_diff_live_worktree_output_and_typechange_t4020() {
 /// an empty directory, plus `t4015#61` `diff -I. --exit-code`.
 #[test]
 fn dfp20_t4013_216_diff_ignore_matching_and_rm_f_cleanup() {
-    let repo = tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let lp = repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
 
     fs::write(lp.join("init"), "init\n").expect("write init");
     assert_cli_success(&run_libra_command(&["add", "init"], lp), "add init");
@@ -16445,7 +16446,7 @@ fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
 
 #[test]
 fn gic02_tc1164_core_quotepath_diff_cached_stat_and_patch() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let non_ascii = "caf\u{00e9}.txt";
     fs::write(p.join(non_ascii), "hello\n").expect("write non-ascii file");

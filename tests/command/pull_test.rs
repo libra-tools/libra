@@ -14,7 +14,7 @@ use serial_test::serial;
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli,
+    assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli, fixture_cache,
     init_repo_via_cli, parse_cli_error_stderr, parse_json_stdout, run_libra_command,
     run_libra_command_with_env,
 };
@@ -72,7 +72,7 @@ fn test_pull_ssh_publickey_auth_diagnostic() {
         snapshot_repo_refs,
     };
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let ssh = create_ssh_publickey_auth_failure_script(repo.path());
     assert_cli_success(
         &run_libra_command(
@@ -180,7 +180,7 @@ fn parse_json_stderr(stderr: &[u8]) -> serde_json::Value {
 
 #[test]
 fn test_pull_cli_without_tracking_returns_repo_exit_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["pull"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -206,7 +206,7 @@ fn test_pull_cli_without_tracking_returns_repo_exit_code() {
 
 #[test]
 fn test_pull_cli_without_tracking_uses_single_remote_in_advice() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let remote = tempdir().expect("failed to create remote root");
 
     let remote_output = run_libra_command(
@@ -228,7 +228,7 @@ fn test_pull_cli_without_tracking_uses_single_remote_in_advice() {
 
 #[test]
 fn test_pull_cli_remote_not_found_returns_cli_exit_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["pull", "origin", "main"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -268,9 +268,7 @@ async fn test_pull_fast_forward_updates_head_from_tracking_remote() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
     let remote_head = git_stdout(&["rev-parse", "HEAD"], &work_dir);
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let output = run_libra_command(&["pull"], local_repo.path());
@@ -292,9 +290,7 @@ async fn test_pull_fast_forward_updates_head_from_tracking_remote() {
 async fn test_pull_ff_only_fast_forward_updates_head_from_tracking_remote() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -329,9 +325,7 @@ async fn test_pull_fast_forward_skips_untracked_artifacts_during_restore() {
 
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -380,9 +374,7 @@ async fn test_pull_fast_forward_skips_untracked_artifacts_during_restore() {
 async fn test_pull_diverged_remote_creates_three_way_merge() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -446,9 +438,7 @@ fn test_pull_inherits_merge_renormalize_config() {
         &work_dir,
     );
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -495,9 +485,7 @@ fn test_pull_inherits_merge_renormalize_config() {
 #[test]
 fn test_pull_df_conflict_json_keeps_stdout_clean() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -558,9 +546,7 @@ fn test_pull_df_conflict_json_keeps_stdout_clean() {
 async fn test_pull_squash_stages_merge_without_committing() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     assert_cli_success(
@@ -644,9 +630,7 @@ async fn test_pull_squash_stages_merge_without_committing() {
 async fn test_pull_no_commit_stops_before_commit_and_records_merge_state() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     assert_cli_success(
@@ -728,9 +712,7 @@ async fn test_pull_no_commit_stops_before_commit_and_records_merge_state() {
 async fn test_pull_ff_only_diverged_remote_rejects_without_changing_head_or_worktree() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -811,9 +793,7 @@ async fn test_pull_ff_only_diverged_remote_rejects_without_changing_head_or_work
 fn test_pull_quiet_suppresses_stdout() {
     let (_temp_root, remote_dir, _work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let output = run_libra_command(&["--quiet", "pull"], local_repo.path());
@@ -830,9 +810,7 @@ fn test_pull_quiet_suppresses_stdout() {
 fn test_pull_human_output_reports_update_range_after_follow_up_fast_forward() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -876,7 +854,7 @@ fn test_pull_human_output_reports_update_range_after_follow_up_fast_forward() {
 
 #[test]
 fn test_pull_json_fetch_error_includes_phase_detail() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let missing_remote = repo.path().join("missing-remote.git");
     let missing_remote_str = missing_remote.to_string_lossy().to_string();
@@ -906,9 +884,7 @@ fn test_pull_json_fetch_error_includes_phase_detail() {
 fn test_pull_json_diverged_remote_reports_three_way_merge() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -953,9 +929,7 @@ fn test_pull_json_diverged_remote_reports_three_way_merge() {
 fn test_pull_conflict_error_includes_merge_phase_and_hints() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -1009,9 +983,7 @@ fn test_pull_conflict_error_includes_merge_phase_and_hints() {
 async fn test_pull_rebase_replays_local_commit_onto_diverged_upstream() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -1073,9 +1045,7 @@ async fn test_pull_rebase_runs_pre_rebase_before_moving_local_history() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -1161,9 +1131,7 @@ async fn test_pull_rebase_runs_pre_rebase_before_moving_local_history() {
 async fn test_pull_rebase_already_up_to_date_reports_noop() {
     let (_temp_root, remote_dir, _work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -1204,9 +1172,7 @@ async fn test_pull_rebase_already_up_to_date_reports_noop() {
 async fn test_pull_no_ff_forces_merge_commit_on_fast_forwardable_history() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
 
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
@@ -1263,7 +1229,7 @@ async fn test_pull_no_ff_forces_merge_commit_on_fast_forwardable_history() {
 
 #[test]
 fn pull_autostash_flag_is_accepted() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // `--autostash` parses and reaches the runtime: without an upstream it fails
@@ -1286,7 +1252,7 @@ fn pull_autostash_flag_is_accepted() {
 
 #[test]
 fn pull_no_progress_flag_is_accepted() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     // `--no-progress` parses and reaches the runtime (the fetch progress
     // suppression is covered by fetch's `apply_no_progress` unit test, which
@@ -1308,9 +1274,7 @@ fn pull_no_progress_flag_is_accepted() {
 #[serial(env)]
 async fn test_pull_rebase_autostash_in_linked_worktree_pops_only_its_own_entry() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -1407,9 +1371,7 @@ async fn test_pull_rebase_autostash_in_linked_worktree_pops_only_its_own_entry()
 #[serial(env)]
 async fn test_stash_push_works_on_a_packed_head_from_pull() {
     let (_temp_root, remote_dir, _work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -1445,9 +1407,7 @@ async fn test_stash_push_works_on_a_packed_head_from_pull() {
 #[serial(cwd, env, hash_kind)]
 async fn test_incremental_repack_consolidates_with_linked_worktree_roots() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(&run_libra_command(&["pull"], local_repo.path()), "pull 1");
     for i in 0..4 {
@@ -1545,9 +1505,7 @@ async fn test_incremental_repack_consolidates_with_linked_worktree_roots() {
 #[serial(env)]
 async fn test_prefetch_releases_pack_keep_pins() {
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     // New remote content so the prefetch transfers a pack.
     push_remote_commit(&work_dir, &branch, "prefetched.txt", "p\n", "prefetch me");
@@ -1582,7 +1540,7 @@ async fn test_prefetch_releases_pack_keep_pins() {
 }
 
 fn setup_local_upstream_current_branch() -> (TempDir, String) {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let current = run_libra_command(&["branch", "--show-current"], p);
     assert_cli_success(&current, "show current branch");
@@ -1622,9 +1580,7 @@ async fn test_pull_fast_forward_materializes_executable_bit() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_temp_root, remote_dir, work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     assert_cli_success(
         &run_libra_command(&["pull"], local_repo.path()),
@@ -1659,7 +1615,7 @@ async fn test_pull_fast_forward_materializes_executable_bit() {
 /// M-BFETCH H2: pull fast-forwards from a replaced bundle remote.
 #[test]
 fn test_pull_from_bundle_remote_fast_forward() {
-    let src = create_committed_repo_via_cli();
+    let src = fixture_cache::committed_repo();
     let parent = tempdir().expect("bundle parent");
     let bundle = parent.path().join("remote.bundle");
     assert_cli_success(
@@ -1714,7 +1670,7 @@ fn test_pull_from_bundle_remote_fast_forward() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_unrelated_histories_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_dir = repo.path().to_path_buf();
     let _guard = ChangeDirGuard::new(&repo_dir);
 
@@ -1796,7 +1752,7 @@ async fn test_pull_unrelated_histories_matrix() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_allow_unrelated_with_rebase_and_ff_only() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_dir = repo.path().to_path_buf();
     let _guard = ChangeDirGuard::new(&repo_dir);
     let temp_root = tempdir().unwrap();
@@ -1868,7 +1824,7 @@ async fn test_pull_allow_unrelated_with_rebase_and_ff_only() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_rebase_unrelated_histories_conflict_abort_and_continue() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_dir = repo.path().to_path_buf();
     let _guard = ChangeDirGuard::new(&repo_dir);
     let before = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
@@ -1953,7 +1909,7 @@ async fn test_pull_rebase_unrelated_histories_conflict_abort_and_continue() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_repository_path_merges() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_dir = repo.path().to_path_buf();
     let _guard = ChangeDirGuard::new(&repo_dir);
 
@@ -2009,7 +1965,7 @@ async fn test_pull_repository_path_merges() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_missing_remote_ref_diagnostic() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let repo_dir = repo.path().to_path_buf();
     let _guard = ChangeDirGuard::new(&repo_dir);
 
@@ -2149,7 +2105,7 @@ async fn test_pull_deleted_upstream_branch_diagnostic() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_with_local_upstream_remote_dot() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _guard = ChangeDirGuard::new(p);
     let cur = run_libra_command(&["branch", "--show-current"], p);
@@ -2208,7 +2164,7 @@ async fn test_pull_with_local_upstream_remote_dot() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_pull_repository_dot_merges() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _guard = ChangeDirGuard::new(p);
     let cur = run_libra_command(&["branch", "--show-current"], p);
@@ -2236,12 +2192,12 @@ fn force_git_source_objectformat(repo: &Path, value: &str) {
 #[test]
 #[serial(cwd)]
 fn pull_rejects_sha256_git_source() {
-    use super::{create_committed_repo_via_cli, create_linear_git_repo, parse_cli_error_stderr};
+    use super::{create_linear_git_repo, parse_cli_error_stderr};
 
     let (git_src, _) = create_linear_git_repo(1);
     force_git_source_objectformat(git_src.path(), "sha256");
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     configure_pull_tracking(repo.path(), git_src.path(), "main");
 
     let head_before = run_libra_command(&["rev-parse", "HEAD"], repo.path());
@@ -2288,8 +2244,8 @@ fn storage_config_text(output: &std::process::Output) -> String {
 #[test]
 #[serial(cwd, env)]
 fn storage_config_failure_hides_values_pull() {
-    let source = create_committed_repo_via_cli();
-    let dest = create_committed_repo_via_cli();
+    let source = fixture_cache::committed_repo();
+    let dest = fixture_cache::committed_repo();
     let canary = "canary-secret-not-a-url";
     let output = run_libra_command_with_env(
         &[
@@ -2323,8 +2279,8 @@ fn storage_config_failure_hides_values_pull() {
 #[test]
 #[serial(cwd, env)]
 fn storage_config_unresolved_fetch_stays_local_pull() {
-    let source = create_committed_repo_via_cli();
-    let dest = create_committed_repo_via_cli();
+    let source = fixture_cache::committed_repo();
+    let dest = fixture_cache::committed_repo();
     let output = run_libra_command_with_env(
         &[
             "pull",
@@ -2522,9 +2478,7 @@ fn tag_refspec_conflict_keeps_existing_error_code() {
 #[serial(cwd)]
 async fn unborn_pull_reflog_initial_pull() {
     let (_temp_root, remote_dir, _work_dir, branch) = create_remote_fixture();
-    let local_repo = tempdir().expect("failed to create local repo");
-    init_repo_via_cli(local_repo.path());
-    configure_identity_via_cli(local_repo.path());
+    let local_repo = fixture_cache::initialized_repo();
     configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
     let pull = run_libra_command(&["pull"], local_repo.path());
     assert_cli_success(&pull, "unborn pull");
@@ -2553,7 +2507,65 @@ fn local_commit(p: &std::path::Path, file: &str, content: &str, message: &str) {
     );
 }
 
+fn cached_pull_fixture(name: &str, build: impl Fn() -> tempfile::TempDir) -> tempfile::TempDir {
+    fixture_cache::standard_fixture(name, include_bytes!("pull_test.rs"), build)
+}
+
+fn cached_pull_pl_fixture(
+    name: &str,
+    repo_subpath: &'static str,
+    extra_repos: &'static [&'static str],
+    require_vault: bool,
+    build: impl Fn() -> tempfile::TempDir,
+) -> PlEnv {
+    let storage = fixture_cache::FixtureStorage {
+        backend: libra::storage::backend::StorageBackendKind::compiled_default(),
+        repo: repo_subpath,
+        home: "_home",
+    };
+    let root = if require_vault {
+        assert!(
+            extra_repos.is_empty(),
+            "vault-backed multi-repo pull fixtures are not expected"
+        );
+        fixture_cache::fixture(name, &[include_bytes!("pull_test.rs")], storage, build)
+    } else {
+        fixture_cache::fixture_without_vault_repos(
+            name,
+            &[include_bytes!("pull_test.rs")],
+            storage,
+            extra_repos,
+            build,
+        )
+    };
+    PlEnv::from_tempdir(root)
+}
+
+fn pl_rev_parse_many(env: &PlEnv, repo: &Path, specs: &[&str]) -> Vec<String> {
+    let mut args = Vec::with_capacity(specs.len() + 1);
+    args.push("rev-parse");
+    args.extend_from_slice(specs);
+    let out = env.ok(repo, &args);
+    let oids: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        oids.len(),
+        specs.len(),
+        "expected {} OIDs from rev-parse {specs:?}, got {oids:?}",
+        specs.len()
+    );
+    oids
+}
+
 fn local_rebase_fixture() -> tempfile::TempDir {
+    cached_pull_fixture("pull-local-rebase", build_local_rebase_fixture)
+}
+
+fn build_local_rebase_fixture() -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
     local_commit(p, "c0", "c0\n", "c0");
@@ -2617,14 +2629,12 @@ struct PlEnv {
 }
 
 impl PlEnv {
-    fn new() -> Self {
-        let root_dir = tempdir().expect("create isolated pull test tempdir");
+    fn from_tempdir(root_dir: TempDir) -> Self {
         let root = root_dir.path().to_path_buf();
         let home = root.join("_home");
         let xdg_config_home = home.join(".config");
         let global_db = home.join(".libra").join("config.db");
         let system_db = home.join(".libra").join("system.db");
-        fs::create_dir_all(&xdg_config_home).expect("create isolated XDG_CONFIG_HOME");
         Self {
             _root: root_dir,
             root,
@@ -2633,6 +2643,12 @@ impl PlEnv {
             global_db,
             system_db,
         }
+    }
+
+    fn new() -> Self {
+        let env = Self::from_tempdir(tempdir().expect("create isolated pull test tempdir"));
+        fs::create_dir_all(&env.xdg_config_home).expect("create isolated XDG_CONFIG_HOME");
+        env
     }
 
     fn run_with_env(
@@ -2713,7 +2729,7 @@ struct PlFixtureF1 {
 }
 
 impl PlFixtureF1 {
-    fn new() -> Self {
+    fn build_fresh() -> Self {
         let env = PlEnv::new();
         let repo = env.root.join("f1");
         env.init_repo(&repo);
@@ -2734,22 +2750,15 @@ impl PlFixtureF1 {
         }
     }
 
-    fn from_c0() -> Self {
-        let f1 = Self::new();
-        f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c0]);
-        f1
-    }
-
-    fn new_conflict() -> Self {
-        let env = PlEnv::new();
-        let repo = env.root.join("f1c");
-        env.init_repo(&repo);
-        let c0 = env.commit(&repo, "shared", "base\n", "c0");
-        env.ok(&repo, &["branch", "side"]);
-        env.ok(&repo, &["switch", "side"]);
-        let c1 = env.commit(&repo, "shared", "side\n", "c1");
-        env.ok(&repo, &["switch", "main"]);
-        let c2 = env.commit(&repo, "shared", "main\n", "c2");
+    fn new() -> Self {
+        let env = cached_pull_pl_fixture("pull-pl-f1", "f1", &[], false, || {
+            Self::build_fresh().env._root
+        });
+        let repo = env.root.join("f1");
+        let mut oids = pl_rev_parse_many(&env, &repo, &["side~1", "side", "main"]).into_iter();
+        let c0 = oids.next().expect("c0");
+        let c1 = oids.next().expect("c1");
+        let c2 = oids.next().expect("c2");
         Self {
             env,
             repo,
@@ -2758,6 +2767,115 @@ impl PlFixtureF1 {
             c2,
         }
     }
+
+    fn from_c0() -> Self {
+        let env = cached_pull_pl_fixture("pull-pl-f1-c0", "f1", &[], false, || {
+            let f1 = Self::build_fresh();
+            f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c0]);
+            f1.env._root
+        });
+        let repo = env.root.join("f1");
+        let mut oids = pl_rev_parse_many(&env, &repo, &["side~1", "side", "main@{1}"]).into_iter();
+        let c0 = oids.next().expect("c0");
+        let c1 = oids.next().expect("c1");
+        let c2 = oids.next().expect("c2");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            c2,
+        }
+    }
+
+    fn new_conflict() -> Self {
+        let env = cached_pull_pl_fixture("pull-pl-f1-conflict", "f1c", &[], false, || {
+            let env = PlEnv::new();
+            let repo = env.root.join("f1c");
+            env.init_repo(&repo);
+            let _c0 = env.commit(&repo, "shared", "base\n", "c0");
+            env.ok(&repo, &["branch", "side"]);
+            env.ok(&repo, &["switch", "side"]);
+            let _c1 = env.commit(&repo, "shared", "side\n", "c1");
+            env.ok(&repo, &["switch", "main"]);
+            let _c2 = env.commit(&repo, "shared", "main\n", "c2");
+            env._root
+        });
+        let repo = env.root.join("f1c");
+        let mut oids = pl_rev_parse_many(&env, &repo, &["side~1", "side", "main"]).into_iter();
+        let c0 = oids.next().expect("c0");
+        let c1 = oids.next().expect("c1");
+        let c2 = oids.next().expect("c2");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            c2,
+        }
+    }
+}
+
+#[test]
+fn pl_fixture_f1_from_c0_preserves_original_c2_oid() {
+    let fresh = PlFixtureF1::build_fresh();
+    fresh.env.ok(&fresh.repo, &["reset", "--hard", &fresh.c0]);
+    let cached_a = PlFixtureF1::from_c0();
+    let cached_b = PlFixtureF1::from_c0();
+
+    for (label, fixture) in [
+        ("fresh", &fresh),
+        ("cached_a", &cached_a),
+        ("cached_b", &cached_b),
+    ] {
+        for (field, oid) in [
+            ("c0", &fixture.c0),
+            ("c1", &fixture.c1),
+            ("c2", &fixture.c2),
+        ] {
+            assert_eq!(
+                oid.len(),
+                40,
+                "{label}.{field} must be a 40-hex commit OID, got {oid:?}"
+            );
+            assert!(
+                oid.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{label}.{field} must be hex, got {oid:?}"
+            );
+        }
+        assert_ne!(fixture.c0, fixture.c1, "{label}: c0 != c1");
+        assert_ne!(fixture.c2, fixture.c0, "{label}: c2 != c0");
+        assert_ne!(fixture.c2, fixture.c1, "{label}: c2 != c1");
+        assert_eq!(
+            fixture.env.ok(&fixture.repo, &["rev-parse", "HEAD"]),
+            fixture.c0,
+            "{label}: HEAD must sit at c0"
+        );
+        assert_eq!(
+            fixture
+                .env
+                .ok(&fixture.repo, &["cat-file", "-t", &fixture.c2]),
+            "commit",
+            "{label}: c2 must resolve to a commit object"
+        );
+        assert_eq!(
+            fixture
+                .env
+                .ok(&fixture.repo, &["rev-parse", &format!("{}~1", fixture.c2)]),
+            fixture.c0,
+            "{label}: c2~1 must equal c0"
+        );
+        assert_eq!(
+            fixture
+                .env
+                .ok(&fixture.repo, &["log", "-1", "--format=%s", &fixture.c2]),
+            "c2",
+            "{label}: c2 commit subject must be c2"
+        );
+    }
+    assert_eq!(cached_a.c0, cached_b.c0);
+    assert_eq!(cached_a.c1, cached_b.c1);
+    assert_eq!(cached_a.c2, cached_b.c2);
 }
 
 #[allow(dead_code)]
@@ -2772,22 +2890,31 @@ struct PlFixtureF2 {
 
 impl PlFixtureF2 {
     fn new() -> Self {
-        let env = PlEnv::new();
-        let up = env.root.join("up");
-        env.init_repo(&up);
-        let m1 = env.commit(&up, "m1.txt", "m1\n", "m1");
-        env.ok(&up, &["branch", "feat"]);
-        env.ok(&up, &["switch", "feat"]);
-        let f1 = env.commit(&up, "f1.txt", "f1\n", "f1");
-        env.ok(&up, &["switch", "main"]);
-        let m2 = env.commit(&up, "m2.txt", "m2\n", "m2");
+        let env = cached_pull_pl_fixture("pull-pl-f2", "d", &["up"], false, || {
+            let env = PlEnv::new();
+            let up = env.root.join("up");
+            env.init_repo(&up);
+            let _m1 = env.commit(&up, "m1.txt", "m1\n", "m1");
+            env.ok(&up, &["branch", "feat"]);
+            env.ok(&up, &["switch", "feat"]);
+            let _f1 = env.commit(&up, "f1.txt", "f1\n", "f1");
+            env.ok(&up, &["switch", "main"]);
+            let _m2 = env.commit(&up, "m2.txt", "m2\n", "m2");
 
+            let d = env.root.join("d");
+            env.init_repo(&d);
+            env.ok(&d, &["pull", "--no-rebase", "../up", "main"]);
+            env.ok(&d, &["remote", "add", "origin", "../up"]);
+            env.ok(&d, &["fetch", "origin"]);
+            env.ok(&d, &["branch", "-u", "origin/main"]);
+            env._root
+        });
+        let up = env.root.join("up");
         let d = env.root.join("d");
-        env.init_repo(&d);
-        env.ok(&d, &["pull", "--no-rebase", "../up", "main"]);
-        env.ok(&d, &["remote", "add", "origin", "../up"]);
-        env.ok(&d, &["fetch", "origin"]);
-        env.ok(&d, &["branch", "-u", "origin/main"]);
+        let mut oids = pl_rev_parse_many(&env, &up, &["main~1", "main", "feat"]).into_iter();
+        let m1 = oids.next().expect("m1");
+        let m2 = oids.next().expect("m2");
+        let f1 = oids.next().expect("f1");
 
         Self {
             env,
@@ -2811,12 +2938,18 @@ struct PlFixtureF3 {
 #[allow(dead_code)]
 impl PlFixtureF3 {
     fn new() -> Self {
-        let env = PlEnv::new();
+        let env = cached_pull_pl_fixture("pull-pl-f3", "parent", &["child"], false, || {
+            let env = PlEnv::new();
+            let parent = env.root.join("parent");
+            env.init_repo(&parent);
+            let _p1 = env.commit(&parent, "file", "one\n", "initial");
+            let child = env.root.join("child");
+            env.init_repo(&child);
+            env._root
+        });
         let parent = env.root.join("parent");
-        env.init_repo(&parent);
-        let p1 = env.commit(&parent, "file", "one\n", "initial");
         let child = env.root.join("child");
-        env.init_repo(&child);
+        let p1 = env.ok(&parent, &["rev-parse", "HEAD"]);
         Self {
             env,
             parent,
@@ -4342,17 +4475,22 @@ struct PlFixtureF4 {
 
 impl PlFixtureF4 {
     fn new() -> Self {
-        let env = PlEnv::new();
+        let env = cached_pull_pl_fixture("pull-pl-f4", "f4", &[], false, || {
+            let env = PlEnv::new();
+            let repo = env.root.join("f4");
+            env.init_repo(&repo);
+            let _initial = env.commit(&repo, "afile", "original\n", "initial");
+            env.ok(&repo, &["branch", "side"]);
+            env.ok(&repo, &["switch", "side"]);
+            let _s1 = env.commit(&repo, "s1.txt", "second\n", "second commit");
+            let _side_tip = env.commit(&repo, "s2.txt", "dollar\n", "do not clobber $Dollar signs");
+            env.ok(&repo, &["tag", "t-up"]);
+            env.ok(&repo, &["switch", "main"]);
+            let _b = env.commit(&repo, "bfile", "b\n", "add bfile");
+            env._root
+        });
         let repo = env.root.join("f4");
-        env.init_repo(&repo);
-        let _initial = env.commit(&repo, "afile", "original\n", "initial");
-        env.ok(&repo, &["branch", "side"]);
-        env.ok(&repo, &["switch", "side"]);
-        let _s1 = env.commit(&repo, "s1.txt", "second\n", "second commit");
-        let side_tip = env.commit(&repo, "s2.txt", "dollar\n", "do not clobber $Dollar signs");
-        env.ok(&repo, &["tag", "t-up"]);
-        env.ok(&repo, &["switch", "main"]);
-        let _b = env.commit(&repo, "bfile", "b\n", "add bfile");
+        let side_tip = env.ok(&repo, &["rev-parse", "side"]);
         Self {
             env,
             repo,
@@ -4626,7 +4764,7 @@ struct PlFixtureF5 {
 }
 
 impl PlFixtureF5 {
-    fn new() -> Self {
+    fn build_fresh() -> Self {
         let env = PlEnv::new();
         let repo = env.root.join("f5");
         fs::create_dir_all(&repo).expect("create f5 repo dir");
@@ -4697,10 +4835,38 @@ impl PlFixtureF5 {
         }
     }
 
+    fn recover(env: PlEnv) -> Self {
+        let repo = env.root.join("f5");
+        let mut oids =
+            pl_rev_parse_many(&env, &repo, &["side~1", "side", "signed", "bad"]).into_iter();
+        let c0 = oids.next().expect("c0");
+        let c1 = oids.next().expect("c1");
+        let s1 = oids.next().expect("s1");
+        let s1x = oids.next().expect("s1x");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            s1,
+            s1x,
+        }
+    }
+
+    fn new() -> Self {
+        let env = cached_pull_pl_fixture("pull-pl-f5", "f5", &[], true, || {
+            Self::build_fresh().env._root
+        });
+        Self::recover(env)
+    }
+
     fn from_c0() -> Self {
-        let f5 = Self::new();
-        f5.env.ok(&f5.repo, &["reset", "--hard", &f5.c0]);
-        f5
+        let env = cached_pull_pl_fixture("pull-pl-f5-c0", "f5", &[], true, || {
+            let f5 = Self::build_fresh();
+            f5.env.ok(&f5.repo, &["reset", "--hard", &f5.c0]);
+            f5.env._root
+        });
+        Self::recover(env)
     }
 }
 

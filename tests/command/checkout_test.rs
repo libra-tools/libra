@@ -678,12 +678,9 @@ async fn test_checkout_existing_branch_with_unstaged_dirty_worktree_returns_erro
 
 #[test]
 fn test_checkout_existing_branch_with_conflicting_untracked_file_returns_error() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_cli_error_stderr,
-        run_libra_command,
-    };
+    use super::{assert_cli_success, parse_cli_error_stderr, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let create = run_libra_command(&["switch", "-c", "other"], repo.path());
     assert_cli_success(&create, "switch -c other");
@@ -719,9 +716,9 @@ fn test_checkout_existing_branch_with_conflicting_untracked_file_returns_error()
 
 #[test]
 fn test_checkout_force_discards_dirty_tracked_changes() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     // Track f.txt on main.
     std::fs::write(repo.path().join("f.txt"), "orig\n").unwrap();
@@ -775,9 +772,9 @@ fn test_checkout_force_discards_dirty_tracked_changes() {
 
 #[test]
 fn test_checkout_force_still_refuses_untracked_overwrite() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "other"], repo.path()),
@@ -819,11 +816,9 @@ fn test_checkout_force_still_refuses_untracked_overwrite() {
 
 #[test]
 fn test_checkout_json_show_current_branch() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
-    };
+    use super::{assert_cli_success, parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout"], repo.path());
     assert_cli_success(&output, "json checkout show current");
@@ -840,11 +835,9 @@ fn test_checkout_json_show_current_branch() {
 
 #[test]
 fn test_checkout_json_switch_existing_branch() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
-    };
+    use super::{assert_cli_success, parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let branch = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch, "branch feature");
 
@@ -864,11 +857,9 @@ fn test_checkout_json_switch_existing_branch() {
 
 #[test]
 fn test_checkout_json_current_branch_reports_already_on() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
-    };
+    use super::{assert_cli_success, parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "main"], repo.path());
     assert_cli_success(&output, "json checkout main");
@@ -884,11 +875,9 @@ fn test_checkout_json_current_branch_reports_already_on() {
 
 #[test]
 fn test_checkout_json_create_branch() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
-    };
+    use super::{assert_cli_success, parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "-b", "feature"], repo.path());
     assert_cli_success(&output, "json checkout -b feature");
@@ -905,9 +894,9 @@ fn test_checkout_json_create_branch() {
 
 #[test]
 fn test_checkout_separator_path_restores_worktree_from_index() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let branch = run_libra_command(&["branch", "tracked.txt"], repo.path());
     assert_cli_success(&branch, "branch tracked.txt");
 
@@ -926,9 +915,9 @@ fn test_checkout_separator_path_restores_worktree_from_index() {
 
 #[test]
 fn test_checkout_plain_name_stays_branch_mode_when_file_matches_branch() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let branch = run_libra_command(&["branch", "tracked.txt"], repo.path());
     assert_cli_success(&branch, "branch tracked.txt");
 
@@ -945,11 +934,9 @@ fn test_checkout_plain_name_stays_branch_mode_when_file_matches_branch() {
 
 #[test]
 fn test_checkout_json_treeish_separator_path_restores_index_and_worktree() {
-    use super::{
-        assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
-    };
+    use super::{assert_cli_success, parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     std::fs::write(repo.path().join("tracked.txt"), "staged edit\n").unwrap();
     let add = run_libra_command(&["add", "tracked.txt"], repo.path());
     assert_cli_success(&add, "add staged edit");
@@ -985,9 +972,9 @@ fn test_checkout_json_treeish_separator_path_restores_index_and_worktree() {
 
 #[test]
 fn test_checkout_head_rejects_staged_new_path_without_mutation() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("candidate.txt"), "staged content\n").unwrap();
     assert_cli_success(
@@ -1042,9 +1029,9 @@ fn test_checkout_head_rejects_staged_new_path_without_mutation() {
 
 #[test]
 fn test_checkout_machine_separator_path_outputs_single_json_line() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     std::fs::write(repo.path().join("tracked.txt"), "worktree edit\n").unwrap();
 
     let output = run_libra_command(&["--machine", "checkout", "--", "tracked.txt"], repo.path());
@@ -1067,9 +1054,9 @@ fn test_checkout_machine_separator_path_outputs_single_json_line() {
 
 #[test]
 fn test_checkout_machine_outputs_single_json_line() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let branch = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch, "branch feature");
 
@@ -1091,7 +1078,7 @@ fn test_checkout_machine_outputs_single_json_line() {
 
 #[test]
 fn test_checkout_detached_head_by_commit() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let head_output = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&head_output, "rev-parse HEAD");
@@ -1112,7 +1099,7 @@ fn test_checkout_detached_head_by_commit() {
 
 #[test]
 fn test_checkout_force_new_branch_resets_existing() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["checkout", "-b", "feature"], repo.path());
     assert_cli_success(&output, "checkout -b feature should succeed");
@@ -1143,9 +1130,9 @@ fn test_checkout_force_new_branch_resets_existing() {
 
 #[test]
 fn test_checkout_json_missing_branch_reports_invalid_target() {
-    use super::{create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command};
+    use super::{parse_cli_error_stderr, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "missing"], repo.path());
 
@@ -1157,9 +1144,9 @@ fn test_checkout_json_missing_branch_reports_invalid_target() {
 
 #[test]
 fn test_checkout_json_reserved_branch_reports_invalid_target() {
-    use super::{create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command};
+    use super::{parse_cli_error_stderr, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "intent"], repo.path());
 
@@ -1178,9 +1165,9 @@ fn test_checkout_json_reserved_branch_reports_invalid_target() {
 /// working state to AI-managed commits.
 #[test]
 fn test_checkout_traces_branch_reports_invalid_target() {
-    use super::{create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command};
+    use super::{parse_cli_error_stderr, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "traces"], repo.path());
 
@@ -1201,9 +1188,9 @@ fn test_checkout_traces_branch_reports_invalid_target() {
 /// branch and pushing it.
 #[test]
 fn test_checkout_create_traces_branch_is_blocked() {
-    use super::{create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command};
+    use super::{parse_cli_error_stderr, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "checkout", "-b", "traces"], repo.path());
 
@@ -1220,9 +1207,9 @@ fn test_checkout_create_traces_branch_is_blocked() {
 
 #[test]
 fn test_checkout_detach_at_branch_commit() {
-    use super::{create_committed_repo_via_cli, parse_json_stdout, run_libra_command};
+    use super::{parse_json_stdout, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // `checkout --detach main` detaches HEAD at main's commit instead of
@@ -1255,7 +1242,7 @@ fn test_checkout_detach_at_branch_commit() {
 
 #[test]
 fn checkout_track_flag_is_accepted() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1283,9 +1270,9 @@ fn checkout_track_flag_is_accepted() {
 
 #[test]
 fn test_checkout_ignore_other_worktrees_is_accepted_noop() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1308,9 +1295,9 @@ fn test_checkout_ignore_other_worktrees_is_accepted_noop() {
 
 #[test]
 fn test_checkout_no_progress_is_accepted_noop() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1330,9 +1317,9 @@ fn test_checkout_no_progress_is_accepted_noop() {
 
 #[test]
 fn test_checkout_no_overlay_is_accepted_noop() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1361,10 +1348,8 @@ fn test_checkout_no_overlay_is_accepted_noop() {
 #[test]
 fn test_checkout_literal_pathspecs_global() {
     let literal_name = super::LITERAL_GLOB_NAME;
-    let repo = tempdir().unwrap();
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     std::fs::write(p.join("x.txt"), "x\n").unwrap();
     std::fs::write(p.join(literal_name), "star\n").unwrap();
     assert_cli_success(
@@ -1392,7 +1377,7 @@ fn test_checkout_literal_pathspecs_global() {
 /// current-branch no-op; dirty files are kept; unborn HEAD is refused.
 #[test]
 fn test_checkout_bare_detach_is_not_a_noop() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     std::fs::write(p.join("tracked.txt"), "dirty\n").expect("dirty");
 
@@ -1445,10 +1430,8 @@ fn test_checkout_bare_detach_is_not_a_noop() {
 fn test_checkout_restores_entry_mode() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = tempdir().expect("failed to create repository root");
+    let repo = fixture_cache::initialized_repo();
     let repo_path = repo.path();
-    init_repo_via_cli(repo_path);
-    configure_identity_via_cli(repo_path);
 
     let script = repo_path.join("run.sh");
     std::fs::write(&script, "#!/bin/sh\necho run\n").expect("write script");
@@ -1576,11 +1559,11 @@ async fn checkout_b_resolves_bare_remote_start_point_and_sets_tracking() {
 #[test]
 fn test_checkout_ambiguous_revision_is_not_pathspec() {
     use super::{
-        assert_cli_success, create_ambiguous_prefix_fixture, create_committed_repo_via_cli,
-        parse_cli_error_stderr, run_libra_command,
+        assert_cli_success, create_ambiguous_prefix_fixture, parse_cli_error_stderr,
+        run_libra_command,
     };
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let fixture = create_ambiguous_prefix_fixture(repo.path());
     let prefix = fixture.prefix.clone();
 
@@ -1632,10 +1615,8 @@ fn test_checkout_ambiguous_revision_is_not_pathspec() {
 /// that also names a branch keeps the branch meaning.
 #[test]
 fn test_checkout_pathspec_without_separator() {
-    let repo = tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
     fs::write(root.join("f.txt"), "one\n").expect("write f.txt");
     fs::create_dir_all(root.join("d")).expect("mkdir d");
     fs::write(root.join("d/x.txt"), "x\n").expect("write d/x.txt");
@@ -1719,10 +1700,8 @@ fn test_checkout_pathspec_without_separator() {
 /// "creating/switching … is not allowed".
 #[test]
 fn test_checkout_force_new_branch_on_the_current_branch() {
-    let repo = tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
     fs::write(root.join("a.txt"), "a\n").expect("write a");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "stage a");
     assert_cli_success(
@@ -1786,10 +1765,8 @@ fn test_checkout_force_new_branch_on_the_current_branch() {
 /// `switch --orphan` keeps its clean-tree requirement unless forced.
 #[test]
 fn test_checkout_orphan_on_dirty_worktree_matches_git() {
-    let repo = tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
     fs::write(root.join("a.txt"), "a\n").expect("write a");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "stage a");
     assert_cli_success(
@@ -1876,7 +1853,7 @@ fn eol_consumer_checkout_accepts_clean_representation_and_preserves_real_edits(a
 
 #[test]
 fn checkout_b_triple_dot_merge_base() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -1923,7 +1900,7 @@ fn checkout_b_triple_dot_merge_base() {
         base
     );
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "x"], p), "branch x");
     assert_cli_success(&run_libra_command(&["branch", "y"], p), "branch y");
@@ -1985,9 +1962,56 @@ fn checkout_b_triple_dot_merge_base() {
     );
 }
 
+fn cached_checkout_fixture(
+    name: &str,
+    inputs: &[&[u8]],
+    build: impl Fn() -> tempfile::TempDir,
+) -> tempfile::TempDir {
+    let mut sources = Vec::with_capacity(inputs.len() + 1);
+    sources.push(include_bytes!("checkout_test.rs").as_slice());
+    sources.extend_from_slice(inputs);
+    fixture_cache::fixture(
+        name,
+        &sources,
+        libra::storage::backend::StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn cached_checkout_sqlite_without_vault_fixture(
+    name: &str,
+    build: impl Fn() -> tempfile::TempDir,
+) -> tempfile::TempDir {
+    fixture_cache::fixture_without_vault(
+        name,
+        &[include_bytes!("checkout_test.rs")],
+        libra::storage::backend::StorageBackendKind::Sqlite,
+        build,
+    )
+}
+
 // issues/541 URM-07: remote-HEAD/startpoint query errors must leave no residue.
 #[cfg(feature = "storage-sqlite")]
 fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
+    let repo = cached_checkout_sqlite_without_vault_fixture(
+        "checkout-urm07-sqlite",
+        build_urm07_sqlite_repo,
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let rev = run_libra_command_with_env(&["rev-parse", "HEAD"], repo.path(), &env);
+    assert_cli_success(&rev, "rev-parse HEAD");
+    let oid = String::from_utf8_lossy(&rev.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (repo, oid)
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn build_urm07_sqlite_repo() -> tempfile::TempDir {
     use std::fs;
     let repo = tempfile::tempdir().unwrap();
     let p = repo.path();
@@ -2013,11 +2037,6 @@ fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
         &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
         "commit",
     );
-    let oid = String::from_utf8_lossy(
-        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
-    )
-    .trim()
-    .to_string();
     assert_cli_success(
         &run_libra_command_with_env(
             &["remote", "add", "origin", "https://example.com/r.git"],
@@ -2026,7 +2045,7 @@ fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
         ),
         "remote add",
     );
-    (repo, oid)
+    repo
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -2189,10 +2208,8 @@ fn csr02_blob_oid_of_content(repo: &std::path::Path, content: &str) -> String {
 fn checkout_patch_mode() {
     // AC1: `libra checkout -p -- a.txt` restores selected hunk from index to worktree only.
     {
-        let repo = tempdir().expect("tempdir ac1");
+        let repo = fixture_cache::initialized_repo();
         let root = repo.path();
-        init_repo_via_cli(root);
-        configure_identity_via_cli(root);
         let c0_content = csr02_numbered_lines(&[]);
         fs::write(root.join("a.txt"), &c0_content).expect("write a.txt");
         assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
@@ -2221,10 +2238,8 @@ fn checkout_patch_mode() {
 
     // AC2: `libra checkout -p HEAD -- a.txt` updates both index and worktree per answered hunks.
     {
-        let repo = tempdir().expect("tempdir ac2");
+        let repo = fixture_cache::initialized_repo();
         let root = repo.path();
-        init_repo_via_cli(root);
-        configure_identity_via_cli(root);
         let c0_content = csr02_numbered_lines(&[]);
         fs::write(root.join("a.txt"), &c0_content).expect("write C0");
         assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add C0");
@@ -2261,10 +2276,8 @@ fn checkout_patch_mode() {
 
     // AC3: `libra checkout -p C0 -- a.txt` (non-HEAD commit) updates both index and worktree.
     {
-        let repo = tempdir().expect("tempdir ac3");
+        let repo = fixture_cache::initialized_repo();
         let root = repo.path();
-        init_repo_via_cli(root);
-        configure_identity_via_cli(root);
         let c0_content = csr02_numbered_lines(&[]);
         fs::write(root.join("a.txt"), &c0_content).expect("write C0");
         assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add C0");
@@ -2307,10 +2320,8 @@ fn checkout_patch_mode() {
 
 #[test]
 fn checkout_patch_rejects_branch_creation() {
-    let repo = tempdir().expect("tempdir ac4-6");
+    let repo = fixture_cache::initialized_repo();
     let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
     let content = csr02_numbered_lines(&[]);
     fs::write(root.join("a.txt"), &content).expect("write a.txt");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
@@ -2612,17 +2623,20 @@ fn csr27a_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String)
     let base = csr27a_lines(&[]);
     let dirty = csr27a_lines(&[(5, "X5"), (15, "X15")]);
 
-    let libra_repo = tempdir().expect("libra tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("a.txt"), &base).expect("write libra base");
-    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
-        "libra commit",
-    );
-    fs::write(lp.join("a.txt"), &dirty).expect("write libra dirty");
+    let libra_repo = cached_checkout_fixture("checkout-csr27a-libra", &[], || {
+        let libra_repo = tempdir().expect("libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("a.txt"), &base).expect("write libra base");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+            "libra commit",
+        );
+        fs::write(lp.join("a.txt"), &dirty).expect("write libra dirty");
+        libra_repo
+    });
 
     let git_repo = tempdir().expect("git tempdir");
     let gp = git_repo.path();
@@ -2879,70 +2893,84 @@ fn checkout_patch_context_requires_patch() {
 // Issue #676 (I676-01): unborn orphan -> existing attached branch checkout
 // ---------------------------------------------------------------------------
 
-fn i676_setup_equivalent_orphan_fixture(root: &std::path::Path) -> String {
-    assert_cli_success(&run_libra_command(&["init"], root), "i676 init");
-    assert_cli_success(
-        &run_libra_command(&["config", "user.name", "A U Thor"], root),
-        "i676 user.name",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "user.email", "a@example.com"], root),
-        "i676 user.email",
-    );
-    fs::write(root.join("f"), "x\n").expect("write f");
-    assert_cli_success(&run_libra_command(&["add", "f"], root), "i676 add f");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "initial"], root),
-        "i676 commit initial",
-    );
-    assert_cli_success(
-        &run_libra_command(&["tag", "v676", "main"], root),
-        "i676 tag v676",
-    );
-    let rev = run_libra_command(&["rev-parse", "main"], root);
+fn i676_equivalent_orphan_repo() -> (tempfile::TempDir, String) {
+    let repo = cached_checkout_fixture("checkout-i676-equivalent-orphan", &[], || {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["init"], root), "i676 init");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], root),
+            "i676 user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "a@example.com"], root),
+            "i676 user.email",
+        );
+        fs::write(root.join("f"), "x\n").expect("write f");
+        assert_cli_success(&run_libra_command(&["add", "f"], root), "i676 add f");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial"], root),
+            "i676 commit initial",
+        );
+        assert_cli_success(
+            &run_libra_command(&["tag", "v676", "main"], root),
+            "i676 tag v676",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--orphan", "orphan"], root),
+            "i676 checkout --orphan orphan",
+        );
+        repo
+    });
+    let rev = run_libra_command(&["rev-parse", "main"], repo.path());
     assert_cli_success(&rev, "i676 rev-parse main");
-    let main_oid = String::from_utf8_lossy(&rev.stdout).trim().to_string();
-    assert_cli_success(
-        &run_libra_command(&["checkout", "--orphan", "orphan"], root),
-        "i676 checkout --orphan orphan",
-    );
-    main_oid
+    let main_oid = String::from_utf8_lossy(&rev.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (repo, main_oid)
 }
 
-fn i676_setup_untracked_overwrite_orphan_fixture(root: &std::path::Path) {
-    assert_cli_success(&run_libra_command(&["init"], root), "i676 uo init");
-    assert_cli_success(
-        &run_libra_command(&["config", "user.name", "A U Thor"], root),
-        "i676 uo user.name",
-    );
-    assert_cli_success(
-        &run_libra_command(&["config", "user.email", "a@example.com"], root),
-        "i676 uo user.email",
-    );
-    fs::write(root.join("f"), "x\n").expect("write f");
-    fs::write(root.join("conflict.txt"), "tracked\n").expect("write conflict.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "f", "conflict.txt"], root),
-        "i676 uo add",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "initial"], root),
-        "i676 uo commit",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "--orphan", "orphan"], root),
-        "i676 uo checkout --orphan orphan",
-    );
-    assert_cli_success(
-        &run_libra_command(&["rm", "--cached", "conflict.txt"], root),
-        "i676 uo rm --cached conflict.txt",
-    );
+fn i676_untracked_overwrite_orphan_repo() -> tempfile::TempDir {
+    cached_checkout_fixture("checkout-i676-untracked-overwrite-orphan", &[], || {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["init"], root), "i676 uo init");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], root),
+            "i676 uo user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "a@example.com"], root),
+            "i676 uo user.email",
+        );
+        fs::write(root.join("f"), "x\n").expect("write f");
+        fs::write(root.join("conflict.txt"), "tracked\n").expect("write conflict.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "f", "conflict.txt"], root),
+            "i676 uo add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial"], root),
+            "i676 uo commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--orphan", "orphan"], root),
+            "i676 uo checkout --orphan orphan",
+        );
+        assert_cli_success(
+            &run_libra_command(&["rm", "--cached", "conflict.txt"], root),
+            "i676 uo rm --cached conflict.txt",
+        );
+        repo
+    })
 }
 
 #[test]
 fn i676_ac01_checkout_main_exits_zero() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     let out = run_libra_command(&["checkout", "main"], repo.path());
     assert_eq!(
         out.status.code(),
@@ -2954,8 +2982,7 @@ fn i676_ac01_checkout_main_exits_zero() {
 
 #[test]
 fn i676_ac02_show_current_is_main() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -2966,8 +2993,7 @@ fn i676_ac02_show_current_is_main() {
 
 #[test]
 fn i676_ac03_index_has_no_staged_diff() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -2983,8 +3009,7 @@ fn i676_ac03_index_has_no_staged_diff() {
 
 #[test]
 fn i676_ac04_worktree_file_f_is_x() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -2997,8 +3022,7 @@ fn i676_ac04_worktree_file_f_is_x() {
 
 #[test]
 fn i676_ac05_branch_t_exits_zero() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -3014,8 +3038,7 @@ fn i676_ac05_branch_t_exits_zero() {
 
 #[test]
 fn i676_ac06_verbose_delete_exits_zero() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -3035,8 +3058,7 @@ fn i676_ac06_verbose_delete_exits_zero() {
 
 #[test]
 fn i676_ac07_deleted_ref_verify_nonzero() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], repo.path()),
         "checkout main",
@@ -3062,8 +3084,7 @@ fn i676_ac07_deleted_ref_verify_nonzero() {
 // and keep HEAD on the unborn orphan branch.
 #[test]
 fn i676_ac09_nonmatching_index_exits_128() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     // Conflicting staged content on tracked target path `f` must fail closed.
     fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
@@ -3076,8 +3097,7 @@ fn i676_ac09_nonmatching_index_exits_128() {
 
 #[test]
 fn i676_ac10_nonmatching_index_code_lbr_conflict_002() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
         &run_libra_command(&["add", "f"], repo.path()),
@@ -3093,8 +3113,7 @@ fn i676_ac10_nonmatching_index_code_lbr_conflict_002() {
 
 #[test]
 fn i676_ac11_nonmatching_index_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
         &run_libra_command(&["add", "f"], repo.path()),
@@ -3107,8 +3126,7 @@ fn i676_ac11_nonmatching_index_keeps_head() {
 
 #[test]
 fn i676_ac12_detach_equivalent_unborn_succeeds() {
-    let repo = tempdir().expect("tempdir");
-    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, main_oid) = i676_equivalent_orphan_repo();
     let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
     assert_cli_success(&out, "checkout --detach main from equivalent unborn");
     assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
@@ -3118,8 +3136,7 @@ fn i676_ac12_detach_equivalent_unborn_succeeds() {
 
 #[test]
 fn i676_ac13_unborn_staged_only_extra_path_preserved() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
     assert_cli_success(
         &run_libra_command(&["add", "extra.txt"], repo.path()),
@@ -3138,8 +3155,7 @@ fn i676_ac13_unborn_staged_only_extra_path_preserved() {
 
 #[test]
 fn i676_ac14_detach_unborn_preserves_staged_world_tc0321() {
-    let repo = tempdir().expect("tempdir");
-    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, main_oid) = i676_equivalent_orphan_repo();
     fs::write(repo.path().join("world"), "world\n").expect("write world");
     assert_cli_success(
         &run_libra_command(&["add", "world"], repo.path()),
@@ -3159,8 +3175,7 @@ fn i676_ac14_detach_unborn_preserves_staged_world_tc0321() {
 
 #[test]
 fn i676_ac15_matching_index_dirty_worktree_preserves_edit() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
     let out = run_libra_command(&["checkout", "main"], repo.path());
     assert_cli_success(&out, "checkout main preserving dirty worktree edit");
@@ -3179,8 +3194,7 @@ fn i676_ac15_matching_index_dirty_worktree_preserves_edit() {
 
 #[test]
 fn i676_ac18_switch_equivalent_unborn_succeeds() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, _) = i676_equivalent_orphan_repo();
     let out = run_libra_command(&["switch", "main"], repo.path());
     assert_cli_success(&out, "switch main from equivalent unborn");
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
@@ -3189,8 +3203,7 @@ fn i676_ac18_switch_equivalent_unborn_succeeds() {
 
 #[test]
 fn i676_ac21_raw_oid_equivalent_unborn_succeeds() {
-    let repo = tempdir().expect("tempdir");
-    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, main_oid) = i676_equivalent_orphan_repo();
     let out = run_libra_command(&["checkout", &main_oid], repo.path());
     assert_cli_success(&out, "checkout raw oid from equivalent unborn");
     assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
@@ -3198,8 +3211,7 @@ fn i676_ac21_raw_oid_equivalent_unborn_succeeds() {
 
 #[test]
 fn i676_ac24_tag_equivalent_unborn_succeeds() {
-    let repo = tempdir().expect("tempdir");
-    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let (repo, main_oid) = i676_equivalent_orphan_repo();
     let out = run_libra_command(&["checkout", "v676"], repo.path());
     assert_cli_success(&out, "checkout tag from equivalent unborn");
     assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
@@ -3207,24 +3219,21 @@ fn i676_ac24_tag_equivalent_unborn_succeeds() {
 
 #[test]
 fn i676_ac27_untracked_overwrite_unborn_exits_128() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let repo = i676_untracked_overwrite_orphan_repo();
     let out = run_libra_command(&["checkout", "main"], repo.path());
     assert_eq!(out.status.code(), Some(128));
 }
 
 #[test]
 fn i676_ac28_untracked_overwrite_unborn_code_lbr_conflict_002() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let repo = i676_untracked_overwrite_orphan_repo();
     let out = run_libra_command(&["checkout", "main"], repo.path());
     assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"));
 }
 
 #[test]
 fn i676_ac29_untracked_overwrite_unborn_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let repo = i676_untracked_overwrite_orphan_repo();
     let _ = run_libra_command(&["checkout", "main"], repo.path());
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
     assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
@@ -3232,8 +3241,7 @@ fn i676_ac29_untracked_overwrite_unborn_keeps_head() {
 
 #[test]
 fn i676_ac30_untracked_overwrite_unborn_keeps_file() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let repo = i676_untracked_overwrite_orphan_repo();
     let _ = run_libra_command(&["checkout", "main"], repo.path());
     assert_eq!(
         fs::read_to_string(repo.path().join("conflict.txt")).expect("read conflict.txt"),
@@ -3246,16 +3254,18 @@ fn i676_ac30_untracked_overwrite_unborn_keeps_file() {
 // ---------------------------------------------------------------------------
 
 fn setup_i671_unborn_orphan_fixture() -> tempfile::TempDir {
-    let repo = tempdir().expect("tempdir");
-    let p = repo.path();
-    assert_cli_success(&run_libra_command(&["init"], p), "init");
-    assert_cli_success(
-        &run_libra_command(&["switch", "--orphan", "orph"], p),
-        "switch --orphan orph",
-    );
-    fs::write(p.join("f"), b"a").expect("write f");
-    assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
-    repo
+    cached_checkout_fixture("checkout-i671-unborn-orphan", &[], || {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        assert_cli_success(&run_libra_command(&["init"], p), "init");
+        assert_cli_success(
+            &run_libra_command(&["switch", "--orphan", "orph"], p),
+            "switch --orphan orph",
+        );
+        fs::write(p.join("f"), b"a").expect("write f");
+        assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+        repo
+    })
 }
 
 #[test]
@@ -3465,12 +3475,14 @@ fn checkout_symlink_index_not_replaced() {
 }
 
 fn setup_i671_committed_topic_fixture() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
-    assert_cli_success(
-        &run_libra_command(&["switch", "-c", "topic"], repo.path()),
-        "switch -c topic",
-    );
-    repo
+    cached_checkout_fixture("checkout-i671-committed-topic", &[], || {
+        let repo = create_committed_repo_via_cli();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], repo.path()),
+            "switch -c topic",
+        );
+        repo
+    })
 }
 
 #[test]
@@ -3510,7 +3522,7 @@ fn committed_same_branch_refs_unchanged() {
 
 #[test]
 fn new_name_orphan_keeps_index() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let before = String::from_utf8_lossy(&run_libra_command(&["ls-files"], repo.path()).stdout)
         .trim()
         .to_string();
@@ -3582,30 +3594,38 @@ fn same_name_unborn_without_force_head_unborn() {
 // =========================================================================
 
 fn csr03_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String) {
-    let libra_repo = tempdir().expect("csr03 libra tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::create_dir_all(lp.join("d")).expect("create libra d/");
-    fs::write(lp.join("d/a.txt"), "1\n").expect("write libra C1 d/a.txt");
-    assert_cli_success(&run_libra_command(&["add", "d/a.txt"], lp), "libra add C1");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
-        "libra commit C1",
-    );
-    let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+    let libra_repo = cached_checkout_fixture("checkout-csr03-libra", &[], || {
+        let libra_repo = tempdir().expect("csr03 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::create_dir_all(lp.join("d")).expect("create libra d/");
+        fs::write(lp.join("d/a.txt"), "1\n").expect("write libra C1 d/a.txt");
+        assert_cli_success(&run_libra_command(&["add", "d/a.txt"], lp), "libra add C1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "libra commit C1",
+        );
+        fs::write(lp.join("d/a.txt"), "2\n").expect("write libra C2 d/a.txt");
+        fs::write(lp.join("d/new.txt"), "N\n").expect("write libra C2 d/new.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "d/a.txt", "d/new.txt"], lp),
+            "libra add C2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+            "libra commit C2",
+        );
+        libra_repo
+    });
+    let l_c1_out = run_libra_command(&["rev-parse", "HEAD~1"], libra_repo.path());
+    assert_cli_success(&l_c1_out, "libra rev-parse HEAD~1");
+    let l_c1 = String::from_utf8_lossy(&l_c1_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
         .trim()
         .to_string();
-    fs::write(lp.join("d/a.txt"), "2\n").expect("write libra C2 d/a.txt");
-    fs::write(lp.join("d/new.txt"), "N\n").expect("write libra C2 d/new.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "d/a.txt", "d/new.txt"], lp),
-        "libra add C2",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
-        "libra commit C2",
-    );
 
     let git_repo = tempdir().expect("csr03 git tempdir");
     let gp = git_repo.path();
@@ -3882,54 +3902,58 @@ fn csr04_root_worktree_snapshot(root: &Path) -> Vec<(String, String)> {
 /// `d.txt` deleted), merged on `ours` to produce content conflict on `f.txt`
 /// (stages 1/2/3) and modify/delete conflict on `d.txt` (stages 1/2, no stage 3).
 fn csr04_setup_conflict_pair() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("csr04 libra tempdir");
+    let libra_repo = cached_checkout_fixture("checkout-csr04-conflict-libra", &[], || {
+        let libra_repo = tempdir().expect("csr04 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("f.txt"), "base\n").expect("write libra base f.txt");
+        fs::write(lp.join("d.txt"), "d\n").expect("write libra base d.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "f.txt", "d.txt"], lp),
+            "libra add base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+            "libra commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "ours"], lp),
+            "libra create ours",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "theirs"], lp),
+            "libra create theirs",
+        );
+        fs::write(lp.join("f.txt"), "theirs\n").expect("write libra theirs f.txt");
+        fs::remove_file(lp.join("d.txt")).expect("remove libra theirs d.txt");
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add theirs");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], lp),
+            "libra commit theirs",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "ours"], lp),
+            "libra checkout ours",
+        );
+        fs::write(lp.join("f.txt"), "ours\n").expect("write libra ours f.txt");
+        fs::write(lp.join("d.txt"), "d2\n").expect("write libra ours d.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "f.txt", "d.txt"], lp),
+            "libra add ours",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "ours", "--no-verify"], lp),
+            "libra commit ours",
+        );
+        let merge_out = run_libra_command(&["merge", "theirs"], lp);
+        assert!(
+            !merge_out.status.success(),
+            "libra merge theirs must conflict"
+        );
+        libra_repo
+    });
     let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("f.txt"), "base\n").expect("write libra base f.txt");
-    fs::write(lp.join("d.txt"), "d\n").expect("write libra base d.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "f.txt", "d.txt"], lp),
-        "libra add base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
-        "libra commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "ours"], lp),
-        "libra create ours",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "theirs"], lp),
-        "libra create theirs",
-    );
-    fs::write(lp.join("f.txt"), "theirs\n").expect("write libra theirs f.txt");
-    fs::remove_file(lp.join("d.txt")).expect("remove libra theirs d.txt");
-    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add theirs");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], lp),
-        "libra commit theirs",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "ours"], lp),
-        "libra checkout ours",
-    );
-    fs::write(lp.join("f.txt"), "ours\n").expect("write libra ours f.txt");
-    fs::write(lp.join("d.txt"), "d2\n").expect("write libra ours d.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "f.txt", "d.txt"], lp),
-        "libra add ours",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], lp),
-        "libra commit ours",
-    );
-    let merge_out = run_libra_command(&["merge", "theirs"], lp);
-    assert!(
-        !merge_out.status.success(),
-        "libra merge theirs must conflict"
-    );
 
     // Precondition assertion: f.txt has stages 1/2/3, d.txt has stages 1/2 and no stage 3.
     let stage_lines = csr03_libra_index_snapshot(lp);
@@ -4194,36 +4218,39 @@ fn checkout_ours_theirs_rejections() {
 // =========================================================================
 
 fn csr05_setup_pair() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("csr05 libra tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::create_dir_all(lp.join("sub")).expect("create libra sub/");
-    fs::write(lp.join("file1"), "1\n").expect("write libra file1");
-    fs::write(lp.join("sub/file3"), "3a\n").expect("write libra C1 sub/file3");
-    assert_cli_success(
-        &run_libra_command(&["add", "file1", "sub/file3"], lp),
-        "libra add C1",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
-        "libra commit C1",
-    );
-    assert_cli_success(&run_libra_command(&["tag", "lt"], lp), "libra tag lt");
-    assert_cli_success(
-        &run_libra_command(&["tag", "-a", "at", "-m", "at"], lp),
-        "libra tag -a at",
-    );
-    fs::write(lp.join("sub/file3"), "3b\n").expect("write libra C2 sub/file3");
-    fs::write(lp.join("sub/extra-file3"), "e\n").expect("write libra C2 sub/extra-file3");
-    assert_cli_success(
-        &run_libra_command(&["add", "sub/file3", "sub/extra-file3"], lp),
-        "libra add C2",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
-        "libra commit C2",
-    );
+    let libra_repo = cached_checkout_fixture("checkout-csr05-libra", &[], || {
+        let libra_repo = tempdir().expect("csr05 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::create_dir_all(lp.join("sub")).expect("create libra sub/");
+        fs::write(lp.join("file1"), "1\n").expect("write libra file1");
+        fs::write(lp.join("sub/file3"), "3a\n").expect("write libra C1 sub/file3");
+        assert_cli_success(
+            &run_libra_command(&["add", "file1", "sub/file3"], lp),
+            "libra add C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "libra commit C1",
+        );
+        assert_cli_success(&run_libra_command(&["tag", "lt"], lp), "libra tag lt");
+        assert_cli_success(
+            &run_libra_command(&["tag", "-a", "at", "-m", "at"], lp),
+            "libra tag -a at",
+        );
+        fs::write(lp.join("sub/file3"), "3b\n").expect("write libra C2 sub/file3");
+        fs::write(lp.join("sub/extra-file3"), "e\n").expect("write libra C2 sub/extra-file3");
+        assert_cli_success(
+            &run_libra_command(&["add", "sub/file3", "sub/extra-file3"], lp),
+            "libra add C2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+            "libra commit C2",
+        );
+        libra_repo
+    });
 
     let git_repo = tempdir().expect("csr05 git tempdir");
     let gp = git_repo.path();
@@ -4671,26 +4698,30 @@ fn csr_extract_status_tracking_paragraph(stdout: &str) -> String {
 // =========================================================================
 
 fn csr06_setup_pair(delete_sub_b: bool) -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("csr06 libra tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::create_dir_all(lp.join("sub")).expect("create libra sub/");
-    fs::write(lp.join("a.txt"), "A\n").expect("write libra a.txt");
-    fs::write(lp.join("sub/b.txt"), "B\n").expect("write libra sub/b.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "a.txt", "sub/b.txt"], lp),
-        "libra add",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
-        "libra commit",
-    );
-    fs::remove_file(lp.join("a.txt")).expect("remove libra a.txt");
-    if delete_sub_b {
-        fs::remove_file(lp.join("sub/b.txt")).expect("remove libra sub/b.txt");
-    }
-    fs::write(lp.join("u.txt"), "U\n").expect("write libra u.txt");
+    let flag = [u8::from(delete_sub_b)];
+    let libra_repo = cached_checkout_fixture("checkout-csr06-libra", &[&flag], || {
+        let libra_repo = tempdir().expect("csr06 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::create_dir_all(lp.join("sub")).expect("create libra sub/");
+        fs::write(lp.join("a.txt"), "A\n").expect("write libra a.txt");
+        fs::write(lp.join("sub/b.txt"), "B\n").expect("write libra sub/b.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "sub/b.txt"], lp),
+            "libra add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit",
+        );
+        fs::remove_file(lp.join("a.txt")).expect("remove libra a.txt");
+        if delete_sub_b {
+            fs::remove_file(lp.join("sub/b.txt")).expect("remove libra sub/b.txt");
+        }
+        fs::write(lp.join("u.txt"), "U\n").expect("write libra u.txt");
+        libra_repo
+    });
 
     let git_repo = tempdir().expect("csr06 git tempdir");
     let gp = git_repo.path();
@@ -4980,31 +5011,33 @@ fn detach_incompatible_with_branch_create() {
 // =========================================================================
 
 fn i1268_setup_repo() -> tempfile::TempDir {
-    let repo = tempdir().expect("i1268 tempdir");
-    let root = repo.path();
-    init_repo_via_cli(root);
-    configure_identity_via_cli(root);
-    for (path, contents) in [
-        ("file1", "file 1\n"),
-        ("one.t", "one\n"),
-        ("one.two", "two\n"),
-    ] {
-        fs::write(root.join(path), contents).expect("write i1268 fixture");
-    }
-    assert_cli_success(
-        &run_libra_command(&["add", "file1", "one.t", "one.two"], root),
-        "i1268 add",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
-        "i1268 commit",
-    );
-    assert_cli_success(
-        &run_libra_command(&["branch", "branch1"], root),
-        "i1268 branch1",
-    );
-    assert_cli_success(&run_libra_command(&["tag", "v1"], root), "i1268 tag v1");
-    repo
+    cached_checkout_fixture("checkout-i1268", &[], || {
+        let repo = tempdir().expect("i1268 tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        for (path, contents) in [
+            ("file1", "file 1\n"),
+            ("one.t", "one\n"),
+            ("one.two", "two\n"),
+        ] {
+            fs::write(root.join(path), contents).expect("write i1268 fixture");
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "file1", "one.t", "one.two"], root),
+            "i1268 add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+            "i1268 commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["branch", "branch1"], root),
+            "i1268 branch1",
+        );
+        assert_cli_success(&run_libra_command(&["tag", "v1"], root), "i1268 tag v1");
+        repo
+    })
 }
 
 fn i1268_assert_rejection_without_mutation(
@@ -5724,24 +5757,27 @@ fn checkout_tracking_status_suppression_and_json() {
 // =========================================================================
 
 fn csr09_setup_pair() -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("csr09 libra tempdir");
-    let lp = libra_repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("a.txt"), "A\n").expect("write libra a.txt");
-    fs::write(lp.join("b.txt"), "B\n").expect("write libra b.txt");
-    fs::write(lp.join("c.txt"), "C\n").expect("write libra c.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "a.txt", "b.txt", "c.txt"], lp),
-        "libra add",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
-        "libra commit",
-    );
-    fs::remove_file(lp.join("a.txt")).expect("remove libra a.txt");
-    fs::remove_file(lp.join("b.txt")).expect("remove libra b.txt");
-    fs::write(lp.join("c.txt"), "C2\n").expect("modify libra c.txt");
+    let libra_repo = cached_checkout_fixture("checkout-csr09-libra", &[], || {
+        let libra_repo = tempdir().expect("csr09 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("a.txt"), "A\n").expect("write libra a.txt");
+        fs::write(lp.join("b.txt"), "B\n").expect("write libra b.txt");
+        fs::write(lp.join("c.txt"), "C\n").expect("write libra c.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "b.txt", "c.txt"], lp),
+            "libra add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit",
+        );
+        fs::remove_file(lp.join("a.txt")).expect("remove libra a.txt");
+        fs::remove_file(lp.join("b.txt")).expect("remove libra b.txt");
+        fs::write(lp.join("c.txt"), "C2\n").expect("modify libra c.txt");
+        libra_repo
+    });
 
     let git_repo = tempdir().expect("csr09 git tempdir");
     let gp = git_repo.path();
@@ -8475,34 +8511,37 @@ fn csr12_setup_pair(conflict: bool) -> (tempfile::TempDir, tempfile::TempDir, St
         base_text.replace("9\n", "L9\n")
     };
 
-    let libra_repo = tempdir().expect("csr12 libra tempdir");
+    let flag = [u8::from(conflict)];
+    let libra_repo = cached_checkout_fixture("checkout-csr12-libra", &[&flag], || {
+        let libra_repo = tempdir().expect("csr12 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("f.txt"), &base_text).expect("write base f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+            "commit C0",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "other"], lp),
+            "checkout -b other",
+        );
+        fs::write(lp.join("f.txt"), &other_text).expect("write other f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add other");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], lp),
+            "back to main",
+        );
+        fs::write(lp.join("f.txt"), &local_text).expect("write local f.txt");
+        libra_repo
+    });
     let git_repo = tempdir().expect("csr12 git tempdir");
-    let lp = libra_repo.path();
     let gp = git_repo.path();
-
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("f.txt"), &base_text).expect("write base f.txt");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
-        "commit C0",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "other"], lp),
-        "checkout -b other",
-    );
-    fs::write(lp.join("f.txt"), &other_text).expect("write other f.txt");
-    assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add other");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
-        "commit C1",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "main"], lp),
-        "back to main",
-    );
-    fs::write(lp.join("f.txt"), &local_text).expect("write local f.txt");
 
     csr_init_git_repo(gp);
     fs::write(gp.join("f.txt"), &base_text).expect("git write base");
@@ -8989,41 +9028,43 @@ fn force_replaces_leading_dir_symlink() {
 /// Fixture F15 (#716): `main` C1 (`a.txt`="A1\n") -> C2 (`a.txt`="A2\n", `b.txt`="B\n"),
 /// branch `s1` from C1 adding `n.txt`="N\n".
 fn csr15_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String) {
-    let libra_repo = tempdir().expect("csr15 libra tempdir");
+    let libra_repo = cached_checkout_fixture("checkout-csr15-libra", &[], || {
+        let libra_repo = tempdir().expect("csr15 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("a.txt"), "A1\n").expect("write A1");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add A1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "s1"], lp),
+            "create s1",
+        );
+        fs::write(lp.join("n.txt"), "N\n").expect("write N");
+        assert_cli_success(&run_libra_command(&["add", "n.txt"], lp), "add N");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C3", "--no-verify"], lp),
+            "commit C3",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], lp),
+            "back to main",
+        );
+        fs::write(lp.join("a.txt"), "A2\n").expect("write A2");
+        fs::write(lp.join("b.txt"), "B\n").expect("write B");
+        assert_cli_success(&run_libra_command(&["add", "a.txt", "b.txt"], lp), "add C2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+            "commit C2",
+        );
+        libra_repo
+    });
+    let l_c1 = csr_libra_rev_parse(libra_repo.path(), "HEAD~1");
     let git_repo = tempdir().expect("csr15 git tempdir");
-    let lp = libra_repo.path();
     let gp = git_repo.path();
-
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("a.txt"), "A1\n").expect("write A1");
-    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add A1");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
-        "commit C1",
-    );
-    let l_c1 = csr_libra_rev_parse(lp, "HEAD");
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "s1"], lp),
-        "create s1",
-    );
-    fs::write(lp.join("n.txt"), "N\n").expect("write N");
-    assert_cli_success(&run_libra_command(&["add", "n.txt"], lp), "add N");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C3", "--no-verify"], lp),
-        "commit C3",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "main"], lp),
-        "back to main",
-    );
-    fs::write(lp.join("a.txt"), "A2\n").expect("write A2");
-    fs::write(lp.join("b.txt"), "B\n").expect("write B");
-    assert_cli_success(&run_libra_command(&["add", "a.txt", "b.txt"], lp), "add C2");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
-        "commit C2",
-    );
 
     csr_init_git_repo(gp);
     fs::write(gp.join("a.txt"), "A1\n").expect("git write A1");
@@ -9368,10 +9409,8 @@ fn checkout_b_from_unborn_orphan() {
 
     // AC4: normal committed `main` -> `checkout -b n2`
     {
-        let libra_repo = tempdir().expect("csr16 committed tempdir");
+        let libra_repo = fixture_cache::initialized_repo();
         let lp = libra_repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("a.txt"), "A\n").expect("write a.txt");
         assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add a.txt");
         assert_cli_success(
@@ -9930,66 +9969,68 @@ fn dwim_single_non_origin_remote() {
 /// has file `destdir`="stuff\n"; worktree edits `keep.txt`="KL\n" + untracked
 /// `n.txt`="N\n", optionally adding untracked `destdir/u.txt`="U\n".
 fn csr20_setup_pair(with_untracked_in_destdir: bool) -> (tempfile::TempDir, tempfile::TempDir) {
-    let libra_repo = tempdir().expect("csr20 libra tempdir");
+    let flag = [u8::from(with_untracked_in_destdir)];
+    let libra_repo = cached_checkout_fixture("checkout-csr20-libra", &[&flag], || {
+        let libra_repo = tempdir().expect("csr20 libra tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("base"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "base"], lp), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+            "commit base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--orphan", "rd"], lp),
+            "orphan rd",
+        );
+        assert_cli_success(&run_libra_command(&["rm", "-rf", "."], lp), "rm -rf .");
+        fs::create_dir_all(lp.join("one")).expect("mkdir one");
+        fs::write(lp.join("one/file"), "stuff\n").expect("write one/file");
+        fs::write(lp.join("keep.txt"), "K\n").expect("write keep.txt");
+        assert_cli_success(
+            &run_libra_command(&["add", "one/file", "keep.txt"], lp),
+            "add Common",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "Common", "--no-verify"], lp),
+            "commit Common",
+        );
+        assert_cli_success(
+            &run_libra_command(&["mv", "one/file", "destdir"], lp),
+            "mv one/file destdir",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "rd", "--no-verify"], lp),
+            "commit rd",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "source-conflict", "HEAD~1"], lp),
+            "checkout -b source-conflict HEAD~1",
+        );
+        assert_cli_success(&run_libra_command(&["rm", "-rf", "one"], lp), "rm -rf one");
+        fs::write(lp.join("one"), "").expect("write empty one");
+        fs::create_dir_all(lp.join("destdir")).expect("mkdir destdir");
+        fs::write(lp.join("destdir/foo"), "").expect("write destdir/foo");
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "add -A");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "source-conflict", "--no-verify"], lp),
+            "commit source-conflict",
+        );
+        assert_cli_success(
+            &run_libra_command(&["branch", "rdb", "rd"], lp),
+            "branch rdb rd",
+        );
+        fs::write(lp.join("keep.txt"), "KL\n").expect("edit keep.txt");
+        fs::write(lp.join("n.txt"), "N\n").expect("write n.txt");
+        if with_untracked_in_destdir {
+            fs::write(lp.join("destdir/u.txt"), "U\n").expect("write destdir/u.txt");
+        }
+        libra_repo
+    });
     let git_repo = tempdir().expect("csr20 git tempdir");
-    let lp = libra_repo.path();
     let gp = git_repo.path();
-
-    // Libra repo
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
-    fs::write(lp.join("base"), "base\n").expect("write base");
-    assert_cli_success(&run_libra_command(&["add", "base"], lp), "add base");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
-        "commit base",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "--orphan", "rd"], lp),
-        "orphan rd",
-    );
-    assert_cli_success(&run_libra_command(&["rm", "-rf", "."], lp), "rm -rf .");
-    fs::create_dir_all(lp.join("one")).expect("mkdir one");
-    fs::write(lp.join("one/file"), "stuff\n").expect("write one/file");
-    fs::write(lp.join("keep.txt"), "K\n").expect("write keep.txt");
-    assert_cli_success(
-        &run_libra_command(&["add", "one/file", "keep.txt"], lp),
-        "add Common",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "Common", "--no-verify"], lp),
-        "commit Common",
-    );
-    assert_cli_success(
-        &run_libra_command(&["mv", "one/file", "destdir"], lp),
-        "mv one/file destdir",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "rd", "--no-verify"], lp),
-        "commit rd",
-    );
-    assert_cli_success(
-        &run_libra_command(&["checkout", "-b", "source-conflict", "HEAD~1"], lp),
-        "checkout -b source-conflict HEAD~1",
-    );
-    assert_cli_success(&run_libra_command(&["rm", "-rf", "one"], lp), "rm -rf one");
-    fs::write(lp.join("one"), "").expect("write empty one");
-    fs::create_dir_all(lp.join("destdir")).expect("mkdir destdir");
-    fs::write(lp.join("destdir/foo"), "").expect("write destdir/foo");
-    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "add -A");
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "source-conflict", "--no-verify"], lp),
-        "commit source-conflict",
-    );
-    assert_cli_success(
-        &run_libra_command(&["branch", "rdb", "rd"], lp),
-        "branch rdb rd",
-    );
-    fs::write(lp.join("keep.txt"), "KL\n").expect("edit keep.txt");
-    fs::write(lp.join("n.txt"), "N\n").expect("write n.txt");
-    if with_untracked_in_destdir {
-        fs::write(lp.join("destdir/u.txt"), "U\n").expect("write destdir/u.txt");
-    }
 
     // Git repo
     csr_init_git_repo(gp);
@@ -10180,10 +10221,8 @@ fn checkout_merge_refuses_fifo_and_symlink_escape_fail_closed() {
 
     // Sub-test A: FIFO replacing a tracked local file must fail closed promptly (no hang).
     {
-        let repo = tempdir().expect("fifo repo tempdir");
+        let repo = fixture_cache::initialized_repo();
         let lp = repo.path();
-        init_repo_via_cli(lp);
-        configure_identity_via_cli(lp);
         fs::write(lp.join("f.txt"), "base\n").expect("write base");
         assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
         assert_cli_success(
@@ -10374,10 +10413,8 @@ fn checkout_merge_refuses_fifo_and_symlink_escape_fail_closed() {
 /// in-memory threshold into `.libra/tmp` with RAII cleanup.
 #[test]
 fn checkout_merge_enforces_byte_budget_and_spools_cleanly() {
-    let repo = tempdir().expect("budget repo tempdir");
+    let repo = fixture_cache::initialized_repo();
     let lp = repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
 
     let line_base = format!("{}\n", "a".repeat(80));
     let line_other = format!("other-{}\n", "a".repeat(74));
@@ -10509,10 +10546,8 @@ fn checkout_merge_enforces_byte_budget_and_spools_cleanly() {
 /// local files and tiny merged outputs cannot bypass `max_total_bytes`.
 #[test]
 fn checkout_merge_blob_reads_enforce_aggregate_budget_with_tiny_local_files() {
-    let repo = tempdir().expect("blob budget repo tempdir");
+    let repo = fixture_cache::initialized_repo();
     let lp = repo.path();
-    init_repo_via_cli(lp);
-    configure_identity_via_cli(lp);
 
     let big_line = "x".repeat(76);
     for name in ["d1.txt", "d2.txt", "d3.txt", "d4.txt"] {
@@ -11554,10 +11589,8 @@ fn checkout_unborn_create_branch_matching_index_tc0389() {
 /// replacements, while still rejecting unmerged index stages 1..=3.
 #[test]
 fn checkout_same_commit_preserves_staged_and_unstaged() {
-    let repo = tempdir().expect("csr2-12 same-commit tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
     fs::create_dir_all(p.join("dir")).expect("mkdir dir");
     fs::write(p.join("a.txt"), "a0\n").expect("write a");
     fs::write(p.join("b.txt"), "b0\n").expect("write b");
@@ -11673,10 +11706,8 @@ fn checkout_same_commit_preserves_staged_and_unstaged() {
 /// while conflicting unstaged edits are refused.
 #[test]
 fn checkout_b_preserves_unrelated_unstaged_t6433_t3420() {
-    let repo = tempdir().expect("csr2-12 t6433/t3420 tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     fs::write(p.join("file0"), "base0\n").expect("write file0");
     fs::write(p.join("other.txt"), "other0\n").expect("write other0");
@@ -11935,7 +11966,7 @@ fn checkout_b_threedot_caret_and_tag_startpoints_tc0403_tc2284_tc2318() {
 
 #[test]
 fn rbt04_checkout_without_refs_heads_prefix_tc0347() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12093,7 +12124,7 @@ fn rbt04_checkout_without_refs_heads_prefix_tc0347() {
 
 #[test]
 fn rbt08_checkout_b_and_big_b_expand_prior_tc0391() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // Switch main -> branch1 -> branch2 so @{-1} == branch1.
@@ -12186,7 +12217,7 @@ fn rbt08_checkout_b_and_big_b_expand_prior_tc0391() {
 /// and record `branch.<name>.remote` + `branch.<name>.merge = refs/heads/<name>`.
 #[test]
 fn checkout_dwim_custom_refspec_tc0411_tc0416_tc0417() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
         .trim()
@@ -12255,7 +12286,7 @@ fn checkout_dwim_custom_refspec_tc0411_tc0416_tc0417() {
 /// explicit double-dash sentinel) creates the tracking branch `spam`.
 #[test]
 fn checkout_branch_double_dash_tc0420() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
         .trim()
@@ -12435,7 +12466,7 @@ fn cfp04_checkout_ambiguous_remote_branch_hint_uses_checkout() {
 /// `main`, restores `main`'s tree, and keeps `world` staged.
 #[test]
 fn checkout_unborn_df_head_detach_preserves_staged_world_tc0321() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     fs::write(p.join("tracked.txt"), "from-main\n").unwrap();
     assert_cli_success(
@@ -12539,7 +12570,7 @@ fn checkout_unborn_create_branch_preserves_extra_staged_tc0389() {
 /// + `#676` orphan-checkout cascade checks).
 #[test]
 fn checkout_unborn_branch_listing_and_line_log_tc1787() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // Unborn orphan branch: `libra branch` only lists committed refs/heads/*,
@@ -12756,10 +12787,8 @@ while True:
         perms.set_mode(0o755);
         fs::set_permissions(&delay_script, perms).unwrap();
 
-        let repo = tempdir().expect("tc0314 repo tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
         assert_cli_success(
             &run_libra_command(
                 &[
@@ -12868,10 +12897,8 @@ while True:
 /// dispatches 2 parallel checkout workers recorded in `GIT_TRACE2_EVENT`.
 #[test]
 fn checkout_parallel_workers_tc0352() {
-    let repo = tempdir().expect("tc0352 repo tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     fs::create_dir_all(p.join("D")).unwrap();
     fs::write(p.join("D/A.t"), "A\n").unwrap();
@@ -12948,10 +12975,8 @@ fn checkout_parallel_workers_tc0352() {
 /// and enables subsequent `reset --hard` and D/F merge steps.
 #[test]
 fn checkout_file_to_dir_typechange_tc1901() {
-    let repo = tempdir().expect("tc1901 repo tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     // c1: tracked directory `dir/f` + unrelated `u`.
     fs::create_dir_all(p.join("dir")).unwrap();
@@ -13041,10 +13066,8 @@ fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
     }
     #[cfg(unix)]
     {
-        let repo = tempdir().expect("tc0353 repo tempdir");
+        let repo = fixture_cache::initialized_repo();
         let p = repo.path();
-        init_repo_via_cli(p);
-        configure_identity_via_cli(p);
 
         fs::create_dir_all(p.join("D")).unwrap();
         fs::write(p.join("D/A.t"), "A1\n").unwrap();
@@ -13543,10 +13566,8 @@ fn checkout_recurse_submodules_tc0398() {
 fn checkout_b_post_checkout_hook_tc0399() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = tempdir().expect("tempdir");
+    let repo = fixture_cache::initialized_repo();
     let p = repo.path();
-    init_repo_via_cli(p);
-    configure_identity_via_cli(p);
 
     let log_file = p.join("post-checkout.log");
     let hook_path = p.join(".libra/hooks/post-checkout");
@@ -13646,10 +13667,8 @@ fn checkout_b_post_checkout_hook_tc0399() {
 #[test]
 fn checkout_unborn_cascades_t3436_and_t1400() {
     // 1. t3436#10/#3 shape: unborn `checkout -b topic` -> commit -> branch -> rebase.
-    let repo1 = tempdir().expect("tempdir 1");
+    let repo1 = fixture_cache::initialized_repo();
     let p1 = repo1.path();
-    init_repo_via_cli(p1);
-    configure_identity_via_cli(p1);
 
     assert_cli_success(
         &run_libra_command(&["checkout", "-b", "topic"], p1),
@@ -13697,10 +13716,8 @@ fn checkout_unborn_cascades_t3436_and_t1400() {
     assert!(p1.join("up.txt").exists() && p1.join("topic.txt").exists());
 
     // 2. t1400#12/#13 shape: `checkout --orphan orphan-main` -> `update-ref`.
-    let repo2 = tempdir().expect("tempdir 2");
+    let repo2 = fixture_cache::initialized_repo();
     let p2 = repo2.path();
-    init_repo_via_cli(p2);
-    configure_identity_via_cli(p2);
     fs::write(p2.join("init.txt"), "init\n").expect("write init");
     assert_cli_success(&run_libra_command(&["add", "init.txt"], p2), "add init");
     assert_cli_success(

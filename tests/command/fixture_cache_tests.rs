@@ -476,3 +476,249 @@ fn shared_base_fixtures_preserve_isolation_and_backend() {
         assert!(!copy_b.path().join("extra.txt").exists());
     }
 }
+
+#[test]
+fn wave2_family_sources_parameters_and_vault_mode_invalidate_keys() {
+    let binary = blake3::hash(b"cli");
+    let families: [(&str, &[u8]); 3] = [
+        ("pull-pl-f1", include_bytes!("pull_test.rs")),
+        ("checkout-csr12-libra", include_bytes!("checkout_test.rs")),
+        ("diff-t4047-dirstat-libra", include_bytes!("diff_test.rs")),
+    ];
+    for (name, source) in families {
+        let mut mutated = source.to_vec();
+        mutated.push(b'\n');
+        let base = fixture_key_with_vault(
+            name,
+            &[source, &[0u8]],
+            StorageBackendKind::Sqlite,
+            true,
+            binary,
+        );
+        assert_ne!(
+            base,
+            fixture_key_with_vault(
+                name,
+                &[&mutated, &[0u8]],
+                StorageBackendKind::Sqlite,
+                true,
+                binary,
+            )
+        );
+        assert_ne!(
+            base,
+            fixture_key_with_vault(
+                name,
+                &[source, &[1u8]],
+                StorageBackendKind::Sqlite,
+                true,
+                binary,
+            )
+        );
+        assert_ne!(
+            base,
+            fixture_key_with_vault(
+                name,
+                &[source, &[0u8]],
+                StorageBackendKind::Sqlite,
+                false,
+                binary,
+            )
+        );
+        assert_ne!(
+            base,
+            fixture_key_with_vault(
+                name,
+                &[source, &[0u8]],
+                StorageBackendKind::Redb,
+                true,
+                binary,
+            )
+        );
+    }
+}
+
+#[test]
+fn vaultless_fixtures_preserve_dual_backend_isolation_and_reject_unexpected_vault() {
+    let (_parent, cache) = test_cache();
+    for backend in [StorageBackendKind::Sqlite, StorageBackendKind::Redb]
+        .into_iter()
+        .filter(|backend| backend.is_compiled())
+    {
+        let cli = |repo: &Path, args: &[&str]| {
+            let output = run_libra_command_with_env(
+                args,
+                repo,
+                &[("LIBRA_STORAGE_BACKEND", backend.as_str())],
+            );
+            assert_cli_success(&output, &format!("{backend} {args:?}"));
+            output.stdout
+        };
+        let storage = FixtureStorage {
+            backend,
+            repo: "subrepo",
+            home: "_home",
+        };
+        let key =
+            fixture_key_with_vault("wave2-vaultless", &[], storage, false, blake3::hash(b"v"));
+        let built = cache
+            .materialize_with_vault("wave2-vaultless", &key, storage, false, || {
+                let root = tempfile::tempdir().unwrap();
+                let repo = root.path().join("subrepo");
+                fs::create_dir_all(&repo).unwrap();
+                cli(&repo, &["init", "--vault", "false"]);
+                cli(&repo, &["config", "user.name", "Test User"]);
+                cli(&repo, &["config", "user.email", "test@example.com"]);
+                fs::write(repo.join("f.txt"), "base\n").unwrap();
+                cli(&repo, &["add", "f.txt"]);
+                cli(&repo, &["commit", "-m", "base", "--no-verify"]);
+                root
+            })
+            .unwrap();
+        let copy_a = cache
+            .materialize_with_vault("wave2-vaultless", &key, storage, false, || {
+                panic!("expected warm hit for wave2-vaultless")
+            })
+            .unwrap();
+        let copy_b = cache
+            .materialize_with_vault("wave2-vaultless", &key, storage, false, || {
+                panic!("expected warm hit for wave2-vaultless")
+            })
+            .unwrap();
+        validate_layout_with_vault(copy_a.path(), storage, false).unwrap();
+        validate_layout_with_vault(copy_b.path(), storage, false).unwrap();
+        assert_eq!(
+            cli(&copy_a.path().join("subrepo"), &["rev-parse", "HEAD"]),
+            cli(&built.path().join("subrepo"), &["rev-parse", "HEAD"])
+        );
+        fs::write(copy_a.path().join("subrepo/only_a.txt"), "a\n").unwrap();
+        cli(&copy_a.path().join("subrepo"), &["add", "only_a.txt"]);
+        cli(
+            &copy_a.path().join("subrepo"),
+            &["commit", "-m", "only a", "--no-verify"],
+        );
+        assert_ne!(
+            cli(&copy_a.path().join("subrepo"), &["rev-parse", "HEAD"]),
+            cli(&copy_b.path().join("subrepo"), &["rev-parse", "HEAD"])
+        );
+        assert!(!copy_b.path().join("subrepo/only_a.txt").exists());
+
+        // Unexpected `.libra/vault.db` in a vaultless layout must fail validation.
+        fs::write(copy_b.path().join("subrepo/.libra/vault.db"), "unexpected").unwrap();
+        assert!(validate_layout_with_vault(copy_b.path(), storage, false).is_err());
+    }
+}
+
+#[test]
+fn multi_repo_fixtures_validate_every_repo_and_frame_extra_repos_into_key() {
+    let binary = blake3::hash(b"multi");
+    let storage = FixtureStorage {
+        backend: StorageBackendKind::Sqlite,
+        repo: "d",
+        home: "_home",
+    };
+    let with_up = fixture_key_spec(
+        "pull-pl-f2",
+        &[],
+        LayoutSpec::new(storage, &["up"], false),
+        binary,
+    );
+    let without_extra = fixture_key_spec(
+        "pull-pl-f2",
+        &[],
+        LayoutSpec::new(storage, &[], false),
+        binary,
+    );
+    let with_other = fixture_key_spec(
+        "pull-pl-f2",
+        &[],
+        LayoutSpec::new(storage, &["child"], false),
+        binary,
+    );
+    let source_collision_probe = fixture_key_spec(
+        "pull-pl-f2",
+        &[b"up"],
+        LayoutSpec::new(storage, &[], false),
+        binary,
+    );
+    assert_ne!(with_up, without_extra);
+    assert_ne!(with_up, with_other);
+    assert_ne!(with_up, source_collision_probe);
+
+    let (_parent, cache) = test_cache();
+    for backend in [StorageBackendKind::Sqlite, StorageBackendKind::Redb]
+        .into_iter()
+        .filter(|backend| backend.is_compiled())
+    {
+        let cli = |repo: &Path, args: &[&str]| {
+            let output = run_libra_command_with_env(
+                args,
+                repo,
+                &[("LIBRA_STORAGE_BACKEND", backend.as_str())],
+            );
+            assert_cli_success(&output, &format!("{backend} {args:?}"));
+            output.stdout
+        };
+        let storage = FixtureStorage {
+            backend,
+            repo: "d",
+            home: "_home",
+        };
+        let spec = LayoutSpec::new(storage, &["up"], false);
+        let key = fixture_key_spec("wave2-multi-repo", &[], spec, binary);
+        let _built = cache
+            .materialize_spec("wave2-multi-repo", &key, spec, || {
+                let root = tempfile::tempdir().unwrap();
+                for sub in ["up", "d"] {
+                    let repo = root.path().join(sub);
+                    fs::create_dir_all(&repo).unwrap();
+                    cli(&repo, &["init", "--vault", "false"]);
+                    cli(&repo, &["config", "user.name", "Test User"]);
+                    cli(&repo, &["config", "user.email", "test@example.com"]);
+                    fs::write(repo.join("f.txt"), format!("{sub}\n")).unwrap();
+                    cli(&repo, &["add", "f.txt"]);
+                    cli(&repo, &["commit", "-m", sub, "--no-verify"]);
+                }
+                root
+            })
+            .unwrap();
+
+        let copy = cache
+            .materialize_spec("wave2-multi-repo", &key, spec, || {
+                panic!("expected warm hit for wave2-multi-repo")
+            })
+            .unwrap();
+        validate_layout_spec(copy.path(), spec).unwrap();
+
+        // Planting an unexpected vault.db in the secondary repo must fail validation.
+        let secondary_vault = copy.path().join("up/.libra/vault.db");
+        fs::write(&secondary_vault, "unexpected").unwrap();
+        assert!(
+            validate_layout_spec(copy.path(), spec).is_err(),
+            "{backend}: unexpected vault.db in secondary repo must fail validation"
+        );
+        fs::remove_file(&secondary_vault).unwrap();
+        validate_layout_spec(copy.path(), spec).unwrap();
+
+        // Removing the backend database in the secondary repo must fail validation.
+        match backend {
+            StorageBackendKind::Sqlite => {
+                fs::remove_file(copy.path().join("up/.libra/libra.db")).unwrap();
+            }
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let git = libra::storage::runtime::resolve_repo_git_redb_path(
+                        &copy.path().join("up/.libra"),
+                    )
+                    .unwrap();
+                    fs::remove_file(git).unwrap();
+                }
+            }
+        }
+        assert!(
+            validate_layout_spec(copy.path(), spec).is_err(),
+            "{backend}: missing backend DB in secondary repo must fail validation"
+        );
+    }
+}

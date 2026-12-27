@@ -1,7 +1,9 @@
 //! Cross-process cache for relocatable CLI fixtures. Callers always own their
 //! working copy, including the paired `.libra/vault.db` and `.libra-test-home`
-//! (which contains the unseal key). A builder must finish all writes and close
-//! its database handles before returning. It must not depend on the clone path,
+//! (which contains the unseal key) for vault-backed fixtures, or the validated
+//! single/multi-repo backend databases (with `.libra/vault.db` absent) for
+//! `--vault false` fixtures. A builder must finish all writes and close its
+//! database handles before returning. It must not depend on the clone path,
 //! a fresh identity or a fresh filesystem timestamp.
 
 use std::{
@@ -111,6 +113,31 @@ fn trace(event: &str, fixture: &str, error: Option<&io::Error>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LayoutSpec {
+    storage: FixtureStorage,
+    extra_repos: &'static [&'static str],
+    require_vault: bool,
+}
+
+impl LayoutSpec {
+    fn new(
+        storage: impl Into<FixtureStorage>,
+        extra_repos: &'static [&'static str],
+        require_vault: bool,
+    ) -> Self {
+        Self {
+            storage: storage.into(),
+            extra_repos,
+            require_vault,
+        }
+    }
+
+    fn repo_paths(self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.storage.repo).chain(self.extra_repos.iter().copied())
+    }
+}
+
 /// `sources` contains compile-time bytes of the builder family and every
 /// fixture input it reads. A derived builder can call its parent's fresh
 /// builder to avoid taking a second cache lock during publication.
@@ -120,14 +147,54 @@ pub(super) fn fixture(
     storage: impl Into<FixtureStorage>,
     build: impl Fn() -> TempDir,
 ) -> TempDir {
+    fixture_with_spec(name, sources, LayoutSpec::new(storage, &[], true), build)
+}
+
+/// Cache a relocatable CLI fixture whose repository was initialized with
+/// `--vault false` (no `.libra/vault.db` or vault unseal keys).
+/// `validate_layout_spec` still checks the storage backend and rejects
+/// any tree that unexpectedly contains `vault.db`.
+pub(super) fn fixture_without_vault(
+    name: &str,
+    sources: &[&[u8]],
+    storage: impl Into<FixtureStorage>,
+    build: impl Fn() -> TempDir,
+) -> TempDir {
+    fixture_without_vault_repos(name, sources, storage, &[], build)
+}
+
+/// Cache a relocatable multi-repository CLI fixture initialized with
+/// `--vault false`. Every repository subpath in `storage.repo` and
+/// `extra_repos` is framed into the cache key and validated for storage
+/// backend files and absence of `.libra/vault.db`.
+pub(super) fn fixture_without_vault_repos(
+    name: &str,
+    sources: &[&[u8]],
+    storage: impl Into<FixtureStorage>,
+    extra_repos: &'static [&'static str],
+    build: impl Fn() -> TempDir,
+) -> TempDir {
+    fixture_with_spec(
+        name,
+        sources,
+        LayoutSpec::new(storage, extra_repos, false),
+        build,
+    )
+}
+
+fn fixture_with_spec(
+    name: &str,
+    sources: &[&[u8]],
+    spec: LayoutSpec,
+    build: impl Fn() -> TempDir,
+) -> TempDir {
     if is_true(env::var_os("LIBRA_TEST_DISABLE_FIXTURE_CACHE").as_deref()) {
         return build();
     }
     let result = match &*CACHE {
         Ok((cache, binary)) => {
-            let storage = storage.into();
-            let key = fixture_key(name, sources, storage, *binary);
-            cache.materialize(name, &key, storage, &build)
+            let key = fixture_key_spec(name, sources, spec, *binary);
+            cache.materialize_spec(name, &key, spec, &build)
         }
         Err(error) => {
             trace("fallback", name, Some(error));
@@ -145,13 +212,35 @@ fn frame(hash: &mut Hasher, data: &[u8]) {
     hash.update(data);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn fixture_key(
     name: &str,
     sources: &[&[u8]],
     storage: impl Into<FixtureStorage>,
     binary: Hash,
 ) -> Hash {
-    let storage = storage.into();
+    fixture_key_spec(name, sources, LayoutSpec::new(storage, &[], true), binary)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn fixture_key_with_vault(
+    name: &str,
+    sources: &[&[u8]],
+    storage: impl Into<FixtureStorage>,
+    require_vault: bool,
+    binary: Hash,
+) -> Hash {
+    fixture_key_spec(
+        name,
+        sources,
+        LayoutSpec::new(storage, &[], require_vault),
+        binary,
+    )
+}
+
+fn fixture_key_spec(name: &str, sources: &[&[u8]], spec: LayoutSpec, binary: Hash) -> Hash {
+    let storage = spec.storage;
+    let extra_count = (spec.extra_repos.len() as u64).to_le_bytes();
     let mut hash = Hasher::new();
     for part in [
         FORMAT,
@@ -159,7 +248,16 @@ fn fixture_key(
         storage.backend.as_str().as_bytes(),
         storage.repo.as_bytes(),
         storage.home.as_bytes(),
-        binary.as_bytes(),
+        &[u8::from(spec.require_vault)],
+        &extra_count,
+    ] {
+        frame(&mut hash, part);
+    }
+    for extra_repo in spec.extra_repos {
+        frame(&mut hash, extra_repo.as_bytes());
+    }
+    for part in [
+        binary.as_bytes().as_slice(),
         &[
             u8::from(cfg!(feature = "storage-sqlite")),
             u8::from(cfg!(feature = "storage-redb")),
@@ -313,6 +411,7 @@ impl Cache {
         self.lock_file(&format!("lock-{}", &key[..2]))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn materialize(
         &self,
         name: &str,
@@ -320,13 +419,39 @@ impl Cache {
         storage: impl Into<FixtureStorage>,
         build: impl FnOnce() -> TempDir,
     ) -> io::Result<TempDir> {
-        let storage = storage.into();
+        self.materialize_spec(name, key, LayoutSpec::new(storage, &[], true), build)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn materialize_with_vault(
+        &self,
+        name: &str,
+        key: &Hash,
+        storage: impl Into<FixtureStorage>,
+        require_vault: bool,
+        build: impl FnOnce() -> TempDir,
+    ) -> io::Result<TempDir> {
+        self.materialize_spec(
+            name,
+            key,
+            LayoutSpec::new(storage, &[], require_vault),
+            build,
+        )
+    }
+
+    fn materialize_spec(
+        &self,
+        name: &str,
+        key: &Hash,
+        spec: LayoutSpec,
+        build: impl FnOnce() -> TempDir,
+    ) -> io::Result<TempDir> {
         let key = key.to_hex();
         let entry = self.root.join(key.as_str());
         if fs::symlink_metadata(&entry).is_ok() {
             let lock = self.entry_lock(&key)?;
             acquire(&lock, true)?;
-            if let Ok(repo) = clone_entry(&entry, &key, storage) {
+            if let Ok(repo) = clone_entry(&entry, &key, spec) {
                 trace("hit", name, None);
                 return Ok(repo);
             }
@@ -334,7 +459,7 @@ impl Cache {
 
         let lock = self.entry_lock(&key)?;
         acquire(&lock, false)?;
-        match clone_entry(&entry, &key, storage) {
+        match clone_entry(&entry, &key, spec) {
             Ok(repo) => {
                 trace("hit", name, None);
                 return Ok(repo);
@@ -368,7 +493,7 @@ impl Cache {
             }
         }
         let repo = build();
-        match self.publish(&entry, &key, &stage_prefix, storage, repo.path()) {
+        match self.publish(&entry, &key, &stage_prefix, spec, repo.path()) {
             Ok(()) => trace("built", name, None),
             Err(error) => trace("unpublished", name, Some(&error)),
         }
@@ -380,14 +505,14 @@ impl Cache {
         entry: &Path,
         key: &str,
         stage_prefix: &str,
-        storage: FixtureStorage,
+        spec: LayoutSpec,
         repo: &Path,
     ) -> io::Result<()> {
         let stage = Builder::new().prefix(stage_prefix).tempdir_in(&self.root)?;
         let tree = stage.path().join("repo");
         fs::create_dir(&tree)?;
         let digest = copy_tree(repo, &tree, true)?;
-        validate_layout(&tree, storage)?;
+        validate_layout_spec(&tree, spec)?;
         let ready = Manifest {
             key: key.to_owned(),
             tree: digest.to_hex().to_string(),
@@ -531,7 +656,7 @@ fn private_tempdir() -> io::Result<TempDir> {
     tempfile::tempdir()
 }
 
-fn clone_entry(entry: &Path, key: &str, storage: FixtureStorage) -> io::Result<TempDir> {
+fn clone_entry(entry: &Path, key: &str, spec: LayoutSpec) -> io::Result<TempDir> {
     check_directory(&fs::symlink_metadata(entry)?)?;
     let manifest: Manifest = serde_json::from_slice(&read_small(&entry.join(READY))?)?;
     if manifest.key != key {
@@ -542,7 +667,7 @@ fn clone_entry(entry: &Path, key: &str, storage: FixtureStorage) -> io::Result<T
     if tree.to_hex().as_str() != manifest.tree {
         return Err(invalid("fixture cache contents do not match manifest"));
     }
-    validate_layout(copy.path(), storage)?;
+    validate_layout_spec(copy.path(), spec)?;
     Ok(copy)
 }
 
@@ -695,54 +820,84 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_layout(root: &Path, storage: impl Into<FixtureStorage>) -> io::Result<()> {
+    validate_layout_spec(root, LayoutSpec::new(storage, &[], true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_layout_with_vault(
+    root: &Path,
+    storage: impl Into<FixtureStorage>,
+    require_vault: bool,
+) -> io::Result<()> {
+    validate_layout_spec(root, LayoutSpec::new(storage, &[], require_vault))
+}
+
+fn validate_layout_spec(root: &Path, spec: LayoutSpec) -> io::Result<()> {
     use libra::storage::runtime;
 
-    let layout = storage.into();
-    if [layout.repo, layout.home].iter().any(|path| {
-        Path::new(path)
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    }) {
+    let layout = spec.storage;
+    if std::iter::once(layout.home)
+        .chain(spec.repo_paths())
+        .any(|path| {
+            Path::new(path)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        })
+    {
         return Err(invalid(
             "fixture storage paths must be relative to the copied tree",
         ));
     }
     let backend = layout.backend;
-    let storage = root.join(layout.repo).join(".libra");
-    check_file(&fs::symlink_metadata(storage.join("vault.db"))?)?;
-    let keys = root.join(layout.home).join(".libra/vault-keys");
-    check_directory(&fs::symlink_metadata(&keys)?)?;
-    let mut keys = fs::read_dir(keys)?;
-    check_file(
-        &keys
-            .next()
-            .ok_or_else(|| invalid("fixture is missing its vault unseal key"))??
-            .metadata()?,
-    )?;
-    if runtime::detect_repo_backend(&storage).map_err(io::Error::other)? != backend {
-        return Err(invalid(
-            "fixture storage backend does not match its cache key",
-        ));
+    if spec.require_vault {
+        let keys = root.join(layout.home).join(".libra/vault-keys");
+        check_directory(&fs::symlink_metadata(&keys)?)?;
+        let mut keys = fs::read_dir(keys)?;
+        check_file(
+            &keys
+                .next()
+                .ok_or_else(|| invalid("fixture is missing its vault unseal key"))??
+                .metadata()?,
+        )?;
     }
-    match backend {
-        StorageBackendKind::Sqlite => check_file(&fs::symlink_metadata(storage.join("libra.db"))?),
-        StorageBackendKind::Redb => {
-            #[cfg(feature = "storage-redb")]
-            {
-                let git =
-                    runtime::resolve_repo_git_redb_path(&storage).map_err(io::Error::other)?;
-                let capture =
-                    runtime::resolve_repo_capture_redb_path(&storage).map_err(io::Error::other)?;
-                check_file(&fs::symlink_metadata(git)?)?;
-                check_file(&fs::symlink_metadata(capture)?)
+    for repo_subpath in spec.repo_paths() {
+        let storage = root.join(repo_subpath).join(".libra");
+        if spec.require_vault {
+            check_file(&fs::symlink_metadata(storage.join("vault.db"))?)?;
+        } else if fs::symlink_metadata(storage.join("vault.db")).is_ok() {
+            return Err(invalid(
+                "vaultless fixture unexpectedly contains .libra/vault.db",
+            ));
+        }
+        if runtime::detect_repo_backend(&storage).map_err(io::Error::other)? != backend {
+            return Err(invalid(
+                "fixture storage backend does not match its cache key",
+            ));
+        }
+        match backend {
+            StorageBackendKind::Sqlite => {
+                check_file(&fs::symlink_metadata(storage.join("libra.db"))?)?;
             }
-            #[cfg(not(feature = "storage-redb"))]
-            Err(invalid(
-                "Redb fixture cache requires the storage-redb feature",
-            ))
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let git =
+                        runtime::resolve_repo_git_redb_path(&storage).map_err(io::Error::other)?;
+                    let capture = runtime::resolve_repo_capture_redb_path(&storage)
+                        .map_err(io::Error::other)?;
+                    check_file(&fs::symlink_metadata(git)?)?;
+                    check_file(&fs::symlink_metadata(capture)?)?;
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                return Err(invalid(
+                    "Redb fixture cache requires the storage-redb feature",
+                ));
+            }
         }
     }
+    Ok(())
 }
 
 #[path = "fixture_cache_tests.rs"]
