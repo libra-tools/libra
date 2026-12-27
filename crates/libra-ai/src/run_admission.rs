@@ -38,7 +38,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -163,32 +163,45 @@ impl Drop for QueueTicket {
 }
 
 impl QueueTicket {
-    /// Block (polling) until a slot frees and this ticket is the oldest queued
+    /// Wait until a slot frees and this ticket is the oldest queued
     /// reservation, then atomically convert to an occupied [`RunSlot`].
     /// `timeout` bounds the wait; `None` waits indefinitely.
     pub async fn wait_for_slot(mut self, timeout: Option<Duration>) -> Result<RunSlot> {
-        let deadline = timeout.map(|d| SystemTime::now() + d);
+        let started = Instant::now();
+        // Arm before checking the slot count. A removal between inspection
+        // and sleeping must still wake the waiter. Only flock can grant it.
+        #[cfg(target_os = "macos")]
+        let mut wake =
+            crate::directory_wake::DirectoryWake::arm(&AdmissionDirs::at(&self.runs_root).slots);
         loop {
-            if let Some(slot) = self.try_promote()? {
+            if let Some(slot) = self.try_promote(started, timeout)? {
                 self.promoted = true;
                 return Ok(slot);
             }
-            if let Some(deadline) = deadline
-                && SystemTime::now() >= deadline
-            {
+            let wait = timeout.map_or(QUEUE_POLL_INTERVAL, |limit| {
+                limit
+                    .saturating_sub(started.elapsed())
+                    .min(QUEUE_POLL_INTERVAL)
+            });
+            if wait.is_zero() {
                 anyhow::bail!(
                     "timed out waiting for a run slot after {:?}; too many concurrent \
                      review/investigate runs are active",
                     timeout.unwrap_or_default()
                 );
             }
-            tokio::time::sleep(QUEUE_POLL_INTERVAL).await;
+            #[cfg(target_os = "macos")]
+            if let Some(watcher) = wake.take() {
+                wake = watcher.wait(wait).await;
+                continue;
+            }
+            tokio::time::sleep(wait).await;
         }
     }
 
     /// One promotion attempt under the admission lock: if a slot is free and
     /// this ticket is the oldest queued reservation, move it into `slots/`.
-    fn try_promote(&self) -> Result<Option<RunSlot>> {
+    fn try_promote(&self, started: Instant, timeout: Option<Duration>) -> Result<Option<RunSlot>> {
         let dirs = AdmissionDirs::at(&self.runs_root);
         let _lock = AdmissionLock::acquire(&dirs)?;
         reclaim_stale(&dirs.slots)?;
@@ -203,6 +216,11 @@ impl QueueTicket {
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string);
+        // A notification or lock acquisition may arrive after the deadline.
+        // Check again while holding the lock before changing the ticket.
+        if timeout.is_some_and(|limit| started.elapsed() >= limit) {
+            return Ok(None);
+        }
         if active < max && oldest.is_some() && oldest == mine {
             let file_name = self
                 .path
@@ -742,6 +760,45 @@ mod tests {
         // an existing waiter rather than barging past it.
         assert_eq!(decide(1, 1, 2, 10), AdmissionDecision::Queue);
         assert_eq!(decide(0, 3, 2, 10), AdmissionDecision::Queue);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_removes_waiter_without_granting_a_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let AdmissionOutcome::Admitted(held) = try_admit(root.path(), 1, 3).unwrap() else {
+            panic!("expected initial slot")
+        };
+        let AdmissionOutcome::Queued(ticket) = try_admit(root.path(), 1, 3).unwrap() else {
+            panic!("expected queued ticket")
+        };
+        assert!(
+            ticket
+                .wait_for_slot(Some(Duration::from_millis(5)))
+                .await
+                .is_err()
+        );
+        let dirs = AdmissionDirs::at(root.path());
+        assert_eq!(count_tickets(&dirs.queue).unwrap(), 0);
+        assert_eq!(count_tickets(&dirs.slots).unwrap(), 1);
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_ticket_cannot_take_a_newly_freed_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let AdmissionOutcome::Admitted(held) = try_admit(root.path(), 1, 3).unwrap() else {
+            panic!("expected initial slot")
+        };
+        let AdmissionOutcome::Queued(ticket) = try_admit(root.path(), 1, 3).unwrap() else {
+            panic!("expected queued ticket")
+        };
+        drop(held);
+        assert!(ticket.wait_for_slot(Some(Duration::ZERO)).await.is_err());
+        let dirs = AdmissionDirs::at(root.path());
+        assert_eq!(count_tickets(&dirs.queue).unwrap(), 0);
+        assert_eq!(count_tickets(&dirs.slots).unwrap(), 0);
     }
 
     #[cfg(any(unix, windows))]

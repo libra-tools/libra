@@ -76,6 +76,8 @@ pub mod observed_agents;
 // Permission ruleset machinery (OC-Phase 2 P2.3).
 pub mod permission;
 // AG-22 read-only agent review workflow engine.
+#[cfg(target_os = "macos")]
+mod directory_wake;
 pub mod review;
 pub mod run_admission;
 // AG-23 read-only agent investigate workflow engine.
