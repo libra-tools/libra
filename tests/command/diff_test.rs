@@ -14463,20 +14463,26 @@ fn diff_check_tab_in_indent_and_conflict_t4015() {
     assert!(l_ovr.stdout.is_empty() && l_ovr.stderr.is_empty());
 }
 
-/// DFP-14 (#840; `t4015-diff-whitespace.sh#106` / TC-1190): verify
-/// `core.whitespace` `incomplete-line` rule with `--color --ws-error-highlight`
-/// (`default,old`, `all`, `none`, `default`) and `diff --check`, including old,
-/// new, and context incomplete lines plus `-incomplete-line` and `.gitattributes`.
+fn commit_diff_fixture(root: &Path, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        fs::write(root.join(name), content).expect("write diff fixture");
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "libra add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "fixture", "--no-verify"], root),
+        "libra commit",
+    );
+}
+
+/// DFP-14 (#840; `t4015-diff-whitespace.sh#106` / TC-1190): check incomplete
+/// lines in new, old and context lines, including disabling the rule.
 #[test]
 fn ws_error_highlight_incomplete_line_t4015() {
-    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let libra_repo = tempdir().expect("libra tempdir");
     let lp = libra_repo.path();
-    let gp = git_repo.path();
-
-    for root in [lp, gp] {
-        fs::write(root.join("x"), "0. blank-at-eol \n1. blank-at-eol \n").expect("write x");
-    }
-    diff_p7_commit_pair(lp, gp, "init");
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    commit_diff_fixture(lp, &[("x", "0. blank-at-eol \n1. blank-at-eol \n")]);
 
     assert_cli_success(
         &run_libra_command(
@@ -14490,103 +14496,122 @@ fn ws_error_highlight_incomplete_line_t4015() {
         ),
         "libra config core.whitespace",
     );
-    assert!(
-        diff_p6_git(
-            gp,
-            &["config", "core.whitespace", "blank-at-eol,incomplete-line"]
-        )
-        .status
-        .success()
-    );
+    fs::write(
+        lp.join("x"),
+        "0. blank-at-eol \n1. still-blank-at-eol \n2. and a new line \n3. and more",
+    )
+    .expect("edit x");
 
-    for root in [lp, gp] {
-        fs::write(
-            root.join("x"),
-            "0. blank-at-eol \n1. still-blank-at-eol \n2. and a new line \n3. and more",
-        )
-        .expect("edit x");
-    }
-
+    // Git 2.52 silently ignores incomplete-line. Pin Git 2.56.0 stdout,
+    // including the exact ANSI resets and spaces around the EOF marker (#1446).
+    let check = |args: &[&str], code: i32, expected: &str| {
+        let out = diff_p7_run_libra(args, lp, &[]);
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {:?}", out.stderr);
+        assert_eq!(out.stdout, expected.as_bytes(), "t4015#106 {args:?}");
+    };
     let snap = diff_p5_readonly_snapshot(lp);
-    for (label, mode) in [
-        ("t4015#106 default,old", "--ws-error-highlight=default,old"),
-        ("t4015#106 all", "--ws-error-highlight=all"),
-        ("t4015#106 none", "--ws-error-highlight=none"),
-        ("t4015#106 default", "--ws-error-highlight=default"),
+    let header = concat!(
+        "\x1b[1mdiff --git a/x b/x\x1b[m\n",
+        "\x1b[1mindex d0233a2..b6a3cd5 100644\x1b[m\n",
+        "\x1b[1m--- a/x\x1b[m\n\x1b[1m+++ b/x\x1b[m\n",
+        "\x1b[36m@@ -1,2 +1,4 @@\x1b[m\n",
+    );
+    let context = " 0. blank-at-eol \x1b[m\n";
+    let highlighted_context = " \x1b[m0. blank-at-eol\x1b[m\x1b[41m \x1b[m\n";
+    let old = "\x1b[31m-1. blank-at-eol \x1b[m\n";
+    let highlighted_old = "\x1b[31m-\x1b[m\x1b[31m1. blank-at-eol\x1b[m\x1b[41m \x1b[m\n";
+    let highlighted_new = concat!(
+        "\x1b[32m+\x1b[m\x1b[32m1. still-blank-at-eol\x1b[m\x1b[41m \x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32m2. and a new line\x1b[m\x1b[41m \x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32m3. and more\x1b[m\n",
+        "\x1b[41m\\ No newline at end of file\x1b[m\n",
+    );
+    let new = concat!(
+        "\x1b[32m+1. still-blank-at-eol \x1b[m\n",
+        "\x1b[32m+2. and a new line \x1b[m\n",
+        "\x1b[32m+3. and more\x1b[m\n",
+        "\\ No newline at end of file\x1b[m\n",
+    );
+    for (mode, body) in [
+        (
+            "default,old",
+            format!("{context}{highlighted_old}{highlighted_new}"),
+        ),
+        (
+            "all",
+            format!("{highlighted_context}{highlighted_old}{highlighted_new}"),
+        ),
+        ("none", format!("{context}{old}{new}")),
+        ("default", format!("{context}{old}{highlighted_new}")),
     ] {
-        let l_out = diff_p7_run_libra(&["diff", "--color=always", mode], lp, &[]);
-        let g_out = diff_p7_git(gp, &["diff", "--color=always", mode], &[]);
-        assert_cli_success(&l_out, label);
-        assert!(g_out.status.success());
-        assert!(l_out.stderr.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&l_out.stdout),
-            String::from_utf8_lossy(&g_out.stdout),
-            "DFP-14 {label} must match Git byte-for-byte"
+        check(
+            &[
+                "diff",
+                "--color=always",
+                &format!("--ws-error-highlight={mode}"),
+            ],
+            0,
+            &format!("{header}{body}"),
         );
     }
-
-    // `diff --check` flags added incomplete line (`no newline at the end of file.`).
-    let l_chk = diff_p7_run_libra(&["diff", "--check"], lp, &[]);
-    let g_chk = diff_p7_git(gp, &["diff", "--check"], &[]);
-    assert_eq!(l_chk.status.code(), Some(2));
-    assert_eq!(g_chk.status.code(), Some(2));
-    assert!(l_chk.stderr.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&l_chk.stdout),
-        String::from_utf8_lossy(&g_chk.stdout),
-        "DFP-14 diff --check must match Git byte-for-byte"
+    check(
+        &["diff", "--check"],
+        2,
+        concat!(
+            "x:2: trailing whitespace.\n+1. still-blank-at-eol \n",
+            "x:3: trailing whitespace.\n+2. and a new line \n",
+            "x:4: no newline at the end of file.\n",
+        ),
     );
-
-    // `-incomplete-line` suppresses incomplete-line checking & highlighting.
-    let l_neg = diff_p7_run_libra(
+    check(
         &[
             "-c",
             "core.whitespace=-blank-at-eol,-incomplete-line",
             "diff",
             "--check",
         ],
-        lp,
-        &[],
+        0,
+        "",
     );
-    assert_eq!(l_neg.status.code(), Some(0));
-    assert!(l_neg.stdout.is_empty() && l_neg.stderr.is_empty());
     assert_eq!(diff_p5_readonly_snapshot(lp), snap);
 
-    // Context-only and old+new incomplete lines under `default,old`, `all`, and `--check`.
-    for root in [lp, gp] {
-        fs::write(root.join("y"), "a\nb").expect("write y");
-    }
-    diff_p7_commit_pair(lp, gp, "add y");
-
-    // Context line is incomplete (`b` unchanged without trailing LF).
-    for root in [lp, gp] {
-        fs::write(root.join("y"), "a_changed\nb").expect("edit y context");
-    }
-    for mode in [
-        "--ws-error-highlight=all",
-        "--ws-error-highlight=default,old",
+    commit_diff_fixture(lp, &[("y", "a\nb")]);
+    fs::write(lp.join("y"), "a_changed\nb").expect("edit y context");
+    let context_patch = concat!(
+        "\x1b[1mdiff --git a/y b/y\x1b[m\n",
+        "\x1b[1mindex 0a207c0..bc74418 100644\x1b[m\n",
+        "\x1b[1m--- a/y\x1b[m\n\x1b[1m+++ b/y\x1b[m\n",
+        "\x1b[36m@@ -1,2 +1,2 @@\x1b[m\n",
+        "\x1b[31m-\x1b[m\x1b[31ma\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32ma_changed\x1b[m\n",
+    );
+    for (mode, tail) in [
+        (
+            "all",
+            " \x1b[mb\x1b[m\n\x1b[41m\\ No newline at end of file\x1b[m\n",
+        ),
+        (
+            "default,old",
+            " b\x1b[m\n\\ No newline at end of file\x1b[m\n",
+        ),
     ] {
-        let l_out = diff_p7_run_libra(&["diff", "--color=always", mode, "--", "y"], lp, &[]);
-        let g_out = diff_p7_git(gp, &["diff", "--color=always", mode, "--", "y"], &[]);
-        assert_cli_success(&l_out, mode);
-        assert!(g_out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&l_out.stdout),
-            String::from_utf8_lossy(&g_out.stdout),
-            "DFP-14 context incomplete {mode} must match Git"
+        check(
+            &[
+                "diff",
+                "--color=always",
+                &format!("--ws-error-highlight={mode}"),
+                "--",
+                "y",
+            ],
+            0,
+            &format!("{context_patch}{tail}"),
         );
     }
-    let l_ctx_chk = diff_p7_run_libra(&["diff", "--check", "--", "y"], lp, &[]);
-    let g_ctx_chk = diff_p7_git(gp, &["diff", "--check", "--", "y"], &[]);
-    assert_eq!(l_ctx_chk.status.code(), Some(0));
-    assert_eq!(g_ctx_chk.status.code(), Some(0));
+    check(&["diff", "--check", "--", "y"], 0, "");
 
-    // Old + new lines both incomplete, with trailing space on new line.
-    for root in [lp, gp] {
-        fs::write(root.join("y"), "a\nb_changed ").expect("edit y old+new");
-    }
-    let l_on = diff_p7_run_libra(
+    fs::write(lp.join("y"), "a\nb_changed ").expect("edit y old+new");
+    check(
         &[
             "diff",
             "--color=always",
@@ -14594,35 +14619,22 @@ fn ws_error_highlight_incomplete_line_t4015() {
             "--",
             "y",
         ],
-        lp,
-        &[],
+        0,
+        concat!(
+            "\x1b[1mdiff --git a/y b/y\x1b[m\n",
+            "\x1b[1mindex 0a207c0..5b5bb53 100644\x1b[m\n",
+            "\x1b[1m--- a/y\x1b[m\n\x1b[1m+++ b/y\x1b[m\n",
+            "\x1b[36m@@ -1,2 +1,2 @@\x1b[m\n",
+            " a\x1b[m\n\x1b[31m-\x1b[m\x1b[31mb\x1b[m\n",
+            "\x1b[41m\\ No newline at end of file\x1b[m\n",
+            "\x1b[32m+\x1b[m\x1b[32mb_changed\x1b[m\x1b[41m \x1b[m\n",
+            "\x1b[41m\\ No newline at end of file\x1b[m\n",
+        ),
     );
-    let g_on = diff_p7_git(
-        gp,
-        &[
-            "diff",
-            "--color=always",
-            "--ws-error-highlight=default,old",
-            "--",
-            "y",
-        ],
-        &[],
-    );
-    assert_cli_success(&l_on, "old+new incomplete color");
-    assert!(g_on.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&l_on.stdout),
-        String::from_utf8_lossy(&g_on.stdout),
-        "DFP-14 old+new incomplete color must match Git"
-    );
-    let l_on_chk = diff_p7_run_libra(&["diff", "--check", "--", "y"], lp, &[]);
-    let g_on_chk = diff_p7_git(gp, &["diff", "--check", "--", "y"], &[]);
-    assert_eq!(l_on_chk.status.code(), Some(2));
-    assert_eq!(g_on_chk.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&l_on_chk.stdout),
-        String::from_utf8_lossy(&g_on_chk.stdout),
-        "DFP-14 old+new incomplete --check must match Git"
+    check(
+        &["diff", "--check", "--", "y"],
+        2,
+        "y:2: trailing whitespace.\n+b_changed \ny:2: no newline at the end of file.\n",
     );
 }
 
@@ -16134,50 +16146,70 @@ fn plm09_t4074_histogram_shifted_merged_group_rediff_git_golden() {
     let r2 = "W\nX\nZ\nb\na\n";
     let r2_ws = "  W\n  X\nZ\nb\na\n";
 
-    let (libra_repo, git_repo) = diff09_init_pair(&[
-        ("side1.txt", r1),
-        ("side2.txt", r2),
-        ("forward.txt", f1),
-        ("ws.txt", r1),
-    ]);
+    let libra_repo = tempdir().expect("libra tempdir");
     let lp = libra_repo.path();
-    let gp = git_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    commit_diff_fixture(
+        lp,
+        &[
+            ("side1.txt", r1),
+            ("side2.txt", r2),
+            ("forward.txt", f1),
+            ("ws.txt", r1),
+        ],
+    );
+    fs::write(lp.join("side1.txt"), r2).expect("write side1");
+    fs::write(lp.join("side2.txt"), r1).expect("write side2");
+    fs::write(lp.join("forward.txt"), f2).expect("write forward");
+    fs::write(lp.join("ws.txt"), r2_ws).expect("write ws");
 
-    for root in [lp, gp] {
-        fs::write(root.join("side1.txt"), r2).expect("write side1");
-        fs::write(root.join("side2.txt"), r1).expect("write side2");
-        fs::write(root.join("forward.txt"), f2).expect("write forward");
-        fs::write(root.join("ws.txt"), r2_ws).expect("write ws");
-    }
-
-    let cases: &[(&str, &[&str])] = &[
+    // Git 2.52 deletes and reinserts W/X for #2. Pin the full patches
+    // from Git 2.56.0 so the host Git cannot change the oracle (#1446).
+    let cases: &[(&str, &[&str], &str)] = &[
         (
             "t4074#1 shift on first side",
             &["diff", "--histogram", "side1.txt"],
+            concat!(
+                "diff --git a/side1.txt b/side1.txt\nindex 100f4bc..5d6bb43 100644\n",
+                "--- a/side1.txt\n+++ b/side1.txt\n@@ -1,7 +1,5 @@\n",
+                "-Y\n-b\n-a\n W\n X\n+Z\n b\n a\n",
+            ),
         ),
         (
             "t4074#2 shift on second side",
             &["diff", "--histogram", "side2.txt"],
+            concat!(
+                "diff --git a/side2.txt b/side2.txt\nindex 5d6bb43..100f4bc 100644\n",
+                "--- a/side2.txt\n+++ b/side2.txt\n@@ -1,5 +1,7 @@\n",
+                "+Y\n+b\n+a\n W\n X\n-Z\n b\n a\n",
+            ),
         ),
         (
             "t4074#3 forward merged group",
             &["diff", "--histogram", "forward.txt"],
+            concat!(
+                "diff --git a/forward.txt b/forward.txt\nindex 5ba1f2e..4e23468 100644\n",
+                "--- a/forward.txt\n+++ b/forward.txt\n@@ -1,7 +1,5 @@\n",
+                " a\n b\n+Z\n W\n X\n-a\n-b\n-Y\n",
+            ),
         ),
         (
             "t4074#4 re-diff preserves -w",
             &["diff", "--histogram", "-w", "ws.txt"],
+            concat!(
+                "diff --git a/ws.txt b/ws.txt\nindex 100f4bc..9edc63f 100644\n",
+                "--- a/ws.txt\n+++ b/ws.txt\n@@ -1,7 +1,5 @@\n",
+                "-Y\n-b\n-a\n   W\n   X\n+Z\n b\n a\n",
+            ),
         ),
     ];
 
-    for (label, args) in cases {
-        let l = run_libra_command(args, lp);
-        let g = diff08_git(gp, args);
-        assert_cli_success(&l, label);
-        assert_eq!(
-            String::from_utf8_lossy(&l.stdout),
-            String::from_utf8_lossy(&g.stdout),
-            "PLM-09 {label} must match Git 2.56 byte-for-byte"
-        );
+    for (label, args, expected) in cases {
+        let out = run_libra_command(args, lp);
+        assert_cli_success(&out, label);
+        assert!(out.stderr.is_empty(), "{label}: {:?}", out.stderr);
+        assert_eq!(out.stdout, expected.as_bytes(), "PLM-09 {label}");
     }
 }
 
