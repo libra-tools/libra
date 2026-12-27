@@ -3207,31 +3207,35 @@ pub(crate) async fn remove_artifact_with_store(
     Ok(retained)
 }
 
-/// Store-backed counterpart to [`gc_parent_roots`].
-#[allow(dead_code)]
-pub(crate) async fn gc_parent_roots_with_store(
+/// Read recovery parents from the same Redb snapshot across both header scopes.
+#[doc(hidden)]
+pub async fn gc_parent_roots_with_store(
     meta: &dyn crate::storage::MetadataStore,
+    repo_id: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut entries = meta
-        .list_metadata_scope(MetadataScope::AgentCapturePending.as_str())
+    let entries = meta
+        .list_metadata_scopes_bounded(
+            &HEADER_SCOPES.map(|scope| scope.as_str()),
+            MAX_ARTIFACTS,
+            MAX_HEADER_BYTES,
+        )
         .await
-        .context("list pending capture headers from store")?;
-    entries.extend(
-        meta.list_metadata_scope(MetadataScope::AgentCaptureQuarantine.as_str())
-            .await
-            .context("list quarantined capture headers from store")?,
-    );
-    ensure!(
-        entries.len() <= MAX_ARTIFACTS,
-        "capture recovery capacity exceeds its safe limit; destructive maintenance stopped"
-    );
+        .context("read bounded capture recovery headers")?;
     let mut roots = Vec::new();
+    let mut checkpoints = std::collections::HashSet::new();
     for entry in entries {
         ensure!(
-            entry.value_type == "text" && entry.value.len() <= MAX_HEADER_BYTES,
-            "invalid capture recovery header; destructive maintenance stopped"
+            entry.value_type == "text" && Some(entry.target.as_str()) == repo_id,
+            "invalid capture recovery header type or repository"
         );
-        if let Some(parent) = PendingHeader::decode(&entry.value)?.binding.parent_commit {
+        let binding = PendingHeader::decode(&entry.value)?.binding;
+        ensure!(
+            binding.scope.repo_id == entry.target
+                && binding.checkpoint_id == entry.key
+                && checkpoints.insert(entry.key),
+            "invalid capture recovery checkpoint identity"
+        );
+        if let Some(parent) = binding.parent_commit {
             roots.push(parent);
         }
     }

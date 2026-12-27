@@ -3315,6 +3315,68 @@ impl MetadataStore for RedbConfigStore {
         .await
     }
 
+    async fn list_metadata_scopes_bounded(
+        &self,
+        scopes: &[&str],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> StorageResult<Vec<MetadataEntryRecord>> {
+        validate_metadata_role(self.role)?;
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+        self.run_read(move |rtx| {
+            let table =
+                open_required_read_table(rtx, METADATA_KV_TABLE, "open required metadata_kv")?;
+            let mut out = Vec::new();
+            for scope in scopes {
+                let range = table
+                    .range((scope.as_str(), "", "")..)
+                    .map_err(|err| map_redb_storage_err(err, "range bounded metadata"))?;
+                for item in range {
+                    let (key, value) =
+                        item.map_err(|err| map_redb_storage_err(err, "read bounded metadata"))?;
+                    let (s, target, name) = key.value();
+                    if s != scope {
+                        break;
+                    }
+                    let invalid = || StorageBackendError::BackendInternal {
+                        detail: "invalid or oversized metadata in bounded read".into(),
+                    };
+                    if out.len() >= max_rows || target.len() > max_bytes || name.len() > max_bytes {
+                        return Err(invalid());
+                    }
+                    // Borrow the four fields of MetadataStoredRow so malformed
+                    // lengths cannot trigger an allocation before validation.
+                    let (version, payload) =
+                        crate::storage::codec::decode_version_header(value.value())?;
+                    if version != METADATA_KV_CODEC_VERSION {
+                        return Err(invalid());
+                    }
+                    let ((text, kind, created, updated), trailing) =
+                        postcard::take_from_bytes::<(&str, &str, &str, &str)>(payload)
+                            .map_err(|_| invalid())?;
+                    if !trailing.is_empty()
+                        || [text, kind, created, updated]
+                            .iter()
+                            .any(|v| v.len() > max_bytes)
+                    {
+                        return Err(invalid());
+                    }
+                    out.push(MetadataEntryRecord {
+                        scope: s.to_owned(),
+                        target: target.to_owned(),
+                        key: name.to_owned(),
+                        value: text.to_owned(),
+                        value_type: kind.to_owned(),
+                        created_at: created.to_owned(),
+                        updated_at: updated.to_owned(),
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn delete_metadata_target(&self, scope: &str, target: &str) -> StorageResult<u64> {
         validate_metadata_role(self.role)?;
         let scope_owned = scope.to_owned();

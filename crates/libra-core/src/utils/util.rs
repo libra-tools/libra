@@ -6323,17 +6323,19 @@ fn parse_index_path_spec(rest: &str) -> (u8, &str) {
 ///
 /// `./` / `../` prefixes are resolved relative to the current directory; every
 /// other path is already repository-relative (Git's `resolve_relative_path`).
-async fn resolve_index_path_context_typed(
+pub fn resolve_index_path_at_typed(
     name: &str,
+    index_file: &std::path::Path,
 ) -> Result<ObjectSpecResolution, CommitBaseError> {
-    let rest = &name[1..];
+    let rest = name
+        .strip_prefix(':')
+        .ok_or_else(|| invalid_reference(name))?;
     let (stage, path_spec) = parse_index_path_spec(rest);
 
     let path_name = repo_relative_spec_path(path_spec)?;
 
-    let index_file = path::index();
     let hash_kind = git_internal::hash::get_hash_kind();
-    let index = Index::load_with_hash_kind(hash_kind, &index_file).map_err(|error| {
+    let index = Index::load_with_hash_kind(hash_kind, index_file).map_err(|error| {
         CommitBaseError::classify_storage_failure(format!(
             "failed to read the index while resolving '{name}': {error}"
         ))
@@ -6780,7 +6782,7 @@ async fn resolve_object_spec_with_options_context_inner(
     if let Some(rest) = name.strip_prefix(':')
         && !rest.starts_with('/')
     {
-        return resolve_index_path_context_typed(name).await;
+        return resolve_index_path_at_typed(name, &path::index());
     }
     // `:/<pattern>` (RV-02) has no `<rev>:` part — it is a revision atom.
     if name.starts_with(":/") {

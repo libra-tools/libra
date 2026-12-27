@@ -3349,3 +3349,54 @@ fn plm07_empty_and_arg_count_validation() {
         "index must be empty after read-tree --empty"
     );
 }
+
+#[test]
+fn read_tree_dry_run_resolves_numeric_reflog_without_writes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let before = rt_snapshot_dir_bytes(&p.join(".libra"));
+    let out = run_libra_command(&["read-tree", "-n", "HEAD@{0}^{tree}"], p);
+    assert_cli_success(&out, "read tree at a numeric HEAD selector");
+    assert_eq!(rt_snapshot_dir_bytes(&p.join(".libra")), before);
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn read_tree_dry_run_orders_sqlite_reflog_by_timestamp_then_id() {
+    use sea_orm::{ConnectionTrait, Statement};
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p));
+    fs::create_dir(p.join("second")).unwrap();
+    fs::write(p.join("second/file"), "second").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "second/file"], p),
+        "stage second tree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second tree",
+    );
+    let db = libra::internal::db::open_database_without_migrations(&p.join(".libra/libra.db"))
+        .await
+        .unwrap();
+    let changed = db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "UPDATE reflog SET timestamp = CASE WHEN new_oid = ? THEN 200 ELSE 100 END WHERE ref_name = 'HEAD'",
+        [base.into()],
+    )).await.unwrap();
+    assert!(changed.rows_affected() >= 2);
+    db.close().await.unwrap();
+    let before = rt_snapshot_dir_bytes(&p.join(".libra"));
+    let older = run_libra_command(&["read-tree", "-n", "HEAD@{1}:second"], p);
+    assert_cli_success(
+        &older,
+        "lower timestamp sorts after the base despite a higher id",
+    );
+    let newest = run_libra_command(&["read-tree", "-n", "HEAD@{0}:second"], p);
+    assert!(
+        !newest.status.success(),
+        "base tree has no second directory"
+    );
+    assert_eq!(rt_snapshot_dir_bytes(&p.join(".libra")), before);
+}

@@ -457,13 +457,8 @@ async fn prune_remote_s3_dry_run_zero_write_and_reads_explicit_head() {
         ),
         "commit remote prune head",
     );
-    let head_output =
-        super::read_tree_test::rt_run_with_env(&["rev-parse", "HEAD"], p, &sqlite_env);
-    assert_cli_success(&head_output, "resolve remote prune head");
-    let head = String::from_utf8(head_output.stdout)
-        .unwrap()
-        .trim()
-        .to_string();
+    let (head, _, explicit_blob) = create_orphan_commit_tree(p);
+    let explicit_key = format!("{}/{}", &explicit_blob[..2], &explicit_blob[2..]);
     let orphan = write_unreachable_blob(p, "remote prune orphan\n");
 
     let objects_dir = p.join(".libra/objects");
@@ -510,6 +505,7 @@ async fn prune_remote_s3_dry_run_zero_write_and_reads_explicit_head() {
         bucket: String,
         objects: Arc<HashMap<String, Vec<u8>>>,
         get_hits: Arc<AtomicUsize>,
+        explicit_key: String,
     }
 
     async fn handle_s3(method: Method, uri: Uri, State(state): State<MockS3State>) -> Response {
@@ -521,7 +517,9 @@ async fn prune_remote_s3_dry_run_zero_write_and_reads_explicit_head() {
             let mut response = if method == Method::HEAD {
                 StatusCode::OK.into_response()
             } else {
-                state.get_hits.fetch_add(1, Ordering::SeqCst);
+                if key == state.explicit_key {
+                    state.get_hits.fetch_add(1, Ordering::SeqCst);
+                }
                 (StatusCode::OK, bytes.clone()).into_response()
             };
             if let Ok(length) = HeaderValue::from_str(&bytes.len().to_string()) {
@@ -542,6 +540,7 @@ async fn prune_remote_s3_dry_run_zero_write_and_reads_explicit_head() {
         bucket: "test-prune-dry-run".to_string(),
         objects: Arc::new(remote_objects),
         get_hits: Arc::clone(&get_hits),
+        explicit_key,
     };
     let app = Router::new().fallback(handle_s3).with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -623,4 +622,308 @@ fn prune_does_not_follow_object_directory_links() {
         fs::read(&outside_object).expect("outside object survives"),
         expected
     );
+}
+
+async fn install_prune_journal(repo: &Path, pre: String, target: String) {
+    use libra::storage::git_state_store::OperationJournalRecord;
+
+    let store = libra::storage::runtime::open_git_state_store_read_write(&repo.join(".libra"))
+        .await
+        .unwrap();
+    store
+        .upsert_operation_journal(&OperationJournalRecord {
+            journal_id: uuid::Uuid::new_v4().to_string(),
+            op_id: uuid::Uuid::new_v4().to_string(),
+            phase: "prepared".into(),
+            pre_view_oid: Some(pre),
+            target_view_oid: Some(target),
+            owner: "prune-test".into(),
+            updated_at: chrono::Utc::now().timestamp_millis(),
+            recovery_payload: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn prune_journal_preserves_both_view_closures() {
+    use libra::internal::operation::RepoViewV2;
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let pre = write_unreachable_blob(p, "pre-view refs");
+    let target = write_unreachable_blob(p, "target-view refs");
+    let (commit, tree, blob) = create_orphan_commit_tree(p);
+    let view = |facet: &str| {
+        let manifest = RepoViewV2 {
+            schema_version: 2,
+            repo_id: "journal-test".into(),
+            refs_facet_oid: libra::internal::object_format::parse_repo_oid(facet).unwrap(),
+            workspaces: BTreeMap::new(),
+            change_roots: vec![libra::internal::object_format::parse_repo_oid(&commit).unwrap()],
+            extension_facets: BTreeMap::new(),
+        };
+        write_unreachable_blob(
+            p,
+            &String::from_utf8(manifest.to_canonical_bytes().unwrap()).unwrap(),
+        )
+    };
+    install_prune_journal(p, view(&pre), view(&target)).await;
+    let victim = write_unreachable_blob(p, "unrelated to either journal view");
+    let dry = run_libra_command(&["prune", "-n", "--expire=now"], p);
+    assert_cli_success(&dry, "plan with both journal views");
+    assert_eq!(
+        String::from_utf8(dry.stdout).unwrap(),
+        format!("{victim} blob\n")
+    );
+    assert_cli_success(
+        &run_libra_command(&["prune", "--expire=now"], p),
+        "prune with journal views",
+    );
+    for oid in [&pre, &target, &commit, &tree, &blob] {
+        assert!(
+            loose_object_path(p, oid).is_file(),
+            "lost journal root {oid}"
+        );
+    }
+    assert!(!loose_object_path(p, &victim).exists());
+}
+
+#[tokio::test]
+async fn prune_invalid_journal_view_stops_deletion() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let bad = write_unreachable_blob(p, "invalid view manifest");
+    install_prune_journal(p, bad.clone(), bad).await;
+    let victim = write_unreachable_blob(p, "preserve if the view is invalid");
+    for args in [
+        &["prune", "-n", "--expire=now"][..],
+        &["prune", "--expire=now"],
+    ] {
+        let out = run_libra_command(args, p);
+        assert!(!out.status.success(), "accepted an invalid operation view");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("operation view manifest"),
+            "{out:?}"
+        );
+        assert!(loose_object_path(p, &victim).is_file());
+    }
+}
+
+#[test]
+fn prune_shared_maintenance_lock_defers_deletion() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let victim = write_unreachable_blob(p, "concurrent publication");
+    let guard =
+        libra::internal::maintenance_lock::MaintenanceLock::shared(&p.join(".libra")).unwrap();
+    let held = run_libra_command(&["prune", "--expire=now"], p);
+    assert_cli_success(&held, "defer deletion while a publisher is active");
+    assert!(
+        String::from_utf8_lossy(&held.stderr).contains("deferred the deletion"),
+        "{held:?}"
+    );
+    assert!(loose_object_path(p, &victim).is_file());
+    drop(guard);
+    assert_cli_success(
+        &run_libra_command(&["prune", "--expire=now"], p),
+        "prune after publication",
+    );
+    assert!(!loose_object_path(p, &victim).exists());
+}
+
+fn check_prune_head(repo: &Path, spec: &str) {
+    let victim = write_unreachable_blob(repo, "unrelated prune candidate");
+    let before = storage_snapshot(repo);
+    let dry = run_libra_command(&["prune", "-n", "--expire=now", "--", spec], repo);
+    assert_cli_success(&dry, spec);
+    assert_eq!(storage_snapshot(repo), before);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains(&victim));
+    let real = run_libra_command(&["prune", "-v", "--expire=now", "--", spec], repo);
+    assert_cli_success(&real, spec);
+    assert_eq!(real.stdout, dry.stdout);
+    assert!(!loose_object_path(repo, &victim).exists());
+}
+
+#[test]
+fn prune_tree_path_keeps_only_the_selected_blob() {
+    let repo = create_committed_repo_via_cli();
+    let (commit, tree, blob) = create_orphan_commit_tree(repo.path());
+    check_prune_head(repo.path(), &format!("{commit}:orphan.txt"));
+    assert!(loose_object_path(repo.path(), &blob).is_file());
+    assert!(!loose_object_path(repo.path(), &tree).exists());
+    assert!(!loose_object_path(repo.path(), &commit).exists());
+}
+
+#[test]
+fn prune_index_stage_matches_real_prune() {
+    let repo = create_committed_repo_via_cli();
+    for spec in [":tracked.txt", ":0:tracked.txt"] {
+        check_prune_head(repo.path(), spec);
+    }
+    for spec in [":2:tracked.txt", ":missing.txt"] {
+        let out = run_libra_command(&["prune", "-n", "--", spec], repo.path());
+        assert_eq!(out.status.code(), Some(129), "{out:?}");
+    }
+}
+
+#[test]
+fn prune_numeric_reflog_matches_real_prune() {
+    let repo = create_committed_repo_via_cli();
+    for spec in ["HEAD@{0}", "HEAD@{0}^{tree}:tracked.txt"] {
+        check_prune_head(repo.path(), spec);
+    }
+    for spec in ["absent@{0}", "HEAD@{999999}", "HEAD@{+0}"] {
+        let out = run_libra_command(&["prune", "-n", "--", spec], repo.path());
+        assert_eq!(out.status.code(), Some(129), "{out:?}");
+    }
+}
+
+#[cfg(all(feature = "storage-redb", not(feature = "storage-sqlite")))]
+mod recovery {
+    use libra::internal::{
+        ai::{
+            capture::pending::{PendingBinding, PendingHeader},
+            capture_scope::CaptureScope,
+        },
+        config::ConfigKv,
+    };
+
+    use super::*;
+
+    fn header(repo_id: &str, checkpoint: &str, parent: &str) -> String {
+        let binding = PendingBinding {
+            scope: CaptureScope {
+                repo_id: repo_id.into(),
+                worktree_id: String::new(),
+                workspace_id: None,
+                workspace_fence: None,
+            },
+            session_id: uuid::Uuid::new_v4().to_string(),
+            checkpoint_id: checkpoint.into(),
+            event_id: uuid::Uuid::new_v4().to_string(),
+            action_key: "prune-action".into(),
+            receipt_key: "prune-receipt".into(),
+            marker_generation: "prune-marker".into(),
+            source_commitment: format!("source/hmac-v2/{}", "a".repeat(64)),
+            reserved_revision: 1,
+            original_deadline_millis: None,
+            deferrable: true,
+            first_attempt_millis: 1,
+            parent_commit: Some(parent.into()),
+            parent_unborn: false,
+        };
+        let text = format!(
+            "{{\"version\":1,\"binding\":{},\"mac\":\"pending-envelope/hmac-v1/{}\",\"envelope_bytes\":1,\"chunks\":1,\"manual_attempted\":false}}",
+            serde_json::to_string(&binding).unwrap(),
+            "b".repeat(64),
+        );
+        PendingHeader::decode(&text).unwrap();
+        text
+    }
+
+    async fn insert_headers(repo: &Path, parent: &str, case: &str) {
+        let root = repo.join(".libra");
+        let config = libra::storage::runtime::open_repo_config_store_read_only(&root)
+            .await
+            .unwrap();
+        let id = ConfigKv::get_with_store(config.as_ref(), "libra.repoid")
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        drop(config);
+        let metadata = libra::storage::runtime::open_repo_metadata_store_read_write(&root)
+            .await
+            .unwrap();
+        let n = if case == "excess" { 17 } else { 1 };
+        for i in 0..n {
+            let key = uuid::Uuid::new_v4().to_string();
+            let target = if case == "foreign" {
+                "foreign-repo"
+            } else {
+                &id
+            };
+            let mut value = header(target, &key, parent);
+            match case {
+                "oversized" => value = "x".repeat(8193),
+                "corrupt" => value = "{".into(),
+                "miskeyed" => value = header(target, &uuid::Uuid::new_v4().to_string(), parent),
+                _ => {}
+            }
+            let scope = if case == "quarantine" || i % 2 != 0 {
+                "agent_capture_quarantine"
+            } else {
+                "agent_capture_pending"
+            };
+            metadata
+                .set_metadata(scope, target, &key, &value, "text")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_preserves_pending_and_quarantined_parents() {
+        for case in ["pending", "quarantine"] {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            let (commit, tree, blob) = create_orphan_commit_tree(p);
+            let victim = write_unreachable_blob(p, "unrelated to capture");
+            insert_headers(p, &commit, case).await;
+            let dry = run_libra_command(&["prune", "-n", "--expire=now"], p);
+            assert_cli_success(&dry, case);
+            assert_eq!(
+                String::from_utf8(dry.stdout).unwrap(),
+                format!("{victim} blob\n")
+            );
+            assert_cli_success(&run_libra_command(&["prune", "--expire=now"], p), case);
+            for oid in [&commit, &tree, &blob] {
+                assert!(loose_object_path(p, oid).is_file(), "{case} lost {oid}");
+            }
+            assert!(!loose_object_path(p, &victim).exists());
+        }
+    }
+
+    async fn check_rejection(case: &str) {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let (commit, _, _) = create_orphan_commit_tree(p);
+        let victim = write_unreachable_blob(p, "preserve on header errors");
+        insert_headers(p, &commit, case).await;
+        for args in [
+            &["prune", "-n", "--expire=now"][..],
+            &["prune", "--expire=now"],
+        ] {
+            let out = run_libra_command(args, p);
+            assert!(!out.status.success(), "accepted {case} recovery metadata");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("capture recovery headers"),
+                "{case}: {out:?}"
+            );
+            assert!(loose_object_path(p, &victim).is_file());
+            assert!(loose_object_path(p, &commit).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_foreign_and_miskeyed_headers() {
+        check_rejection("foreign").await;
+        check_rejection("miskeyed").await;
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_corrupt_headers() {
+        check_rejection("corrupt").await;
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_oversized_headers() {
+        check_rejection("oversized").await;
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_excess_headers_across_scopes() {
+        check_rejection("excess").await;
+    }
 }

@@ -40,13 +40,7 @@ use git_internal::{
     hash::{HashKind, ObjectHash, get_hash_kind},
     internal::{
         index::{Index, IndexEntry, Time},
-        object::{
-            ObjectTrait,
-            commit::Commit,
-            tag::Tag,
-            tree::{Tree, TreeItemMode},
-            types::ObjectType,
-        },
+        object::{ObjectTrait, commit::Commit, tag::Tag, tree::Tree, types::ObjectType},
     },
 };
 use serde::Serialize;
@@ -5160,33 +5154,6 @@ pub(crate) async fn open_readonly_object_storage(
     Ok(ReadTreeObjectStore::ReadOnlyRemote(store))
 }
 
-fn split_tree_path_spec_readonly(name: &str) -> Option<(&str, &str)> {
-    if name.starts_with(':') {
-        return None;
-    }
-    let bytes = name.as_bytes();
-    let mut bracket_depth: usize = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'^' | b'@' if bytes.get(i + 1) == Some(&b'{') => {
-                bracket_depth += 1;
-                i += 2;
-                continue;
-            }
-            b'}' if bracket_depth > 0 => {
-                bracket_depth -= 1;
-            }
-            b':' if bracket_depth == 0 => {
-                return Some((&name[..i], &name[i + 1..]));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 fn first_rev_operator_readonly(spec: &str) -> Option<usize> {
     spec.bytes().position(|b| b == b'^' || b == b'~')
 }
@@ -5264,7 +5231,7 @@ async fn resolve_rev_atom_readonly(
     atom: &str,
     storage: &ReadTreeObjectStore,
     display_name: &str,
-) -> CliResult<ObjectHash> {
+) -> CliResult<(ObjectHash, Option<String>)> {
     let git_store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
         .await
         .map_err(|error| {
@@ -5272,13 +5239,15 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
 
-    let parse_ref_oid = |raw: &str| -> CliResult<ObjectHash> {
-        crate::internal::object_format::parse_repo_oid(&raw.to_ascii_lowercase()).map_err(|error| {
-            CliError::fatal(format!(
-                "tree-ish '{display_name}' is corrupt: invalid object id '{raw}': {error}"
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-        })
+    let parse_ref_oid = |raw: &str, name: String| {
+        crate::internal::object_format::parse_repo_oid(&raw.to_ascii_lowercase())
+            .map(|oid| (oid, Some(name)))
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "tree-ish '{display_name}' is corrupt: invalid object id '{raw}': {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })
     };
 
     if atom == "HEAD" || atom == "@" {
@@ -5290,7 +5259,7 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
         return match target {
-            Some(RefTarget::Direct(hex)) => parse_ref_oid(&hex),
+            Some(RefTarget::Direct(hex)) => parse_ref_oid(&hex, "HEAD".into()),
             Some(RefTarget::Symbolic(branch)) => {
                 let branch_target = git_store
                     .get_ref(&RefKey::LocalBranch { name: branch })
@@ -5302,7 +5271,7 @@ async fn resolve_rev_atom_readonly(
                         .with_stable_code(StableErrorCode::IoReadFailed)
                     })?;
                 match branch_target {
-                    Some(RefTarget::Direct(hex)) => parse_ref_oid(&hex),
+                    Some(RefTarget::Direct(hex)) => parse_ref_oid(&hex, "HEAD".into()),
                     _ => Err(invalid_tree_ish_err(display_name, "HEAD is unborn")),
                 }
             }
@@ -5321,7 +5290,7 @@ async fn resolve_rev_atom_readonly(
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?
         {
-            return parse_ref_oid(&hex);
+            return parse_ref_oid(&hex, atom.into());
         }
         return Err(invalid_tree_ish_err(
             display_name,
@@ -5340,7 +5309,7 @@ async fn resolve_rev_atom_readonly(
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?
         {
-            return parse_ref_oid(&hex);
+            return parse_ref_oid(&hex, atom.into());
         }
         return Err(invalid_tree_ish_err(
             display_name,
@@ -5361,7 +5330,7 @@ async fn resolve_rev_atom_readonly(
                         .with_stable_code(StableErrorCode::IoReadFailed)
                 })?
         {
-            return parse_ref_oid(&hex);
+            return parse_ref_oid(&hex, atom.into());
         }
         return Err(invalid_tree_ish_err(
             display_name,
@@ -5380,7 +5349,7 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?
     {
-        return parse_ref_oid(&hex);
+        return parse_ref_oid(&hex, format!("refs/tags/{atom}"));
     }
 
     if let Some(RefTarget::Direct(hex)) = git_store
@@ -5393,7 +5362,7 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?
     {
-        return parse_ref_oid(&hex);
+        return parse_ref_oid(&hex, format!("refs/heads/{atom}"));
     }
 
     if let Some((remote, branch)) = atom.split_once('/')
@@ -5408,7 +5377,7 @@ async fn resolve_rev_atom_readonly(
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?
     {
-        return parse_ref_oid(&hex);
+        return parse_ref_oid(&hex, format!("refs/remotes/{atom}"));
     }
 
     // Full or abbreviated hex OID lookup in local object storage (never touches DB).
@@ -5421,7 +5390,7 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
         if exists {
-            return Ok(oid);
+            return Ok((oid, None));
         }
         return Err(invalid_tree_ish_err(
             display_name,
@@ -5436,7 +5405,7 @@ async fn resolve_rev_atom_readonly(
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
         return match candidates.as_slice() {
-            [only] => Ok(*only),
+            [only] => Ok((*only, None)),
             [] => Err(invalid_tree_ish_err(
                 display_name,
                 format!("invalid reference: {atom}"),
@@ -5467,6 +5436,54 @@ async fn resolve_rev_atom_readonly(
     ))
 }
 
+async fn resolve_reflog_readonly(
+    scope: &PinnedRequestScope,
+    name: &str,
+    index: usize,
+    storage: &ReadTreeObjectStore,
+    display_name: &str,
+) -> CliResult<ObjectHash> {
+    use crate::internal::reflog::Reflog;
+
+    let read_error = |error: String| {
+        CliError::fatal(format!("failed to read reflog '{name}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    };
+    let entries = match crate::storage::runtime::detect_repo_backend(&scope.storage)
+        .map_err(|e| read_error(e.to_string()))?
+    {
+        StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::open_database_readonly_without_migrations(
+                &scope.storage.join(util::DATABASE),
+            )
+            .await
+            .map_err(|e| read_error(e.to_string()))?;
+            Reflog::find_all_for_scope(&db, name, &scope.scope).await
+        }
+        StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
+                .await
+                .map_err(|e| read_error(e.to_string()))?;
+            Reflog::find_all_for_scope_with_store(&*store, name, &scope.scope).await
+        }
+    }
+    .map_err(|e| read_error(e.to_string()))?;
+    let entry = entries.get(index).ok_or_else(|| {
+        invalid_tree_ish_err(
+            display_name,
+            format!("reflog entry '{name}@{{{index}}}' does not exist"),
+        )
+    })?;
+    let oid = crate::internal::object_format::parse_repo_oid(&entry.new_oid).map_err(|e| {
+        CliError::fatal(format!("invalid reflog object id: {e}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    storage
+        .get_object_type(&oid)
+        .map_err(|e| invalid_tree_ish_err(display_name, e))?;
+    Ok(oid)
+}
+
 async fn resolve_rev_expr_readonly(
     scope: &PinnedRequestScope,
     expr: &str,
@@ -5477,9 +5494,60 @@ async fn resolve_rev_expr_readonly(
         return Err(invalid_tree_ish_err(display_name, "empty revision"));
     }
     let op_idx = first_rev_operator_readonly(expr).unwrap_or(expr.len());
-    let atom = &expr[..op_idx];
+    let base = &expr[..op_idx];
     let mut rest = &expr[op_idx..];
-    let mut current = resolve_rev_atom_readonly(scope, atom, storage, display_name).await?;
+    let (atom, mut selectors) = base.split_at(base.find("@{").unwrap_or(base.len()));
+    let (mut current, reflog) = if atom.is_empty() && !selectors.is_empty() {
+        let store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
+            .await
+            .map_err(|e| invalid_tree_ish_err(display_name, e))?;
+        let key = RefKey::LocalHead {
+            worktree_id: scope.scope.worktree_id().map(str::to_string),
+        };
+        let Some(RefTarget::Symbolic(branch)) = store
+            .get_ref(&key)
+            .await
+            .map_err(|e| invalid_tree_ish_err(display_name, e))?
+        else {
+            return Err(invalid_tree_ish_err(display_name, "HEAD is detached"));
+        };
+        resolve_rev_atom_readonly(
+            scope,
+            &format!("refs/heads/{branch}"),
+            storage,
+            display_name,
+        )
+        .await?
+    } else {
+        resolve_rev_atom_readonly(scope, atom, storage, display_name).await?
+    };
+    if !selectors.is_empty() {
+        let name = reflog
+            .as_deref()
+            .ok_or_else(|| invalid_tree_ish_err(display_name, "expected a reference"))?;
+        let kind = storage
+            .get_object_type(&current)
+            .map_err(|e| invalid_tree_ish_err(display_name, e))?;
+        if !name.starts_with("refs/tags/") && kind != ObjectType::Commit {
+            return Err(invalid_tree_ish_err(
+                display_name,
+                "reference does not name a commit",
+            ));
+        }
+        while !selectors.is_empty() {
+            let invalid = || invalid_tree_ish_err(display_name, "invalid numeric reflog selector");
+            let (digits, tail) = selectors
+                .strip_prefix("@{")
+                .and_then(|s| s.split_once('}'))
+                .ok_or_else(invalid)?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let index = digits.parse::<usize>().map_err(|_| invalid())?;
+            current = resolve_reflog_readonly(scope, name, index, storage, display_name).await?;
+            selectors = tail;
+        }
+    }
 
     while !rest.is_empty() {
         if let Some(after_caret) = rest.strip_prefix("^{") {
@@ -5588,12 +5656,57 @@ pub(crate) async fn resolve_object_spec_readonly(
     spec: &str,
     storage: &ReadTreeObjectStore,
 ) -> CliResult<ObjectHash> {
-    if spec.contains("@{") || spec.starts_with(":/") || spec.starts_with(':') {
+    if spec.starts_with(":/") {
         return Err(CliError::fatal(format!(
             "revision syntax '{spec}' is not supported in read-only dry-run mode"
         ))
         .with_stable_code(StableErrorCode::Unsupported));
     }
+    if spec.starts_with(':') {
+        return util::resolve_index_path_at_typed(spec, &scope.gitdir.join("index"))
+            .map(|object| object.id)
+            .map_err(|e| invalid_tree_ish_err(spec, e));
+    }
+    if let Some((rev_part, sub_path)) = util::split_tree_path_spec(spec) {
+        let root_obj = resolve_rev_expr_readonly(scope, rev_part, storage, spec).await?;
+        let mut current_tree =
+            peel_object_readonly(storage, root_obj, Some(ObjectType::Tree), spec)?;
+        if sub_path.is_empty() {
+            return Ok(current_tree);
+        }
+        for segment in sub_path.split('/') {
+            if matches!(segment, "" | "." | "..") {
+                return Err(invalid_tree_ish_err(spec, "invalid tree path"));
+            }
+            let (data, obj_type) = storage.get_typed(&current_tree).map_err(|error| {
+                CliError::fatal(format!("failed to read tree-ish '{spec}': {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            if obj_type != ObjectType::Tree {
+                return Err(invalid_tree_ish_err(
+                    spec,
+                    format!("'{segment}' is not under a tree"),
+                ));
+            }
+            let tree = Tree::from_bytes(&data, current_tree).map_err(|error| {
+                CliError::fatal(format!("tree-ish '{spec}' is corrupt: {error}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let item = tree
+                .tree_items
+                .iter()
+                .find(|entry| entry.name == segment)
+                .ok_or_else(|| {
+                    invalid_tree_ish_err(spec, format!("path '{sub_path}' does not exist"))
+                })?;
+            current_tree = item.id;
+        }
+        storage
+            .get_object_type(&current_tree)
+            .map_err(|e| invalid_tree_ish_err(spec, e))?;
+        return Ok(current_tree);
+    }
+
     resolve_rev_expr_readonly(scope, spec, storage, spec).await
 }
 
@@ -5604,55 +5717,7 @@ async fn resolve_tree_ish_readonly(
 ) -> CliResult<ObjectHash> {
     // Dry-run must never fall back to writable `resolve_tree_ish`, which can
     // open SQLite read-write or initialize writable remote storage.
-    if tree_ish.contains("@{") || tree_ish.starts_with(":/") || tree_ish.starts_with(':') {
-        return Err(CliError::fatal(format!(
-            "revision syntax '{tree_ish}' is not supported in read-only dry-run mode"
-        ))
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-    if let Some((rev_part, sub_path)) = split_tree_path_spec_readonly(tree_ish) {
-        let root_obj = resolve_rev_expr_readonly(scope, rev_part, storage, tree_ish).await?;
-        let mut current_tree =
-            peel_object_readonly(storage, root_obj, Some(ObjectType::Tree), tree_ish)?;
-        let trimmed = sub_path.trim_matches('/');
-        if trimmed.is_empty() {
-            return Ok(current_tree);
-        }
-        for segment in trimmed.split('/') {
-            let (data, obj_type) = storage.get_typed(&current_tree).map_err(|error| {
-                CliError::fatal(format!("failed to read tree-ish '{tree_ish}': {error}"))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-            if obj_type != ObjectType::Tree {
-                return Err(invalid_tree_ish_err(
-                    tree_ish,
-                    format!("'{segment}' is not under a tree"),
-                ));
-            }
-            let tree = Tree::from_bytes(&data, current_tree).map_err(|error| {
-                CliError::fatal(format!("tree-ish '{tree_ish}' is corrupt: {error}"))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-            })?;
-            let item = tree
-                .tree_items
-                .iter()
-                .find(|entry| entry.name == segment)
-                .ok_or_else(|| {
-                    invalid_tree_ish_err(tree_ish, format!("path '{sub_path}' does not exist"))
-                })?;
-            if item.mode != TreeItemMode::Tree {
-                return Err(invalid_tree_ish_err(
-                    tree_ish,
-                    format!("path '{sub_path}' is not a tree"),
-                ));
-            }
-            current_tree = item.id;
-        }
-        return Ok(current_tree);
-    }
-
-    let obj = resolve_rev_expr_readonly(scope, tree_ish, storage, tree_ish).await?;
+    let obj = resolve_object_spec_readonly(scope, tree_ish, storage).await?;
     peel_object_readonly(storage, obj, Some(ObjectType::Tree), tree_ish)
 }
 
@@ -5828,7 +5893,7 @@ mod tests {
     #[test]
     fn readonly_remote_object_store_uses_ephemeral_cache_without_writing_local_objects() {
         use flate2::{Compression, write::ZlibEncoder};
-        use git_internal::internal::object::tree::TreeItem;
+        use git_internal::internal::object::tree::{TreeItem, TreeItemMode};
         use object_store::ObjectStoreExt;
 
         let repo_storage = tempfile::tempdir().expect("repo storage tempdir");
