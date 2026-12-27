@@ -5025,14 +5025,12 @@ mod tests {
         }
     }
 
-    /// Give `dir` a protected DACL granting only the current user and SYSTEM
-    /// and make the current user its owner, exactly as the refusal's remedy
-    /// says: grant, set the owner (an elevated runner's new files are owned
-    /// by the Administrators group), then remove any other account `icacls`
-    /// still lists. The final listing goes to stderr for a failing test.
+    /// Exercise the grant and owner remedy using token SIDs even under SYSTEM.
+    /// Elevated runners may initially create directories owned by Administrators.
     #[cfg(windows)]
     fn make_private_with_icacls(dir: &std::path::Path) {
-        let user = env::var("USERNAME").expect("USERNAME");
+        let sid = libra_core::utils::windows_fs::current_user_sid_string().expect("token SID");
+        let user = format!("*{sid}");
         let icacls = |args: &[&str]| {
             let output = std::process::Command::new("icacls")
                 .arg(dir)
@@ -5045,43 +5043,17 @@ mod tests {
                 dir.display(),
                 String::from_utf8_lossy(&output.stderr)
             );
-            String::from_utf8_lossy(&output.stdout).into_owned()
         };
-        icacls(&[
-            "/inheritance:r",
-            "/grant:r",
-            &format!("{user}:(OI)(CI)F"),
-            "SYSTEM:(OI)(CI)F",
-        ]);
-        icacls(&["/setowner", &user]);
-        // `icacls <dir>` prints `<dir> <principal>:(...)` and then one
-        // `<principal>:(...)` per line.
-        let shown = dir.display().to_string();
-        let listing = icacls(&[]);
-        let lowered_user = user.to_lowercase();
-        for line in listing.lines() {
-            let entry = line.strip_prefix(shown.as_str()).unwrap_or(line).trim();
-            let Some((principal, _)) = entry.split_once(":(") else {
-                continue;
-            };
-            let principal = principal.trim();
-            let lowered = principal.to_lowercase();
-            if principal.is_empty()
-                || lowered == lowered_user
-                || lowered.ends_with(&format!("\\{lowered_user}"))
-                || lowered == "nt authority\\system"
-                || lowered == "system"
-            {
-                continue;
-            }
-            let target = if principal.starts_with("S-1-") {
-                format!("*{principal}")
-            } else {
-                principal.to_string()
-            };
-            icacls(&["/remove:g", &target]);
+        let grant = format!("{user}:(OI)(CI)F");
+        let mut args = vec!["/inheritance:r", "/grant:r", &grant];
+        if sid != "S-1-5-18" {
+            args.push("*S-1-5-18:(OI)(CI)F");
         }
-        eprintln!("icacls {shown} after making it private:\n{}", icacls(&[]));
+        icacls(&args);
+        icacls(&["/setowner", &user]);
+        // Replace any remaining explicit grants without parsing localized account names.
+        libra_core::storage::ensure_private_directory_windows(dir)
+            .expect("secure the test repository for the token user and SYSTEM");
     }
 
     #[cfg(all(windows, feature = "storage-sqlite"))]
@@ -5117,6 +5089,9 @@ mod tests {
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_is_owner_only_on_windows() {
+        use libra_core::utils::windows_fs;
+
+        let _user = ScopedEnvVar::set("USERNAME", "unmapped-machine$");
         let _repo = enter_isolated_libra_repo().await;
         make_private_with_icacls(&util::storage_path());
         index_local_object(b"pi-09 private windows\n").await;
@@ -5136,21 +5111,18 @@ mod tests {
                         "repository.json",
                         "catalog.json",
                     ] {
-                        let output = std::process::Command::new("icacls")
-                            .arg(dir.join(name))
-                            .output()
-                            .expect("run icacls");
-                        recorded_files.lock().unwrap().push((
-                            name.to_string(),
-                            String::from_utf8_lossy(&output.stdout).into_owned(),
-                        ));
+                        let path = dir.join(name);
+                        let result = fs::File::open(&path)
+                            .and_then(|file| windows_fs::validate_private(&file))
+                            .map_err(|error| format!("{}: {error}", path.display()));
+                        recorded_files.lock().unwrap().push(result);
                     }
                     let mut results = Vec::new();
                     let mut current = Some(dir.as_path());
                     for _ in 0..3 {
                         let Some(path) = current else { break };
                         results.push(
-                            libra_core::utils::windows_fs::open_private_directory(path)
+                            windows_fs::open_private_directory(path)
                                 .map(|_| ())
                                 .map_err(|error| format!("{}: {error}", path.display())),
                         );
@@ -5174,32 +5146,10 @@ mod tests {
         for result in checked {
             result.expect("spool directories carry an owner-only protected DACL");
         }
-        // `icacls <file>` lists one principal per line after the path line;
-        // only the current user and SYSTEM may appear.
         let files = file_acls.lock().unwrap().clone();
         assert_eq!(files.len(), 5, "{files:?}");
-        let user = env::var("USERNAME").expect("USERNAME").to_lowercase();
-        for (name, acl) in files {
-            let acl = acl.to_lowercase();
-            assert!(acl.contains(&user), "{name}: {acl}");
-            for line in acl.lines() {
-                let Some((_, principal)) = line.split_once(name.as_str()) else {
-                    let entry = line.trim();
-                    if !entry.contains(":(") {
-                        continue;
-                    }
-                    assert!(
-                        entry.contains(&user) || entry.contains("system"),
-                        "{name} grants another principal: {acl}"
-                    );
-                    continue;
-                };
-                let entry = principal.trim();
-                assert!(
-                    entry.contains(&user) || entry.contains("system"),
-                    "{name} grants another principal: {acl}"
-                );
-            }
+        for result in files {
+            result.expect("spool files are readable and have an owner-only protected DACL");
         }
     }
 
