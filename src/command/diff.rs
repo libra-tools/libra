@@ -7864,6 +7864,27 @@ fn build_rewrite_entry(
     }
 }
 
+/// Pass the temporary file as a single argument, outside the configured script.
+pub(super) fn textconv_command(
+    command: &str,
+    path: &Path,
+) -> anyhow::Result<std::process::Command> {
+    #[cfg(windows)]
+    {
+        let script = format!(r#"{command} "$@""#);
+        let mut process = libra_core::utils::shell_cmd::build_git_posix_shell_script(
+            std::ffi::OsStr::new(&script),
+        )?;
+        // The helper falls back to cmd.exe without Git sh. Keep cmd's own
+        // argument escaping in that case, since it cannot expand "$@".
+        if process.get_program() != "cmd.exe" {
+            process.arg("sh").arg(path);
+            return Ok(process);
+        }
+    }
+    libra_core::utils::shell_cmd::build_shell_command(command, &[path.as_os_str().to_owned()])
+}
+
 /// Run a `diff.<driver>.textconv` command on `content`: Git writes the blob to a
 /// temp file and passes its path as the sole argument; the command's stdout is
 /// the converted text. A temp-file, spawn, or non-zero-exit failure is a fatal
@@ -7885,11 +7906,8 @@ fn run_textconv(command: &str, content: &[u8]) -> Result<Vec<u8>, DiffError> {
     // Windows an open NamedTempFile handle prevents editors/tools from
     // replacing the temp file atomically.
     let temp_path = tmp.into_temp_path();
-    let mut process = libra_core::utils::shell_cmd::build_shell_command(
-        command,
-        &[temp_path.as_os_str().to_os_string()],
-    )
-    .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    let mut process = textconv_command(command, &temp_path)
+        .map_err(|e| fail(format!("could not prepare command: {e}")))?;
     let output = process
         .output()
         .map_err(|e| fail(format!("could not run command: {e}")))?;

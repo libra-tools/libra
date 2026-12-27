@@ -15,6 +15,8 @@ libra show --diff-filter=A HEAD
 
 提交 diff 默认执行 `diff.<driver>.textconv` 过滤器（驱动来自 `.gitattributes`），因此 `show` 与 Git 一样显示转换后的内容。`--textconv` 显式声明该默认，`--no-textconv` 关闭（后写者胜出）；两者都委派给共享 diff 引擎，正文与同选项的 `libra diff` 一致。过滤器失败或缺失时以 `LBR-IO-001` fail-closed。
 
+在 Windows 上，`show` 和 `diff` 优先使用 Git for Windows 的 `sh.exe` 执行 textconv 命令。找不到 `sh.exe` 时回退到 `cmd.exe`。过滤器以单个参数接收临时文件路径。
+
 ```bash
 libra show --textconv HEAD
 libra show --no-textconv HEAD

@@ -9975,6 +9975,17 @@ fn show_textconv_and_no_textconv() {
         !raw.contains("XYZ"),
         "AC5 --no-textconv must not run the filter: {raw}"
     );
+
+    // Require POSIX quoting even when sed.exe is directly on the Windows PATH.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.myconv.textconv", "sed 's/abc/QRS/g'"],
+            &repo,
+        ),
+        "configure quoted textconv",
+    );
+    assert!(show_out(&["--textconv"]).contains("+QRS"));
+    assert_eq!(show_out(&["--textconv", "HEAD:f.txt"]), "QRS\nQRS\n");
 }
 
 #[test]

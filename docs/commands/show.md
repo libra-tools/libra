@@ -22,6 +22,10 @@ that default explicitly and `--no-textconv` disables it (the later flag wins); b
 delegate to the shared diff engine, so the body matches `libra diff` with the same
 option. A failing or missing filter fails closed as `LBR-IO-001`.
 
+On Windows, `show` and `diff` prefer Git for Windows' `sh.exe` for textconv
+commands and fall back to `cmd.exe` if no `sh.exe` is available. The filter
+receives the temporary file path as a single argument.
+
 ```bash
 libra show --textconv HEAD
 libra show --no-textconv HEAD
