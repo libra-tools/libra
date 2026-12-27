@@ -3013,10 +3013,16 @@ wait "$spid"
         );
 
         let nested_pid_file = tmp.path().join("ac234-nested.pid");
+        let before_revoke_ready = tmp.path().join("ac234-before-revoke.ready");
+        let before_revoke_go = tmp.path().join("ac234-before-revoke.go");
+        let before_revoke_ready_str = before_revoke_ready.to_string_lossy().to_string();
+        let before_revoke_go_str = before_revoke_go.to_string_lossy().to_string();
         let editor = write_exec_script(
             &tmp.path().join("ed-23a-ac234.sh"),
             &format!(
                 r#"#!/bin/sh
+unset LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_READY_PATH
+unset LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_GO_PATH
 '{libra_bin}' commit --no-gpg-sign -m nested-hang >/dev/null 2>&1 </dev/null &
 printf '%s' "$!" > '{nested_pid_file}'
 while [ ! -f '{hook_ready}' ]; do sleep 0.01; done
@@ -3039,6 +3045,14 @@ printf 'outer\n' > "$1"
                         libra::internal::operation::TEST_COMMIT_NESTED_WAIT_MS_ENV,
                         "500",
                     ),
+                    (
+                        "LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_READY_PATH",
+                        &before_revoke_ready_str,
+                    ),
+                    (
+                        "LIBRA_TEST_COMMIT_REENTRY_PAUSE_BEFORE_REVOKE_GO_PATH",
+                        &before_revoke_go_str,
+                    ),
                 ],
             )
             .stdout(Stdio::piped())
@@ -3047,7 +3061,99 @@ printf 'outer\n' > "$1"
             .expect("spawn outer AC234"),
         );
 
+        // Unblock `outer` and kill the host-namespace nested commit tree on
+        // unwind so an early assertion failure cannot leak 60s orphans under
+        // nextest. Never kill PIDs read from `child_pid_file`: hook children
+        // may run inside a `bwrap` PID namespace with low namespace-local PIDs.
+        struct Ac234CleanupGuard {
+            go_path: std::path::PathBuf,
+            nested_pid_file: std::path::PathBuf,
+            armed: bool,
+        }
+        impl Drop for Ac234CleanupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let _ = fs::write(&self.go_path, "go");
+                let Ok(raw) = fs::read_to_string(&self.nested_pid_file) else {
+                    return;
+                };
+                let Ok(root_pid) = raw.trim().parse::<u32>() else {
+                    return;
+                };
+                if root_pid <= 1 {
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let mut procs: Vec<(u32, u32)> = Vec::new();
+                    if let Ok(entries) = fs::read_dir("/proc") {
+                        for entry in entries.flatten() {
+                            let Some(pid) = entry
+                                .file_name()
+                                .to_str()
+                                .and_then(|s| s.parse::<u32>().ok())
+                            else {
+                                continue;
+                            };
+                            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                                && let Some(rparen) = stat.rfind(')')
+                                && let Some(after) = stat.get(rparen + 1..)
+                            {
+                                let fields: Vec<&str> = after.split_ascii_whitespace().collect();
+                                if fields.len() > 1
+                                    && let (Some(st), Ok(ppid)) =
+                                        (fields[0].chars().next(), fields[1].parse::<u32>())
+                                    && !matches!(st, 'Z' | 'X' | 'x')
+                                {
+                                    procs.push((pid, ppid));
+                                }
+                            }
+                        }
+                    }
+                    let mut targets = Vec::new();
+                    let mut queue = std::collections::VecDeque::new();
+                    let mut seen = std::collections::HashSet::new();
+                    queue.push_back(root_pid);
+                    seen.insert(root_pid);
+                    while let Some(parent) = queue.pop_front() {
+                        targets.push(parent);
+                        for &(pid, ppid) in &procs {
+                            if ppid == parent && pid > 1 && seen.insert(pid) {
+                                queue.push_back(pid);
+                            }
+                        }
+                    }
+                    for pid in targets.into_iter().rev() {
+                        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let root_str = root_pid.to_string();
+                    let _ = Command::new("pkill").args(["-9", "-P", &root_str]).status();
+                    let _ = Command::new("kill").args(["-9", &root_str]).status();
+                }
+            }
+        }
+        let mut ac234_cleanup = Ac234CleanupGuard {
+            go_path: before_revoke_go.clone(),
+            nested_pid_file: nested_pid_file.clone(),
+            armed: true,
+        };
+
+        // Wait until the nested hook is live AND outer has entered
+        // `finish_after_editor` (pausing before the bounded wait timeout clock
+        // starts) so `/proc` inspection and the AC4 concurrent external commit
+        // run deterministically while outer holds `ScopeLease`, without racing
+        // against the 500ms termination timeout under CI CPU contention.
         wait_for_marker_file(&hook_ready, "AC234 hook_ready").await;
+        wait_for_marker_file(
+            &before_revoke_ready,
+            "AC234 outer entered finish_after_editor",
+        )
+        .await;
         let nested_pid: u32 = fs::read_to_string(&nested_pid_file)
             .unwrap()
             .trim()
@@ -3141,6 +3247,10 @@ printf 'outer\n' > "$1"
             String::from_utf8_lossy(&ext.stderr)
         );
 
+        // Release outer into its bounded wait timeout so AC3 & AC2 verify
+        // timeout failure and full controlled process-tree termination.
+        fs::write(&before_revoke_go, "go").unwrap();
+
         let outer_out = outer
             .take()
             .unwrap()
@@ -3174,6 +3284,7 @@ printf 'outer\n' > "$1"
                 );
             }
         }
+        ac234_cleanup.armed = false;
     }
 
     // --- AC5: SIGKILL on outer keeps exclusive guard alive while nested is paused ---

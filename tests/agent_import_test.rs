@@ -5777,6 +5777,31 @@ struct PiDiscoveryHome {
     _home_env: libra::utils::test::ScopedEnvVar,
 }
 
+/// Create `dir` and, on Unix, restrict `dir` and every ancestor up through
+/// `stop_at` to owner-only (`0o700`) so `directory_is_private` accepts the
+/// fixture regardless of the host process `umask` (e.g. `0002` vs `0022`).
+fn create_private_pi_dir_all(stop_at: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir).expect("pi session dir");
+    #[cfg(not(unix))]
+    let _ = stop_at;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut current = Some(dir);
+        while let Some(path) = current {
+            if !path.starts_with(stop_at) {
+                break;
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("set owner-only permissions on pi fixture dir");
+            if path == stop_at {
+                break;
+            }
+            current = path.parent();
+        }
+    }
+}
+
 impl PiDiscoveryHome {
     fn new() -> Self {
         let holder = tempfile::tempdir().expect("pi home");
@@ -5787,6 +5812,12 @@ impl PiDiscoveryHome {
             .expect("create protected pi home");
         #[cfg(not(windows))]
         let home = holder.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
+                .expect("set owner-only permissions on pi home");
+        }
         let home_env = libra::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", &home);
         Self {
             _holder: holder,
@@ -5802,7 +5833,7 @@ impl PiDiscoveryHome {
     /// Write one session file under `--<cwd>--` with a header line and a body.
     fn write_session(&self, cwd_dir: &str, name: &str) -> PathBuf {
         let dir = self.sessions().join(cwd_dir);
-        std::fs::create_dir_all(&dir).expect("pi session dir");
+        create_private_pi_dir_all(&self.home, &dir);
         let path = dir.join(name);
         std::fs::write(
             &path,
@@ -6196,7 +6227,7 @@ fn pi_discovery_bounds_bytes() {
     let body = "{\"type\":\"message\"}\n".repeat(64 * 1024);
     for index in 0..8 {
         let dir = large.sessions().join("--work--");
-        std::fs::create_dir_all(&dir).expect("large dir");
+        create_private_pi_dir_all(&large.home, &dir);
         std::fs::write(
             dir.join(format!("big{index}.jsonl")),
             format!("{{\"type\":\"session\",\"id\":\"big{index}\"}}\n{body}"),
@@ -6270,7 +6301,7 @@ fn pi_discovery_reports_partial_past_any_limit() {
     }
     // A flat explicit directory inside the provider root walks the same way.
     let flat = home.home.join(".pi").join("flat");
-    std::fs::create_dir_all(&flat).expect("flat dir");
+    create_private_pi_dir_all(&home.home, &flat);
     std::fs::write(flat.join("f.jsonl"), "{\"type\":\"session\"}\n").expect("flat session");
     let flat_discovery =
         discover_pi_sessions(&flat, PiSessionLayout::Flat, PiDiscoveryLimits::default())
@@ -6365,7 +6396,11 @@ fn pi_session_line(id: &str, cwd: &Path) -> String {
 /// Write a session file whose first line is `first_line`; returns its
 /// canonical path.
 fn write_pi_file(dir: &Path, name: &str, first_line: &str) -> PathBuf {
-    std::fs::create_dir_all(dir).expect("pi session dir");
+    let stop_at = dir
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == ".pi"))
+        .unwrap_or(dir);
+    create_private_pi_dir_all(stop_at, dir);
     let path = dir.join(name);
     std::fs::write(&path, format!("{first_line}\n{{\"type\":\"message\"}}\n"))
         .expect("pi session file");

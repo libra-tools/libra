@@ -167,12 +167,12 @@ cargo nextest run --no-fail-fast \
 
 | 既有失败登记 | 范围与基线现象 | 后续处置 |
 |---|---|---|
-| `DEFER-TBC-01` | `agent_import_test` 的 4 个 `pi_attribution_*` 和 6 个 `pi_discovery_*`，fixture 得到 `UnsafeDirectory` 或不符合预期的空结果与计数。 | 在独立工作中诊断 fixture 目录和宿主安全约束。 |
-| `DEFER-TBC-02` | 两个旧 Code CLI 目标各 2 项，读取 `alias.code` 时无法解析仓库存储。 | 在独立工作中为已退役 CLI 的断言提供隔离仓库上下文。 |
-| `DEFER-TBC-03` | `codex_hooks_create_no_upgrade_lock_in_writable_install`，用于验证恢复门的正常命令未创建 `.libra-upgrade.lock`。 | 在独立工作中核实升级恢复 fixture 的环境前提。 |
+| `DEFER-TBC-01` | `agent_import_test` 的 4 个 `pi_attribution_*` 和 6 个 `pi_discovery_*`，fixture 得到 `UnsafeDirectory` 或不符合预期的空结果与计数。 | 已在分支 `fix/defer-tbc-and-commit-editor-flake` 修复（本地 SQLite 与 Redb+Queue 双后端及 `umask 0002`/`0022` 验证通过，待远端 CI 验收）：在 Unix 下显式为 Pi fixture 目录链设置 `0o700`，避免在 `umask 0002` 宿主上被 `directory_is_private` 拒步，保留全部安全断言。 |
+| `DEFER-TBC-02` | 两个旧 Code CLI 目标各 2 项，读取 `alias.code` 时无法解析仓库存储。 | 已在分支 `fix/defer-tbc-and-commit-editor-flake` 修复（本地 SQLite 与 Redb+Queue 双后端及损坏 `.libra` 工作目录验证通过，待远端 CI 验收）：为已退役 Code CLI 用例提供隔离临时仓库与隔离 `HOME` 上下文，不再依赖宿主检出目录。 |
+| `DEFER-TBC-03` | `codex_hooks_create_no_upgrade_lock_in_writable_install`，用于验证恢复门的正常命令未创建 `.libra-upgrade.lock`。 | 已在分支 `fix/defer-tbc-and-commit-editor-flake` 修复（本地 SQLite 与 Redb+Queue 双后端及 `umask 0002`/`0022` 验证通过，待远端 CI 验收）：在 `InstallFixture::stage()` 为可写安装目录显式设置 `0o755`，满足 §A.5 `InstallDir::open_validated` 的非组/其他用户可写前提。 |
 | `DEFER-TBC-04` | `namespace_reference_old_binary_refuses`，PATH 中选中的旧版本候选实际接受新 schema。 | PR `#1453`（`4373c9f0e`，`2026-12-26`）已缓解 PATH 中误选新二进制导致的假阳性，显式旧二进制 oracle 核验仍延后至独立后续工作。 |
 
-以上 `DEFER-TBC-01..04` 保留为已复现问题的独立跟踪项，所有用例继续保留执行。
+以上 `DEFER-TBC-01..03` 已完成本地修复（待远端 CI 验收），`DEFER-TBC-04` 保持开放跟踪，所有用例继续保留执行。
 
 - `2026-12-27 10:01:30 UTC`（远端 `main` CI 收口验收）：
   - **PR 合并与远端 CI：** PR `#1346` 已于 `2026-12-24 15:22:32 UTC` 合入 `main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`（PR checks `20/20` `SUCCESS`）。远端 `main` `Check, Build and Test` Run `51613888750`（attempt 1）`15/15` jobs 全部 `completed/success`（`compat-rustfmt`、`compat-clippy`、`compat-redundancy`、SQLite `1/6..6/6`、Redb+Queue `1/6..6/6`）；`CodeQL Advanced` Run `51613888774`（`success`）与 `Code Quality: Push on main` Run `51613888720`（`success`）均通过。
@@ -185,3 +185,4 @@ cargo nextest run --no-fail-fast \
 |---|---|
 | `2026-12-23 17:50:00 UTC` | 基于 R6 PASS 量化报告正式创建线 2 计划（`TBC-01..06`），同步登记 `plan-status.md`。 |
 | `2026-12-27 10:01:30 UTC` | 依据 PR `#1346`（`main@0b0f98b33c0a3ca86cf653a1c4086e3532c47bb8`）远端 `main` 全量 CI（Run `51613888750` 15/15、`CodeQL` `51613888774`、`Code Quality` `51613888720`）及双线合流后 Run `52016400122`（15/15）与维护者收口裁决，将 `TBC-01..11` 全部收口为 `done` / `complete`，更新 `DEFER-TBC-04` PR `#1453` 进展并同步 `plan-status.md`。 |
+| `2026-12-27` | 记录 `DEFER-TBC-01..03` 在 `fix/defer-tbc-and-commit-editor-flake` 的本地修复状态（待远端 CI 验收），保留 `DEFER-TBC-04` 为开放跟踪项。 |
