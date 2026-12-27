@@ -14,10 +14,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
 
+defaults:
+  run:
+    # Run blocks use POSIX shell syntax. On Windows this selects Git Bash.
+    shell: bash
+
+# The full offline shards remain on Linux until the remaining Windows ACL
+# failures tracked by #1404 are closed. Windows self-hosted runners get a
+# separate Windows configuration quality gate below.
 jobs:
   format:
     name: compat-rustfmt
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
 
     env:
@@ -46,7 +54,7 @@ jobs:
     strategy:
       fail-fast: true
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -76,9 +84,54 @@ jobs:
       - name: Check Rustdoc intra-doc links
         run: RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features
 
+  windows-clippy:
+    name: compat-windows-clippy
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure Git Bash
+        run: |
+          test "${RUNNER_OS:-}" = "Windows"
+          command -v bash
+          bash --version
+
+      - name: Ensure GPUI native libraries
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure Rust toolchain is available
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Ensure native Windows Perl for OpenSSL
+        run: bash .github/scripts/ensure-windows-perl.sh
+
+      - name: Install stable Rust toolchain
+        run: |
+          rustup toolchain install stable --component clippy --no-self-update
+
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Check Rustdoc intra-doc links
+        run: RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features
+
   redundancy:
     name: compat-redundancy
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 10
 
     steps:
@@ -115,7 +168,7 @@ jobs:
     # every job well below GitHub's 360-min ceiling (0 tests skipped).
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -144,36 +197,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-
-          if [ "$(id -u)" -eq 0 ]; then
-            SUDO=""
-          elif command -v sudo >/dev/null 2>&1; then
-            SUDO="sudo"
-          else
-            SUDO=""
-          fi
-
-          if command -v apt-get >/dev/null 2>&1; then
-            $SUDO apt-get update
-            $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then
-            $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then
-            $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then
-            brew install ripgrep
-          else
-            cargo install ripgrep --locked
-            echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-
-          command -v rg
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -181,14 +205,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       - name: Check compatibility matrix drift
         run: cargo test --no-default-features --features storage-sqlite --test compat_matrix_alignment compatibility_matrix_matches_cli_commands -- --exact
@@ -235,7 +252,7 @@ jobs:
     name: compat-offline-core-2/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -264,19 +281,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -284,14 +289,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -333,7 +331,7 @@ jobs:
     name: compat-offline-core-3/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -362,19 +360,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -382,14 +368,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -431,7 +410,7 @@ jobs:
     name: compat-offline-core-4/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -460,19 +439,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -480,14 +447,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -529,7 +489,7 @@ jobs:
     name: compat-offline-core-5/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -558,19 +518,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -578,14 +526,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -627,7 +568,7 @@ jobs:
     name: compat-offline-core
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
 
     # User-approved six-hour boundary. GitHub's per-job ceiling is 360 minutes.
     timeout-minutes: 360
@@ -663,19 +604,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -683,19 +612,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
-          # Keep the scratch root out of $RUNNER_TEMP: repair-path tests
-          # validate the target's ancestor chain and reject group/world-
-          # writable non-sticky ancestors, and the self-hosted runner's
-          # _work tree inherits the runner service's umask (0002). /tmp is
-          # sticky, so a scratch under it always qualifies.
-          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-ci-home libra-ci-scratch
 
       # plan-20260827 NP-04 / GC-NP-04: pinned nextest install, idempotent.
       - name: Install cargo-nextest (pinned 0.9.143)
@@ -802,7 +719,7 @@ jobs:
     # idle barriers while running 100% of tests losslessly across 1/6..6/6.
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -831,19 +748,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -851,14 +756,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -891,7 +789,7 @@ jobs:
     name: compat-redb-queue-2/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -920,19 +818,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -940,14 +826,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -980,7 +859,7 @@ jobs:
     name: compat-redb-queue-3/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -1009,19 +888,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -1029,14 +896,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1069,7 +929,7 @@ jobs:
     name: compat-redb-queue-4/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -1098,19 +958,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -1118,14 +966,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1158,7 +999,7 @@ jobs:
     name: compat-redb-queue-5/6
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     env:
@@ -1187,19 +1028,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -1207,14 +1036,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1247,7 +1069,7 @@ jobs:
     name: compat-redb-queue
     needs: [format, clippy, redundancy]
 
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, Linux, X64]
 
     timeout-minutes: 360
 
@@ -1277,19 +1099,7 @@ jobs:
 
       - name: Ensure ripgrep is available
         shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
-          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
-          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
-          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
-          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
-          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rg --version
+        run: bash .github/scripts/ensure-ripgrep.sh
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -1297,14 +1107,7 @@ jobs:
 
       - name: Prepare isolated test home
         shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
-          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          chmod 700 "$scratch"
-          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
-          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
+        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |

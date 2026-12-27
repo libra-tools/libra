@@ -5,15 +5,35 @@
 # preserve RUSTUP_HOME/CARGO_HOME before later steps switch to an isolated HOME.
 set -euo pipefail
 
+to_runner_path() {
+  local path="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$path"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
+to_posix_path() {
+  local path="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$path"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
 add_path_dir() {
   local dir="$1"
-  if [ -n "$dir" ] && [ -d "$dir" ]; then
+  local posix_dir
+  posix_dir="$(to_posix_path "$dir")"
+  if [ -n "$dir" ] && [ -d "$posix_dir" ]; then
     case ":$PATH:" in
-      *":$dir:"*) ;;
-      *) PATH="$dir:$PATH" ;;
+      *":$posix_dir:"*) ;;
+      *) PATH="$posix_dir:$PATH" ;;
     esac
     if [ -n "${GITHUB_PATH:-}" ]; then
-      echo "$dir" >> "$GITHUB_PATH"
+      to_runner_path "$posix_dir" >> "$GITHUB_PATH"
     fi
   fi
 }
@@ -136,6 +156,10 @@ fi
 
 RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+if command -v cygpath >/dev/null 2>&1; then
+  RUSTUP_HOME="$(cygpath -m "$RUSTUP_HOME")"
+  CARGO_HOME="$(cygpath -m "$CARGO_HOME")"
+fi
 export RUSTUP_HOME CARGO_HOME
 
 # 5. If rustup or cargo is genuinely absent on this runner after all probes,

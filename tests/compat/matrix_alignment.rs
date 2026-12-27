@@ -23,6 +23,42 @@ fn compatibility_matrix_matches_cli_commands() {
 }
 
 #[test]
+fn self_hosted_ci_jobs_pin_os_labels_and_bash_shell() {
+    let workflow = read_repo_file(".github/workflows/base.yml");
+    let lines = workflow.lines().collect::<Vec<_>>();
+    assert!(
+        lines.contains(&"    shell: bash"),
+        ".github/workflows/base.yml must set workflow-level run.shell to bash"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == "    runs-on: [self-hosted, Linux, X64]")
+            .count(),
+        15,
+        "Linux self-hosted jobs must pin OS and architecture labels"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == "    runs-on: [self-hosted, Windows, X64]")
+            .count(),
+        1,
+        "the Windows quality job must pin OS and architecture labels"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.trim() == "runs-on: [self-hosted]"),
+        "self-hosted jobs must not use an OS-ambiguous runner label"
+    );
+    assert!(
+        lines.contains(&"  windows-clippy:"),
+        "the Windows self-hosted quality gate must remain present"
+    );
+}
+
+#[test]
 fn send_email_policy_is_explicit_and_non_sending() {
     assert!(
         !cli_commands().contains("send-email"),
