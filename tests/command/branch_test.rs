@@ -15069,3 +15069,304 @@ fn csr2_02_t3200_orphan_branch_delete_sequences() {
         "checkout back to main from unborn orphan",
     );
 }
+
+fn check_forced_destination_policy(flag: &str) {
+    for (key, description) in [("protect", "protected"), ("archive", "archived")] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "target"], p),
+            "create destination",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "--allow-empty", "-m", "new tip", "--no-verify"],
+                p,
+            ),
+            "advance source",
+        );
+        assert_cli_success(
+            &run_libra_command(&["metadata", "set", key, "true", "--branch", "target"], p),
+            "set policy",
+        );
+        let source = branch_tip(p, "main");
+        let target = branch_tip(p, "target");
+        assert_ne!(source, target);
+        let log = run_libra_command(&["reflog", "show", "target"], p);
+        assert_cli_success(&log, "read destination reflog");
+        let result = run_libra_command(&["branch", flag, "main", "target"], p);
+        assert!(
+            !result.status.success(),
+            "{flag} replaced a {description} destination"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(description),
+            "{result:?}"
+        );
+        assert_eq!(branch_tip(p, "target"), target);
+        assert_eq!(branch_tip(p, "main"), source);
+        assert_eq!(
+            run_libra_command(&["reflog", "show", "target"], p).stdout,
+            log.stdout
+        );
+        let policy = run_libra_command(&["metadata", "get", key, "--branch", "target"], p);
+        assert_cli_success(&policy, "read preserved policy");
+        assert_eq!(String::from_utf8_lossy(&policy.stdout).trim(), "true");
+        assert_eq!(
+            run_libra_command(&["branch", "--show-current"], p).stdout,
+            b"main\n"
+        );
+    }
+}
+
+#[test]
+fn forced_rename_preserves_destination_policy_1257() {
+    check_forced_destination_policy("-M");
+}
+
+#[test]
+fn forced_copy_preserves_destination_policy_1257() {
+    check_forced_destination_policy("-C");
+}
+
+#[test]
+fn ordinary_copy_creates_current_unborn_branch_1257() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let original = branch_tip(p, "main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "topic"], p),
+        "create unborn HEAD",
+    );
+    assert!(
+        !run_libra_command(&["branch", "-C", "main", "topic"], p)
+            .status
+            .success()
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], p)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "main", "topic"], p),
+        "copy to unborn HEAD",
+    );
+    assert_eq!(branch_tip(p, "topic"), original);
+    assert_eq!(branch_tip(p, "main"), original);
+    assert_eq!(
+        run_libra_command(&["branch", "--show-current"], p).stdout,
+        b"topic\n"
+    );
+}
+
+async fn set_destination_protection(repo: &std::path::Path, name: &str) {
+    let meta = libra::storage::runtime::open_repo_metadata_store_read_write(&repo.join(".libra"))
+        .await
+        .unwrap();
+    meta.set_metadata("branch", name, "protect", "true", "text")
+        .await
+        .unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn forced_rename_checks_destination_created_after_preflight_1257() {
+    let repo = setup_issue1040_main_repo();
+    let p = repo.path();
+    let source = branch_tip(p, "main");
+    let competing = branch_tip(p, "main~1");
+    set_destination_protection(p, "target").await;
+    let before = run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], p);
+    assert_cli_success(&before, "read source reflog");
+    let out = run_libra_command_with_env(
+        &["branch", "-M", "main", "target"],
+        p,
+        &[
+            ("LIBRA_TEST_BRANCH_RENAME_RACE", "create-dest-before-txn"),
+            ("LIBRA_TEST_BRANCH_RENAME_RACE_OID", competing.as_str()),
+        ],
+    );
+    assert!(!out.status.success(), "replaced the concurrent destination");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("protected"),
+        "{out:?}"
+    );
+    assert_eq!(branch_tip(p, "main"), source);
+    assert_eq!(branch_tip(p, "target"), competing);
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "HEAD"], p).stdout,
+        b"refs/heads/main\n"
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], p).stdout,
+        before.stdout
+    );
+    let policy = run_libra_command(&["metadata", "get", "protect", "--branch", "target"], p);
+    assert_cli_success(&policy, "read restored destination protection");
+    assert_eq!(String::from_utf8_lossy(&policy.stdout).trim(), "true");
+}
+
+#[tokio::test]
+async fn forced_rename_checks_linked_head_symref_destination_1257() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for args in [
+        &["branch", "src"][..],
+        &["switch", "--detach", "HEAD"],
+        &["worktree", "add", "wt-policy", "main"],
+    ] {
+        assert_cli_success(
+            &run_libra_command(args, p),
+            "set up detached main and attached linked worktree",
+        );
+    }
+    let linked = p.join(".libra/worktree/linked/wt-policy");
+    let symref = "refs/heads/via-head";
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", symref, "HEAD"], &linked),
+        "create destination via linked HEAD",
+    );
+    set_destination_protection(p, "via-head").await;
+    let before = branch_tip(&linked, "src");
+    let out = run_libra_command(&["branch", "-M", "src", "via-head"], &linked);
+    assert!(
+        !out.status.success(),
+        "overwrote a protected linked HEAD chain"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("protected"),
+        "{out:?}"
+    );
+    assert_eq!(branch_tip(&linked, "src"), before);
+    let target = run_libra_command(&["symbolic-ref", "--no-recurse", symref], &linked);
+    assert_cli_success(&target, "read preserved symbolic destination");
+    assert_eq!(target.stdout, b"HEAD\n");
+}
+
+#[cfg(all(
+    debug_assertions,
+    feature = "storage-redb",
+    not(feature = "storage-sqlite")
+))]
+mod late_policy {
+    use super::*;
+
+    fn run(p: &std::path::Path, args: &[&str]) -> Vec<u8> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &args.join(" "));
+        out.stdout
+    }
+
+    fn check_replacement(args: &[&str]) {
+        for (policy, description) in [("protect", "protected"), ("archive", "archived")] {
+            let repo = create_committed_repo_via_cli();
+            let root = repo.path();
+            run(root, &["branch", "--create-reflog", "target"]);
+            fs::write(root.join("tracked.txt"), "advanced\n").unwrap();
+            run(root, &["add", "tracked.txt"]);
+            run(root, &["commit", "-m", "advanced", "--no-verify"]);
+            assert_ne!(branch_tip(root, "main"), branch_tip(root, "target"));
+            for branch in ["main", "target"] {
+                run(
+                    root,
+                    &["metadata", "set", "owner", branch, "--branch", branch],
+                );
+                run(
+                    root,
+                    &["config", &format!("branch.{branch}.marker"), branch],
+                );
+            }
+            let state = || {
+                let mut rows = vec![
+                    run(root, &["symbolic-ref", "HEAD"]),
+                    fs::read(root.join(".libra/index")).unwrap(),
+                    fs::read(root.join("tracked.txt")).unwrap(),
+                ];
+                for name in ["main", "target"] {
+                    rows.push(run(root, &["rev-parse", &format!("refs/heads/{name}")]));
+                    rows.push(run(root, &["reflog", "show", name]));
+                    rows.push(run(root, &["metadata", "get", "owner", "--branch", name]));
+                    rows.push(run(
+                        root,
+                        &["config", "get", &format!("branch.{name}.marker")],
+                    ));
+                }
+                rows
+            };
+            let before = state();
+            let result = run_libra_command_with_env(
+                args,
+                root,
+                &[("LIBRA_TEST_BRANCH_LATE_POLICY", policy)],
+            );
+            assert!(
+                !result.status.success(),
+                "{args:?} replaced a {description} target"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(description),
+                "{result:?}"
+            );
+            assert_eq!(state(), before);
+            assert_eq!(
+                run(root, &["metadata", "get", policy, "--branch", "target"]),
+                b"true\n"
+            );
+        }
+    }
+
+    #[test]
+    fn redb_forced_copy_rechecks_late_policy_1257() {
+        check_replacement(&["branch", "-C", "main", "target"]);
+    }
+
+    #[test]
+    fn redb_forced_rename_rechecks_late_policy_1257() {
+        check_replacement(&["branch", "-M", "main", "target"]);
+    }
+
+    #[test]
+    fn redb_switch_reset_rechecks_late_policy_1257() {
+        check_replacement(&["switch", "-C", "target", "main"]);
+    }
+
+    #[test]
+    fn redb_rename_moves_source_policy_1257() {
+        let repo = create_committed_repo_via_cli();
+        let root = repo.path();
+        let tip = branch_tip(root, "main");
+        run(
+            root,
+            &["metadata", "set", "protect", "true", "--branch", "main"],
+        );
+        run(
+            root,
+            &["metadata", "set", "owner", "source", "--branch", "main"],
+        );
+        run(root, &["config", "branch.main.marker", "value"]);
+        run(root, &["branch", "-M", "main", "renamed"]);
+        assert_eq!(
+            run(root, &["symbolic-ref", "HEAD"]),
+            b"refs/heads/renamed\n"
+        );
+        assert_eq!(branch_tip(root, "renamed"), tip);
+        assert_eq!(
+            run(root, &["metadata", "get", "protect", "--branch", "renamed"]),
+            b"true\n"
+        );
+        assert_eq!(
+            run(root, &["metadata", "get", "owner", "--branch", "renamed"]),
+            b"source\n"
+        );
+        assert_eq!(
+            run(root, &["config", "get", "branch.renamed.marker"]),
+            b"value\n"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "--verify", "refs/heads/main"], root)
+                .status
+                .success()
+        );
+    }
+}
