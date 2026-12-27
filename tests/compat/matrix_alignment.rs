@@ -1,12 +1,13 @@
+mod cli_commands;
 mod matrix_alignment_support;
 
 use std::{fs, process::Command};
 
+use cli_commands::cli_commands;
 use matrix_alignment_support::{
-    assert_contains, cli_commands, command_development_public_commands,
-    command_development_unpublished_docs, compatibility_commands, declared_cargo_targets,
-    declared_features, plan_features, plan_test_targets, quarantine_tests, read_repo_file,
-    repo_root,
+    assert_contains, command_development_public_commands, command_development_unpublished_docs,
+    compatibility_commands, declared_cargo_targets, declared_features, plan_features,
+    plan_test_targets, quarantine_tests, read_repo_file, repo_root,
 };
 
 #[test]

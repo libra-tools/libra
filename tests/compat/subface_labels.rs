@@ -6,18 +6,21 @@
 //! plumbing output. CG-01 splits every P0/P1-touched command into a fixed
 //! enumeration of sub-faces and records every unsupported face with governance.
 
+#[path = "cli_commands.rs"]
+mod cli_commands;
 #[path = "subface_labels/mod.rs"]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cli_commands::cli_commands;
 use support::{
     doc::{
         COMPATIBILITY_MD, GOVERNANCE_HEADING, GOVERNANCE_MD, SUBFACE_HEADING, assert_table_header,
         read_repo_file, section, table_rows,
     },
     model::{FIXED_SUBFACES, GRADED_COMMANDS, parse_grading_rows},
-    plan::{cli_commands, plan_p0_p1_touched_commands, valid_governing_numbers},
+    plan::{plan_p0_p1_touched_commands, valid_governing_numbers},
 };
 
 #[test]

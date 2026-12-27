@@ -2,56 +2,6 @@ use std::collections::BTreeSet;
 
 use super::doc::{GOVERNANCE_MD, backtick_tokens, read_repo_file};
 
-fn pascal_to_kebab(name: &str) -> String {
-    let mut out = String::new();
-    let mut prev_is_lower_or_digit = false;
-    for ch in name.chars() {
-        if ch.is_ascii_uppercase() {
-            if !out.is_empty() && prev_is_lower_or_digit {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_is_lower_or_digit = false;
-        } else {
-            out.push(ch);
-            prev_is_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out
-}
-
-pub fn cli_commands() -> BTreeSet<String> {
-    let cli_rs = read_repo_file("src/cli.rs");
-    let mut in_commands = false;
-    let mut commands = BTreeSet::new();
-    for line in cli_rs.lines() {
-        if line.trim() == "enum Commands {" {
-            in_commands = true;
-            continue;
-        }
-        if in_commands && line == "}" {
-            break;
-        }
-        if !in_commands {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let Some(first) = trimmed.chars().next() else {
-            continue;
-        };
-        if !first.is_ascii_uppercase() {
-            continue;
-        }
-        let ident_end = trimmed
-            .find(|ch: char| !ch.is_ascii_alphanumeric())
-            .unwrap_or(trimmed.len());
-        if trimmed[ident_end..].starts_with('(') {
-            commands.insert(pascal_to_kebab(&trimmed[..ident_end]));
-        }
-    }
-    commands
-}
-
 fn is_task_id(s: &str) -> bool {
     let Some((head, tail)) = s.split_once('-') else {
         return false;
