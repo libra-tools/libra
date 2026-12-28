@@ -1609,16 +1609,31 @@ fn remove_pathspec_from_file_stdin_and_validation() {
 #[serial(cwd)]
 fn remove_dry_run_short_flag() {
     let repo = create_committed_repo_via_cli();
-    let before = run_libra_command(&["status", "--porcelain"], repo.path());
-    let out = run_libra_command(&["rm", "-n", "tracked.txt"], repo.path());
-    assert_cli_success(&out, "rm -n");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "rm 'tracked.txt'"
-    );
-    assert!(repo.path().join("tracked.txt").exists());
-    let after = run_libra_command(&["status", "--porcelain"], repo.path());
-    assert_eq!(before.stdout, after.stdout, "dry-run must not modify state");
+    let root = repo.path();
+    let status = || {
+        let out = run_libra_command(&["status", "--porcelain"], root);
+        assert_cli_success(&out, "status --porcelain");
+        out.stdout
+    };
+    let before = status();
+    let index = root.join(".libra/index");
+    let snapshot = || {
+        [
+            fs::read(&index).expect("read index"),
+            fs::read(libra::utils::index_tx::epoch_path(&index)).expect("read index epoch"),
+            fs::read(libra::utils::index_tx::journal_path(&index)).expect("read resolve-undo"),
+            fs::read(root.join("tracked.txt")).expect("read tracked file"),
+        ]
+    };
+    let original = snapshot();
+    for flag in ["-n", "--dry-run"] {
+        let out = run_libra_command(&["rm", flag, "tracked.txt"], root);
+        assert_cli_success(&out, flag);
+        assert_eq!(out.stdout, b"rm 'tracked.txt'\n");
+        assert!(out.stderr.is_empty(), "unexpected stderr for rm {flag}");
+        assert_eq!(snapshot(), original, "rm {flag} must not publish the index");
+        assert_eq!(status(), before);
+    }
 }
 
 #[cfg(unix)]
@@ -1841,7 +1856,7 @@ fn lf08a_read_only_probe() {
 /// the index or working tree.
 #[test]
 fn rm_pathspec_from_file_enforces_size_limit_for_file_and_stdin() {
-    let repo = setup_lf08a_rm_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let index_before = fs::read(root.join(".libra/index")).expect("read index before");
 
@@ -1868,7 +1883,7 @@ fn rm_pathspec_from_file_enforces_size_limit_for_file_and_stdin() {
         file_stderr.contains("LBR-IO-001") && file_stderr.contains("exceeds"),
         "expected LBR-IO-001 size-limit diagnostic for file: {file_stderr}"
     );
-    assert!(root.join("fOo/SubDir/a.txt").exists());
+    assert_eq!(fs::read(root.join("tracked.txt")).unwrap(), b"tracked\n");
     assert_eq!(
         fs::read(root.join(".libra/index")).expect("read index after file err"),
         index_before
@@ -1893,7 +1908,7 @@ fn rm_pathspec_from_file_enforces_size_limit_for_file_and_stdin() {
             stdin_stderr.contains("LBR-IO-001") && stdin_stderr.contains("exceeds"),
             "expected LBR-IO-001 size-limit diagnostic for stdin: {stdin_stderr}"
         );
-        assert!(root.join("fOo/SubDir/a.txt").exists());
+        assert_eq!(fs::read(root.join("tracked.txt")).unwrap(), b"tracked\n");
         assert_eq!(
             fs::read(root.join(".libra/index")).expect("read index after stdin err"),
             index_before
