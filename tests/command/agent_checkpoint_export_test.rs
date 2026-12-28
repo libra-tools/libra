@@ -1342,7 +1342,7 @@ async fn authorized_reasoning_export_is_byte_exact_private_and_audited() {
     #[cfg(windows)]
     {
         let file = std::fs::File::open(&destination).unwrap();
-        libra_core::utils::windows_fs::validate_private(&file)
+        libra_core::utils::windows_fs::validate_owner_only(&file)
             .expect("reasoning export must have a protected owner-only ACL");
         let info = libra_core::utils::windows_fs::information(&file).unwrap();
         assert_eq!(info.nNumberOfLinks, 1, "export must be a single-link file");

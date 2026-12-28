@@ -2170,7 +2170,7 @@ impl PrivateReasoningOutput {
                 .write_all(bytes)
                 .and_then(|()| file.flush())
                 .and_then(|()| file.sync_all())
-                .and_then(|()| crate::utils::windows_fs::validate_private(&file));
+                .and_then(|()| crate::utils::windows_fs::validate_owner_only(&file));
             if finished.is_err() {
                 drop(file);
                 let _ = crate::utils::worktree_blob::remove_worktree_entry(&self.path);

@@ -2780,7 +2780,7 @@ libra agent checkpoint export <checkpoint-id> \
 
 导出要求 `--allow-raw`、非空白 `--justification`、`-o` 新路径及小写 SHA-256，不与 `--raw` 混用。独立 action `reasoning_artifact_export` 的授权/拒绝审计必须先于 checkpoint 查询、正文读取和文件创建；grant 记录已授权的尝试，后续失败不会撤销审计，审计写入失败则立即停止。
 
-只允许导出选中 checkpoint 声明的 artifact；完整核验 manifest/tree 闭包、blob 类型/对象身份、SHA-256 与可选 byte_len。上限 32 MiB，截断前缀不导出。bytes 不经过脱敏、解码、stdout、模型上下文或解密。macOS/Unix 以目标旁的 0600 私有临时文件写完后 no-clobber 发布，已有文件/链接/目录不覆盖，不自动建父目录，失败清理临时文件。没有此 owner-only 权限原语的平台以 `LBR-AGENT-013` 和拒绝审计关闭导出；Windows 私有 ACL 导出延后，默认元数据和普通 transcript 读端仍可用。
+只允许导出选中 checkpoint 声明的 artifact；完整核验 manifest/tree 闭包、blob 类型/对象身份、SHA-256 与可选 byte_len。上限 32 MiB，截断前缀不导出。bytes 不经过脱敏、解码、stdout、模型上下文或解密。macOS/Unix 以目标旁的 0600 私有临时文件写完后 no-clobber 发布，已有文件/链接/目录不覆盖，不自动建父目录，失败清理临时文件。Windows 仅在已有父目录中创建新文件，使用受保护的 DACL，仅向导出账户授予访问权限。写入前会检查文件是单链接普通文件且不是重解析点，写入前后均核验 ACL。缺少私有文件权限支持的平台以 `LBR-AGENT-013` 拒绝导出并记录审计。默认元数据和普通 transcript 读端仍可用。
 
 `ReasoningDecryptor` 对 Codex、Claude Code、OpenCode 均返回 `None`，`decrypt_capability=none`，密文保持 `encrypted_unavailable`。将来的 provider 官方显式授权 capability 必须核验 checkpoint/provider 范围；本卡不实现 decryptor，也不接触解密密钥。
 

@@ -50,9 +50,9 @@ use windows_sys::{
             FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
             FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
             FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-            FileDispositionInfo, FileDispositionInfoEx, GetFileAttributesW,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
+            FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetFileAttributesW,
             GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
             GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
             LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SYNCHRONIZE, SetFileAttributesW,
@@ -1298,9 +1298,11 @@ pub fn current_user_sid_string() -> io::Result<String> {
 
 fn private_descriptor() -> io::Result<LocalAllocation> {
     let sid = current_user_sid_string()?;
-    let sddl = wide(OsStr::new(&format!(
-        "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
-    )))?;
+    descriptor_from_sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"))
+}
+
+fn descriptor_from_sddl(sddl: &str) -> io::Result<LocalAllocation> {
+    let sddl = wide(OsStr::new(sddl))?;
     // SAFETY: the SDDL string stays live through the conversion, which returns
     // one owned descriptor.
     unsafe {
@@ -1348,7 +1350,10 @@ pub fn create_private_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
 /// points, and verifies its final handle is a single-link regular disk file
 /// with an owner-only protected DACL before returning it.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
-    let descriptor = private_descriptor()?;
+    // Exported bytes belong only to the caller. The storage descriptor also
+    // grants SYSTEM access, which is appropriate for internal storage only.
+    let sid = current_user_sid_string()?;
+    let descriptor = descriptor_from_sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"))?;
     let attrs = security_attributes(&descriptor);
     let wide_path = wide(path.as_os_str())?;
     // SAFETY: `wide_path` and `descriptor` remain live throughout CreateFileW.
@@ -1380,7 +1385,7 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
                 "private output must be a single-link regular disk file without reparse points",
             ));
         }
-        validate_private(&file)
+        validate_owner_only(&file)
     });
     if let Err(error) = validated {
         drop(file);
@@ -1509,6 +1514,16 @@ unsafe fn for_each_allowed_ace(
 /// Refuse unprotected, foreign-owned or broadly readable key material. SYSTEM
 /// is the sole additional principal allowed by our creation descriptor.
 pub fn validate_private(file: &File) -> io::Result<()> {
+    validate_private_acl(file, true)
+}
+
+/// Require a protected export ACL granting access only to the current owner.
+/// LocalSystem qualifies only when it is itself the exporting account.
+pub fn validate_owner_only(file: &File) -> io::Result<()> {
+    validate_private_acl(file, false)
+}
+
+fn validate_private_acl(file: &File, allow_system: bool) -> io::Result<()> {
     let user = current_user()?;
     // SAFETY: the security API returns one owned descriptor; all SID/ACL pointers
     // remain within it until validation completes. GetAce checks each ACE index.
@@ -1548,16 +1563,29 @@ pub fn validate_private(file: &File) -> io::Result<()> {
                 "capture key must have an owner-only Windows ACL; run libra agent doctor",
             ));
         }
+        let mut owner_read = false;
         for_each_allowed_ace(acl, |allowed| {
             let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-            if EqualSid(sid, user.User.Sid) == 0 && IsWellKnownSid(sid, WinLocalSystemSid) == 0 {
+            if EqualSid(sid, user.User.Sid) != 0 {
+                owner_read |= allowed.Mask & FILE_READ_DATA != 0;
+            } else if !allow_system || IsWellKnownSid(sid, WinLocalSystemSid) == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "capture key grants access to another Windows user; use an owner-only ACL",
+                    if allow_system {
+                        "capture key grants access to another Windows user; use an owner-only ACL"
+                    } else {
+                        "private export grants access to another Windows account; use an owner-only ACL"
+                    },
                 ));
             }
             Ok(())
         })?;
+        if !allow_system && !owner_read {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private export requires a Windows ACL granting read access to its owner",
+            ));
+        }
     }
     Ok(())
 }
@@ -1933,7 +1961,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("reasoning-export.bin");
         let mut file = create_private_file(&path).expect("create private output");
-        validate_private(&file).expect("new file has protected owner-only ACL");
+        validate_owner_only(&file).expect("new file has protected owner-only ACL");
         let info = information(&file).expect("inspect private output");
         assert_eq!(info.nNumberOfLinks, 1);
         assert_eq!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
@@ -1954,6 +1982,13 @@ mod tests {
         std::fs::write(path.join("inherited"), b"secret").unwrap();
         let directory = open_tree(&path).unwrap();
         validate_private(&directory).unwrap();
+        if current_user_sid_string().unwrap() != "S-1-5-18" {
+            // The storage ACL also allows SYSTEM. It must fail export validation.
+            assert_eq!(
+                validate_owner_only(&directory).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
         let file = open_at(&directory, OsStr::new("inherited"), false).unwrap();
         assert!(
             validate_private(&file)
