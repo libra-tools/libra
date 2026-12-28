@@ -84,8 +84,8 @@ pub enum RestoreError {
     ReadWorktree,
     #[error("invalid path encoding")]
     InvalidPathEncoding,
-    #[error("failed to write worktree file")]
-    WriteWorktree,
+    #[error("failed to write worktree file: {0}")]
+    WriteWorktree(String),
     #[error(
         "Updating the following directories would lose untracked files in them:\n\t{0}\n\nrefusing to replace non-empty worktree directory '{0}'"
     )]
@@ -150,6 +150,14 @@ const fn stage_side(stage: u8) -> &'static str {
 }
 
 impl RestoreError {
+    fn write_worktree(detail: impl Into<String>) -> Self {
+        Self::WriteWorktree(detail.into())
+    }
+
+    fn write_worktree_io(path: &Path, action: &str, err: impl std::fmt::Display) -> Self {
+        Self::WriteWorktree(format!("{action} '{}': {err}", path.display()))
+    }
+
     fn stable_code(&self) -> StableErrorCode {
         match self {
             Self::ResolveSource => StableErrorCode::CliInvalidTarget,
@@ -159,7 +167,7 @@ impl RestoreError {
             Self::ReadObject => StableErrorCode::IoReadFailed,
             Self::ReadWorktree => StableErrorCode::IoReadFailed,
             Self::InvalidPathEncoding => StableErrorCode::CliInvalidArguments,
-            Self::WriteWorktree => StableErrorCode::IoWriteFailed,
+            Self::WriteWorktree(_) => StableErrorCode::IoWriteFailed,
             Self::NonEmptyWorktreeDirectory(_) | Self::SubmodulePathNotOwned(_) => {
                 StableErrorCode::ConflictOperationBlocked
             }
@@ -1016,17 +1024,26 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             match &applied.bytes {
                 None => {
                     if abs.exists() {
-                        crate::utils::atomic_write::remove_file_allow_readonly(&abs)
-                            .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                        crate::utils::atomic_write::remove_file_allow_readonly(&abs).map_err(
+                            |err| {
+                                CliError::from(RestoreError::write_worktree_io(&abs, "remove", err))
+                            },
+                        )?;
                     }
                 }
                 Some(bytes) => {
                     if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                        fs::create_dir_all(parent).map_err(|err| {
+                            CliError::from(RestoreError::write_worktree_io(
+                                parent,
+                                "create directory",
+                                err,
+                            ))
+                        })?;
                     }
-                    fs::write(&abs, bytes)
-                        .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                    fs::write(&abs, bytes).map_err(|err| {
+                        CliError::from(RestoreError::write_worktree_io(&abs, "write", err))
+                    })?;
                 }
             }
         }
@@ -1731,6 +1748,21 @@ struct PreparedParallelBlob {
     pinned: PinnedRestoreParent,
 }
 
+struct ParallelBlobSpec {
+    path_wd: PathBuf,
+    path_abs: PathBuf,
+    target_hash: ObjectHash,
+    executable: bool,
+}
+
+struct PreparedParallelWork {
+    path_wd: PathBuf,
+    path_abs: PathBuf,
+    expected_disk_hash: ObjectHash,
+    executable: bool,
+    data: Vec<u8>,
+}
+
 enum SerialRestoreWork {
     Standard {
         path_wd: PathBuf,
@@ -1758,7 +1790,11 @@ fn write_regular_blob_prepared(
                     == target_path.replace('\\', "/")
         })
     {
-        return Err(RestoreError::WriteWorktree);
+        return Err(RestoreError::write_worktree_io(
+            &item.path_wd,
+            "write",
+            "LIBRA_TEST_RESTORE_FAIL_PATH failpoint",
+        ));
     }
 
     #[cfg(unix)]
@@ -1766,13 +1802,17 @@ fn write_regular_blob_prepared(
         #[cfg(not(test))]
         let _ = &item.path_abs;
         let mut writer = PinnedWorktreeFileWriter::create(&item.pinned, item.executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "create", err))?;
         writer
             .write_all(&item.data)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "flush", err))?;
         let snapshot = writer.metadata().ok();
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "publish", err))?;
         #[cfg(test)]
         run_restore_race_hook("published", &item.path_abs);
         let stable = snapshot.and_then(|before| {
@@ -1785,13 +1825,17 @@ fn write_regular_blob_prepared(
     {
         let _ = item.pinned;
         let mut writer = WorktreeFileWriter::create(&item.path_abs, item.executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "create", err))?;
         writer
             .write_all(&item.data)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "flush", err))?;
         let snapshot = fs::symlink_metadata(writer.temp_path()).ok();
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(&item.path_wd, "publish", err))?;
         #[cfg(test)]
         run_restore_race_hook("published", &item.path_abs);
         let stable = snapshot.and_then(|before| {
@@ -1802,12 +1846,31 @@ fn write_regular_blob_prepared(
     }
 }
 
+fn write_regular_blob_parallel(
+    workdir: &Path,
+    item: PreparedParallelWork,
+) -> Result<(PathBuf, String, Option<fs::Metadata>), RestoreError> {
+    // Re-pin the parent directory per file inside the worker (`force=false`) so
+    // any concurrent symlink swap after the serialized pre-pass still fails
+    // closed, and the directory descriptor drops immediately on return.
+    let pinned = prepare_worktree_ancestors_for_write(workdir, &item.path_wd, false)?;
+    write_regular_blob_prepared(PreparedParallelBlob {
+        path_wd: item.path_wd,
+        path_abs: item.path_abs,
+        expected_disk_hash: item.expected_disk_hash,
+        executable: item.executable,
+        data: item.data,
+        pinned,
+    })
+}
+
 fn blob_hash_bytes(bytes: &[u8]) -> Result<ObjectHash, RestoreError> {
     let kind = git_internal::hash::get_hash_kind();
     let mut hash = git_internal::utils::HashAlgorithm::new_for_kind(kind);
     hash.update(format!("blob {}\0", bytes.len()).as_bytes());
     hash.update(bytes);
-    ObjectHash::from_bytes_for_kind(kind, &hash.finalize()).map_err(|_| RestoreError::WriteWorktree)
+    ObjectHash::from_bytes_for_kind(kind, &hash.finalize())
+        .map_err(|err| RestoreError::write_worktree(format!("hash smudged blob content: {err}")))
 }
 
 /// Convert stored blob bytes to the worktree representation before writing.
@@ -1826,7 +1889,9 @@ fn prepare_restore_content(
         bytes,
         crate::utils::worktree_conversion::current_eol_config(),
     )
-    .map_err(|_| RestoreError::WriteWorktree)?;
+    .map_err(|err| {
+        RestoreError::write_worktree_io(relative, "apply line-ending conversion", err)
+    })?;
     let expected_disk_hash = if smudged.len() == original_len {
         target_hash
     } else {
@@ -1849,17 +1914,21 @@ fn write_filtered_bytes_to_worktree(
         data.to_vec(),
         crate::utils::worktree_conversion::current_eol_config(),
     )
-    .map_err(|_| RestoreError::WriteWorktree)?;
+    .map_err(|err| RestoreError::write_worktree_io(path_wd, "apply line-ending conversion", err))?;
     #[cfg(unix)]
     {
-        remove_existing_directory_for_restore_pinned(&pinned, force)?;
+        remove_existing_directory_for_restore_pinned(&pinned, path_wd, force)?;
         let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "create", err))?;
         writer
             .write_all(&smudged)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "flush", err))?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "publish", err))?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -1868,12 +1937,16 @@ fn write_filtered_bytes_to_worktree(
         let path_abs = workdir.join(path_wd);
         remove_existing_directory_for_restore(workdir, path_wd, force)?;
         let mut writer = WorktreeFileWriter::create(&path_abs, executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "create", err))?;
         writer
             .write_all(&smudged)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "flush", err))?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(path_wd, "publish", err))?;
         Ok(())
     }
 }
@@ -1964,10 +2037,13 @@ async fn restore_worktree_tracked(
     }
 
     // Phase 2: classify and materialize creations and updates from `target_map`.
-    // - Eligible independent regular leaf blobs can run through the parallel
-    //   checkout worker pool (`CSR2-07` / `CSR2-08`) after a serialized
-    //   ancestor-preparation pre-pass unlinks any blocking file/symlink and
-    //   pins each parent directory descriptor with `O_NOFOLLOW`.
+    // - When `checkout.workers <= 1` (the default), eligible regular blobs
+    //   stream one at a time directly to disk so open directory descriptors and
+    //   loaded blob buffers remain strictly O(1).
+    // - When `checkout.workers > 1`, eligible paths are collected lightly
+    //   (metadata only, no buffered blob data or retained `OwnedFd` handles),
+    //   ancestors are prepared once serially (`CSR2-07` / `CSR2-08`), and a
+    //   bounded worker pool streams blobs without exhausting `RLIMIT_NOFILE`.
     // - Symlinks, gitlinks, LFS pointers, existing-directory replacements, and
     //   `filter.<driver>.process` entries (`CSR2-06`) execute in the serialized
     //   pass (followed by delayed checkout drain + `Filtering content` progress).
@@ -1978,15 +2054,45 @@ async fn restore_worktree_tracked(
     };
     let mut filter_pool = crate::internal::filter_process::FilterCheckoutPool::new(workdir.clone());
 
-    struct RawParallelCandidate {
-        path_wd: PathBuf,
-        path_abs: PathBuf,
-        target_hash: ObjectHash,
-        executable: bool,
-        data: Vec<u8>,
-    }
+    let decoded_sizes: HashMap<ObjectHash, u64> = if parallel_cfg.workers > 1 {
+        let mut needed: Vec<ObjectHash> = Vec::new();
+        let mut seen: HashSet<ObjectHash> = HashSet::new();
+        for path_wd in &file_paths {
+            if preserve_paths.contains(path_wd) {
+                continue;
+            }
+            let Some(target) = target_map.get(path_wd) else {
+                continue;
+            };
+            if matches!(
+                target.mode,
+                Some(TreeItemMode::Commit) | Some(TreeItemMode::Link)
+            ) {
+                continue;
+            }
+            let resolved = crate::command::replace::resolve(target.hash);
+            if seen.insert(resolved) {
+                needed.push(resolved);
+            }
+        }
+        if needed.is_empty() {
+            HashMap::new()
+        } else if let Ok(storage) = util::try_objects_storage()
+            && let Ok(sizes) = storage.decoded_object_sizes(&needed)
+        {
+            needed
+                .into_iter()
+                .zip(sizes)
+                .filter_map(|(hash, size)| size.map(|len| (hash, len)))
+                .collect()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
 
-    let mut parallel_candidates: Vec<RawParallelCandidate> = Vec::new();
+    let mut parallel_candidates: Vec<ParallelBlobSpec> = Vec::new();
     let mut serial_work: Vec<SerialRestoreWork> = Vec::new();
 
     for path_wd in &file_paths {
@@ -2046,8 +2152,29 @@ async fn restore_worktree_tracked(
             continue;
         }
 
-        let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
-        if lfs::parse_pointer_data(&blob.data).is_some() {
+        let mut loaded_blob: Option<Blob> = None;
+        let is_lfs_pointer = if parallel_cfg.workers > 1 {
+            let resolved = crate::command::replace::resolve(target.hash);
+            if decoded_sizes
+                .get(&resolved)
+                .is_some_and(|&size| size > lfs::LFS_POINTER_MAX_SIZE as u64)
+            {
+                false
+            } else {
+                let blob =
+                    load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+                let is_lfs = lfs::parse_pointer_data(&blob.data).is_some();
+                loaded_blob = Some(blob);
+                is_lfs
+            }
+        } else {
+            let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+            let is_lfs = lfs::parse_pointer_data(&blob.data).is_some();
+            loaded_blob = Some(blob);
+            is_lfs
+        };
+
+        if is_lfs_pointer {
             serial_work.push(SerialRestoreWork::Standard {
                 path_wd: path_wd.clone(),
                 target: *target,
@@ -2067,6 +2194,10 @@ async fn restore_worktree_tracked(
                 .map_err(|err| RestoreError::Storage(err.to_string()))?
                 .is_some()
         {
+            let blob = match loaded_blob {
+                Some(blob) => blob,
+                None => load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?,
+            };
             let posix_path = util::path_to_string(path_wd);
             serial_work.push(SerialRestoreWork::Filtered {
                 path_wd: path_wd.clone(),
@@ -2093,37 +2224,40 @@ async fn restore_worktree_tracked(
             continue;
         }
 
-        parallel_candidates.push(RawParallelCandidate {
+        if parallel_cfg.workers <= 1 {
+            let blob = match loaded_blob {
+                Some(blob) => blob,
+                None => load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?,
+            };
+            let pinned = prepare_worktree_ancestors_for_write(&workdir, path_wd, force)?;
+            let (data, expected_disk_hash) =
+                prepare_restore_content(&workdir, path_wd, blob.data, target.hash)?;
+            let (restored_path, display, stable) =
+                write_regular_blob_prepared(PreparedParallelBlob {
+                    path_wd: path_wd.clone(),
+                    path_abs,
+                    expected_disk_hash,
+                    executable,
+                    data,
+                    pinned,
+                })?;
+            if let Some(meta) = stable {
+                stat_snapshots.insert(restored_path, meta);
+            }
+            restored.push(display);
+            continue;
+        }
+
+        parallel_candidates.push(ParallelBlobSpec {
             path_wd: path_wd.clone(),
             path_abs,
             target_hash: target.hash,
             executable,
-            data: blob.data,
-        });
-    }
-
-    // Serialized ancestor-preparation pre-pass (`CSR2-07`, `CSR2-08`):
-    // Unlink any blocking leading file or leading-directory symlink ONCE
-    // without touching symlink targets, create real parent directories, and
-    // pin each leaf's parent directory descriptor before parallel writes start.
-    let mut prepared_parallel: Vec<PreparedParallelBlob> =
-        Vec::with_capacity(parallel_candidates.len());
-    for cand in parallel_candidates {
-        let pinned = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
-        let (data, expected_disk_hash) =
-            prepare_restore_content(&workdir, &cand.path_wd, cand.data, cand.target_hash)?;
-        prepared_parallel.push(PreparedParallelBlob {
-            path_wd: cand.path_wd,
-            path_abs: cand.path_abs,
-            expected_disk_hash,
-            executable: cand.executable,
-            data,
-            pinned,
         });
     }
 
     // Parallel checkout worker pool dispatch (`CSR2-07` / `CSR2-08`):
-    let eligible_count = prepared_parallel.len();
+    let eligible_count = parallel_candidates.len();
     let worker_count = if parallel_cfg.workers > 1
         && eligible_count >= 2
         && eligible_count >= parallel_cfg.threshold_for_parallelism
@@ -2134,11 +2268,19 @@ async fn restore_worktree_tracked(
     };
 
     if worker_count > 0 {
-        // Partition prepared leaf writes evenly across `worker_count` workers.
-        let mut buckets: Vec<Vec<PreparedParallelBlob>> =
-            (0..worker_count).map(|_| Vec::new()).collect();
-        for (idx, item) in prepared_parallel.into_iter().enumerate() {
-            buckets[idx % worker_count].push(item);
+        // Serialized ancestor-preparation pre-pass (`CSR2-07`, `CSR2-08`):
+        // Unlink any blocking leading file or leading-directory symlink ONCE
+        // without touching symlink targets and ensure real parent directories
+        // exist before parallel writes start, dropping each parent fd immediately.
+        let mut prepared_parents: HashSet<PathBuf> = HashSet::new();
+        for cand in &parallel_candidates {
+            let (parents, _leaf) = parse_worktree_rel_components(&cand.path_wd)?;
+            if !parents.is_empty() {
+                let parent_rel: PathBuf = parents.iter().collect();
+                if prepared_parents.insert(parent_rel) {
+                    let _ = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
+                }
+            }
         }
 
         // Emit `GIT_TRACE2_EVENT` `child_start` on the main task before spawning
@@ -2150,32 +2292,108 @@ async fn restore_worktree_tracked(
             ]));
         }
 
+        let channel_cap = (worker_count * 2).clamp(2, 32);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PreparedParallelWork>(channel_cap);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workdir_ref = &workdir;
+
         type ParallelWorkerResult =
             Result<(Vec<String>, HashMap<PathBuf, fs::Metadata>), RestoreError>;
-        let worker_results: Vec<ParallelWorkerResult> = std::thread::scope(|scope| {
-            let mut join_handles = Vec::with_capacity(worker_count);
-            for bucket in buckets {
-                join_handles.push(scope.spawn(move || {
-                    let mut local_restored = Vec::with_capacity(bucket.len());
-                    let mut local_snapshots = HashMap::new();
-                    for item in bucket {
-                        let (path_wd, display, stable) = write_regular_blob_prepared(item)?;
-                        if let Some(meta) = stable {
-                            local_snapshots.insert(path_wd, meta);
+        let (worker_results, producer_err): (Vec<ParallelWorkerResult>, Option<RestoreError>) =
+            std::thread::scope(|scope| {
+                let mut join_handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let rx = std::sync::Arc::clone(&rx);
+                    let stop = std::sync::Arc::clone(&stop);
+                    join_handles.push(scope.spawn(move || {
+                        let mut local_restored = Vec::new();
+                        let mut local_snapshots = HashMap::new();
+                        loop {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let item = {
+                                let guard = rx.lock().map_err(|_| {
+                                    RestoreError::write_worktree(
+                                        "parallel checkout worker queue lock poisoned",
+                                    )
+                                })?;
+                                guard.recv()
+                            };
+                            let Ok(item) = item else {
+                                break;
+                            };
+                            match write_regular_blob_parallel(workdir_ref, item) {
+                                Ok((path_wd, display, stable)) => {
+                                    if let Some(meta) = stable {
+                                        local_snapshots.insert(path_wd, meta);
+                                    }
+                                    local_restored.push(display);
+                                }
+                                Err(err) => {
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return Err(err);
+                                }
+                            }
                         }
-                        local_restored.push(display);
+                        Ok((local_restored, local_snapshots))
+                    }));
+                }
+                drop(rx);
+
+                let mut producer_err: Option<RestoreError> = None;
+                for cand in parallel_candidates {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
                     }
-                    Ok((local_restored, local_snapshots))
-                }));
-            }
-            join_handles
-                .into_iter()
-                .map(|jh| match jh.join() {
-                    Ok(res) => res,
-                    Err(_) => Err(RestoreError::WriteWorktree),
-                })
-                .collect()
-        });
+                    let blob = match load_object::<Blob>(&cand.target_hash) {
+                        Ok(blob) => blob,
+                        Err(_) => {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            producer_err = Some(RestoreError::ReadObject);
+                            break;
+                        }
+                    };
+                    let (data, expected_disk_hash) = match prepare_restore_content(
+                        workdir_ref,
+                        &cand.path_wd,
+                        blob.data,
+                        cand.target_hash,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(err) => {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            producer_err = Some(err);
+                            break;
+                        }
+                    };
+                    if tx
+                        .send(PreparedParallelWork {
+                            path_wd: cand.path_wd,
+                            path_abs: cand.path_abs,
+                            expected_disk_hash,
+                            executable: cand.executable,
+                            data,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drop(tx);
+
+                let results = join_handles
+                    .into_iter()
+                    .map(|jh| match jh.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(RestoreError::write_worktree(
+                            "parallel checkout worker thread panicked",
+                        )),
+                    })
+                    .collect();
+                (results, producer_err)
+            });
 
         let mut first_err: Option<RestoreError> = None;
         for (res, handle) in worker_results.into_iter().zip(trace_handles) {
@@ -2197,13 +2415,25 @@ async fn restore_worktree_tracked(
                 }
             }
         }
-        if let Some(err) = first_err {
+        if let Some(err) = first_err.or(producer_err) {
             let _ = filter_pool.shutdown_all();
             return Err(err);
         }
     } else {
-        for item in prepared_parallel {
-            let (path_wd, display, stable) = write_regular_blob_prepared(item)?;
+        for cand in parallel_candidates {
+            let blob =
+                load_object::<Blob>(&cand.target_hash).map_err(|_| RestoreError::ReadObject)?;
+            let pinned = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
+            let (data, expected_disk_hash) =
+                prepare_restore_content(&workdir, &cand.path_wd, blob.data, cand.target_hash)?;
+            let (path_wd, display, stable) = write_regular_blob_prepared(PreparedParallelBlob {
+                path_wd: cand.path_wd,
+                path_abs: cand.path_abs,
+                expected_disk_hash,
+                executable: cand.executable,
+                data,
+                pinned,
+            })?;
             if let Some(meta) = stable {
                 stat_snapshots.insert(path_wd, meta);
             }
@@ -2555,7 +2785,8 @@ fn restore_index_tracked(
         }
     }
 
-    crate::utils::index_tx::publish(&index, &idx_file).map_err(|_| RestoreError::WriteWorktree)?;
+    crate::utils::index_tx::publish(&index, &idx_file)
+        .map_err(|err| RestoreError::write_worktree_io(&idx_file, "publish index", err))?;
 
     Ok((restored, deleted))
 }
@@ -3620,7 +3851,7 @@ async fn restore_conflict_merge(
             &index_path,
             &remaining_undo,
         )
-        .map_err(|_| RestoreError::WriteWorktree)?;
+        .map_err(|err| RestoreError::write_worktree_io(&index_path, "publish index", err))?;
 
         // When no unconsumed records remain, unlink the empty journal file.
         // An unlink failure warns on stderr without rolling back the completed
@@ -3695,7 +3926,10 @@ fn parse_worktree_rel_components(
             Component::CurDir => {}
             Component::Normal(part) => components.push(part.to_os_string()),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(RestoreError::WriteWorktree);
+                return Err(RestoreError::write_worktree(format!(
+                    "invalid non-relative worktree path '{}'",
+                    path.display()
+                )));
             }
         }
     }
@@ -3704,9 +3938,14 @@ fn parse_worktree_rel_components(
             .to_string_lossy()
             .eq_ignore_ascii_case(util::ROOT_DIR)
     {
-        return Err(RestoreError::WriteWorktree);
+        return Err(RestoreError::write_worktree(format!(
+            "refusing to write protected metadata path '{}'",
+            path.display()
+        )));
     }
-    let leaf = components.pop().ok_or(RestoreError::WriteWorktree)?;
+    let leaf = components.pop().ok_or_else(|| {
+        RestoreError::write_worktree(format!("missing leaf component in '{}'", path.display()))
+    })?;
     Ok((components, leaf))
 }
 
@@ -3731,7 +3970,11 @@ fn preflight_conflict_merge_worktree(
                 Err(_) => {
                     // Reject symlinked, non-directory, or unreadable ancestors fail-closed
                     // before mutating the index or resolve-undo journal.
-                    return Err(RestoreError::WriteWorktree);
+                    return Err(RestoreError::write_worktree(format!(
+                        "refusing to traverse non-directory or symlinked ancestor '{}' for '{}'",
+                        parent.to_string_lossy(),
+                        path.display()
+                    )));
                 }
             }
         }
@@ -3781,7 +4024,9 @@ fn write_worktree_blob_beneath(
         content.to_vec(),
         crate::utils::worktree_conversion::current_eol_config(),
     )
-    .map_err(|_| RestoreError::WriteWorktree)?;
+    .map_err(|err| {
+        RestoreError::write_worktree_io(rel_path, "apply line-ending conversion", err)
+    })?;
     let content = smudged.as_slice();
 
     #[cfg(unix)]
@@ -3819,23 +4064,36 @@ fn write_worktree_blob_beneath(
             .map_err(|_| RestoreError::ReadWorktree)?;
 
         for parent in &parents {
-            let c_parent =
-                CString::new(parent.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+            let c_parent = CString::new(parent.as_bytes()).map_err(|err| {
+                RestoreError::write_worktree_io(
+                    Path::new(parent),
+                    "encode parent directory name",
+                    err,
+                )
+            })?;
             // SAFETY: `current_dir` is a valid open directory fd and `c_parent` is a
             // single NUL-terminated component name. `mkdirat` does not follow symlinks.
             let mk_rc = unsafe { libc::mkdirat(current_dir.as_raw_fd(), c_parent.as_ptr(), 0o777) };
             if mk_rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(RestoreError::WriteWorktree);
+                    return Err(RestoreError::write_worktree_io(
+                        Path::new(parent),
+                        "create parent directory",
+                        err,
+                    ));
                 }
             }
             // Pin the directory via no-follow beneath open: rejects symlinks and non-dirs.
             current_dir = crate::utils::beneath::open_beneath(&current_dir, Path::new(parent))
-                .map_err(|_| RestoreError::WriteWorktree)?;
+                .map_err(|err| {
+                    RestoreError::write_worktree_io(Path::new(parent), "open parent directory", err)
+                })?;
         }
 
-        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|err| {
+            RestoreError::write_worktree_io(rel_path, "encode leaf file name", err)
+        })?;
         match crate::utils::beneath::lstat_beneath(&current_dir, Path::new(&leaf)) {
             Ok(meta) if meta.is_dir && !meta.is_symlink => {
                 // SAFETY: `current_dir` is a verified pinned directory fd and `c_leaf`
@@ -3851,7 +4109,11 @@ fn write_worktree_blob_beneath(
                         ));
                     }
                     if err.kind() != io::ErrorKind::NotFound {
-                        return Err(RestoreError::WriteWorktree);
+                        return Err(RestoreError::write_worktree_io(
+                            rel_path,
+                            "remove empty directory",
+                            err,
+                        ));
                     }
                 }
             }
@@ -3866,7 +4128,9 @@ fn write_worktree_blob_beneath(
         for _ in 0..64 {
             let seq = RESTORE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!(".libra-restore-tmp-{pid}-{seq}");
-            let c_tmp = CString::new(tmp_name).map_err(|_| RestoreError::WriteWorktree)?;
+            let c_tmp = CString::new(tmp_name).map_err(|err| {
+                RestoreError::write_worktree_io(rel_path, "encode temporary file name", err)
+            })?;
             // SAFETY: `current_dir` is a verified pinned directory fd, `c_tmp` is a
             // valid single-component CString, and `O_CREAT | O_EXCL | O_NOFOLLOW`
             // creates a fresh regular file strictly inside `current_dir`.
@@ -3890,10 +4154,20 @@ fn write_worktree_blob_beneath(
             }
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(RestoreError::WriteWorktree);
+                return Err(RestoreError::write_worktree_io(
+                    rel_path,
+                    "create temporary file",
+                    err,
+                ));
             }
         }
-        let (mut tmp_file, c_tmp) = created.ok_or(RestoreError::WriteWorktree)?;
+        let (mut tmp_file, c_tmp) = created.ok_or_else(|| {
+            RestoreError::write_worktree_io(
+                rel_path,
+                "allocate temporary file",
+                "too many name collisions",
+            )
+        })?;
         let mut guard = TempFileInDirGuard {
             dir_fd: current_dir.as_raw_fd(),
             name: c_tmp,
@@ -3902,7 +4176,7 @@ fn write_worktree_blob_beneath(
         tmp_file
             .write_all(content)
             .and_then(|()| tmp_file.flush())
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(rel_path, "write", err))?;
         drop(tmp_file);
 
         // SAFETY: both `guard.name` and `c_leaf` are single-component CStrings
@@ -3917,7 +4191,8 @@ fn write_worktree_blob_beneath(
             )
         };
         if rename_rc != 0 {
-            return Err(RestoreError::WriteWorktree);
+            let err = io::Error::last_os_error();
+            return Err(RestoreError::write_worktree_io(rel_path, "publish", err));
         }
         guard.armed = false;
         Ok(())
@@ -3936,7 +4211,7 @@ fn write_worktree_blob_beneath(
             if err.kind() == io::ErrorKind::DirectoryNotEmpty {
                 RestoreError::NonEmptyWorktreeDirectory(rel_path.display().to_string())
             } else {
-                RestoreError::WriteWorktree
+                RestoreError::write_worktree_io(rel_path, "write", err)
             }
         })
     }
@@ -3944,7 +4219,11 @@ fn write_worktree_blob_beneath(
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (workdir, workdir_root, parents, leaf, content, executable);
-        Err(RestoreError::WriteWorktree)
+        Err(RestoreError::write_worktree_io(
+            rel_path,
+            "write",
+            "unsupported platform",
+        ))
     }
 }
 
@@ -4265,12 +4544,14 @@ fn open_downloaded_temp_regular_file(path: &Path) -> io::Result<fs::File> {
 #[cfg(unix)]
 struct RestoreRegularWriteTarget<'a> {
     parent: &'a PinnedRestoreParent,
+    path_wd: &'a Path,
     #[cfg(test)]
     path_abs: &'a Path,
 }
 
 #[cfg(not(unix))]
 struct RestoreRegularWriteTarget<'a> {
+    path_wd: &'a Path,
     path_abs: &'a Path,
 }
 
@@ -4283,13 +4564,17 @@ fn write_restore_regular_bytes(
     #[cfg(unix)]
     {
         let mut writer = PinnedWorktreeFileWriter::create(target.parent, executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "create", err))?;
         writer
             .write_all(bytes)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "flush", err))?;
         let snapshot = writer.metadata().ok();
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "publish", err))?;
         #[cfg(test)]
         run_restore_race_hook("published", target.path_abs);
         Ok(snapshot.and_then(|before| {
@@ -4299,13 +4584,17 @@ fn write_restore_regular_bytes(
     #[cfg(not(unix))]
     {
         let mut writer = WorktreeFileWriter::create(target.path_abs, executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "create", err))?;
         writer
             .write_all(bytes)
-            .map_err(|_| RestoreError::WriteWorktree)?;
-        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "write", err))?;
+        writer
+            .flush()
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "flush", err))?;
         let snapshot = fs::symlink_metadata(writer.temp_path()).ok();
-        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .finish()
+            .map_err(|err| RestoreError::write_worktree_io(target.path_wd, "publish", err))?;
         #[cfg(test)]
         run_restore_race_hook("published", target.path_abs);
         Ok(snapshot
@@ -4325,7 +4614,11 @@ async fn restore_target_to_file_typed(
             util::path_to_string(path).replace('\\', "/") == target_path.replace('\\', "/")
         })
     {
-        return Err(RestoreError::WriteWorktree);
+        return Err(RestoreError::write_worktree_io(
+            path,
+            "write",
+            "LIBRA_TEST_RESTORE_FAIL_PATH failpoint",
+        ));
     }
 
     let workdir = match destination_root {
@@ -4392,8 +4685,15 @@ async fn restore_target_to_file_typed(
                     let rc = unsafe {
                         libc::unlinkat(pinned.parent_fd.as_raw_fd(), pinned.leaf_c.as_ptr(), 0)
                     };
-                    if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-                        return Err(RestoreError::WriteWorktree);
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(RestoreError::write_worktree_io(
+                                path,
+                                "remove blocking path",
+                                err,
+                            ));
+                        }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -4408,12 +4708,25 @@ async fn restore_target_to_file_typed(
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::AlreadyExists {
                     let st = unix_fstatat_nofollow(pinned.parent_fd.as_raw_fd(), &pinned.leaf_c)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
+                        .map_err(|stat_err| {
+                            RestoreError::write_worktree_io(
+                                path,
+                                "stat gitlink directory",
+                                stat_err,
+                            )
+                        })?;
                     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-                        return Err(RestoreError::WriteWorktree);
+                        return Err(RestoreError::write_worktree(format!(
+                            "gitlink target '{}' exists as a non-directory",
+                            path.display()
+                        )));
                     }
                 } else {
-                    return Err(RestoreError::WriteWorktree);
+                    return Err(RestoreError::write_worktree_io(
+                        path,
+                        "create gitlink directory",
+                        err,
+                    ));
                 }
             }
             return Ok(None);
@@ -4425,12 +4738,15 @@ async fn restore_target_to_file_typed(
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     return Ok(None);
                 }
-                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&path_abs)
-                    .map_err(|_| RestoreError::WriteWorktree)?,
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&path_abs).map_err(
+                    |err| RestoreError::write_worktree_io(path, "remove blocking path", err),
+                )?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(RestoreError::ReadWorktree),
             }
-            fs::create_dir_all(&path_abs).map_err(|_| RestoreError::WriteWorktree)?;
+            fs::create_dir_all(&path_abs).map_err(|err| {
+                RestoreError::write_worktree_io(path, "create gitlink directory", err)
+            })?;
             return Ok(None);
         }
     }
@@ -4442,18 +4758,20 @@ async fn restore_target_to_file_typed(
     };
 
     #[cfg(unix)]
-    remove_existing_directory_for_restore_pinned(&pinned, force)?;
+    remove_existing_directory_for_restore_pinned(&pinned, path, force)?;
     #[cfg(not(unix))]
     remove_existing_directory_for_restore(&workdir, path, force)?;
 
     #[cfg(unix)]
     let regular_write_target = RestoreRegularWriteTarget {
         parent: &pinned,
+        path_wd: path,
         #[cfg(test)]
         path_abs: &path_abs,
     };
     #[cfg(not(unix))]
     let regular_write_target = RestoreRegularWriteTarget {
+        path_wd: path,
         path_abs: &path_abs,
     };
 
@@ -4465,7 +4783,7 @@ async fn restore_target_to_file_typed(
             })?;
         if symlinks_enabled {
             #[cfg(unix)]
-            write_restore_symlink_pinned(&pinned, &blob.data)?;
+            write_restore_symlink_pinned(&pinned, path, &blob.data)?;
             #[cfg(not(unix))]
             write_restore_symlink(&path_abs, &blob.data)?;
             return Ok(None);
@@ -4481,25 +4799,33 @@ async fn restore_target_to_file_typed(
         PreparedRegularPayload::Lfs { oid, size } => {
             let lfs_obj_path = lfs::lfs_object_path(&oid);
             if lfs_obj_path.exists() {
-                let mut source =
-                    fs::File::open(&lfs_obj_path).map_err(|_| RestoreError::WriteWorktree)?;
+                let mut source = fs::File::open(&lfs_obj_path).map_err(|err| {
+                    RestoreError::write_worktree_io(&lfs_obj_path, "open LFS object", err)
+                })?;
                 #[cfg(unix)]
                 {
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
-                    io::copy(&mut source, &mut writer).map_err(|_| RestoreError::WriteWorktree)?;
-                    writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+                        .map_err(|err| RestoreError::write_worktree_io(path, "create", err))?;
+                    io::copy(&mut source, &mut writer)
+                        .map_err(|err| RestoreError::write_worktree_io(path, "write", err))?;
+                    writer
+                        .finish()
+                        .map_err(|err| RestoreError::write_worktree_io(path, "publish", err))?;
                 }
                 #[cfg(not(unix))]
                 {
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
-                    io::copy(&mut source, &mut writer).map_err(|_| RestoreError::WriteWorktree)?;
-                    writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+                        .map_err(|err| RestoreError::write_worktree_io(path, "create", err))?;
+                    io::copy(&mut source, &mut writer)
+                        .map_err(|err| RestoreError::write_worktree_io(path, "write", err))?;
+                    writer
+                        .finish()
+                        .map_err(|err| RestoreError::write_worktree_io(path, "publish", err))?;
                 }
             } else {
-                let tmp_download = create_private_lfs_download_tempfile()
-                    .map_err(|_| RestoreError::WriteWorktree)?;
+                let tmp_download = create_private_lfs_download_tempfile().map_err(|err| {
+                    RestoreError::write_worktree_io(path, "create LFS temp file", err)
+                })?;
                 let tmp_download_path: &Path = tmp_download.as_ref();
                 LFSClient::get()
                     .await
@@ -4509,21 +4835,30 @@ async fn restore_target_to_file_typed(
                     .map_err(|_| RestoreError::LfsDownload)?;
                 #[cfg(unix)]
                 {
-                    let mut source = open_downloaded_temp_regular_file(tmp_download_path)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
+                    let mut source =
+                        open_downloaded_temp_regular_file(tmp_download_path).map_err(|err| {
+                            RestoreError::write_worktree_io(path, "open downloaded LFS file", err)
+                        })?;
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
-                    io::copy(&mut source, &mut writer).map_err(|_| RestoreError::WriteWorktree)?;
-                    writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+                        .map_err(|err| RestoreError::write_worktree_io(path, "create", err))?;
+                    io::copy(&mut source, &mut writer)
+                        .map_err(|err| RestoreError::write_worktree_io(path, "write", err))?;
+                    writer
+                        .finish()
+                        .map_err(|err| RestoreError::write_worktree_io(path, "publish", err))?;
                 }
                 #[cfg(not(unix))]
                 {
-                    let mut source = fs::File::open(tmp_download_path)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
+                    let mut source = fs::File::open(tmp_download_path).map_err(|err| {
+                        RestoreError::write_worktree_io(path, "open downloaded LFS file", err)
+                    })?;
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
-                    io::copy(&mut source, &mut writer).map_err(|_| RestoreError::WriteWorktree)?;
-                    writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+                        .map_err(|err| RestoreError::write_worktree_io(path, "create", err))?;
+                    io::copy(&mut source, &mut writer)
+                        .map_err(|err| RestoreError::write_worktree_io(path, "write", err))?;
+                    writer
+                        .finish()
+                        .map_err(|err| RestoreError::write_worktree_io(path, "publish", err))?;
                 }
             }
             // LFS payloads are external to the Git blob and must be re-hashed
@@ -4783,7 +5118,11 @@ fn preflight_worktree_directory_transitions(
                 if force || !targets.contains_key(path) || planned_deletions.contains(&blocking) {
                     continue;
                 }
-                return Err(RestoreError::WriteWorktree);
+                return Err(RestoreError::write_worktree(format!(
+                    "refusing to write '{}' beneath non-directory '{}'",
+                    path.display(),
+                    blocking.display()
+                )));
             }
             AncestorCheck::Symlink(blocking) => {
                 // Never follow a leading symlink (`CSR-11`/`CSR-14`). Under
@@ -4792,7 +5131,11 @@ fn preflight_worktree_directory_transitions(
                 if force || !targets.contains_key(path) || planned_deletions.contains(&blocking) {
                     continue;
                 }
-                return Err(RestoreError::WriteWorktree);
+                return Err(RestoreError::write_worktree(format!(
+                    "refusing to traverse symlink '{}' while writing '{}'",
+                    blocking.display(),
+                    path.display()
+                )));
             }
         }
 
@@ -4949,8 +5292,9 @@ fn prepare_worktree_ancestors_for_write(
             crate::utils::beneath::open_root(workdir).map_err(|_| RestoreError::ReadWorktree)?;
         let mut current_dir: OwnedFd = root_file.into();
         for parent in &parents {
-            let c_parent =
-                CString::new(parent.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+            let c_parent = CString::new(parent.as_bytes()).map_err(|err| {
+                RestoreError::write_worktree_io(rel_path, "encode parent directory name", err)
+            })?;
             match unix_fstatat_nofollow(current_dir.as_raw_fd(), &c_parent) {
                 Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {}
                 Ok(_) if force => {
@@ -4960,8 +5304,15 @@ fn prepare_worktree_ancestors_for_write(
                     // `c_parent` is a single NUL-terminated entry name.
                     let rc =
                         unsafe { libc::unlinkat(current_dir.as_raw_fd(), c_parent.as_ptr(), 0) };
-                    if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-                        return Err(RestoreError::WriteWorktree);
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(RestoreError::write_worktree_io(
+                                Path::new(parent),
+                                "unlink blocking entry",
+                                err,
+                            ));
+                        }
                     }
                     // SAFETY: same pinned directory fd and single entry name.
                     let mk =
@@ -4969,11 +5320,21 @@ fn prepare_worktree_ancestors_for_write(
                     if mk != 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() != io::ErrorKind::AlreadyExists {
-                            return Err(RestoreError::WriteWorktree);
+                            return Err(RestoreError::write_worktree_io(
+                                Path::new(parent),
+                                "create parent directory",
+                                err,
+                            ));
                         }
                     }
                 }
-                Ok(_) => return Err(RestoreError::WriteWorktree),
+                Ok(_) => {
+                    return Err(RestoreError::write_worktree(format!(
+                        "refusing to traverse non-directory or symlink parent '{}' while writing '{}'",
+                        parent.to_string_lossy(),
+                        rel_path.display()
+                    )));
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     // SAFETY: `current_dir` is a valid pinned directory fd and
                     // `c_parent` is a single NUL-terminated entry name.
@@ -4982,7 +5343,11 @@ fn prepare_worktree_ancestors_for_write(
                     if mk != 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() != io::ErrorKind::AlreadyExists {
-                            return Err(RestoreError::WriteWorktree);
+                            return Err(RestoreError::write_worktree_io(
+                                Path::new(parent),
+                                "create parent directory",
+                                err,
+                            ));
                         }
                     }
                 }
@@ -4999,12 +5364,19 @@ fn prepare_worktree_ancestors_for_write(
                 )
             };
             if next_raw < 0 {
-                return Err(RestoreError::WriteWorktree);
+                let err = io::Error::last_os_error();
+                return Err(RestoreError::write_worktree_io(
+                    Path::new(parent),
+                    "open parent directory",
+                    err,
+                ));
             }
             // SAFETY: `next_raw` is a newly opened no-follow directory descriptor.
             current_dir = unsafe { OwnedFd::from_raw_fd(next_raw) };
         }
-        let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+        let leaf_c = CString::new(leaf.as_bytes()).map_err(|err| {
+            RestoreError::write_worktree_io(rel_path, "encode leaf file name", err)
+        })?;
         Ok(PinnedRestoreParent {
             parent_fd: current_dir,
             leaf_c,
@@ -5020,13 +5392,24 @@ fn prepare_worktree_ancestors_for_write(
             match fs::symlink_metadata(&cursor) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
                 Ok(_) if force => {
-                    crate::utils::worktree_blob::remove_worktree_entry(&cursor)
-                        .map_err(|_| RestoreError::WriteWorktree)?;
-                    fs::create_dir(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&cursor).map_err(|err| {
+                        RestoreError::write_worktree_io(&cursor, "remove blocking entry", err)
+                    })?;
+                    fs::create_dir(&cursor).map_err(|err| {
+                        RestoreError::write_worktree_io(&cursor, "create parent directory", err)
+                    })?;
                 }
-                Ok(_) => return Err(RestoreError::WriteWorktree),
+                Ok(_) => {
+                    return Err(RestoreError::write_worktree(format!(
+                        "refusing to traverse non-directory or symlink parent '{}' while writing '{}'",
+                        cursor.display(),
+                        rel_path.display()
+                    )));
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
+                    fs::create_dir(&cursor).map_err(|err| {
+                        RestoreError::write_worktree_io(&cursor, "create parent directory", err)
+                    })?;
                 }
                 Err(_) => return Err(RestoreError::ReadWorktree),
             }
@@ -5078,7 +5461,9 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(_) => return Err(RestoreError::ReadWorktree),
         };
-        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|err| {
+            RestoreError::write_worktree_io(rel_path, "encode leaf file name", err)
+        })?;
         let flags = if meta.is_dir && !meta.is_symlink {
             libc::AT_REMOVEDIR
         } else {
@@ -5094,7 +5479,7 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
         if err.kind() == io::ErrorKind::NotFound {
             return Ok(false);
         }
-        Err(RestoreError::WriteWorktree)
+        Err(RestoreError::write_worktree_io(rel_path, "remove", err))
     }
 
     #[cfg(not(unix))]
@@ -5112,7 +5497,7 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
             Err(_) => return Err(RestoreError::ReadWorktree),
         };
         crate::utils::worktree_blob::remove_worktree_entry(&abs)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+            .map_err(|err| RestoreError::write_worktree_io(rel_path, "remove", err))?;
         Ok(true)
     }
 }
@@ -5123,6 +5508,7 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
 #[cfg(unix)]
 fn remove_existing_directory_for_restore_pinned(
     pinned: &PinnedRestoreParent,
+    rel_path: &Path,
     force: bool,
 ) -> Result<(), RestoreError> {
     use std::{
@@ -5133,7 +5519,7 @@ fn remove_existing_directory_for_restore_pinned(
         },
     };
 
-    fn remove_dir_contents_fd(dir_fd: &fs::File) -> Result<(), RestoreError> {
+    fn remove_dir_contents_fd(dir_fd: &fs::File, rel_path: &Path) -> Result<(), RestoreError> {
         let dup = dir_fd.try_clone().map_err(|_| RestoreError::ReadWorktree)?;
         let mut entries = Vec::new();
         for entry in
@@ -5143,7 +5529,10 @@ fn remove_existing_directory_for_restore_pinned(
             entries.push(entry.name);
         }
         for name in entries {
-            let c_name = CString::new(name.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+            let entry_rel = rel_path.join(&name);
+            let c_name = CString::new(name.as_bytes()).map_err(|err| {
+                RestoreError::write_worktree_io(&entry_rel, "encode directory entry", err)
+            })?;
             let st = match unix_fstatat_nofollow(dir_fd.as_raw_fd(), &c_name) {
                 Ok(st) => st,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -5164,19 +5553,30 @@ fn remove_existing_directory_for_restore_pinned(
                     if err.kind() == io::ErrorKind::NotFound {
                         continue;
                     }
-                    return Err(RestoreError::WriteWorktree);
+                    return Err(RestoreError::write_worktree_io(
+                        &entry_rel,
+                        "open directory",
+                        err,
+                    ));
                 }
                 // SAFETY: `sub_raw` is a newly opened directory descriptor.
                 let sub_dir = unsafe { fs::File::from_raw_fd(sub_raw) };
-                remove_dir_contents_fd(&sub_dir)?;
+                remove_dir_contents_fd(&sub_dir, &entry_rel)?;
                 drop(sub_dir);
                 // SAFETY: `dir_fd` is a pinned directory fd and `c_name` is
                 // a single NUL-terminated subdirectory name.
                 let rc = unsafe {
                     libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR)
                 };
-                if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-                    return Err(RestoreError::WriteWorktree);
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(RestoreError::write_worktree_io(
+                            &entry_rel,
+                            "remove directory",
+                            err,
+                        ));
+                    }
                 }
             } else {
                 // Unlink regular files and symlinks directly without
@@ -5184,8 +5584,15 @@ fn remove_existing_directory_for_restore_pinned(
                 // SAFETY: `dir_fd` is a pinned directory fd and `c_name` is
                 // a single NUL-terminated entry name.
                 let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
-                if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-                    return Err(RestoreError::WriteWorktree);
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(RestoreError::write_worktree_io(
+                            &entry_rel,
+                            "remove entry",
+                            err,
+                        ));
+                    }
                 }
             }
         }
@@ -5215,11 +5622,15 @@ fn remove_existing_directory_for_restore_pinned(
             if err.kind() == io::ErrorKind::NotFound {
                 return Ok(());
             }
-            return Err(RestoreError::WriteWorktree);
+            return Err(RestoreError::write_worktree_io(
+                rel_path,
+                "open directory",
+                err,
+            ));
         }
         // SAFETY: `target_raw` is a newly opened directory descriptor.
         let target_dir = unsafe { fs::File::from_raw_fd(target_raw) };
-        remove_dir_contents_fd(&target_dir)?;
+        remove_dir_contents_fd(&target_dir, rel_path)?;
         drop(target_dir);
     }
     // SAFETY: `pinned.parent_fd` is a pinned directory fd and `pinned.leaf_c` is
@@ -5231,8 +5642,15 @@ fn remove_existing_directory_for_restore_pinned(
             libc::AT_REMOVEDIR,
         )
     };
-    if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-        return Err(RestoreError::WriteWorktree);
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(RestoreError::write_worktree_io(
+                rel_path,
+                "remove directory",
+                err,
+            ));
+        }
     }
     Ok(())
 }
@@ -5252,7 +5670,9 @@ fn remove_existing_directory_for_restore(
             if force && !crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata) {
                 remove_dir_all_nofollow(workdir, rel_path)
             } else {
-                fs::remove_dir(&abs).map_err(|_| RestoreError::WriteWorktree)
+                fs::remove_dir(&abs).map_err(|err| {
+                    RestoreError::write_worktree_io(rel_path, "remove directory", err)
+                })
             }
         }
         Ok(_) => Ok(()),
@@ -5281,10 +5701,11 @@ fn remove_dir_all_nofollow(workdir: &Path, rel_path: &Path) -> Result<(), Restor
                 remove_dir_recursive_nofollow(&child)?;
             } else {
                 crate::utils::worktree_blob::remove_worktree_entry(&child)
-                    .map_err(|_| RestoreError::WriteWorktree)?;
+                    .map_err(|err| RestoreError::write_worktree_io(&child, "remove entry", err))?;
             }
         }
-        fs::remove_dir(dir).map_err(|_| RestoreError::WriteWorktree)
+        fs::remove_dir(dir)
+            .map_err(|err| RestoreError::write_worktree_io(dir, "remove directory", err))
     }
 
     let _ = parse_worktree_rel_components(rel_path)?;
@@ -5423,17 +5844,20 @@ fn conflict_payload_is_executable(index: &Index, path: &str) -> bool {
 #[cfg(unix)]
 fn write_restore_symlink_pinned(
     pinned: &PinnedRestoreParent,
+    rel_path: &Path,
     target: &[u8],
 ) -> Result<(), RestoreError> {
     use std::{ffi::CString, os::fd::AsRawFd, sync::atomic::Ordering};
 
-    let c_target = CString::new(target).map_err(|_| RestoreError::WriteWorktree)?;
+    let c_target = CString::new(target)
+        .map_err(|err| RestoreError::write_worktree_io(rel_path, "encode symlink target", err))?;
     let pid = std::process::id();
     let mut c_tmp: Option<CString> = None;
     for _ in 0..64 {
         let seq = RESTORE_PINNED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = CString::new(format!(".libra-restore-sym-{pid}-{seq}"))
-            .map_err(|_| RestoreError::WriteWorktree)?;
+        let candidate = CString::new(format!(".libra-restore-sym-{pid}-{seq}")).map_err(|err| {
+            RestoreError::write_worktree_io(rel_path, "encode temporary symlink name", err)
+        })?;
         // SAFETY: `pinned.parent_fd` is a pinned no-follow directory fd;
         // `c_target` and `candidate` are valid NUL-terminated C strings.
         let rc = unsafe {
@@ -5449,10 +5873,20 @@ fn write_restore_symlink_pinned(
         }
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::AlreadyExists {
-            return Err(RestoreError::WriteWorktree);
+            return Err(RestoreError::write_worktree_io(
+                rel_path,
+                "create symlink",
+                err,
+            ));
         }
     }
-    let c_tmp = c_tmp.ok_or(RestoreError::WriteWorktree)?;
+    let c_tmp = c_tmp.ok_or_else(|| {
+        RestoreError::write_worktree_io(
+            rel_path,
+            "allocate temporary symlink",
+            "too many name collisions",
+        )
+    })?;
     // SAFETY: `pinned.parent_fd` is a pinned no-follow directory fd and both
     // `c_tmp` and `pinned.leaf_c` are single NUL-terminated component names.
     // `renameat` atomically replaces any existing non-directory leaf without
@@ -5466,11 +5900,16 @@ fn write_restore_symlink_pinned(
         )
     };
     if rename_rc != 0 {
+        let rename_err = io::Error::last_os_error();
         // SAFETY: clean up the temp symlink inside the same pinned parent fd.
         unsafe {
             libc::unlinkat(pinned.parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
-        return Err(RestoreError::WriteWorktree);
+        return Err(RestoreError::write_worktree_io(
+            rel_path,
+            "publish symlink",
+            rename_err,
+        ));
     }
     Ok(())
 }
@@ -6213,8 +6652,8 @@ mod tests {
             "invalid path encoding",
         );
         assert_eq!(
-            RestoreError::WriteWorktree.to_string(),
-            "failed to write worktree file",
+            RestoreError::WriteWorktree("foo.txt: permission denied".to_string()).to_string(),
+            "failed to write worktree file: foo.txt: permission denied",
         );
         assert_eq!(
             RestoreError::LfsDownload.to_string(),
@@ -6308,7 +6747,7 @@ mod tests {
             StableErrorCode::CliInvalidArguments,
         );
         assert_eq!(
-            RestoreError::WriteWorktree.stable_code(),
+            RestoreError::WriteWorktree("ignored".to_string()).stable_code(),
             StableErrorCode::IoWriteFailed,
         );
         assert_eq!(
@@ -6439,7 +6878,7 @@ mod tests {
         let preflight_err =
             preflight_conflict_merge_worktree(&root, &[PathBuf::from("sub/target.txt")])
                 .expect_err("preflight must reject symlinked parent");
-        assert!(matches!(preflight_err, RestoreError::WriteWorktree));
+        assert!(matches!(preflight_err, RestoreError::WriteWorktree(_)));
 
         // Even bypassing preflight (simulating TOCTOU parent swap), direct write
         // must fail closed without touching the outside file or creating outside subdirs.
@@ -6451,7 +6890,7 @@ mod tests {
             false,
         )
         .expect_err("write must reject symlinked parent");
-        assert!(matches!(write_err, RestoreError::WriteWorktree));
+        assert!(matches!(write_err, RestoreError::WriteWorktree(_)));
         assert_eq!(
             fs::read_to_string(&outside_file).expect("read outside file"),
             "outside-secret\n",
@@ -6466,7 +6905,7 @@ mod tests {
             false,
         )
         .expect_err("nested write through symlinked parent must fail");
-        assert!(matches!(nested_err, RestoreError::WriteWorktree));
+        assert!(matches!(nested_err, RestoreError::WriteWorktree(_)));
         assert!(
             !outside.path().join("newdir").exists(),
             "mkdirat must not follow symlinked parent outside worktree"
@@ -6856,7 +7295,7 @@ mod tests {
         )
         .await
         .expect_err("symlink ancestor without --force must fail closed");
-        assert!(matches!(err, RestoreError::WriteWorktree));
+        assert!(matches!(err, RestoreError::WriteWorktree(_)));
         assert_eq!(
             fs::read(&outside_file).expect("read outside"),
             b"outside-secret\n"

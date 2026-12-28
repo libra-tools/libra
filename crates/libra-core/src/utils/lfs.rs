@@ -54,7 +54,7 @@ const LFS_VERSION: &str = "https://git-lfs.github.com/spec/v1";
 pub const LFS_TRANSFER_API: &str = "basic";
 pub const LFS_HASH_ALGO: &str = "sha256";
 const LFS_OID_LEN: usize = 64;
-const LFS_POINTER_MAX_SIZE: usize = 300; // bytes
+pub const LFS_POINTER_MAX_SIZE: usize = 300; // bytes
 
 /// Generate lfs pointer file string
 /// - return (pointer content, lfs oid)

@@ -1961,7 +1961,7 @@ fn map_checkout_error(source: RestoreError) -> CliError {
         RestoreError::ResolveSource | RestoreError::ReferenceNotCommit => {
             CliError::fatal("working tree checkout target could not be resolved")
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint("working tree checkout target could not be resolved")
+                .with_hint("check that the fetched branch or commit exists on the remote and retry")
         }
         RestoreError::PathspecNotMatched(_) => {
             CliError::fatal("working tree checkout referenced a path that was not present")
@@ -1976,13 +1976,23 @@ fn map_checkout_error(source: RestoreError) -> CliError {
         | RestoreError::InvalidPathEncoding => {
             CliError::fatal("failed to read repository state while checking out the working tree")
                 .with_stable_code(StableErrorCode::IoReadFailed)
-                .with_hint("failed to read repository state while checking out the working tree")
+                .with_hint("verify repository permissions and integrity, then retry the clone")
         }
-        RestoreError::WriteWorktree => CliError::fatal(
-            "working tree checkout did not complete because files could not be written",
-        )
-        .with_stable_code(StableErrorCode::IoWriteFailed)
-        .with_hint("working tree checkout did not complete because files could not be written"),
+        RestoreError::WriteWorktree(detail) => {
+            let message = if detail.is_empty() {
+                "working tree checkout did not complete because files could not be written"
+                    .to_string()
+            } else {
+                format!(
+                    "working tree checkout did not complete because files could not be written: {detail}"
+                )
+            };
+            CliError::fatal(message)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_hint(
+                    "check directory permissions, available disk space, and open-file limits, then retry",
+                )
+        }
         RestoreError::NonEmptyWorktreeDirectory(path) => CliError::fatal(format!(
             "working tree checkout refused to replace non-empty directory '{path}'"
         ))
@@ -1996,7 +2006,7 @@ fn map_checkout_error(source: RestoreError) -> CliError {
         RestoreError::LfsDownload => {
             CliError::fatal("checkout required downloading LFS content, but the transfer failed")
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
-                .with_hint("checkout required downloading LFS content, but the transfer failed")
+                .with_hint("check network connectivity and LFS server credentials, then retry")
         }
         RestoreError::SymlinkUnsupported(path) => CliError::fatal(format!(
             "working tree checkout requires a symlink at '{path}', but this platform does not support it"
@@ -5827,6 +5837,8 @@ mod tests {
 
         assert_eq!(cli.stable_code(), StableErrorCode::IoReadFailed);
         assert_eq!(cli.exit_code(), 128);
+        assert!(!cli.hints().is_empty());
+        assert_ne!(cli.hints()[0].as_str(), cli.message());
     }
 
     #[test]
@@ -5835,14 +5847,20 @@ mod tests {
 
         assert_eq!(cli.stable_code(), StableErrorCode::RepoStateInvalid);
         assert_eq!(cli.exit_code(), 128);
+        assert!(!cli.hints().is_empty());
+        assert_ne!(cli.hints()[0].as_str(), cli.message());
     }
 
     #[test]
     fn checkout_write_worktree_maps_to_io_write_failed() {
-        let cli = map_checkout_error(RestoreError::WriteWorktree);
+        let detail = "open parent directory 'apps/web': Too many open files";
+        let cli = map_checkout_error(RestoreError::WriteWorktree(detail.to_string()));
 
         assert_eq!(cli.stable_code(), StableErrorCode::IoWriteFailed);
         assert_eq!(cli.exit_code(), 128);
+        assert!(cli.message().contains(detail));
+        assert!(!cli.hints().is_empty());
+        assert_ne!(cli.hints()[0].as_str(), cli.message());
     }
 
     #[test]

@@ -13725,3 +13725,227 @@ fn checkout_unborn_cascades_t3436_and_t1400() {
     );
     assert_eq!(csr_libra_rev_parse(p2, "HEAD"), init_oid);
 }
+
+fn run_libra_command_isolated_with_nofile(
+    args: &[&str],
+    cwd: &Path,
+    home: &Path,
+    extra_env: &[(&str, &str)],
+    max_nofile: Option<u64>,
+) -> std::process::Output {
+    let config_home = home.join(".config");
+    let global_db = home.join(".libra").join("config.db");
+    let system_db = home.join(".libra").join("system-config.db");
+    fs::create_dir_all(&config_home).expect("failed to create isolated config directory");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.args(args).current_dir(cwd).env_clear();
+    apply_windows_runtime_env(&mut command);
+    #[cfg(not(windows))]
+    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env(LIBRA_TEST_ENV, "1")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+    if let Some(llvm_profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", llvm_profile_file);
+    }
+    if let Some(storage) = std::env::var_os("LIBRA_PROTECTED_REPO_STORAGE") {
+        command.env("LIBRA_PROTECTED_REPO_STORAGE", storage);
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    #[cfg(unix)]
+    if let Some(limit) = max_nofile {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `getrlimit` and `setrlimit` are async-signal-safe and run in the
+        // pre-exec child before `exec` without touching shared Rust heap state.
+        unsafe {
+            command.pre_exec(move || {
+                let mut rlim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let target = (limit as libc::rlim_t).min(rlim.rlim_max);
+                if rlim.rlim_cur > target {
+                    let updated = libc::rlimit {
+                        rlim_cur: target,
+                        rlim_max: rlim.rlim_max,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &updated) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = max_nofile;
+
+    LimitedCommand { inner: command }
+        .output()
+        .expect("failed to execute libra binary")
+}
+
+/// Regression test for unbounded directory-FD accumulation (`EMFILE`) during
+/// working tree checkout: cloning and checking out >256 files under a 256-FD
+/// `RLIMIT_NOFILE` ceiling must succeed in both serial (`checkout.workers=1`)
+/// and parallel (`checkout.workers=2`) modes.
+#[test]
+fn clone_and_checkout_many_files_under_low_nofile_limit() {
+    const DIR_COUNT: usize = 16;
+    const FILES_PER_DIR: usize = 20;
+    const NOFILE_CAP: u64 = 256;
+
+    let root = tempdir().expect("many-files root tempdir");
+    let home = root.path().join("home");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&src).expect("mkdir src");
+
+    assert_cli_success(
+        &run_libra_command_isolated_with_nofile(&["init"], &src, &home, &[], None),
+        "init src",
+    );
+    assert_cli_success(
+        &run_libra_command_isolated_with_nofile(
+            &["config", "user.name", "Test User"],
+            &src,
+            &home,
+            &[],
+            None,
+        ),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_isolated_with_nofile(
+            &["config", "user.email", "test@example.com"],
+            &src,
+            &home,
+            &[],
+            None,
+        ),
+        "config user.email",
+    );
+
+    for dir_idx in 0..DIR_COUNT {
+        let dir_path = src.join(format!("dir_{dir_idx:02}"));
+        fs::create_dir_all(&dir_path).expect("mkdir src subdir");
+        for file_idx in 0..FILES_PER_DIR {
+            let file_path = dir_path.join(format!("file_{file_idx:02}.txt"));
+            fs::write(&file_path, format!("payload {dir_idx:02}/{file_idx:02}\n"))
+                .expect("write fixture file");
+        }
+    }
+
+    assert_cli_success(
+        &run_libra_command_isolated_with_nofile(&["add", "."], &src, &home, &[], None),
+        "add 320 fixture files",
+    );
+    assert_cli_success(
+        &run_libra_command_isolated_with_nofile(
+            &["commit", "-m", "seed 320 files", "--no-verify"],
+            &src,
+            &home,
+            &[],
+            None,
+        ),
+        "commit 320 fixture files",
+    );
+
+    let verify_worktree = |repo_dir: &Path, label: &str| {
+        for dir_idx in 0..DIR_COUNT {
+            for file_idx in 0..FILES_PER_DIR {
+                let rel = format!("dir_{dir_idx:02}/file_{file_idx:02}.txt");
+                let actual = fs::read_to_string(repo_dir.join(&rel))
+                    .unwrap_or_else(|e| panic!("{label}: missing '{rel}': {e}"));
+                assert_eq!(
+                    actual,
+                    format!("payload {dir_idx:02}/{file_idx:02}\n"),
+                    "{label}: content mismatch for '{rel}'"
+                );
+            }
+        }
+    };
+
+    // 1. `libra clone` (default checkout.workers=1) under 256-FD limit.
+    let src_arg = src.to_str().expect("utf8 src path");
+    let dst_arg = dst.to_str().expect("utf8 dst path");
+    let clone_out = run_libra_command_isolated_with_nofile(
+        &["clone", src_arg, dst_arg],
+        root.path(),
+        &home,
+        &[],
+        Some(NOFILE_CAP),
+    );
+    assert_cli_success(&clone_out, "clone 320 files under RLIMIT_NOFILE=256");
+    verify_worktree(&dst, "clone");
+
+    let status_out =
+        run_libra_command_isolated_with_nofile(&["status", "--porcelain"], &dst, &home, &[], None);
+    assert_cli_success(&status_out, "status --porcelain after clone");
+    assert_eq!(
+        String::from_utf8_lossy(&status_out.stdout).trim(),
+        "",
+        "freshly cloned worktree must be clean"
+    );
+
+    // 2. Serial `checkout --force HEAD` (`checkout.workers=1`) under 256-FD limit.
+    for dir_idx in 0..DIR_COUNT {
+        fs::remove_dir_all(dst.join(format!("dir_{dir_idx:02}")))
+            .expect("remove dir before serial checkout");
+    }
+    let serial_out = run_libra_command_isolated_with_nofile(
+        &["-c", "checkout.workers=1", "checkout", "--force", "HEAD"],
+        &dst,
+        &home,
+        &[],
+        Some(NOFILE_CAP),
+    );
+    assert_cli_success(&serial_out, "serial checkout --force HEAD under NOFILE=256");
+    verify_worktree(&dst, "serial checkout");
+
+    // 3. Parallel `checkout --force HEAD` (`checkout.workers=2`) under 256-FD limit.
+    for dir_idx in 0..DIR_COUNT {
+        fs::remove_dir_all(dst.join(format!("dir_{dir_idx:02}")))
+            .expect("remove dir before parallel checkout");
+    }
+    let trace_path = root.path().join("parallel-nofile.jsonl");
+    let trace_str = trace_path.to_str().expect("utf8 trace path");
+    let parallel_out = run_libra_command_isolated_with_nofile(
+        &[
+            "-c",
+            "checkout.workers=2",
+            "-c",
+            "checkout.thresholdForParallelism=0",
+            "checkout",
+            "--force",
+            "HEAD",
+        ],
+        &dst,
+        &home,
+        &[("GIT_TRACE2_EVENT", trace_str)],
+        Some(NOFILE_CAP),
+    );
+    assert_cli_success(
+        &parallel_out,
+        "parallel checkout --force HEAD under NOFILE=256",
+    );
+    assert_eq!(
+        count_checkout_worker_starts(&trace_path),
+        2,
+        "parallel checkout must dispatch 2 checkout--worker entries"
+    );
+    verify_worktree(&dst, "parallel checkout");
+}

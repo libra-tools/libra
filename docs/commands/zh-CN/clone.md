@@ -461,10 +461,10 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 | 其他 discovery 协议错误 | `LBR-NET-002` | 128 | "the remote did not complete discovery successfully; retry and inspect server/protocol settings" |
 | 找不到远程分支 | `LBR-REPO-003` | 128 | "use `-b <branch>` to specify an existing branch" |
 | 对象格式不匹配 | `LBR-REPO-003` | 128 | "the remote and local repository use different object formats" |
-| 检出解析失败 | `LBR-REPO-003` | 128 | "working tree checkout target could not be resolved" |
-| 检出读取失败 | `LBR-IO-001` | 128 | "failed to read repository state while checking out" |
-| 检出写入失败 | `LBR-IO-002` | 128 | "files could not be written" |
-| 检出 LFS 下载失败 | `LBR-NET-001` | 128 | "LFS content transfer failed" |
+| 检出解析失败 | `LBR-REPO-003` | 128 | "check that the fetched branch or commit exists on the remote and retry" |
+| 检出读取失败 | `LBR-IO-001` | 128 | "verify repository permissions and integrity, then retry the clone" |
+| 检出写入失败 | `LBR-IO-002` | 128 | "check directory permissions, available disk space, and open-file limits, then retry" |
+| 检出 LFS 下载失败 | `LBR-NET-001` | 128 | "check network connectivity and LFS server credentials, then retry" |
 | 内部不变量 | `LBR-INTERNAL-001` | 128 | Issues URL |
 
 线格式为 capability-first：discovery 先读 `object-format`（缺省 `sha1`）再校验 OID 宽度；无 capability 的 64-hex 广告 fail-closed，不再按长度推断 sha256。Libra↔Libra blake3 clone 协商 `object-format=blake3`，并以 discovery kind 初始化目标仓。格式不匹配映射 `LBR-REPO-003`（退出码 128），任一侧为 blake3 时附带扩展提示。覆盖测试：`blake3_clone_round_trip`、`clone_sha256_libra_local_remote_succeeds`、`protocol_object_format_mismatch_error_contract`。

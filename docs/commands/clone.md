@@ -767,10 +767,10 @@ Every `CloneError` variant maps to an explicit `StableErrorCode` -- no message s
 | Other discovery protocol error | `LBR-NET-002` | 128 | "the remote did not complete discovery successfully; retry and inspect server/protocol settings" |
 | Remote branch not found | `LBR-REPO-003` | 128 | "use `-b <branch>` to specify an existing branch" |
 | Object format mismatch | `LBR-REPO-003` | 128 | "the remote and local repository use different object formats" |
-| Checkout resolve failure | `LBR-REPO-003` | 128 | "working tree checkout target could not be resolved" |
-| Checkout read failure | `LBR-IO-001` | 128 | "failed to read repository state while checking out" |
-| Checkout write failure | `LBR-IO-002` | 128 | "files could not be written" |
-| Checkout LFS download failure | `LBR-NET-001` | 128 | "LFS content transfer failed" |
+| Checkout resolve failure | `LBR-REPO-003` | 128 | "check that the fetched branch or commit exists on the remote and retry" |
+| Checkout read failure | `LBR-IO-001` | 128 | "verify repository permissions and integrity, then retry the clone" |
+| Checkout write failure | `LBR-IO-002` | 128 | "check directory permissions, available disk space, and open-file limits, then retry" |
+| Checkout LFS download failure | `LBR-NET-001` | 128 | "check network connectivity and LFS server credentials, then retry" |
 | Internal invariant | `LBR-INTERNAL-001` | 128 | Issues URL |
 
 Wire kind is capability-first: discovery reads `object-format` (default `sha1`) before validating OID width, so a 64-hex advertisement without the capability fails closed instead of inferring sha256. Libra↔Libra blake3 clones advertise/negotiate `object-format=blake3` and initialize the destination from the discovery kind. Format mismatch maps to `LBR-REPO-003` (exit 128) with a blake3-extension hint when either side is blake3. Covered by `blake3_clone_round_trip`, `clone_sha256_libra_local_remote_succeeds`, and `protocol_object_format_mismatch_error_contract`.
