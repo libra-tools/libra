@@ -2,7 +2,9 @@
 
 本文是 `docs/development/plan/` 下新建计划的标准模板。新计划应复制本文件结构，替换 `<...>` 占位符，并删除不适用的说明性文字；强制章节不得删除，不适用时写 `N/A` 和原因。
 
-**模板版本:** `v2.18`（2026-12-27 修订，合入 `main` 后生效）。[并行优先排程](#并行优先排程)适用于每份新计划和存量计划中重新排程的卡。保留 v2.17 的双预审协议和逐卡验收要求。
+**模板版本:** `v2.19`（2026-12-27 修订，合入 `main` 后生效）。新增 [GC-14 源码仓库隔离与测试仓库禁提交](#gc-14-源码仓库隔离与测试仓库禁提交)。保留并行优先、双预审与逐卡验收。
+
+**历史版本 — v2.18**（2026-12-27 修订，合入 `main` 后生效）。[并行优先排程](#并行优先排程)适用于每份新计划和存量计划中重新排程的卡。保留 v2.17 的双预审协议和逐卡验收要求。
 
 **历史版本 — v2.17**（2026-12-26 原稿，合入 `main` 后生效）。本版在 ER-05、ER-12 和「发布分组与并发窗口」新增可选的[多 Agent 并行开发与预审编排协议](#多-agent-并行开发与预审编排协议)，规定隔离开发、双预审、逐卡提交和 Wave 联合验证的边界。
 
@@ -38,6 +40,7 @@
 
 ### 模板版本与迁移政策
 
+- GC-14 自生效起约束所有新旧计划的实际执行，包括首卡、未改动卡、在途续作和重跑。工具核验独立于是否运行构建版或发版。增量迁移、旧口径及任何例外均不得豁免或延后 GC-14。已完成的历史记录保留原状。
 - 生效日期之后**新建**的计划必须整份符合本版模板。
 - 生效日期之前成稿的计划按**增量迁移**：只有本次被新增或做规范性修改的任务卡需要满足本版 `G-*` 与新增字段；未触碰的卡保持原样，不构成违规，也不要求整份回填。
 - 存量计划若仍按「批量发布组收口时一次 bump」执行，必须在修订历史登记一行例外，并在下次触碰该 `REL-*` 时迁到本版 ER-08（每卡 `patch + 1` + `gh` 发布）。
@@ -52,7 +55,7 @@
 - v2.13 的 G-10「不推送」澄清自 `2026-10-07` 起生效：属语义澄清而非规则变更，采用 v2.12 的存量计划不因该澄清被追认为违规；引用 G-10 该句的计划按澄清后口径理解。
 - v2.14 的终止链末端提交 D 组门证据落点自 `2026-10-08` 起生效：采用该例外的计划须已把预登记协议写入计划正文；存量计划的既有终止链表述（如已把最终提交 CI 登记到下一次 `plan-status.md` 例行同步）按此口径理解，不回改。
 - v2.15 的门族型 waiver 准入扩展自 `2026-10-31 04:05:07 UTC` 起生效：只扩大可申请的卡类型，不追认此前未经具名审批的超限卡；此前已登记且具名批准的 migration 卡门族 waiver（如 plan-20260819 `EX-M2-01`）按此口径理解，不回改。
-- 若某份存量计划因迁移成本暂时保留与本版冲突的口径（例如旧的 clippy 命令行、L/XL 卡），在该计划的「修订历史」登记一行例外与预期迁移时机即可。
+- 除 GC-14 外，若某份存量计划因迁移成本暂时保留与本版冲突的口径（例如旧的 clippy 命令行、L/XL 卡），在该计划的「修订历史」登记一行例外与预期迁移时机即可。
 - v2.16 的受限 `code-only` 仅对下节列明的用户具名计划未完成部分生效；已发布版本与 v2.15 waiver 规则保留，未具名计划不得沿用。
 - v2.16 的 ER-07 `-S` / `--gpg-sign` 本机 CLI 与源码事实纠正适用于自本版生效后执行的所有计划；这是对命令能力的前滚校正，不放宽既有 PGP 签名、DCO 或同一提交验签，也不倒改已执行卡的历史结果。
 
@@ -86,6 +89,8 @@
 - 若计划使用外部项目或竞品作为参照，必须 pin 具体 revision、文件路径和核对日期；不得把浮动 `main` 当作规范。
 - 新增或重命名 `--test` target 时必须更新 `tests/INDEX.md`；`tests/compat/*` 下的文件还必须在 `Cargo.toml` 注册 `[[test]]` 并更新 `tests/compat/README.md`（未注册的 compat 文件根本不会运行）。只改动既有用例时，仅当索引行的描述失真才更新。
 - 生产代码不得新增未解释的 `unwrap()`、`expect()` 或 `panic!()`；如确属不可失败逻辑，必须有 `// INVARIANT:` 注释并在任务验收中说明。
+
+- 所有计划须在全局工程约束、测试矩阵和风险登记中落实 GC-14，派发时区分开发、测试和交付仓库。未运行构建版只可据实免填对应测试仓记录。
 
 ### 规范性 ID 与术语
 
@@ -232,11 +237,29 @@
 - **GC-12 精确暂存:** 提交前只 `libra add <相关路径>`，不得使用 `commit -a`。发现无关脏状态时保留并报告，不得清理、重置或混入提交。
 - **GC-13 数据库迁移作用域与全局配置隔离:** 任何触及 SQLite schema、连接建构、建库 bootstrap DDL、非 migration 的幂等 schema top-up、schema 兼容检查或 migration fixture 的计划与任务卡，都必须列出受影响的数据库角色（至少从 `Repository`、`GlobalConfig`、`SystemConfig`、`Derived` 中判定）及每项 migration、bootstrap 和 top-up 的显式 allowlist；schema 版本、兼容检查和 pending-migration runner 必须按角色使用对应的 migration 集/ledger，禁止以全局 `builtin_migrations()` 或其最高版本隐式判定所有库。`Repository`-only migration、bootstrap 或 top-up 不得创建、写入或推进 `GlobalConfig` / `SystemConfig` 的 schema receipt，也不得在其库中创建 Repository 表；配置库 schema 实际变化时才可由显式配置 migration、bootstrap 或 top-up 推进其自身版本。测试必须使用临时 `LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB`（及需要时临时 HOME/XDG），以作用域守卫恢复原进程环境，并断言 repo-only migration 不改变隔离 global-config/system-config 库的版本 receipt 与配置表语义；任何测试或普通工具不得**隐式回落**读写真实 `~/.libra/config.db` 或 `/etc/libra/config.db`。唯一例外是显式 operator-confirmed 的 GlobalConfig repair：它必须先只读分类、在锁定目标下重新核验资格、创建可重开验证的 SQLite 一致性备份，并以原子、可审计、fail-closed 的前滚步骤处理。禁止手改版本 receipt、无备份覆盖、自动降级用户库或通过路径猜测 database role。
 
+### GC-14 源码仓库隔离与测试仓库禁提交
+
+Libra 的源码仓库可能由 Libra 自身管理。**禁止以真实源码仓、集成仓或其关联工作树作为构建版的测试目标。测试仓库禁止创建任何本地提交，禁止推送。** 适用于主控、实现者、审查者、自动化、子 Agent 与外部 Agent，包括本地 debug、release、历史版、候选版及其子进程。
+
+1. **单独准备测试仓库。** 用系统 PATH 中核验过的安装版 `libra`，在所有开发和交付仓库目录之外，从可信只读来源独立 clone 一份预先选定版本的 Libra 仓库。也可使用满足同等隔离条件的预制独立仓库。核对预期提交 OID 与实际 HEAD，记录测试基线和构建源码版本，两者分别核对。禁止本地共享对象、硬链接、指回原仓的 `.libra`、`commondir`、挂载或路径别名。只换分支、另建关联工作树、在源码目录下新建子目录均不满足隔离要求。
+2. **物理阻断写回。** 在独立开发副本构建，产物输出到测试仓之外。测试进程使用绝对路径调用待测程序，逐次显式设置 cwd 与目标仓。无仓命令用独立空目录，不继承源码目录。测试身份对测试仓的工作文件、元数据和对象存储只读，对真实源码及交付仓无写权。在只读测试环境禁用写凭据、远端推送能力、真实 hook、自动升级及后台维护，隔离 HOME、全局与系统配置、临时目录和缓存。用文件系统权限或只读挂载及独立运行身份落实，核实父目录也不能被替换。分离 HEAD 或移除远端不能独自防止本地提交。每个并行执行者各用隔离环境，不能让子进程通过路径覆盖或继承配置返回真实仓库。
+3. **禁止以测试仓交付。** 禁止在测试仓暂存、commit、amend、合并、rebase、打标签、改引用，或通过底层 API、其他工具和 hook 创建提交、写入对象或推送。禁止把该仓转为集成仓、从中提取提交用于交付，或在其中执行 ER-07、ER-08 发布动作。需要历史的用例使用预制提交。必须验证写入、迁移、故障恢复或提交命令本身时，由自动化测试框架在仓外临时目录独立生成一次性合成夹具，隔离运行并销毁。夹具不得复用或解锁指定测试仓，也不得接入真实交付远端。只读运行失败须如实登记，不能改为在源码仓重试。
+4. **前后核验。** 启动前核对仓库物理身份、运行身份、只读边界、二进制来源和外部连接限制。结束后由独立检查者核对 HEAD、全部引用、对象清单、索引、工作文件和存储未变化，确认零新提交、零推送。拒绝执行也须检查。若边界不明、发生写入或不能核验，立即停止受影响的任务，保留现场，先核实影响和修复归属，解除风险后用全新隔离仓重验。不得 reset、清理或覆盖原仓来消除差异。只把脱敏结果记入计划正文。
+5. **交付隔离。** 日常版本管理只使用系统 PATH 中事先核准的安装版 `libra`。每个执行环境（含发布者）在首次调用前（含首卡、clone、status 和版本查询）由独立可信工具解析干净系统 PATH，对照预先核准的安装清单核验物理路径、文件身份、版本与 SHA-256，禁止先运行待核程序自证。
+
+   从核验前到末次调用及全部后代退出，使用独立受控运行器的只读系统镜像或等效外部强制隔离。安装文件、父目录链、挂载和启动配置对发布者、候选、升级器及其他并发写者均不可改写或替换，无可写别名。每次只执行核准的绝对路径，不经别名、代理或二次 PATH 查找，核验到执行之间也不得解除保护。
+
+   外部锁定实际生效的升级配置为关闭，禁止手动和后台升级。启动前从外部核实无在途升级（含脱离父进程的 worker）、无待恢复事务或残留候选与备份。普通命令分派前即可自动恢复安装，单设 `upgrade.mode=off` 不足。发现异常或无法证明时禁止调用和交付写入，不得借启动自恢复或删除现场放行。
+
+   C 门安装及其他候选安装必须使用独立身份和仓外专用前缀，该身份对发布者的可信程序、工具目录、启动配置及交付仓无写权。不得覆盖可信版本或把候选前缀加入发布者 PATH。候选安装前后及每次调用前均从外部复核实际解析结果、上述基线与保护状态。身份变化、证据缺失或发现路径遮蔽立即停工，禁止由候选接管交付。正式提交与推送只能由授权发布者在确认过的交付仓按原有流程执行。以上规则不减免既有测试、预审和发布门。
+
+6. **远端同样执行。** 在第一次运行构建版前落实本机和 CI 的隔离环境。每个实际运行构建版的任务及重试均绑定执行身份、提交 SHA、程序摘要、测试仓基线及前后核验。无权写回源码或获取发布凭据的测试进程只能接触分配给它的资源。签发和上传在独立受信作业执行。无法证明隔离则阻断，不以作业成功代替核验。
+
 ## 执行检查必备需求（强制）
 
 任一要求未满足，对应任务不得标记完成。条目使用稳定 ID，正文引用时用 ID 而不是序号，便于后续插入条目而不破坏交叉引用。
 
-1. **ER-01 开工前安全检查:** 运行 `libra status --short --branch`（`--branch` 才会输出 `## <branch>...<upstream>` 行；不带它只有文件状态），确认当前分支与计划指定分支一致、工作区脏状态、目标文件是否已有无关改动。若目标文件已有未确认用户改动，先报告并避免覆盖。
+1. **ER-01 开工前安全检查:** 先从外部确认当前目录是开发或交付仓，按 GC-14 第 5 条核准系统安装版并落实全程保护，未通过不得调用任何安装版命令。运行构建版前按 GC-14 核验独立测试仓及禁止提交的强制措施，未通过不得启动。在开发或交付仓运行 `libra status --short --branch`（`--branch` 才会输出 `## <branch>...<upstream>` 行；不带它只有文件状态），确认当前分支与计划指定分支一致、工作区脏状态、目标文件是否已有无关改动。若目标文件已有未确认用户改动，先报告并避免覆盖。
 2. **ER-02 先核对后实现:** 刷新本任务相关源码锚点、文档锚点、测试 target 和外部参照 revision，再决定实现、补测、补文档、关闭或降级。
 3. **ER-03 粒度门禁:** 开工前按粒度规则 `G-*` 逐条复核本任务卡，并逐字段核对该卡的 `Granularity` 摘要行。若核对后发现范围已扩大（新增行为轴、AC/Verification 超限、scope 升到 L、写集与其它在跑任务重叠），先修改计划拆卡再开工，不得在实现中静默扩张任务范围。
 4. **ER-04 每卡验收门:** 门由 **A 表面 focused 门**（按实际改动的表面）+ **B 类型门**（按 `Task type`）+ **C 发布收口门**（覆盖要求对所有非延后卡生效，执行归属见下）+ **D 远端后置门**（有不可本地复现的 CI 语义时）四组组成，**所有适用行累加**，全部通过才算验收。权威口径分层：`CLAUDE.md`「Quality Acceptance Criteria」中的 `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 两门是**任何会推送的改动**的完成契约，模板不得削弱、任何卡不得跳过；第三门 `source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2` 在**计划驱动的多任务卡工作**中按 **ER-13** 分层执行 —— 执行阶段默认由本卡 A 组 focused 用例承担，只有命中 ER-13 全量触发条件的卡才在 C 组第 ④ 步跑全量，全部任务卡完成后由「完成判据」的全量收口门统一兜底并修复其暴露的 Bug。计划之外的独立改动仍按 `CLAUDE.md` 三门执行。任务卡指定的 focused 用例用来证明本卡行为；在需要跑全量的卡上它是**附加**门，不是全量的替代品。`web/`、`worker/` 的命令以各自 `package.json` 的 `scripts` 为权威（本表按当前 scripts 列出，scripts 变更时以 `package.json` 为准并同批更新本表）。权威口径变更时必须同批同步 `CLAUDE.md`、`AGENTS.md`，以及**采用本模板当前版本的计划**（存量计划按「模板版本与迁移政策」处理，不因本条被追认为违规）。（`web/`/`worker/` 於 0.23.x 已拆除，保留僅為歷史口徑）
@@ -308,7 +331,7 @@
 
    **版本化默认路径：** 下列 C 步骤适用于未具名 `code-only` 的计划；v2.16 受限范围按本模板顶部专节跳过版本 bump/tag/Release，但保留本地门、签名提交、串行代码推送及适用 D。
 
-   **C 发布收口门（由会推送的卡执行，顺序强制）:** ① 版本面集合 parity 预检（ER-08）→ ② 按 ER-08 对本卡做版本 bump（默认 `patch + 1`；patch 位**无上限**，可为任意非负整数，如 `0.20.10`、`0.20.100`、`0.20.1000`）并按权威集合同步全部版本面 → ③ **禁止手改 `Cargo.lock`**：在已改 `Cargo.toml` 后执行 `cargo build`（或本卡所需的等价 `cargo check`），由 Rust 工具链刷新 `Cargo.lock`；若 lockfile 未因 bump 产生 diff，保留工具链产物即可，不得手工写入版本字符串 → ④ 在**已 bump 的状态**上跑本卡**收口测试门**：`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` **恒定必跑**；测试面按 **ER-13** 判定 —— 命中全量触发条件时跑 `source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`，未命中时跑本卡 A 组全部 focused 命令（同样必须在 bump 后重跑），并在卡内 `Full-suite trigger` 字段登记判定结果 → ⑤ `cargo build --release` → ⑥ 安装 → ⑦ `libra add <相关路径>`（含权威集合内的版本面与工具链更新后的 `Cargo.lock`）+ `libra commit -s -m`（ER-07 的签名预检与提交后校验）→ ⑧ 推送 feature branch（`libra push origin <branch>` 成功且远端 ref 已更新）→ `gh pr create` → 等 `base.yml` + CodeQL 在同一 PR head SHA 全绿 → `gh pr merge --squash`，取得 merge commit SHA → ⑨ **发布步（默认强制，不可省略为 `N/A`，除非本卡 `Release boundary = no-release` 或 `family child`）**：在该 merge SHA 上用 `gh` 创建与 `Cargo.toml` 一致的版本 tag / Release，从而触发 `.github/workflows/release.yml`（`on.push.tags: v*`）在 GitHub Actions 中编译最新版本并上传到 Cloudflare R2（`download.libra.tools`）。推荐命令（`VERSION` 为无 `v` 前缀的 semver，与 `Cargo.toml` 一致）：
+   **C 发布收口门（由会推送的卡执行，顺序强制）:** ① 版本面集合 parity 预检（ER-08）→ ② 按 ER-08 对本卡做版本 bump（默认 `patch + 1`；patch 位**无上限**，可为任意非负整数，如 `0.20.10`、`0.20.100`、`0.20.1000`）并按权威集合同步全部版本面 → ③ **禁止手改 `Cargo.lock`**：在已改 `Cargo.toml` 后执行 `cargo build`（或本卡所需的等价 `cargo check`），由 Rust 工具链刷新 `Cargo.lock`；若 lockfile 未因 bump 产生 diff，保留工具链产物即可，不得手工写入版本字符串 → ④ 在**已 bump 的状态**上跑本卡**收口测试门**：`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` **恒定必跑**；测试面按 **ER-13** 判定 —— 命中全量触发条件时跑 `source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`，未命中时跑本卡 A 组全部 focused 命令（同样必须在 bump 后重跑），并在卡内 `Full-suite trigger` 字段登记判定结果 → ⑤ `cargo build --release` → ⑥ 按 GC-14 仅安装到独立候选前缀，核验发布者可信程序未受影响 → ⑦ `libra add <相关路径>`（含权威集合内的版本面与工具链更新后的 `Cargo.lock`）+ `libra commit -s -m`（ER-07 的签名预检与提交后校验）→ ⑧ 推送 feature branch（`libra push origin <branch>` 成功且远端 ref 已更新）→ `gh pr create` → 等 `base.yml` + CodeQL 在同一 PR head SHA 全绿 → `gh pr merge --squash`，取得 merge commit SHA → ⑨ **发布步（默认强制，不可省略为 `N/A`，除非本卡 `Release boundary = no-release` 或 `family child`）**：在该 merge SHA 上用 `gh` 创建与 `Cargo.toml` 一致的版本 tag / Release，从而触发 `.github/workflows/release.yml`（`on.push.tags: v*`）在 GitHub Actions 中编译最新版本并上传到 Cloudflare R2（`download.libra.tools`）。推荐命令（`VERSION` 为无 `v` 前缀的 semver，与 `Cargo.toml` 一致）：
 
    ```bash
    VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -335,7 +358,7 @@
    - **ER-06/ER-06a 同卡文档门的计数：** 由本卡公开行为变更触发的必需文档与兼容同步，是所有适用卡的全局强制门；与 ER-04 的强制门一样，不计入 G-03 的任务卡特有 `Acceptance criteria` / `Verification` 条目上限。此计数口径只适用于必需同步，不豁免逐文件列写集、逐文件验收、同卡交付或本卡特有的文档语义判据；独立文档任务与本卡特有的判据仍按独立谓词计数。
    - **后端仓库与分支前置条件：** 默认交付工作区是 Libra checkout 同级的 `../libra-backend`。在写入任何后端网站文档前，先检查其工作区与 VCS 类型：若存在 `.libra/`，使用 `cd ../libra-backend && libra status --short --branch`；若存在 `.git`（目录或文件），使用 `git -C ../libra-backend status --short --branch` 和 `git -C ../libra-backend branch --show-current`。两种元数据同时存在或两种元数据都不存在时，停止并报告，禁止猜测或写入。当前分支必须严格为 `cf`：Libra 仓库不是 `cf` 时执行 `cd ../libra-backend && libra switch cf`，Git 仓库不是 `cf` 时执行 `git -C ../libra-backend switch cf`，随后重新运行对应状态检查并记录 `cf` 证据；切换被脏工作区、缺失分支或其它状态阻止时，不得绕过、覆盖或写入，先报告。后端文档只允许在已验证的 `cf` 分支上更新。
    - **干净但超前的 Git `cf` 安全例外：** 仅当上述检查确认相邻仓库是 Git、工作区干净、位于 `cf`，且本地 `cf` 相对远端 `cf` 含有与本卡无关、不得随本卡推送的未发布提交时，允许改用单独路径中的全新克隆；不得改写、重置、暂存、提交或推送原相邻工作区。先记录相邻仓库的 `origin` 地址（证据中遮蔽凭据）与 `git -C ../libra-backend rev-parse HEAD`；执行 `git -C ../libra-backend fetch origin cf` 刷新远端跟踪引用，再核对 `git -C ../libra-backend ls-remote origin refs/heads/cf` 返回的远端 SHA 等于 `git -C ../libra-backend rev-parse refs/remotes/origin/cf`，不等则停止；随后执行 `git -C ../libra-backend log --oneline origin/cf..cf`，确认超前提交与本卡无关。用该已验证的 `origin` 地址在单独路径执行 `git clone --branch cf --single-branch`；复核新克隆的 `origin` 地址、干净状态、分支 `cf` 与 `HEAD`，且 `HEAD` 必须等于刚记录的远端 SHA（远端已变化则停止、重新取证）。仅在新克隆修改对应网站文档，精确暂存该路径并核对 `git diff --cached --name-only`；按后端仓库 `AGENTS.md` 执行 typecheck/build 和签名要求，以 DCO 签名提交并验证提交签名及 `Signed-off-by`。推送前再次读取远端 `cf` SHA，必须仍等于克隆时的基线 SHA；确认其为本地提交祖先后，使用普通 `git push origin HEAD:refs/heads/cf`（禁止 force），再读取远端 SHA，必须等于本次提交 SHA。记录推送前后 SHA；任何检查失败均停止并报告，不得把原相邻工作区的无关提交混入交付。
-7. **ER-07 Libra-native 工作流与提交签名:** 本仓库使用 Libra 工作流：`libra status`、`libra add <相关路径>`、`libra commit -s -m "<scope>: <summary>"`、`libra push origin main`。不要把仓库当普通 Git 仓库处理。签名口径按 `AGENTS.md`「Commit & Pull Request Guidelines」执行 —— 提交需同时带 DCO 与 PGP 签名，并按仓库事实落地：`-s` 只添加 `Signed-off-by`；当前 `libra commit` 同时支持 `-S` / `--gpg-sign[=<KEYID>]`，用仓库 vault key 强制签名（可选 KEYID 被忽略），与 `--no-gpg-sign` 的最后一个显式标志生效。未显式指定时，`commit.gpgSign`（Git 级联；`false` 关闭、`true` 强制）优先于 `vault.signing` 默认（为 `true` 且 vault unseal key 可用时签名）；见当前 `src/command/commit.rs:242-278,1145-1149`、`src/command/history_config.rs:71-82`。因此：
+7. **ER-07 Libra-native 工作流与提交签名:** 以下提交与推送流程仅适用于授权交付仓，严禁在 GC-14 测试仓执行。本仓库使用 Libra 工作流：`libra status`、`libra add <相关路径>`、`libra commit -s -m "<scope>: <summary>"`、`libra push origin main`。不要把仓库当普通 Git 仓库处理。签名口径按 `AGENTS.md`「Commit & Pull Request Guidelines」执行 —— 提交需同时带 DCO 与 PGP 签名，并按仓库事实落地：`-s` 只添加 `Signed-off-by`；当前 `libra commit` 同时支持 `-S` / `--gpg-sign[=<KEYID>]`，用仓库 vault key 强制签名（可选 KEYID 被忽略），与 `--no-gpg-sign` 的最后一个显式标志生效。未显式指定时，`commit.gpgSign`（Git 级联；`false` 关闭、`true` 强制）优先于 `vault.signing` 默认（为 `true` 且 vault unseal key 可用时签名）；见当前 `src/command/commit.rs:242-278,1145-1149`、`src/command/history_config.rs:71-82`。因此：
    - 预检必须**先读 `commit.gpgSign`**（`libra config get commit.gpgSign`），未设置时再回退 `libra config get vault.signing`；若本次显式 `-S`，记录强制签名覆盖配置的事实。`commit.gpgSign=false` 且未显式 `-S` 时不得当作「已启用签名」；严禁以 `--no-gpg-sign` 绕过本卡要求。
    - 每次提交后先用 `COMMIT_SHA="$(libra rev-parse HEAD)"` 固定一次提交 SHA，再用 `libra log -1 --pretty=raw "$COMMIT_SHA" | rg -q '^gpgsig '` 检查签名头，并用 `libra log -1 --only-trailers --trailer Signed-off-by "$COMMIT_SHA" | rg -q '^    Signed-off-by: '` 检查同一提交的 DCO trailer（`libra log` 不支持 `--show-signature`，也没有 `verify-commit` 子命令）。任一校验失败不得推送。
    - 只有在「字段全局默认与例外」的 waiver 表中存在 `豁免项 = ER-07 签名要求` 的 `EX-*`（含 Approver、Review round、证据、有效期）时，才允许以 sign-off-only 方式提交；「事实基线」最多链接该 `EX-*`，不构成独立授权路径。
@@ -459,6 +482,7 @@
    - 每卡合入前，由两名独立于实现者、使用不同模型或工具的审查者并行预审同一份只读快照。另预留至少一个独立串行审查席位，负责实机验证后的终审，避免排队等待并行预审资源。
 
 2. **隔离开发与独立复验**
+   - 启动构建版验证时，每个 Agent 按 GC-14 分配独立的只读测试仓，交接记录必须标明禁止提交和推送。主控另行复验，不接收测试仓产生的提交、数据库或元数据。
    - 每个 Agent 在仓库外的独立临时目录中，基于同一不可变基线的副本工作。实现、修复与预审均不得共享可写目录。
    - 只有前置依赖均已满足且 `Implementation write set` 互不相交的卡可并行。写集重叠时先按 G-10 补顺序依赖边，或把相交部分移入唯一集成卡。连续单链可由同一 Agent 逐卡交付独立快照。分叉后将各就绪分支分派给不同 Agent，汇合卡只等待自己消费的产物和必需的验证结果。
    - Agent 在沙箱内交付改动、交接说明（`.md`）和完成标记（`.done`）。主控核对基线与实际写集，独立复跑适用的编译、语法、静态检查和隔离单测，检查零命中、静默跳过及临时文件残留。通过后才交付预审，修复后对新快照重验。临时交接文件随沙箱清理，脱敏验收摘要按 ER-11 和 v2.12 只写入计划正文。
@@ -722,6 +746,8 @@
 
 | 类别 | 必须覆盖 | Target / command |
 |---|---|---|
+| 安装版核验（GC-14） | 在独立模拟环境用替身覆盖首卡工具不符、候选覆盖、PATH 遮蔽、核验后替换、发布者自动升级、在途升级和待恢复事务。逐例验证外部控制在放行前拒绝，未核准工具执行数和交付写入计数均为零，另用合规替身验证计数器有效 | `<外部核验、全程保护、替身调用与写入计数>` |
+| 构建版隔离（GC-14） | 独立测试仓只读、宿主不可写，结束后历史和存储不变，零新提交、零推送。 | `<基线 OID、构建身份、权限验证、前后对照或不适用理由>` |
 | 单元 | `<纯逻辑、parser、state machine>` | `<cargo test ...>` |
 | 集成 | `<真实 CLI 工作流>` | `<cargo test --test ...>` |
 | 兼容 | `<Git/CLI/schema/文档矩阵>` | `<cargo test --test compat_...>` |
@@ -753,6 +779,8 @@
 
 | 风险 | 影响 | 缓解 | 任务 |
 |---|---|---|---|
+| 交付程序被替换或自动恢复 | 极高，错误程序接管交付 | GC-14 首次调用前外部核准、全程只读和升级隔离 | `<相关卡>` |
+| 构建版误写源码仓或从测试仓提交 | 极高，损坏本地历史或误发测试内容 | GC-14 的物理隔离、只读权限和前后核验 | `<相关卡或不适用理由>` |
 | `<风险>` | `<高/中/低 + 影响>` | `<测试/设计/门禁>` | `<ID>` |
 
 ## 性能与容量摘要
@@ -790,6 +818,7 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 
 计划只有在以下条件全部满足后才能标记完成：
 
+- [ ] 每次适用的构建版验证均已按 GC-14 记录独立测试仓的只读边界和前后核对结果，未从测试仓创建或推送任何提交。每次候选安装均在独立前缀，已记录首次调用前的外部核验、全程防替换与升级隔离、候选安装前后及各次调用前复核和替身阻断结果，适用 CI 隔离证据齐全。
 - [ ] 依赖图、并行排程表与实际串行原因已核对，所有受影响的交接及联合验证已闭环。
 
 - [ ] 所有任务卡满足粒度规则 `G-*`：无未登记的 L 例外、无 XL 卡、无碎片卡、无未登记的合并发布例外、实现写集冲突均已消解；「任务卡粒度审计表」已填齐。

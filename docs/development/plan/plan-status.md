@@ -1206,6 +1206,7 @@ FIX08源码、六门A/B及ownER05双PASS已核；0.42.59最终五门本地C实�
 
 | 门 | 原命令 | 实际子exit | 原日志SHA256 |
 |---|---|---|---|
+| [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) | 横切（SQLite 退役） | 未启动 | 2026-12-28 10:11:06 UTC · v0.4 · SQR-01 至 SQR-496 全部 pending / 验收空。Redb 单引擎目标，首批 1 卡，峰值 30 卡。独立盲审通过（整案 4/6 PASS，修订核验 4/6 PASS，最终分项核验 6/6 PASS），未授权实施。 |
 | fmt | `cargo +nightly fmt --all --check` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
 | clippy | `cargo clippy --all-targets --all-features -- -D warnings` | 0 | `320e25669939ab3661e08d5109c8067ce0675703b776974c6b29a4df02751c36` |
 | full-test | `source .env.test && cargo test --all` | 0 | `d7439bba06b744d1cc9d0aa770eeaf2c3e5798a219da5ac5771e0b3989fac956` |
@@ -1831,6 +1832,507 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ## 二、未启动的计划与卡
 
+**SQLite 退役专项** · [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) · 2026-12-28 10:11:06 UTC · v0.4。按就绪顺序展示。首批 1 张，其中 0 张无外部依赖。独立盲审通过（整案 4/6 PASS，修订核验 4/6 PASS，最终分项核验 6/6 PASS），未授权实施。
+
+| 任务卡 | 内容 | 前置与外部条件 | 生命周期/验收 |
+|---|---|---|---|
+| SQR-106 | 核验独立发布控制端的失败接管与写入许可 | DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-180 | 核验标签接收与运行触发之间的未决状态 | SQR-106、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-470 | 隔离首轮工作流与本地构建的测试身份 | SQR-180、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-471 | 限制每项发布动作只消费一次授权 | SQR-470、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-472 | 区分公开源码候选和可安装的已批准源码 | SQR-470、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-481 | 独立核销首版兼容证据及两份升级实比 | SQR-471、SQR-472、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-92 | 汇总首个隔离执行与受控发布版本 | SQR-481、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-01 | 冻结后端能力及历史数据清单 | SQR-481、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-75 | 生成可独立验证的旧 SQLite 样本 | SQR-92 | pending / 空 |
+| SQR-91 | 按仓库实际后端统一命令提示与存储说明 | SQR-01、SQR-92、DEP-SQR-01 | pending / 空 |
+| SQR-67 | 为 Repository 文件设置版本屏障 | SQR-92 | pending / 空 |
+| SQR-454 | 核对授权存量的分类和逐件处置可行性 | SQR-01、DEP-SQR-05 | pending / 空 |
+| SQR-448 | 逐组核实下游切换的观察时长和独立审批 | SQR-92 | pending / 空 |
+| SQR-317 | 按安装来源引导无法自行升级的用户 | SQR-91、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-169 | 独立核实捕获来源和有效水位 | SQR-75、SQR-454、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-456 | 独立核验测试仓只读边界和合成宿主保护 | SQR-454、DEP-SQR-10 | pending / 空 |
+| SQR-02 | 建立按后端核算的用例清单 | SQR-75、SQR-317、SQR-456、DEP-SQR-10 | pending / 空 |
+| SQR-55 | 核验离线迁移的批准凭证 | SQR-169 | pending / 空 |
+| SQR-450 | 在 SQLite 投影写事务内维护已建 Memory 全文索引 | SQR-02、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-24 | 明确旧 symbolic_ref 的无损处理边界 | SQR-55 | pending / 空 |
+| SQR-235 | 在开窗前核实每代升级信任期限与过渡路径 | SQR-450、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-104 | 在仓库外连续见证 SQLite 捕获来源 | SQR-55、SQR-450、DEP-SQR-05 | pending / 空 |
+| SQR-245 | 验收外部安装换版和旧 beta 自动切到 stable | SQR-235、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-105 | 统一捕获连接和缓存的来源检查 | SQR-104 | pending / 空 |
+| SQR-107 | 在 Memory 和 Agent Bridge 使用已判定的捕获来源 | SQR-105、SQR-245、DEP-SQR-01 | pending / 空 |
+| SQR-128 | 阻断旧写者对本机来源新仓的旁路访问 | SQR-105、DEP-SQR-04 | pending / 空 |
+| SQR-458 | 验收 Unix MCP HTTP 原客户端的换版交接 | SQR-107、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-111 | 让普通 SQLite 新仓与本机凭据同步提交 | SQR-128 | pending / 空 |
+| SQR-249 | 逐次分配 CLI 基准的合成仓库 | SQR-128、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-443 | 阻止 Redb 写入现有读者无法表示的引用日志号 | SQR-67、SQR-458、DEP-SQR-01 | pending / 空 |
+| SQR-112 | 交接普通新仓的创建和首次捕获拆分 | SQR-107、SQR-111 | pending / 空 |
+| SQR-460 | 验收 MCP stdio 和 Agent Bridge 原宿主的换版交接 | SQR-443、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-07 | 原子提交 Namespace 引用或分配历史与文件版本 | SQR-443 | pending / 空 |
+| SQR-163 | 将既有云备份和恢复定位到实际 R | SQR-112 | pending / 空 |
+| SQR-161 | 固定操作快照和恢复日志所属的原始代次 | SQR-112 | pending / 空 |
+| SQR-159 | 绑定命令取得的工作树写锁 | SQR-112 | pending / 空 |
+| SQR-165 | 核实捕获范围与钩子意图的来源路径 | SQR-112 | pending / 空 |
+| SQR-158 | 让本地仓库探测使用实际角色 | SQR-112 | pending / 空 |
+| SQR-164 | 让本地协议客户端和接收端识别同代仓库 | SQR-112 | pending / 空 |
+| SQR-132 | 在 GUI 历史中明确显示捕获归因不可用 | SQR-112 | pending / 空 |
+| SQR-451 | 验收既有 maintenance 定时任务的换版交接 | SQR-460、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-325 | 在同一写事务核对 Namespace、Generic 与共享符号引用的名称归属 | SQR-07 | pending / 空 |
+| SQR-268 | 核对 Unix 捕获密钥的仓库与租约绑定 | SQR-165 | pending / 空 |
+| SQR-14 | 统一完整引用视图和对象可达性 | SQR-325、SQR-451、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-109 | 区分普通分片与独立见证验收 | SQR-112、SQR-451、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-154 | 在启用前将现有测试夹具定位到活动文件 | SQR-14、SQR-109、DEP-SQR-08 | pending / 空 |
+| SQR-494 | 阻止 Memory 投影在同一批次跨仓改属 | SQR-14、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-138 | 验证普通符号引用与远端 HEAD 写失败的原子性 | SQR-14、SQR-109、DEP-SQR-04 | pending / 空 |
+| SQR-140 | 核实克隆迁址后的文件身份和 Unix 共享权限 | SQR-109、DEP-SQR-04 | pending / 空 |
+| SQR-179 | 独立核定普通及受控写入的容量上限 | SQR-109、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-116 | 保留扫描锁过期警告与断管语义 | SQR-109 | pending / 空 |
+| SQR-495 | 拒绝按失效前态提交 Memory 增量同步 | SQR-494、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-230 | 为 SQLite 的 stash 分支核实创建后的连续写入记录 | SQR-138、SQR-154、DEP-SQR-04 | pending / 空 |
+| SQR-139 | 统一验证损坏引用的必需读取和可选装饰 | SQR-138、SQR-154 | pending / 空 |
+| SQR-314 | 将 MCP 只读子进程绑定到请求选定的仓库代次 | SQR-138、SQR-154 | pending / 空 |
+| SQR-130 | 保护 Hermes 导出从准入到结算的同代租约 | SQR-154 | pending / 空 |
+| SQR-334 | 独立核对 Unix 共享仓每条命令后的整树权限 | SQR-140、SQR-154 | pending / 空 |
+| SQR-153 | 在外层配置不可读时核对实际本地钩子来源 | SQR-154 | pending / 空 |
+| SQR-134 | 约束动态补全的捕获查询来源 | SQR-154 | pending / 空 |
+| SQR-133 | 在对象回收之前核实捕获根的完整性 | SQR-154 | pending / 空 |
+| SQR-172 | 让本地测试守卫核对新旧仓的实际数据库与目录屏障 | SQR-154 | pending / 空 |
+| SQR-152 | 在同步路径冲突检查中读取实际仓库的大小写配置 | SQR-154 | pending / 空 |
+| SQR-173 | 按活动代验证转换失败的清理与恢复 | SQR-140、DEP-SQR-04 | pending / 空 |
+| SQR-208 | 用真实操作存储复验恢复时的引用保护 | SQR-154、SQR-161 | pending / 空 |
+| SQR-171 | 让桌面操作与记忆页面显示实际代次的数据或读取故障 | SQR-132、SQR-154 | pending / 空 |
+| SQR-04 | 建立可复跑的并发及容量基线 | SQR-154、DEP-SQR-04 | pending / 空 |
+| SQR-204 | 让交错操作与租约原名核对实际存储 | SQR-154、SQR-161 | pending / 空 |
+| SQR-205 | 按活动后端验证快照权威和文件复用 | SQR-154、SQR-161 | pending / 空 |
+| SQR-08 | 在当前后端读取冻结的 Traces 归档 | SQR-154 | pending / 空 |
+| SQR-447 | 按 SQLite 逐项写入顺序分配 Memory 搜索文档行号 | SQR-495、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-487 | 按权威实物核对命令测试的存储选择 | SQR-139 | pending / 空 |
+| SQR-170 | 让 MCP 工作区列表与详情读取实际仓库的同代记录 | SQR-314 | pending / 空 |
+| SQR-155 | 让现有 SQLite 生命周期回归命中真实角色与物理故障 | SQR-153、DEP-SQR-08 | pending / 空 |
+| SQR-131 | 为检查点目录和已保存输入核对读取来源 | SQR-130 | pending / 空 |
+| SQR-320 | 在两端验证删除损坏标签的恢复输出 | SQR-139 | pending / 空 |
+| SQR-121 | 验证损坏的最新导航消息不会回退到旧记录 | SQR-334 | pending / 空 |
+| SQR-275 | 核验旧端收到响应后的协议拒绝与签名重装 | SQR-109、SQR-447、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08 | pending / 空 |
+| SQR-264 | 按已核实的捕获布局只读查询 MCP Trace | SQR-131、SQR-170 | pending / 空 |
+| SQR-05 | 构建可重建的 Memory 搜索索引 | SQR-447 | pending / 空 |
+| SQR-321 | 验证远端 HEAD 损坏与读取失败均不写引用 | SQR-04、SQR-320 | pending / 空 |
+| SQR-273 | 在独立目标逐请求验证 Bridge 的追踪跨度 | SQR-154、SQR-275 | pending / 空 |
+| SQR-12 | 抽取 Managed Cloud 一致性读取视图 | SQR-05、SQR-163、SQR-321 | pending / 空 |
+| SQR-141 | 核实 Bridge 业务写入后的自增序列 | SQR-12、SQR-230、SQR-273 | pending / 空 |
+| SQR-137 | 在共享权限调整中保留仓库私有存储边界 | SQR-121、SQR-230、SQR-273、SQR-314、SQR-487、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-29 | 建立通道与默认引擎的构建真值表 | SQR-137、DEP-SQR-01 | pending / 空 |
+| SQR-16 | 构建隔离的云恢复写入器 | SQR-141 | pending / 空 |
+| SQR-74 | 在发布前拦截构建能力漂移 | SQR-29、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-119 | 离线续办可证明的首次拆分 | SQR-29、SQR-141、SQR-264、DEP-SQR-05 | pending / 空 |
+| SQR-184 | 在迁址前锁定既有仓库的来源和唯一去向 | SQR-74、SQR-119、SQR-152、SQR-158、SQR-159、SQR-173、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-160 | 在自动化与原生观察入口复用同一仓库身份 | SQR-184、DEP-SQR-01 | pending / 空 |
+| SQR-207 | 独立封存 SQLite 待处理事件所需的脱敏快照 | SQR-155、SQR-184、DEP-SQR-05 | pending / 空 |
+| SQR-162 | 固定修订导入和序列操作使用的连接 | SQR-160、DEP-SQR-01 | pending / 空 |
+| SQR-86 | 在启动探测前识别未决来源 | SQR-153、SQR-162、DEP-SQR-01 | pending / 空 |
+| SQR-85 | 在配置读写和级联回退前复核未决状态 | SQR-86、SQR-172、DEP-SQR-01 | pending / 空 |
+| SQR-166 | 交付含仓外凭据的离线备份与恢复指引 | SQR-85、SQR-207、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-157 | 将签名候选的实际入口比对接入隔离验收 | SQR-133、SQR-134、SQR-161、SQR-164、SQR-165、SQR-166、SQR-171、SQR-179、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-277 | 按日志主键在写事务内拒绝操作阶段倒退 | SQR-16、SQR-166、SQR-208、DEP-SQR-01 | pending / 空 |
+| SQR-193 | 在捕获写入口统一拦截无法确认的布局 | SQR-157、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-219 | 在升级输出中撤下直接逆迁建议 | SQR-277、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-194 | 按仓库来源授予本次写入权限 | SQR-193、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-187 | 归档读取配置时拒绝未决和已停用的来源 | SQR-219、DEP-SQR-01 | pending / 空 |
+| SQR-81 | 识别未决状态并公布恢复边界 | SQR-187、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-195 | 将离线恢复限定到获批操作 | SQR-194、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-206 | 让两个 Gemini 回调只探测已确认的仓库后端 | SQR-81、SQR-195、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-199 | 以真实角色拆分验收库内捕获读取器 | SQR-195 | pending / 空 |
+| SQR-220 | 以本次已确认的仓库身份打开操作日志 | SQR-206、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-265 | 按活动后端核实 Hermes 准入与捕获密钥副作用 | SQR-199、SQR-268 | pending / 空 |
+| SQR-279 | 按同一快照整批恢复本地引用并保留远端现值 | SQR-220、DEP-SQR-01 | pending / 空 |
+| SQR-232 | 分开 stash 只读检查与显式恢复的写入权限 | SQR-279、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-266 | 按实际后端核验待处理捕获的身份关联与擦除归属 | SQR-265、SQR-279 | pending / 空 |
+| SQR-188 | 按创建身份恢复中断的 stash branch | SQR-232、SQR-266、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-278 | 按原操作号核实恢复失败后的回滚是否完成 | SQR-188、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-231 | 按原操作号结清 stash branch 的外层操作记录 | SQR-278、DEP-SQR-01 | pending / 空 |
+| SQR-222 | 按已核实的仓库读取引用与日志 | SQR-231、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-223 | 禁止弃用配置接口自行回退到 SQLite | SQR-222、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-221 | 让工作树入口按同一判定打开登记库 | SQR-223、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-214 | 让远端改名一次提交配置、跟踪引用和引用日志 | SQR-221、DEP-SQR-01 | pending / 空 |
+| SQR-466 | 让共享仓库查询和配置访问返回首次开库错误 | SQR-214、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-267 | 让待办重放、诊断与对象回收使用实际捕获权威 | SQR-466、DEP-SQR-01、DEP-SQR-10 | pending / 空 |
+| SQR-345 | 公告自动化历史直调的权限变化并交付迁移样例 | SQR-267、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-287 | 在自动化直调执行前核实历史连接与仓库权限 | SQR-345、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-311 | 按请求限定 LFS 与媒体远端和发送权限 | SQR-287、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-467 | 在更改工作树和分支时保留调用方绑定 | SQR-311、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-463 | 按同一仓库代次交付导出及只读查询 | SQR-467、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-291 | 在写事务内判定工作树层的同名新增和启停 | SQR-204、SQR-463、DEP-SQR-01 | pending / 空 |
+| SQR-464 | 在发布引用和关联记录前核实原写入资格 | SQR-291、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-455 | 仅删除指定远端的配置和 SSH 项 | SQR-464、DEP-SQR-01 | pending / 空 |
+| SQR-468 | 按本地仓库身份保护对象维护与传输 | SQR-455、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-469 | 在云端与导出器交接时核对本地权威 | SQR-468、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-290 | 让公开审计写入只追加到已核实的捕获库 | SQR-469、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-215 | 将远端跟踪分支的替换和追加合并为单次提交 | SQR-290、DEP-SQR-01 | pending / 空 |
+| SQR-479 | 在复制初始化模板前排除仓库存储及其别名 | SQR-215、DEP-SQR-01、DEP-SQR-04、DEP-SQR-06 | pending / 空 |
+| SQR-96 | 在正式构型启用 SQLite 捕获准入策略 | SQR-205、SQR-249、SQR-479、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-303 | 分别核实裸仓的工作树数量和根配置库 | SQR-96 | pending / 空 |
+| SQR-310 | 在原工作树按提交凭据恢复并重放 reset | SQR-96、DEP-SQR-01、DEP-SQR-05 | pending / 空 |
+| SQR-118 | 按实际引擎核销冻结对象并交接恢复目标 | SQR-96 | pending / 空 |
+| SQR-20 | 验证非 Agent 仓库回归 | SQR-96 | pending / 空 |
+| SQR-281 | 在协议包逐层核验外部传输策略的配置来源 | SQR-96 | pending / 空 |
+| SQR-309 | 阻止独立迁移工具越过请求边界选择别仓 | SQR-24、SQR-303、SQR-310、DEP-SQR-01 | pending / 空 |
+| SQR-120 | 核销普通云元数据缓存和捕获发布基线 | SQR-118 | pending / 空 |
+| SQR-427 | 按仓库对象算法读写和恢复永久清除墓碑 | SQR-118、SQR-281、SQR-309、DEP-SQR-01 | pending / 空 |
+| SQR-135 | 把恢复后的 SQLite 激活接入原有来源事务 | SQR-120 | pending / 空 |
+| SQR-210 | 在迁移前核对所有工作树依赖原库的恢复记录 | SQR-427、DEP-SQR-01、DEP-SQR-05 | pending / 空 |
+| SQR-384 | 保留未写入开关行的工作树稀疏规则 | SQR-210、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-459 | 按实际库版核验迁移的跨表关系 | SQR-384、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-284 | 在同一仓库事务中全量替换任务与运行反向索引 | SQR-384 | pending / 空 |
+| SQR-103 | 在内部建立桥接操作认领与条件终结 | SQR-120、SQR-384 | pending / 空 |
+| SQR-484 | 核验仓库与捕获的目标建库基线 | SQR-459、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-114 | 接通桥接租约并恢复等待超时的持有者 | SQR-103、SQR-284、DEP-SQR-01 | pending / 空 |
+| SQR-254 | 识别并核验 SQLite 仓内按需创建的 Memory 索引 | SQR-484、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-496 | 交付旧服务事件流的有界接收示例 | SQR-114、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-03 | 封闭未映射源数据的迁移入口 | SQR-254、SQR-496、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-177 | 在 Capture 转换前按布局裁定源集合 | SQR-03 | pending / 空 |
+| SQR-198 | 分开保留旧别名的分支解析和现代符号引用视图 | SQR-03 | pending / 空 |
+| SQR-11 | 迁移现代 Git 引用 | SQR-03 | pending / 空 |
+| SQR-319 | 逐卷核定迁移和中断恢复所需空间 | SQR-03、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-90 | 按工作树原子提交服务的整批 dirty 标记 | SQR-03、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-242 | 保存并核验同一提供方会话的首次认领顺序 | SQR-177、SQR-198、DEP-SQR-05 | pending / 空 |
+| SQR-54 | 迁移仓库 MCP 写会话 | SQR-177 | pending / 空 |
+| SQR-288 | 严格解码自动化历史并拒绝输出伪造结果 | SQR-90、SQR-198、SQR-319、DEP-SQR-01 | pending / 空 |
+| SQR-280 | 按实际行号确定同秒检查点的父子关系 | SQR-242、DEP-SQR-05 | pending / 空 |
+| SQR-58 | 保留配置旧账本与拒写屏障 | SQR-54、SQR-135、SQR-288 | pending / 空 |
+| SQR-28 | 接入隔离的旧别名往返验证 | SQR-11、SQR-288 | pending / 空 |
+| SQR-423 | 在日常打开 Capture 库时先核验应有分页表 | SQR-54、SQR-280、DEP-SQR-05 | pending / 空 |
+| SQR-248 | 按配置的实际用途核验原密钥与业务密文 | SQR-28、SQR-58、DEP-SQR-01 | pending / 空 |
+| SQR-100 | 统一守护进程与后台队列消费入口 | SQR-248、SQR-423、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-426 | 按实际角色和已启用的 Redb 版本打开桌面窗口 | SQR-423、DEP-SQR-10 | pending / 空 |
+| SQR-09 | 验证离线切换的故障状态机 | SQR-248、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-113 | 在原生 Redb 首建时预留本机队列激活能力 | SQR-100 | pending / 空 |
+| SQR-82 | 交付云备份来源清单与交接预验 | SQR-100、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-06 | pending / 空 |
+| SQR-19 | 隔离标准全局与系统配置的迁移 | SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-318 | 将守护进程的排空请求与本人启用捕获分开 | SQR-82、SQR-113、SQR-426 | pending / 空 |
+| SQR-190 | 在原生 Redb 首建时登记 MCP 尚未启用的状态 | SQR-113 | pending / 空 |
+| SQR-289 | 按时间索引限量读取自动化历史 | SQR-19、SQR-82、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-60 | 显式迁址单个旧配置文件 | SQR-19、DEP-SQR-10 | pending / 空 |
+| SQR-429 | 以旧签名写者的真实重入结果阻断不安全的队列发布 | SQR-190、SQR-289、SQR-318、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-474 | 在业务协调前恢复在役 MCP 独立文件的引擎状态 | SQR-190、SQR-318 | pending / 空 |
+| SQR-294 | 按仓库保留前驱边的可见顺序 | SQR-20、SQR-289 | pending / 空 |
+| SQR-446 | 用普通账户重开管理员迁移的系统配置 | SQR-60、DEP-SQR-10 | pending / 空 |
+| SQR-59 | 按 gitdir 的实际归属迁移一份私有配置 | SQR-60 | pending / 空 |
+| SQR-185 | 为个人原生 Redb 仓封存和恢复本机资格 | SQR-294、SQR-429、SQR-474、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-78 | 认定历史首次复制留下的全局配置双库 | SQR-59、SQR-429、SQR-446 | pending / 空 |
+| SQR-462 | 在受保护的 MCP 文件内一次提交失败检查点的原号重试 | SQR-474 | pending / 空 |
+| SQR-95 | 让 Redb 的生产 hook 持久化检查点 | SQR-185、SQR-462、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-08 | pending / 空 |
+| SQR-10 | 补齐 Agent Session 详情 | SQR-95、DEP-SQR-01 | pending / 空 |
+| SQR-15 | 无损迁入 Capture 行和待消费事件 | SQR-95 | pending / 空 |
+| SQR-433 | 按所属会话限定检查点列表与按 ID 读取 | SQR-10、DEP-SQR-01 | pending / 空 |
+| SQR-142 | 让 Redb 清理按可恢复的同代决定裁剪 Traces | SQR-08、SQR-433、DEP-SQR-01 | pending / 空 |
+| SQR-302 | 在两种存储上核对冻结的检查点元数据 | SQR-433、DEP-SQR-08 | pending / 空 |
+| SQR-143 | 让 Redb 本地擦除先封住同一会话的旧写者 | SQR-142、SQR-302、DEP-SQR-01 | pending / 空 |
+| SQR-308 | 保留采集、写入与裁剪的独立追踪断言 | SQR-142、SQR-302 | pending / 空 |
+| SQR-145 | 实现 Redb 历史导入的逐轮提交和恢复 | SQR-143 | pending / 空 |
+| SQR-61 | 按既有配置权威选择双引擎读写路径 | SQR-78、SQR-143、DEP-SQR-01 | pending / 空 |
+| SQR-146 | 让普通 agent import 实际写入 Redb 检查点 | SQR-61、SQR-145、DEP-SQR-01、DEP-SQR-08 | pending / 空 |
+| SQR-147 | 按真实目录资格回填 Redb 的 Codex 索引页 | SQR-146、DEP-SQR-01、DEP-SQR-08 | pending / 空 |
+| SQR-175 | 在真实裁剪后验证共享分片和旧版双向兼容 | SQR-146、DEP-SQR-04 | pending / 空 |
+| SQR-250 | 一次提交本地分支改名及其关联数据 | SQR-147、DEP-SQR-01 | pending / 空 |
+| SQR-88 | 迁移 Agent 生命周期与队列契约回归 | SQR-147、DEP-SQR-08 | pending / 空 |
+| SQR-25 | 验证 Mega2 的真实 Traces 链路 | SQR-175、DEP-SQR-03 | pending / 空 |
+| SQR-251 | 一次提交本地分支复制及其关联数据 | SQR-250、DEP-SQR-01 | pending / 空 |
+| SQR-144 | 以同一墓碑的唯一审计恢复已擦除的 Redb 会话 | SQR-175、SQR-251、DEP-SQR-01 | pending / 空 |
+| SQR-84 | 阻止云恢复向已归属会话写入外来记录 | SQR-88、SQR-144、DEP-SQR-01 | pending / 空 |
+| SQR-21 | 验证 D1/R2 上的捕获往返 | SQR-144、DEP-SQR-02 | pending / 空 |
+| SQR-13 | 验证 Agent 生命周期测试的后端覆盖 | SQR-144 | pending / 空 |
+| SQR-18 | 固定云端格式限制与 Namespace 预检 | SQR-21、SQR-84、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04 | pending / 空 |
+| SQR-252 | 在删除本地分支的事务内级联清理元数据 | SQR-18、DEP-SQR-01 | pending / 空 |
+| SQR-22 | 在隔离代次验证 Namespace 双向转换 | SQR-18 | pending / 空 |
+| SQR-167 | 在公开放行前核准受管云脚本的改造状态 | SQR-18、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-253 | 验证远端跟踪分支及共享引用日志的原子删除 | SQR-252、DEP-SQR-01 | pending / 空 |
+| SQR-258 | 按引用原子裁剪 reflog 并同步更新日志链和分支 | SQR-253、DEP-SQR-01 | pending / 空 |
+| SQR-453 | 按真实日志身份原子删除选择器并核对回执 | SQR-258、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-410 | 让迁入的 Capture 库可立即只读分页 | SQR-15、SQR-453、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-431 | 在迁入的 Repository 库物化四张只读查询索引 | SQR-13、SQR-22、SQR-410、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-178 | 实测 Capture 直接迁入与队列重开的容量 | SQR-410、DEP-SQR-04 | pending / 空 |
+| SQR-452 | 统一完整引用日志的时间排序并保留追加顺序 | SQR-431、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-32 | 验证迁移前后逻辑守恒 | SQR-178、SQR-452 | pending / 空 |
+| SQR-213 | 安装通道与更新设置冲突时暂停自动安装 | SQR-452、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-56 | 持锁建立可恢复的迁移准备记录 | SQR-32 | pending / 空 |
+| SQR-477 | 核验手动升级目标的签名存储能力 | SQR-167、SQR-213、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-57 | 为中断事务追加仅限恢复的续批 | SQR-56 | pending / 空 |
+| SQR-478 | 在手动升级前说明目标版本的存储限制 | SQR-477、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-191 | 为原生 Redb 仓启用受保护的 MCP 文件 | SQR-57、SQR-478、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-126 | 在逆迁退役前核实每项屏障的来源和处置权 | SQR-191 | pending / 空 |
+| SQR-438 | 按原键保留旧仓读写并验证所有者修复 | SQR-191、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-238 | 为工作树诊断交接同源的真实迁入样本 | SQR-126、SQR-438、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-183 | 为 Managed 恢复的 Redb 新目标建立独立队列资格 | SQR-126 | pending / 空 |
+| SQR-300 | 让库直调按仓库身份整批变更 Always 审批 | SQR-183、SQR-238、DEP-SQR-01 | pending / 空 |
+| SQR-80 | 恢复逆迁提交后的 spool 解封 | SQR-183、SQR-238 | pending / 空 |
+| SQR-31 | 在隔离候选中接通 Managed 快照生产 | SQR-183 | pending / 空 |
+| SQR-301 | 按活动仓库身份只追加尚不存在的 Always 审批 | SQR-300、DEP-SQR-01 | pending / 空 |
+| SQR-26 | 在隔离候选中验证仓库首次恢复 | SQR-31 | pending / 空 |
+| SQR-216 | 按当前仓库身份整批领用或清除旧 Always 审批 | SQR-26、SQR-301、DEP-SQR-01 | pending / 空 |
+| SQR-217 | 按工作区键跨历史身份分页诊断 | SQR-216、DEP-SQR-01 | pending / 空 |
+| SQR-115 | 接通非提交变更与索引意图重放 | SQR-80、SQR-217、DEP-SQR-01 | pending / 空 |
+| SQR-108 | 接通两种桥接提交并同卡验收真实钩子 | SQR-115、DEP-SQR-01 | pending / 空 |
+| SQR-72 | 分离旧库造数与候选业务验证 | SQR-108 | pending / 空 |
+| SQR-218 | 只读诊断权威捕获库中的三种归属记录 | SQR-108、DEP-SQR-01 | pending / 空 |
+| SQR-83 | 在权威捕获库确认历史会话归属 | SQR-72、SQR-218、DEP-SQR-01 | pending / 空 |
+| SQR-124 | 核准 Unix FUSE 修复的唯一命令审计记录 | SQR-72 | pending / 空 |
+| SQR-93 | 持续核对旧库造数入口与发行构型 | SQR-72、DEP-SQR-01 | pending / 空 |
+| SQR-282 | 分开操作模式的历史升级与普通后端回归 | SQR-72、DEP-SQR-04 | pending / 空 |
+| SQR-122 | 验证对象清除在维护互斥下的中断恢复 | SQR-72 | pending / 空 |
+| SQR-174 | 验证 Agent 运行终态与清洗正文已持久化 | SQR-72 | pending / 空 |
+| SQR-129 | 保留邮件补丁序列恢复和拒绝时的持久状态断言 | SQR-72 | pending / 空 |
+| SQR-123 | 让命令的九项仓库快照覆盖实际存储后端 | SQR-72 | pending / 空 |
+| SQR-306 | 核实 notes 合并提交与崩溃重试的真实写入 | SQR-72 | pending / 空 |
+| SQR-201 | 核验账户会话只从实际全局配置清除 | SQR-72 | pending / 空 |
+| SQR-424 | 为恢复后的原会话单独核准本机工作目录 | SQR-83、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-33 | 提取迁移命令的共享执行器 | SQR-83、DEP-SQR-01 | pending / 空 |
+| SQR-269 | 独立核对导入导出兼容模块的三项原名 | SQR-129 | pending / 空 |
+| SQR-312 | 核对 Memory 召回的原始路径与重复投影 | SQR-282、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-64 | 实签交叉恢复普通 D1/R2 仓库 | SQR-424、DEP-SQR-02、DEP-SQR-04 | pending / 空 |
+| SQR-492 | 在接纳标记前核定服务能完整发布的事件大小 | SQR-33、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-117 | 独立核验两个迁移入口的回执落点和目标保护 | SQR-33 | pending / 空 |
+| SQR-247 | 在进程启动时保护受检数据与预检输出 | SQR-117、SQR-269、SQR-424、SQR-492、DEP-SQR-01 | pending / 空 |
+| SQR-65 | 单独验收 Managed 已提交文件投影 | SQR-64、DEP-SQR-02、DEP-SQR-04 | pending / 空 |
+| SQR-276 | 按原 SQLite 决定恢复中断的 Managed 二次激活 | SQR-65、SQR-247、DEP-SQR-01 | pending / 空 |
+| SQR-439 | 在本地发现与合并广告输出前拒绝限定名歧义 | SQR-276、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-63 | 判定隔离内容二次激活的持久提交 | SQR-276 | pending / 空 |
+| SQR-440 | 签发限定引用过渡版并启动兼容公告期 | SQR-122、SQR-439、DEP-SQR-01、DEP-SQR-04、DEP-SQR-06 | pending / 空 |
+| SQR-34 | 验收 Managed 仓库并核销三套云端收据 | SQR-63、DEP-SQR-02、DEP-SQR-04 | pending / 空 |
+| SQR-493 | 在正常运行中限制订阅占用并收回停滞连接 | SQR-440、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-148 | 用真实 Redb 扫描生成 agent doctor 诊断 | SQR-63、SQR-306、SQR-493、DEP-SQR-01 | pending / 空 |
+| SQR-37 | 分离升级通道与存储能力 | SQR-148、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-417 | 把完整引用的原始来源交给 show-ref 核验 | SQR-37、SQR-123、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-189 | 在全局配置迁址中保留升级设置的来源 | SQR-37 | pending / 空 |
+| SQR-491 | 在原通知客户端按完整字节行决定输出与退出 | SQR-417、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-23 | 恢复 Namespace 的只读协议视图 | SQR-491、DEP-SQR-01 | pending / 空 |
+| SQR-292 | 让普通提交在真实目录中按权限关联 Agent 会话 | SQR-23、DEP-SQR-01、DEP-SQR-08 | pending / 空 |
+| SQR-149 | 以当前工作区权限执行 agent doctor 受限修复 | SQR-292、DEP-SQR-01、DEP-SQR-08 | pending / 空 |
+| SQR-461 | 保全并按原身份恢复既有 FUSE 工作树 | SQR-124、SQR-149、SQR-312、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-89 | 迁移子 Agent 内容归属与重放回归 | SQR-149 | pending / 空 |
+| SQR-87 | 迁移检查点脱敏与持久化回归 | SQR-149、DEP-SQR-08 | pending / 空 |
+| SQR-99 | 补齐检查点导出、覆盖判定与工作流的跨后端回归 | SQR-149 | pending / 空 |
+| SQR-419 | 核实 name-rev 与 describe 的完整候选引用 | SQR-461、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-305 | 将相邻实时捕获库内用例接到当前存储 | SQR-89、DEP-SQR-08 | pending / 空 |
+| SQR-421 | 让 log 与 shortlog 从完整引用快照确定历史起点 | SQR-419、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-422 | 让 format-patch 在输出前核实全量历史和基点 | SQR-421、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-418 | 在 for-each-ref 排序和截断前核全引用来源 | SQR-422、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-326 | 分开验收直接本地推送和按原键接收的首次推送 | SQR-418、DEP-SQR-01 | pending / 空 |
+| SQR-490 | 在原客户端的实际通知流上证明订阅就绪 | SQR-326、DEP-SQR-01 | pending / 空 |
+| SQR-27 | 按可逆原键启用 Namespace 读写 | SQR-34、SQR-490、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-271 | 在同一事务记录普通修订、前驱和操作关联 | SQR-27、DEP-SQR-01、DEP-SQR-06 | pending / 空 |
+| SQR-457 | 让长连接服务在结清已接纳请求后正常停机 | SQR-271、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-272 | 用实际仓库复验改写谱系和 Change ID 的六个原名 | SQR-271 | pending / 空 |
+| SQR-35 | 提供只读 storage 诊断和迁移预检 | SQR-189、SQR-457、DEP-SQR-01 | pending / 空 |
+| SQR-225 | 核验 Redb 全文索引并报告 memory status | SQR-35、DEP-SQR-01 | pending / 空 |
+| SQR-70 | 在开放迁移前验证获批转换与真实 GC | SQR-35 | pending / 空 |
+| SQR-101 | 核销逆迁时仍在队列中的已消费 hook 帧 | SQR-70、SQR-225、DEP-SQR-01 | pending / 空 |
+| SQR-243 | 让 Memory 基准适配器按实际后端执行 | SQR-225、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-192 | 用同一检查点快照执行技能查询 | SQR-87、SQR-101、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-136 | 将逆迁封存的队列交还下一代 Redb | SQR-101 | pending / 空 |
+| SQR-224 | 在实际仓库逐项验证 Bridge 与 MCP 的来源隔离 | SQR-101 | pending / 空 |
+| SQR-331 | 逐笔核销旧 Redb 活动目录中首次发现的独立信封 | SQR-136、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-127 | 以一次 Redb 事务提交整批历史修订 | SQR-192、SQR-243、DEP-SQR-01、DEP-SQR-04、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-296 | 在实际选定的仓库核验 MCP 工作区租约身份 | SQR-224、DEP-SQR-04 | pending / 空 |
+| SQR-313 | 按实际存储验收浅克隆与多远端抓取 | SQR-224、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-66 | 按实签验收范围开启正式云端能力 | SQR-127、SQR-313、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06 | pending / 空 |
+| SQR-110 | 绑定逆迁新建的 SQLite 代次与来源 | SQR-331、DEP-SQR-05 | pending / 空 |
+| SQR-246 | 为 Intel macOS 等源码安装原机签发手动换版程序 | SQR-66、SQR-93、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-413 | 在两端重放中断后的原生检查点矩阵 | SQR-66、SQR-93、SQR-305、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-233 | 为 Redb 记忆来源和投影分别核实变更 | SQR-66、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-259 | 在同一快照校验与查询修订序号 | SQR-233、SQR-246、DEP-SQR-01 | pending / 空 |
+| SQR-414 | 逐次验证强杀和重投后的 Hook 可见状态 | SQR-233、SQR-413、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-168 | 交接个人 SQLite 仓迁入后的新队列激活资格 | SQR-110、SQR-233、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-283 | 保留 Agent 安装原例并独立验收历史种类升级 | SQR-413、DEP-SQR-04 | pending / 空 |
+| SQR-260 | 原子撤销从未出生分支开始的邮件补丁序列 | SQR-168、SQR-259、DEP-SQR-01 | pending / 空 |
+| SQR-415 | 在实际提交点验证终态工件和恢复归属 | SQR-414、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-234 | 在同代投影上有界判定搜索新鲜度 | SQR-174、SQR-260、DEP-SQR-04、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-76 | 先交付只恢复旧事务的签名工具 | SQR-260、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-416 | 在两端验证 Hermes 来源与检查点实际导出 | SQR-415、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-125 | 阻止 restore 把未出生分支误解为提交前缀 | SQR-76、DEP-SQR-01 | pending / 空 |
+| SQR-475 | 在同代倒排上筛选并排序 Memory 命中 | SQR-234、DEP-SQR-10 | pending / 空 |
+| SQR-200 | 按实际后端验证库内引用解析和合并夹具释放 | SQR-125 | pending / 空 |
+| SQR-150 | 从 Redb 的同代目录完成 Codex 备份对账 | SQR-125、SQR-234、SQR-416、DEP-SQR-01、DEP-SQR-08 | pending / 空 |
+| SQR-476 | 按原字段契约组装 Memory 搜索结果 | SQR-475、DEP-SQR-10 | pending / 空 |
+| SQR-304 | 为无活动捕获的个人裸仓准备不激活的迁入路径 | SQR-125、SQR-305 | pending / 空 |
+| SQR-270 | 原子认领和条件释放同一工作树的序列 | SQR-150、DEP-SQR-01 | pending / 空 |
+| SQR-263 | 让树标识计算的六项库内测试按所选后端建仓 | SQR-200 | pending / 空 |
+| SQR-151 | 按覆盖版本和已提交修订读取 agent graph | SQR-270、SQR-304、DEP-SQR-01 | pending / 空 |
+| SQR-102 | 保留工作树隔离的跨后端断言 | SQR-270 | pending / 空 |
+| SQR-257 | 按检查点一次发布 fast-import 的分支、标签和笔记 | SQR-102、SQR-151、SQR-200、DEP-SQR-01 | pending / 空 |
+| SQR-68 | 核验原生来源与 Codex 采集夹具 | SQR-151、DEP-SQR-08 | pending / 空 |
+| SQR-176 | 逐名核验检查点导出授权和审计失败 | SQR-151 | pending / 空 |
+| SQR-295 | 以指定仓库的快照解析工作树 HEAD | SQR-257、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-69 | 核验外部 Agent 数据与仓内存储边界 | SQR-257、DEP-SQR-08 | pending / 空 |
+| SQR-06 | 恢复 Redb 的 memory search | SQR-69、SQR-295、SQR-476、DEP-SQR-01、DEP-SQR-04、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-444 | 按 SQLite 的绑定模式匹配 Bridge 历史会话 | SQR-06、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-445 | 按 Bridge 目录请求限定实际读取量 | SQR-444、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-17 | 约束 GUI 会话详情的可见范围 | SQR-445、DEP-SQR-01、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-182 | 持续拦截成功搜索的跨后端性能回退 | SQR-445、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-465 | 恢复已投入使用的单个 Redb 配置库 | SQR-17、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-30 | 强制后端覆盖差集归零 | SQR-25、SQR-68、SQR-99、SQR-116、SQR-176、SQR-182、SQR-201、SQR-263、SQR-272、SQR-283、SQR-296、SQR-308、SQR-465、DEP-SQR-03、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-186 | 核验个人迁入 Redb 仓的离线交接来源 | SQR-30、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-197 | 在新队列激活前重放 SQLite 遗留事件 | SQR-186、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-94 | 阻断配置修复选中旧 HOME 副本 | SQR-186、DEP-SQR-01 | pending / 空 |
+| SQR-434 | 在私有迁移实物上逐项验证中断与业务恢复 | SQR-197、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-77 | 阻止配置权威错误触发本地对象写入 | SQR-94、DEP-SQR-01 | pending / 空 |
+| SQR-156 | 独立补发专用恢复包并复验冷获取 | SQR-77、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-435 | 独立验证迁移重开后的 Memory 检索结果 | SQR-434、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-436 | 按提交轨迹验证 Bridge 事件和链接的迁移分配 | SQR-434、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-36 | 在两个入口同时强制获批迁移 | SQR-156、SQR-435、SQR-436、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-09 | pending / 空 |
+| SQR-45 | 解耦历史导入与在线 SQLite 特性 | SQR-36 | pending / 空 |
+| SQR-73 | 把专用签发通道扩展为双引擎维护包 | SQR-45、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-256 | 用当期签名维护包重开独立备份并出具受限证明 | SQR-73、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-202 | 让无历史见证的个人旧仓可以离线读取并保全导出 | SQR-256、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-229 | 让无历史见证的多账户共享旧仓按权利范围保全 | SQR-202、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-430 | 在发布流水线逐项核验签名程序的八个 CLI 行为 | SQR-229、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-38 | 发布兼容桥接版 Stable | SQR-430、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-71 | 分离历史桥接和新默认压力制品 | SQR-38、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-420 | 限定日常源码安装交付的程序并实测独立工具交接 | SQR-71、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-428 | 在默认策略变更前交付仓库与配置连续性阻断门 | SQR-420、DEP-SQR-04、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-41 | 提供可重复的旧客户端互操作演练 | SQR-428、DEP-SQR-04 | pending / 空 |
+| SQR-239 | 所有发行版本都核验配置首建中断后的重试 | SQR-428、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-79 | 在捕获入口预置 SQLite 禁建策略 | SQR-41、DEP-SQR-01、DEP-SQR-04 | pending / 空 |
+| SQR-285 | 把三种云格式的实签交叉恢复接入发布门 | SQR-239、DEP-SQR-02、DEP-SQR-04 | pending / 空 |
+| SQR-39 | 核准生产同型副本迁移 | SQR-41、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-299 | 在全局首次复制中断后核销原操作号 | SQR-79、SQR-239、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-473 | 核销桥接签发后的真实受管 SQLite 试点 | SQR-39、DEP-SQR-04、DEP-SQR-05 | pending / 空 |
+| SQR-40 | 将新仓库默认值切到 Redb | SQR-285、SQR-299、SQR-473、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-62 | 隔离配置诊断的旧格式修复权限 | SQR-40、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-244 | 在禁建前验证隔离原机断点可持续复验 | SQR-40、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-297 | 在公开 SQLite 建库入口分配文件前核验阶段权限 | SQR-62 | pending / 空 |
+| SQR-44 | 审计双引擎稳定期 | SQR-244、DEP-SQR-04、DEP-SQR-07 | pending / 空 |
+| SQR-307 | 在切换前交付 SQLite 禁建拒绝响应与分配前守卫 | SQR-244、SQR-297、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-42 | 审计获准存量的分批迁移收据 | SQR-44、DEP-SQR-05、DEP-SQR-07 | pending / 空 |
+| SQR-336 | 分开核验共享初始化和浅克隆的历史创建与当期行为 | SQR-307、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-441 | 验证禁建期修复安装的逐机锁版与授权 | SQR-307、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-315 | 在发现引用前核验本地克隆源的存储权限 | SQR-307、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-482 | 逐项核实禁建前个人成果原机样本 | SQR-42、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-341 | 把共用建仓助手与杂项命令测试交接到已核准旧仓 | SQR-336、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-97 | 在 guarded_add 登记前核验外部基仓权限 | SQR-315、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-432 | 验证禁建后已升级主机的普通服务恢复 | SQR-441、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-339 | 迁移兼容原例的私有建仓助手与多仓交接 | SQR-336、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-391 | 分开验收仓库与两类配置的 SQLite 首建和存量分类 | SQR-341、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-338 | 分离改名程序和 Agent 子进程的造数者与业务身份 | SQR-339、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-316 | 按程序用途隔离补全注册与命令分派 | SQR-97、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-386 | 在本期仓库完成标签和合并配置的九项库内原例 | SQR-391、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-212 | 在维护锁创建和共享权限缓存命中前核准在线后端 | SQR-316、SQR-391、DEP-SQR-01 | pending / 空 |
+| SQR-392 | 用合法旧全局库证明认证查询不会回退到不可核实的来源 | SQR-212、SQR-386、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-98 | 在动态补全回调中隔离旧仓和旧配置 | SQR-212、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-402 | 逐步交接捕获库测试的目录、队列和检查点输入 | SQR-338、SQR-392、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-350 | 拆开命令私有助手的真实首建与业务准备 | SQR-402、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-404 | 分开登记记忆、授权和外部来源的库内样本 | SQR-350、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-382 | 交接变更谱系和操作日志的直建入口与关联树子进程 | SQR-404、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-399 | 区分云库内本地造数和真实恢复的创建责任 | SQR-382、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-401 | 保留迁移库内的物理造数与当期真实迁移边界 | SQR-399、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-352 | 接管配置子模块与索引命令的私有建仓步骤 | SQR-401、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-400 | 逐例区分桌面数据测试的建仓和首次打开私有库 | SQR-352、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-383 | 在迁移原例和历史命令间交接有精确账本的旧库 | SQR-400、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-355 | 逐端核验协议及依赖命令的初建和克隆 | SQR-383、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-398 | 核对协议包内策略、推送和命名空间的建仓来源 | SQR-355、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-346 | 按对象格式交接本机 Codex 验收仓库 | SQR-398、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-393 | 按真实层级交接配置读取、旧全局复制与密钥样本 | SQR-346、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-394 | 保留核心数据库原例的真实建库、历史模式和竞争时点 | SQR-393、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-337 | 让 MCP 各模块在核准存量执行原协议断言 | SQR-394、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-403 | 交接导入、历史与工作区库内测试的真实输入 | SQR-337、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-388 | 逐层交接重置和递归子模块的历史仓 | SQR-403、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-396 | 在对象索引和后台队列原例中复用独立仓库副本 | SQR-388、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-409 | 隔离独立迁移工具单测的仓库与配置建库 | SQR-396、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-408 | 让维护命令在预制文件库上核验保留范围 | SQR-409、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-387 | 保留内部首建输出和提交合并用例的真实执行者 | SQR-408、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-390 | 逐个交接 Agent 文件库和真实助手创建的仓库 | SQR-387、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-397 | 保留核心变更、工作树头与引用日志的存量语义 | SQR-390、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-407 | 保留引用读写和故障用例的独立文件连接 | SQR-397、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-353 | 让工作树与远端用例在指定存量上验证操作 | SQR-407、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-351 | 分离对象和包文件测试的多格式建仓步骤 | SQR-353、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-395 | 交接四种 SQLite 适配器的构造与存量原例 | SQR-351、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-406 | 按角色接管启动检查、配置和 Hook 的数据库夹具 | SQR-395、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-405 | 从原始驱动和服务模拟中分离真正的仓库造数 | SQR-406、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-356 | 在 Unix 专用构型交接 FUSE 工作树样本 | SQR-405、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-389 | 分开实测克隆的禁建拒绝和协议失败 | SQR-356、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-354 | 让历史和合并命令保留分支图与冲突原例 | SQR-389、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-342 | 分开接管 Windows 配置索引、沙箱钩子和工作区旧库 | SQR-354、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-343 | 保留 Windows 文件原语与独立分配器目标的真实准备边界 | SQR-342、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-344 | 在独立可选特性目标保留配置、遥测和媒体的实际命令 | SQR-343、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-340 | 在纯 SQLite 六个分片逐名核销造数与业务终态 | SQR-98、SQR-344、SQR-432、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-483 | 在撤权前核对其他原机起点与最终交接版本 | SQR-340、SQR-482、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-43 | 停止正式构型新建 SQLite 库 | SQR-483、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-07、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-347 | 在同一棵树分开验证原接口和受控调用 | SQR-43、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-323 | 在标签查询与修改前核验传入的连接或事务 | SQR-347、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-322 | 在公开迁移执行器首条 SQL 和专用重连前核验权限 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-358 | 逐角色限制配置连接的查询和变更 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-369 | 限制命名空间引用的直接事务访问 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-380 | 限制投影重建与解析使用的连接 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-376 | 在轨迹和子代理内容读取时保持实参权限 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-375 | 在检查点、导出及恢复交接前验证作用域 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-368 | 核准直接取得或借用连接的根包调用 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-367 | 限制对象索引的批量维护和托管换代 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-370 | 区分云端恢复专用连接和普通调用 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-372 | 限制桥接会话与发布事务使用的连接 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-373 | 在作用域判定前核实导入和提供方的实参 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-366 | 在续办状态的持久化前核准实参 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-379 | 在权限批准记录的查写前验证实参 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-374 | 在捕获目录的读写与脱离操作中绑定实参 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-363 | 限制分支和 HEAD 事务中的日志访问 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-365 | 控制元数据查询与序号重算的连接权限 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-371 | 在迁移源访问和逻辑摘要上限制连接用途 | SQR-323、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-362 | 在通用数据库助手借用连接前核验实参与用途 | SQR-322、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-329 | 在 AI 库借用连接前核准仓库与捕获访问 | SQR-362、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-357 | 封住原始连接工厂和缓存的借出边界 | SQR-362、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-328 | 在操作存储使用已有连接前核实权限 | SQR-329、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-377 | 核准记忆索引和派生使用的现成连接 | SQR-329、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-378 | 核准来源登记和导出合规查询的现成连接 | SQR-329、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-364 | 在变更来源查询和导入中限制所持连接 | SQR-329、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-360 | 核验符号引用直接借用连接和快照的权限 | SQR-328、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-359 | 在四种 SQLite 存储包装器中保留连接权限 | SQR-328、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-333 | 在工作区借用已有连接前核验读写权限 | SQR-360、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-335 | 先交付按运行标识统计来源调用的受检接口 | SQR-333、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-381 | 在 MCP 工作树标识解析中核准主树查询 | SQR-333、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-324 | 让操作历史快照的公开与重导出路径共用读取权限 | SQR-335、DEP-SQR-01、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-332 | 关闭模型包的无条件数据库查询并保留受检重导出 | SQR-324、DEP-SQR-01、DEP-SQR-04、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-361 | 核验工作树脏路径缓存的八个公开连接入口 | SQR-332、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-330 | 逐项核对公开连接入口与直调证据 | SQR-357、SQR-358、SQR-359、SQR-361、SQR-363、SQR-364、SQR-365、SQR-366、SQR-367、SQR-368、SQR-369、SQR-370、SQR-371、SQR-372、SQR-373、SQR-374、SQR-375、SQR-376、SQR-377、SQR-378、SQR-379、SQR-380、SQR-381、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-348 | 发布已有连接调用方的受检过渡版 | SQR-330、SQR-448、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-349 | 统一启用连接调用资格并退出未受控的旧用法 | SQR-348、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-437 | 在受限候选逐入口验证模式访问和审计导出拒绝 | SQR-349、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-46 | 在在线打开前拒绝旧格式 | SQR-437、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-47 | 把旧库导入接入 Redb 单引擎构型 | SQR-46、DEP-SQR-01、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-196 | 让离线归来的旧仓在原工作树结清 stash branch | SQR-47、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-51 | 切换 cloud、gui、migrate 的独立依赖默认特性 | SQR-47、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-10 | pending / 空 |
+| SQR-50 | 切换 core、ai、protocol 的独立依赖默认特性 | SQR-47、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-209 | 在原 SQLite 恢复目标结清中断的 Managed 二次激活 | SQR-196、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-211 | 从受限维护包在原工作树结清旧库 reset | SQR-209、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-226 | 在原址按单个意图或墓碑结清旧工作树 | SQR-211、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-181 | 验证默认工作区的依赖图和包描述 | SQR-50、SQR-51、SQR-211、DEP-SQR-04、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-227 | 用受限维护包结清原工作树的普通操作日志与交换目录 | SQR-181、SQR-226、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-228 | 按原决定结清中断的 SQLite 仓库元数据迁址 | SQR-227、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-442 | 逐树判定个人工作路径能否按原状态继续暂存 | SQR-228、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-327 | 把旧库的历史试验资格限定到当次进程和指定副本 | SQR-228、DEP-SQR-04、DEP-SQR-10 | pending / 空 |
+| SQR-449 | 验证个人成果的链接表示与索引标志语义 | SQR-442、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-480 | 判定个人成果接收后首笔提交的条件 | SQR-449、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-486 | 分别确认个人成果首笔提交的作者与提交者 | SQR-327、SQR-480、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-488 | 核实个人成果中替换引用的独占对象和历史差异 | SQR-486、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-489 | 分开核验个人成果首笔提交的作者日期与提交者日期 | SQR-488、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-10 | pending / 空 |
+| SQR-236 | 由无历史见证的个人旧仓导出可逐项验证的工作成果 | SQR-489、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-255 | 离线结清旧 SQLite 仓库中指定的 MCP 原操作 | SQR-236、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-261 | 用签名维护包按原树结清序列器和外层操作 | SQR-255、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-262 | 把经原机核实的静止冲突交给原工作树的 Redb 命令 | SQR-261、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-274 | 在原机结清普通云恢复的 SQLite 分库批次 | SQR-262、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-293 | 按原工作树和原决定结清旧库的提交关联 | SQR-274、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-298 | 在原机结清普通云上传的 SQLite 本地进度 | SQR-293、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-411 | 在原机按单个 Agent Bridge 原号结清待办 | SQR-298、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-412 | 在原机保留手工 notes 合并现场并核销原操作 | SQR-411、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-237 | 把核准的个人工作成果接收到独立的新 Redb 仓 | SQR-412、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09 | pending / 空 |
+| SQR-485 | 逐件验收越级换版后的实际保全输出 | SQR-237、DEP-SQR-04、DEP-SQR-05、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-203 | 在撤批后用同格式正式修复版恢复普通服务 | SQR-485、DEP-SQR-01、DEP-SQR-04、DEP-SQR-05、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-241 | 核对窗口 B 的非受管换版、保全与原机前提 | SQR-203、DEP-SQR-04、DEP-SQR-05、DEP-SQR-07、DEP-SQR-09 | pending / 空 |
+| SQR-425 | 逐原号核销窗口 B 的原机结清收据 | SQR-241、DEP-SQR-04、DEP-SQR-05、DEP-SQR-07、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-286 | 复核双引擎归档与在役实物的入口判决 | SQR-425、DEP-SQR-04、DEP-SQR-05、DEP-SQR-07、DEP-SQR-09 | pending / 空 |
+| SQR-385 | 逐签名审计窗口 B 的受控连接收据 | SQR-286、DEP-SQR-04、DEP-SQR-05、DEP-SQR-07、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-48 | 复核停止旧库在线读写的条件 | SQR-385、DEP-SQR-04、DEP-SQR-05、DEP-SQR-07、DEP-SQR-09 | pending / 空 |
+| SQR-49 | 关闭正式发行的 SQLite 在线后端 | SQR-48、DEP-SQR-01、DEP-SQR-02、DEP-SQR-04、DEP-SQR-05、DEP-SQR-06、DEP-SQR-07、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+| SQR-52 | 固化单引擎验收与历史兼容通道 | SQR-49、DEP-SQR-04、DEP-SQR-08、DEP-SQR-10 | pending / 空 |
+| SQR-240 | 独立核对维护服务值守与持续供给责任 | SQR-52、DEP-SQR-04、DEP-SQR-09 | pending / 空 |
+| SQR-53 | 验收并归档最后的发行证据 | SQR-240、DEP-SQR-02、DEP-SQR-04、DEP-SQR-08、DEP-SQR-09、DEP-SQR-10 | pending / 空 |
+
 **20261117 批次：** 15 份 `plan-20261117-*.md` 均为“已排期；除 `WC-11a`/`WC-11b`/`WC-11R` 为 `blocked` 外，活动卡均 pending”，逐计划状态见 `## 一、计划一览` 的 `### 20261117 批次`；可立即开工的入口卡见 `## 四·零`。本节下方列表为旧快照，未逐项重排。
 
 **2026-11-20 `libra ui` 真实数据接入：** [`plan-20261120-ui-real-data.md`](plan-20261120-ui-real-data.md) 为新建设计计划，成稿时 `UID-01`..`UID-07` 全部 `pending` / 验收空；当前 `UID-01`..`UID-06` 已 `done` / `remote-pending`，`UID-07` 为 `in-progress` / `locally-accepted`。计划文本经 R1–R7 双评 FAIL、R8 Codex FAIL 逐轮修订；R9/R10/R11/R12 均 PASS（Codex 与 Claude 各自对当轮字节审查），现为最终版。开工门为 R12 终确认 `PASS` 与维护者授权；`UID-01` 是唯一链首，七卡实现写集相交于 `src/gui/desktop.rs`、`src/gui/data/mod.rs`、`docs/commands/ui.md`、`COMPATIBILITY.md` 与 `plan-status.md`，按 ER-12 全串行发布。
@@ -2145,6 +2647,7 @@ SBX-01..05 `done/locally-accepted`；**发布步按 DEFER-SBX-06 正式延后**�
 
 | 计划 | 入口卡 | 卡要做什么（简述） | 内部前置 | 计划级 review 门 | 外部/跨计划门控 | 可立即开工 |
 |---|---|---|---|---|---|---|
+| [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) | SQR-106 | 核验独立发布控制端的失败接管与写入许可 | 无 | 独立盲审通过（整案 4/6 PASS，修订核验 4/6 PASS，最终分项核验 6/6 PASS），未授权实施 | DEP-SQR-04、DEP-SQR-10 | 否 |
 | [`plan-20261117-branch`](plan-20261117-branch.md) | BR-01 | `branch --column` 与 `-v` 互斥校验（#678） | 无 | Claude R8 + Codex R8 PASS；Codex R4 代码 PASS | `DEP-BR-08` 共享 `COMPATIBILITY.md`/网站窗口 | `done` / `complete`（`0.30.212`） |
 | [`plan-20261117-checkout-switch-restore`](plan-20261117-checkout-switch-restore.md) | CSR-01 | `restore -p/--patch` 解禁、`y/n/q` 交互与互斥（#1037 部分） | 无 | Claude R11 + Codex R11 PASS | `DEP-CSR-09` 协调者写集窗口 | ✅ 已获 2026-11-20 用户授权；仍需取得写集窗口（`DEP-CSR-09` 协调者写集窗口） |
 | [`plan-20261117-clone`](plan-20261117-clone.md) | CL-01 | 修复 `clone --progress` 布尔解析与 stderr `%`（#737） | 无 | Claude R73 + Codex R73 PASS；Codex R6 代码 PASS | `DEP-CL-06` 后续 `src/cli.rs` 串行 | `done` / `complete`（`0.30.211`） |
@@ -2405,6 +2908,16 @@ DEFER-AD-01..16：Git advice、ignored 相对路径、`add -u --ignore-missing` 
 
 | DEP-ID | 类型 | 内容 | 现状 |
 |---|---|---|---|
+| DEP-SQR-01 | 入站（跨仓） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 网站 cf，核实生产映射、VCS、cf 及同步脚本与部署验证权限 | 待核实。开卡前核实，1 日未通则阻断受影响卡，不擅换工作区 |
+| DEP-SQR-02 | 入站（外部服务） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← D1/R2 与 Managed，隔离租户、限权凭据、空前缀、清理收据和旧版快照，旧包来源证明与隔离前缀的可核销记录 | 待核实。1 日无环境则保留离线证据并停 live 门 |
+| DEP-SQR-03 | 入站（跨仓） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← Mega2 HTTP/SSH，冻结服务 SHA、客户端与契约摘要，两身份和隔离的一次性联调夹具及专用一次性远端 | 待核实。1 日未就绪则重排，离线不抵扣 |
+| DEP-SQR-04 | 入站（发行） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 签名包与四平台，含 SQR-243、249 基准实物，逐代信任截止表、提前轮换、旧端直升或已过期组手动恢复签证，各阶段所需的旧 stable、beta、维护包及隔离 runner，含签名、摘要与版本，含隔离非公开签名候选、两代程序哈希、受控身份与 ACL，禁止把候选当作已发布证据 | 待核实。2 日未齐则冻结晋级，候选不等待自己的发布收据 |
+| DEP-SQR-05 | 入站（授权） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 副本与存量台账，分别批准一致副本演练及每批真实迁移，指定操作者、备份位置、停写及恢复时限，批准台账、租约与同一事务的续批记录 | 待核实。每批开窗前复核，缺项整批不动 |
+| DEP-SQR-06 | 入站（审批） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 产品变更，SQR-271、127 开工前分别提交历史版本、调用者与实际存量的最小序号平局核定。若已有继续成功或指定胜者的承诺，阻断并按 ADR-SQR-06 重审兼容规则、公告及版本。81、232、223 核定过渡与退出范围，246 核来源平台范围，SQR-188、287、311、96、03、95、191、27、66、36、40、43、332、349、50、51、49、492、493、491 分别审批影响范围、版本级别、回退能力和公告 | 待核实。每个窗口前独立判定，超窗顺延 |
+| DEP-SQR-07 | 入站（观察） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 稳定期与存量反馈，按下述 A/B 口径提供实际使用、事件与处置台账 | 待核实。每 7 天复核，样本不够不得晋级 |
+| DEP-SQR-08 | 入站（外部环境） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← Agent 实机，固定原生 Agent 版本、隔离 HOME、测试账户、授权工作区和清理清单。首次适用换版前另交获准的实际 IDE、外部 Agent 与 DeepSeek Harness 版本、启动配置和隔离验收人 | 待核实。1 日未齐则只跑离线项，实机项保持阻断 |
+| DEP-SQR-09 | 入站（发行保障） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 独立签名维护包，核准发布者、隔离的签名和分发通道、更新索引、四平台安装与吊销演练 | 待核实。候选前验明权限，任一平台失效阻断晋级，持续履行维护承诺 |
+| DEP-SQR-10 | 入站（基础设施） | [plan-20261227-sqlite-retirement.md](plan-20261227-sqlite-retirement.md) ← 隔离执行环境，SQR-319、09 另需独立限额测试卷、共享配额控制和空间观察器。SQR-311、30 另需无凭据的公共只读夹具联网组。SQR-238 先取得同宿主独占预约、原址封存和顺序交接能力，跨作业启用前另核绑定宿主的执行与隔离证明。SQR-30 接入前另交各执行池可用槽位与配额、受保护的容量基准、分片分配表和独立计量回执，变更时重验。首个受信任务的隔离镜像、身份分权、固定工具与无凭据运行证据，含 pytest、按 HARBOR_PIN 锁定的 Harbor 0.25.0、基准外部观察器与隔离输出目录 | 待核实。1 日未具备则只许静态准备，禁止启动待测程序或推送 |
 | DEP-LTS-01 | 跨仓前置（[快照复用](plan-20261222-traces-snapshot-reuse.md) ← Mega2 MTS-01） | MTS-01 的隔离栈与合成归档对照，供 LTS-05 使用。只依赖现有 Git push/fetch，不等待新 API。 | 本地联调通过，见 v0.9 实测范围。MTS-01 本地提交 badea026，远端版本交付按 Mega2 回执另验 |
 | DEP-UID-01 | 跨计划前置（`plan-20261120-ui-real-data.md` ← capture-queue） | `UID-02`/`UID-03`/`UID-07` 消费 `.libra/private/capture.db` 的 `agent_session`/`agent_checkpoint`/`agent_session_commit` 与只读打开 API；CQ-04 已 `done`/`complete`；布局变化时这些卡置 `blocked` 并登记 `FIX-*`；等待上限 1 个发布切片 | 2026-11-20 20:05:00 UTC 复核；产物已在 main（`src/internal/ai/capture/store.rs:93`） |
 | DEP-UID-02 | 跨计划前置（`plan-20261120-ui-real-data.md` ← `plan-20260926.md` DM-11 读面） | `UID-05`/`UID-07` 只消费 `memory` 读面（伴生有界 API 由 `UID-05` 新增，保留 `list_episodes` 原签名）；只要求 API 在 main 可用（DM-11 卡面 `locally-accepted`，不要求其 `done`）；API 变更时这些卡置 `blocked`；等待上限 1 个发布切片 | 2026-11-20 20:05:00 UTC 复核；API 已合入 main（`src/internal/ai/memory/reader.rs:198`） |
