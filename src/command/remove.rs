@@ -609,7 +609,8 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         })
         .collect();
 
-    if crate::utils::index_tx::publish(&index, &idx_file).is_err() {
+    // Publishing even identical bytes advances the epoch and clears resolve-undo records.
+    if !args.dry_run && crate::utils::index_tx::publish(&index, &idx_file).is_err() {
         return Err(CliError::fatal("failed to save index"));
     }
 
