@@ -91,6 +91,11 @@ impl InstallFixture {
         let home = tempdir.path().join("home");
         let repo = tempdir.path().join("repo");
         std::fs::create_dir_all(&install_dir).expect("create install dir");
+        // §A.5 InstallDir::open_validated rejects group/world-writable install
+        // directories (`mode & 0o022 != 0`). Pin 0o755 explicitly so the staged
+        // writable install passes validation regardless of host umask (e.g. 0002).
+        std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restrict install dir permissions");
         std::fs::create_dir_all(&home).expect("create fake home");
         std::fs::create_dir_all(&repo).expect("create repo dir");
         let installed_bin = install_dir.join("libra");
