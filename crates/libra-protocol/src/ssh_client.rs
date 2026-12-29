@@ -1613,9 +1613,8 @@ impl SshClient {
 
     /// Use `path` verbatim as the remote repository argument.
     ///
-    /// URL parsing strips the leading `/` of an ordinary repository path.
-    /// A Mega2 traces locator must keep it: the server only resolves
-    /// `/.traces/...` and refuses the relative spelling.
+    /// Mega2 traces locators are server-internal paths and are pinned here so
+    /// they are not affected by URL parsing or normalization.
     pub(crate) fn with_literal_repo_path(mut self, path: String) -> Self {
         self.repo_path = path;
         self
@@ -1742,11 +1741,11 @@ impl SshClient {
         let host = url.host_str().ok_or("missing host in SSH URL")?.to_string();
         let port = url.port().unwrap_or(DEFAULT_SSH_PORT);
         let mut repo_path = url.path().to_string();
-        if repo_path.starts_with('/') {
-            repo_path = repo_path[1..].to_string();
-        }
-        if repo_path.ends_with('/') && repo_path.len() > 1 {
-            repo_path.pop();
+        // `ssh://host/path` carries an absolute remote path. Git preserves
+        // that leading slash except for `/~...` paths, where it strips only
+        // the slash so the remote receives `~` or `~user` as Git does.
+        if let Some(tilde_path) = repo_path.strip_prefix("/~") {
+            repo_path = format!("~{tilde_path}");
         }
         Ok(Self {
             user,
@@ -4403,6 +4402,9 @@ pub(crate) mod tests {
         assert_eq!(client.host, "github.com");
         assert_eq!(client.repo_path, "user/repo.git");
         assert_eq!(client.port, 22);
+
+        let absolute = SshClient::from_scp_style("git@github.com:/project/Workbench").unwrap();
+        assert_eq!(absolute.repo_path, "/project/Workbench");
     }
 
     #[test]
@@ -4411,8 +4413,44 @@ pub(crate) mod tests {
         let client = SshClient::from_ssh_url("ssh://git@github.com:2222/user/repo.git").unwrap();
         assert_eq!(client.user, "git");
         assert_eq!(client.host, "github.com");
-        assert_eq!(client.repo_path, "user/repo.git");
+        assert_eq!(client.repo_path, "/user/repo.git");
         assert_eq!(client.port, 2222);
+    }
+
+    #[test]
+    fn test_parse_ssh_url_preserves_remote_paths() {
+        let cases = [
+            (
+                "ssh://git@example.com:2222/project/Workbench",
+                "/project/Workbench",
+            ),
+            (
+                "ssh://git@example.com:2222/project/Workbench/",
+                "/project/Workbench/",
+            ),
+            (
+                "ssh://git@example.com:2222//project/Workbench",
+                "//project/Workbench",
+            ),
+            ("ssh://git@example.com:2222/", "/"),
+            (
+                "ssh://git@example.com:2222/~/project/Workbench",
+                "~/project/Workbench",
+            ),
+            (
+                "ssh://git@example.com:2222/~user/project/Workbench",
+                "~user/project/Workbench",
+            ),
+            ("ssh://git@example.com:2222/~", "~"),
+            ("ssh://git@example.com:2222/home/~/foo", "/home/~/foo"),
+            ("ssh://git@example.com:2222//~/foo", "//~/foo"),
+        ];
+
+        for (spec, expected) in cases {
+            let client = SshClient::from_ssh_spec(spec)
+                .unwrap_or_else(|err| panic!("failed to parse {spec}: {err}"));
+            assert_eq!(client.repo_path, expected, "spec: {spec}");
+        }
     }
 
     #[test]
@@ -7469,7 +7507,7 @@ identityfile ~/.ssh/id_ed25519
         assert!(output.status.success());
         let recorded = std::fs::read_to_string(&args_log).expect("read ssh args");
         assert!(
-            recorded.contains("'/opt/custom/git-upload-pack' 'org/repo.git'"),
+            recorded.contains("'/opt/custom/git-upload-pack' '/org/repo.git'"),
             "expected single-quoted custom upload-pack remote command, got:\n{recorded}"
         );
 
@@ -7492,6 +7530,49 @@ identityfile ~/.ssh/id_ed25519
             msg.contains("command not found") || msg.contains("failed") || msg.contains("127"),
             "expected actionable error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn ssh_url_remote_commands_preserve_remote_paths() {
+        let cases = [
+            (
+                "ssh://git@example.com:2222/project/Workbench",
+                "git-upload-pack '/project/Workbench'",
+                "git-receive-pack '/project/Workbench'",
+            ),
+            (
+                "ssh://git@example.com:2222/~/project/Workbench",
+                "git-upload-pack '~/project/Workbench'",
+                "git-receive-pack '~/project/Workbench'",
+            ),
+            (
+                "git@example.com:project/Workbench",
+                "git-upload-pack 'project/Workbench'",
+                "git-receive-pack 'project/Workbench'",
+            ),
+            (
+                "git@example.com:/project/Workbench",
+                "git-upload-pack '/project/Workbench'",
+                "git-receive-pack '/project/Workbench'",
+            ),
+        ];
+
+        for (spec, expected_upload, expected_receive) in cases {
+            let client = SshClient::from_ssh_spec(spec)
+                .unwrap_or_else(|err| panic!("failed to parse {spec}: {err}"));
+            assert_eq!(
+                format_ssh_remote_command(ServiceType::UploadPack, None, &client.repo_path)
+                    .expect("default upload-pack"),
+                expected_upload,
+                "upload-pack command for {spec}"
+            );
+            assert_eq!(
+                format_ssh_remote_command(ServiceType::ReceivePack, None, &client.repo_path)
+                    .expect("default receive-pack"),
+                expected_receive,
+                "receive-pack command for {spec}"
+            );
+        }
     }
 
     #[test]

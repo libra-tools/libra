@@ -871,6 +871,16 @@ The `git://` discovery and object-fetch paths preserve the listed frame errors a
 `LBR-NET-002`. All asynchronous readers reject non-ASCII/non-hexadecimal headers
 with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchanged.
 
+### SSH URL repository paths
+
+For `ssh://[user@]host[:port]/path` remotes, Libra forwards the URL path to
+`git-upload-pack` / `git-receive-pack` with Git's path semantics: ordinary paths
+preserve their leading and trailing `/`, including the root `/` path. As in Git,
+the leading `/` is stripped only when the path begins with `/~` or `/~user`, so
+paths such as `ssh://host/~/repo` and `ssh://host/~user/repo` reach the remote as
+`~/repo` and `~user/repo`. SCP-style `user@host:path` remains relative, while
+`user@host:/path` remains absolute.
+
 ### SSH authentication and captured diagnostics
 
 Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
