@@ -192,10 +192,9 @@ fn history_import_fixture() -> (tempfile::TempDir, serde_json::Value) {
         .to_string();
     let mut commits = vec![root.clone(), tip.clone()];
     commits.sort();
-    let commit_digest = format!(
-        "{:x}",
-        Sha256::digest(format!("{}\n", commits.join("\n")).as_bytes())
-    );
+    let commit_digest = hex::encode(Sha256::digest(
+        format!("{}\n", commits.join("\n")).as_bytes(),
+    ));
     let objects = serde_json::json!([
         {"oid":tree,"kind":"tree","size":0},
         {"oid":root,"kind":"commit","size":root_body.len()},
@@ -215,7 +214,7 @@ fn history_import_fixture() -> (tempfile::TempDir, serde_json::Value) {
         })
         .collect();
     lines.sort();
-    let object_digest = format!("{:x}", Sha256::digest(lines.concat().as_bytes()));
+    let object_digest = hex::encode(Sha256::digest(lines.concat().as_bytes()));
     let manifest = serde_json::json!({
         "schema_version":1,"repo_id":repo_id,"object_format":"sha1","base_commit":tip,
         "visibility_policy":"strict_time","cutoff_ms":2000,

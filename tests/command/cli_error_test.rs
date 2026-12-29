@@ -770,29 +770,9 @@ fn cfg28_publickey_exemption_allowed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Issue #557 Phase 2: CO-29 (ui_error), CO-31, CO-13, CO-20, CO-34, CO-14,
+// Issue #557 Phase 2: CO-13, CO-20, CO-34, CO-14,
 // CO-27, CO-28 binary-level CLI verification gates
 // ─────────────────────────────────────────────────────────────────────────────
-
-fn run_libra_headless(args: &[&str], cwd: &Path) -> std::process::Output {
-    let home = cwd.join(".libra-test-home");
-    let config_home = home.join(".config");
-    std::fs::create_dir_all(&config_home).expect("create test home");
-
-    Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(args)
-        .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("RUST_LOG")
-        .env_remove("LIBRA_LOG")
-        .env_remove("LIBRA_ERROR_JSON")
-        .output()
-        .expect("spawn headless libra")
-}
 
 fn assert_protected_override_rejected(
     cwd: &Path,
@@ -835,137 +815,6 @@ fn assert_protected_override_rejected(
             "expected protected diagnostic containing '{expected_msg_fragment}' for {key}, got: {stderr}"
         );
     }
-}
-
-#[test]
-fn cfg29_ui_error() {
-    let temp = tempdir().expect("tempdir");
-    let output = run_libra_headless(&["--json", "ui"], temp.path());
-    assert_eq!(
-        output.status.code(),
-        Some(128),
-        "headless --json ui must exit 128; stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "JSON error must go to stderr, not stdout"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
-        .unwrap_or_else(|e| panic!("expected JSON envelope on stderr: {e}; stderr={stderr}"));
-    assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["error_code"], "LBR-UNSUPPORTED-001");
-    assert_eq!(parsed["exit_code"], 128);
-    if cfg!(all(feature = "gui", target_os = "linux")) {
-        let msg = parsed["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("DISPLAY") && msg.contains("WAYLAND_DISPLAY"),
-            "expected Linux display-unavailable message, got: {msg}"
-        );
-    }
-}
-
-#[test]
-fn cfg31_ui_override_rejected() {
-    let temp = tempdir().expect("tempdir");
-    const SENTINEL: &str = "UI_VALUE_SENTINEL_31";
-    let sep = format!("user.name={SENTINEL}");
-    let joined = format!("-cuser.name={SENTINEL}");
-
-    for args in [vec!["-c", sep.as_str(), "ui"], vec![joined.as_str(), "ui"]] {
-        let output = run_libra_headless(&args, temp.path());
-        assert_eq!(output.status.code(), Some(129), "args={args:?}");
-        assert!(output.stdout.is_empty());
-        let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-        assert_eq!(report.error_code, "LBR-CLI-002", "args={args:?}");
-        assert_eq!(report.exit_code, 129, "args={args:?}");
-        assert!(
-            !stderr.contains(SENTINEL),
-            "UI override rejection must not echo operand: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn cfg31_ui_protected() {
-    let temp = tempdir().expect("tempdir");
-    const SENTINEL: &str = "UI_PROTECTED_SENTINEL_31_SECRET";
-    for key in [
-        "vault.roottoken",
-        "vault.roottoken_enc",
-        "core.objectformat",
-        "auth.token.github",
-    ] {
-        let sep = format!("{key}={SENTINEL}");
-        let joined = format!("-c{key}={SENTINEL}");
-        for args in [vec!["-c", sep.as_str(), "ui"], vec![joined.as_str(), "ui"]] {
-            let output = run_libra_headless(&args, temp.path());
-            assert_eq!(output.status.code(), Some(129), "args={args:?}");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-            assert_eq!(report.error_code, "LBR-CLI-002", "key={key}");
-            assert_eq!(report.exit_code, 129, "key={key}");
-            assert!(
-                !stdout.contains(SENTINEL),
-                "stdout leaked sentinel for {key}"
-            );
-            assert!(
-                !stderr.contains(SENTINEL),
-                "stderr leaked sentinel for {key}"
-            );
-        }
-    }
-}
-
-#[test]
-fn cfg31_no_window() {
-    let temp = tempdir().expect("tempdir");
-    // With DISPLAY/WAYLAND_DISPLAY removed, entering the GUI launch branch would
-    // fail with `LBR-UNSUPPORTED-001` (exit 128) naming DISPLAY/WAYLAND_DISPLAY.
-    // Receiving `LBR-CLI-002` (exit 129) proves the GUI launch branch was never entered.
-    let output = run_libra_headless(&["-c", "user.name=Alice", "ui"], temp.path());
-    assert_eq!(output.status.code(), Some(129));
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(report.error_code, "LBR-CLI-002");
-    assert_ne!(report.error_code, "LBR-UNSUPPORTED-001");
-    assert!(
-        !stderr.contains("WAYLAND_DISPLAY") && !stderr.contains("DISPLAY"),
-        "must not reach GUI display check when -c is present: {stderr}"
-    );
-}
-
-#[test]
-fn cfg31_ui_no_override() {
-    let temp = tempdir().expect("tempdir");
-    let output = run_libra_headless(&["ui"], temp.path());
-    assert_eq!(output.status.code(), Some(128));
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
-    assert_eq!(report.exit_code, 128);
-    if cfg!(all(feature = "gui", target_os = "linux")) {
-        assert!(
-            stderr.contains("DISPLAY") && stderr.contains("WAYLAND_DISPLAY"),
-            "expected headless display-unavailable error without -c, got: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn cfg31_ui_help() {
-    let temp = tempdir().expect("tempdir");
-    let output = run_libra_headless(&["ui", "--help"], temp.path());
-    assert_eq!(output.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stdout.contains("Open the Libra desktop window") || stdout.contains("libra ui"),
-        "expected ui help output, got: {stdout}"
-    );
-    assert!(
-        stderr.is_empty(),
-        "unexpected stderr for ui --help: {stderr}"
-    );
 }
 
 #[test]

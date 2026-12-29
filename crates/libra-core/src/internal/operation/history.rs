@@ -1,4 +1,4 @@
-//! Operation v2 history snapshot queries shared between `libra op` and `libra-gui`.
+//! Operation v2 history snapshot queries for `libra op`.
 
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
@@ -27,7 +27,7 @@ WITH ranked AS (
 pub const OPERATION_HISTORY_FIELDS: &str =
     "op_id, command_name, description, actor, start_ts, end_ts, status, view_id, history_index";
 
-/// The shared snapshot cap for the window's Operation projection.
+/// Maximum number of rows in an Operation history snapshot.
 #[doc(hidden)]
 pub const OPERATION_SNAPSHOT_CAP: usize = 50_000;
 
@@ -46,7 +46,7 @@ pub struct OperationHistoryEntry {
     pub view_id: String,
 }
 
-/// Read the whole Operation v2 history as one id snapshot for the window.
+/// Read the whole Operation v2 history as one id snapshot.
 /// Returns rows (bounded by [`OPERATION_SNAPSHOT_CAP`]) and whether the
 /// snapshot was truncated at the cap.
 #[doc(hidden)]

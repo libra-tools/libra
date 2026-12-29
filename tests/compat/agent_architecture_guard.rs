@@ -2447,7 +2447,7 @@ fn live_capture_port_and_store_boundaries() {
         }
 
         fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            if let Some((_, path, _)) = &item.trait_
+            if let Some((path, _)) = &item.trait_
                 && let Some(segment) = path.segments.last()
             {
                 let trait_name = segment.ident.to_string();
@@ -6329,7 +6329,7 @@ fn capture_export_runner_token_settles_at_two_sites() {
     let impl_trait = |item: &syn::ItemImpl| {
         item.trait_
             .as_ref()
-            .and_then(|(_, path, _)| path.segments.last())
+            .and_then(|(path, _)| path.segments.last())
             .map(|segment| segment.ident.to_string())
     };
     let runner_impls: Vec<&syn::ItemImpl> = live_file
@@ -6354,7 +6354,7 @@ fn capture_export_runner_token_settles_at_two_sites() {
         .filter(|method| {
             matches!(
                 method.sig.receiver(),
-                Some(receiver) if receiver.reference.is_none()
+                Some(receiver) if !matches!(receiver.kind, syn::ReceiverKind::Reference(..))
             )
         })
         .map(|method| method.sig.ident.to_string())
@@ -8439,16 +8439,22 @@ fn grok_parser_delegates_without_observer_side_effects() {
     use syn::visit::Visit;
 
     let (_, file) = parse_rust_source("crates/libra-ai/src/hooks/providers/grok/mod.rs");
-    let method = file.items.iter().find_map(|item| {
-        let syn::Item::Impl(implementation) = item else { return None };
-        if !matches!(&implementation.trait_, Some((_, path, _)) if path.is_ident("HookProvider")) {
-            return None;
-        }
-        implementation.items.iter().find_map(|item| match item {
-            syn::ImplItem::Fn(method) if method.sig.ident == "parse_hook_event" => Some(method),
-            _ => None,
+    let method = file
+        .items
+        .iter()
+        .find_map(|item| {
+            let syn::Item::Impl(implementation) = item else {
+                return None;
+            };
+            if !matches!(&implementation.trait_, Some((path, _)) if path.is_ident("HookProvider")) {
+                return None;
+            }
+            implementation.items.iter().find_map(|item| match item {
+                syn::ImplItem::Fn(method) if method.sig.ident == "parse_hook_event" => Some(method),
+                _ => None,
+            })
         })
-    }).expect("GrokProvider implements parse_hook_event");
+        .expect("GrokProvider implements parse_hook_event");
     let [syn::Stmt::Expr(syn::Expr::Call(call), None)] = method.block.stmts.as_slice() else {
         panic!("Grok hook decoding must only delegate to its pure parser");
     };
@@ -8797,7 +8803,7 @@ fn code_web_only_completion_gate() {
 #[test]
 fn terminal_ui_dependencies_and_production_symbols_remain_retired() {
     let manifest = fs::read_to_string(repo_root().join("Cargo.toml")).expect("read Cargo.toml");
-    let manifest: toml::Value = manifest.parse().expect("parse Cargo.toml");
+    let manifest: toml::Value = toml::from_str(&manifest).expect("parse Cargo.toml");
 
     fn manifest_mentions_dependency(value: &toml::Value, dependency: &str) -> bool {
         let Some(table) = value.as_table() else {
@@ -9730,7 +9736,7 @@ fn sealed_reasoning_types() {
         ) {
             continue;
         }
-        if let Some((_, trait_path, _)) = &implementation.trait_ {
+        if let Some((trait_path, _)) = &implementation.trait_ {
             let trait_name = trait_path
                 .segments
                 .last()
@@ -10436,7 +10442,7 @@ fn import_type_derives_or_implements_deserialize(ast: &syn::File, name: &str) ->
         matches!(item, syn::Item::Impl(implementation)
             if matches!(implementation.self_ty.as_ref(), syn::Type::Path(path)
                 if path.path.segments.last().is_some_and(|segment| segment.ident == name))
-                && implementation.trait_.as_ref().is_some_and(|(_, path, _)|
+                && implementation.trait_.as_ref().is_some_and(|(path, _)|
                     path.segments.last().is_some_and(|segment| segment.ident == "Deserialize")))
     });
     derived || implemented
@@ -11434,7 +11440,7 @@ fn opencode_verified_partial_live_permit_and_provenance_have_closed_owners() {
             if has_exact_cfg_test(&implementation.attrs) {
                 continue;
             }
-            if let Some((_, trait_path, _)) = &implementation.trait_ {
+            if let Some((trait_path, _)) = &implementation.trait_ {
                 assert!(
                     !trait_path.segments.last().is_some_and(|segment| matches!(
                         segment.ident.to_string().as_str(),
@@ -12989,7 +12995,10 @@ fn cov2_import_candidate_route(function: &syn::ItemFn) -> Option<(usize, usize)>
     };
     if !path(&disposition.expr, "reasoning")
         || disposition.arms.len() != 3
-        || disposition.arms.iter().any(|arm| arm.guard.is_some())
+        || disposition
+            .arms
+            .iter()
+            .any(|arm| matches!(arm.pat, syn::Pat::Guard(_)))
     {
         return None;
     }

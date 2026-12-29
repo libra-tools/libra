@@ -83,7 +83,9 @@ config DB — `libra config get/list/unset` can neither dump nor forge nor
 delete `auth.token.*` entries (the auth surface is the only door). One token
 per host:port scope; re-login overwrites. The **OS-keyring backend** (lore.md
 2.7) is selected with `libra config --global auth.backend keyring` (release
-binaries ship it; Linux uses a statically-vendored libdbus): the secret then
+binaries ship it; Linux uses `keyring` v4's pure-Rust
+`zbus-secret-service-keyring-store` (`crypto-rust`) with no `libdbus` library
+dependency and requires an available Secret Service daemon at runtime): the secret then
 lives in the platform keychain and only a non-secret marker stays in the
 config store. `libra auth migrate --to keyring|file` moves stored tokens
 (probed, verified, idempotent); flipping `auth.backend` alone is

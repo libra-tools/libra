@@ -514,7 +514,7 @@ pub fn sink_bundle(import: &GrokReasoningImport) -> GrokSinkBundle {
         "events": import.events.iter().map(projection_event).collect::<Vec<_>>(),
     });
     let projection_bytes = serde_json::to_vec(&projection).unwrap_or_default();
-    let digest = format!("{:x}", Sha256::digest(&projection_bytes));
+    let digest = hex::encode(Sha256::digest(&projection_bytes));
     let metadata = serde_json::json!({
         "agent_kind": "grok",
         "source": "unproven",

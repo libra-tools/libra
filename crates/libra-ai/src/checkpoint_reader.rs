@@ -2165,7 +2165,7 @@ pub mod test_helpers {
         use sha2::{Digest, Sha256};
 
         let artifact = rg03_blob(storage, RG03_OPAQUE_BODY);
-        let sha = format!("{:x}", Sha256::digest(RG03_OPAQUE_BODY));
+        let sha = hex::encode(Sha256::digest(RG03_OPAQUE_BODY));
         let transcript = rg03_blob(storage, b"ordinary transcript");
         let metadata = rg03_blob(storage, b"{}");
         let name = if chunked {
@@ -3404,7 +3404,7 @@ mod tests {
         for index in 0..crate::internal::ai::traces::REASONING_ARTIFACT_MAX_ENTRIES {
             let body = format!("opaque bounded artifact {index}").into_bytes();
             let oid = rg03_blob(dir.path(), &body);
-            let sha = format!("{:x}", Sha256::digest(&body));
+            let sha = hex::encode(Sha256::digest(&body));
             encrypted.push(TreeItem::new(TreeItemMode::Blob, oid, sha.clone()));
             metadata.push(serde_json::json!({
                 "path":format!("reasoning/encrypted/{sha}"), "oid":oid.to_string(), "sha256":sha,
@@ -3481,7 +3481,7 @@ mod tests {
             .tree_items;
         let extra_body = b"opaque artifact beyond entry budget";
         let extra_oid = rg03_blob(dir.path(), extra_body);
-        let extra_sha = format!("{:x}", Sha256::digest(extra_body));
+        let extra_sha = hex::encode(Sha256::digest(extra_body));
         encrypted_items.push(TreeItem::new(
             TreeItemMode::Blob,
             extra_oid,

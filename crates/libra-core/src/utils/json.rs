@@ -1,8 +1,9 @@
 //! Canonical JSON ordering helpers.
 //!
 //! `serde_json::Map` is a sorted `BTreeMap` unless a dependency enables the
-//! additive `preserve_order` feature. The desktop UI stack enables it, so
-//! canonical bytes and public JSON output must sort object keys explicitly to
+//! additive `preserve_order` feature. The workspace enables it explicitly to
+//! preserve the v1 pending-envelope and public JSON field order emitted by
+//! prior 0.30.x releases, and canonical bytes sort object keys explicitly to
 //! stay independent of whichever dependency set is linked.
 
 use std::collections::BTreeMap;

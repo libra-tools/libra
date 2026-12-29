@@ -376,7 +376,7 @@ fn tool_name(update: Option<&Value>) -> String {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Test helper: the canonical file path after the jail check.

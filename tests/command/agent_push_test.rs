@@ -882,7 +882,7 @@ async fn snapshot_roundtrip() {
             use sha2::{Digest, Sha256};
             oracle.push(serde_json::json!({
                 "session_key":metadata["session_id"], "checkpoint_key":id,
-                "bytes":reconstructed.len(), "digest":format!("{:x}",Sha256::digest(&reconstructed))
+                "bytes":reconstructed.len(), "digest":hex::encode(Sha256::digest(&reconstructed))
             }));
         }
         if hook.is_some() || legacy.is_some() {

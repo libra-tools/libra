@@ -63,7 +63,6 @@ Command Groups:
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
   Maintenance And Plumbing fsck, gc, prune, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
-  Desktop                 ui
 
 Help Topics:
   error-codes  Print the stable CLI error code table (`libra help error-codes`)
@@ -542,20 +541,6 @@ pub fn sanitize_git_dir_and_work_tree_argv(argv: &[std::ffi::OsString]) -> Vec<s
         index += 1;
     }
     out
-}
-
-static ERROR_RENDER_ARGV: std::sync::Mutex<Option<Vec<std::ffi::OsString>>> =
-    std::sync::Mutex::new(None);
-
-fn remember_error_render_argv(argv: &[std::ffi::OsString]) {
-    if let Ok(mut slot) = ERROR_RENDER_ARGV.lock() {
-        *slot = Some(argv.to_vec());
-    }
-}
-
-/// Expanded argv for error rendering after an alias was substituted.
-pub fn error_render_argv() -> Option<Vec<std::ffi::OsString>> {
-    ERROR_RENDER_ARGV.lock().ok().and_then(|slot| slot.clone())
 }
 
 enum AliasExpansionOutcome {
@@ -1159,11 +1144,6 @@ enum Commands {
         after_help = command::upgrade::UPGRADE_EXAMPLES
     )]
     Upgrade(command::upgrade::UpgradeArgs),
-    #[command(
-        about = "Open the Libra desktop window (Libra extension)",
-        after_help = command::ui::UI_EXAMPLES
-    )]
-    Ui(command::ui::UiArgs),
     #[command(
         about = "Inspect the tiered-storage / LRU cache configuration",
         after_help = command::cache::CACHE_EXAMPLES
@@ -3093,42 +3073,6 @@ fn reset_flag_takes_separate_value(arg: &str) -> bool {
     )
 }
 
-/// `libra ui` (global flags allowed before or after the subcommand).
-///
-fn ui_config_override_error() -> CliError {
-    CliError::command_usage("root '-c' configuration overrides are not supported with 'libra ui'")
-        .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
-        .with_hint("run 'libra ui' without '-c' overrides")
-}
-
-/// If `args` targets `libra ui` together with one or more root `-c`
-/// configuration overrides, return a fixed operand-free usage refusal before
-/// the process main thread can enter the GUI launch branch (CO-31).
-pub fn ui_config_override_rejection(args: &[std::ffi::OsString]) -> Option<CliError> {
-    match Cli::try_parse_from(args.to_vec()) {
-        Ok(cli) if matches!(cli.command, Commands::Ui(_)) && !cli.config_overrides.is_empty() => {
-            Some(ui_config_override_error())
-        }
-        _ => None,
-    }
-}
-
-/// The decision is delegated to clap instead of scanning trailing tokens by
-/// hand: every `global = true` flag is accepted on either side of the
-/// subcommand, so `libra ui --no-pager` / `libra ui --json` must reach the
-/// window rather than the dispatcher (which cannot own the main thread).
-/// Help/version requests, root `-c` overrides (CO-31), and invalid arguments
-/// stay off the GUI launch path so they keep their usage output and exit codes.
-///
-/// The process entry point uses this to open the window on the main thread
-/// instead of the CLI worker thread.
-pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
-    match Cli::try_parse_from(args.to_vec()) {
-        Ok(cli) => matches!(cli.command, Commands::Ui(_)) && cli.config_overrides.is_empty(),
-        Err(_) => false,
-    }
-}
-
 /// Derive whether a leading root option token consumes the following argv token
 /// as its value from the live compiled clap metadata (issue #552 P1-3).
 ///
@@ -3937,7 +3881,6 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         | Commands::Version(_)
         // `logfile` only inspects env-derived tracing configuration.
         | Commands::Logfile(_)
-        | Commands::Ui(_)
         // `upgrade` manages the INSTALLED BINARY next to the executable; it
         // never reads or writes repository state and works outside a repo.
         | Commands::Upgrade(_)
@@ -4489,7 +4432,6 @@ fn command_scope(command: &Commands) -> CommandScope {
         Commands::Status(_)
         | Commands::Log(_)
         | Commands::Logfile(_)
-        | Commands::Ui(_)
         | Commands::Upgrade(_)
         | Commands::LsFiles(_)
         | Commands::LsTree(_)
@@ -4956,7 +4898,6 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Credential(_)
         | Commands::Log(_)
         | Commands::Logfile(_)
-        | Commands::Ui(_)
         | Commands::Upgrade(_)
         | Commands::LsFiles(_)
         | Commands::LsTree(_)
@@ -5886,7 +5827,6 @@ fn command_requires_work_tree(
         | Commands::Log(_)
         | Commands::Logfile(_)
         | Commands::Upgrade(_)
-        | Commands::Ui(_)
         | Commands::Cache(_)
         | Commands::File(_)
         | Commands::Alternates(_)
@@ -7490,7 +7430,6 @@ async fn parse_async_scoped_inner(
     } else {
         utils::trace::emit_builtin_trace_if_not_emitted(&argv);
     }
-    remember_error_render_argv(&argv);
     let argv = extract_git_dir_and_work_tree_overrides(argv)?;
     let argv = rewrite_short_number_args(argv, "log");
     let argv = rewrite_short_number_args(argv, "reflog");
@@ -7537,7 +7476,6 @@ async fn parse_async_scoped_inner(
     command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
     let argv = normalize_legacy_config_argv(argv, &root_cmd);
     let argv = prepare_config_argv_for_clap(argv, &root_cmd);
-    remember_error_render_argv(&argv);
     let mut args = match Cli::try_parse_from(argv.clone()) {
         Ok(args) => args,
         Err(err) => match err.kind() {
@@ -7554,9 +7492,6 @@ async fn parse_async_scoped_inner(
     };
     if let Some(cmd_name) = canonical_command_name_from_argv(&argv, &root_cmd) {
         trace2_session.emit_cmd_name(&cmd_name);
-    }
-    if matches!(args.command, Commands::Ui(_)) && !args.config_overrides.is_empty() {
-        return Err(ui_config_override_error());
     }
     let cli_config_overrides = crate::internal::config::CliConfigOverrides::parse_all(
         &args.config_overrides,
@@ -7971,7 +7906,7 @@ async fn parse_async_scoped_inner(
         // Agent hook entries are exempt too (issue #502) and were dispatched
         // above: a host-invoked callback must stay within its timeout and must
         // not touch the install directory, which may be mounted read-only.
-        if !schema_doctor && !matches!(args.command, Commands::Upgrade(_) | Commands::Ui(_)) {
+        if !schema_doctor && !matches!(args.command, Commands::Upgrade(_)) {
             run_auto_upgrade_check_hook();
         }
 
@@ -8086,7 +8021,6 @@ async fn parse_async_scoped_inner(
                 Commands::Upgrade(cmd_args) => {
                     command::upgrade::execute_safe(cmd_args, &output).await?
                 }
-                Commands::Ui(cmd_args) => command::ui::execute(cmd_args)?,
                 Commands::Cache(cmd_args) => {
                     command::cache::execute_safe(cmd_args, &output).await?
                 }
@@ -10863,40 +10797,6 @@ mod tests {
         assert!(mut_preflight.set_hash_kind);
     }
 
-    /// Scenario: the main-thread window launch must accept `ui` together with
-    /// any global flag, on either side of the subcommand. Global flags are
-    /// `global = true` in clap, so refusing `libra ui --no-pager` would send it
-    /// to the dispatcher, which cannot own the main thread and reports a
-    /// misleading `LBR-UNSUPPORTED-001` for a direct executable run. Help,
-    /// version, unknown flags and extra positional arguments stay on the clap
-    /// path so their usage output and exit codes are unchanged.
-    #[test]
-    fn ui_window_launch_accepts_ui_with_global_flags() {
-        let launch = |args: &[&str]| {
-            let argv = args
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>();
-            ui_window_launch(&argv)
-        };
-        assert!(launch(&["libra", "ui"]));
-        assert!(launch(&["libra", "--no-pager", "ui"]));
-        assert!(launch(&["libra", "--json", "ui"]));
-        assert!(launch(&["libra", "ui", "--no-pager"]));
-        assert!(launch(&["libra", "ui", "--json"]));
-        assert!(launch(&["libra", "ui", "--json=compact"]));
-        assert!(launch(&["libra", "ui", "--quiet"]));
-        assert!(launch(&["libra", "--json=compact", "ui", "--no-color"]));
-        assert!(launch(&["libra", "ui", "--max-connections", "4"]));
-        assert!(!launch(&["libra", "ui", "--help"]));
-        assert!(!launch(&["libra", "ui", "-h"]));
-        assert!(!launch(&["libra", "ui", "--bogus"]));
-        assert!(!launch(&["libra", "ui", "extra"]));
-        assert!(!launch(&["libra", "status"]));
-        assert!(!launch(&["libra", "--help"]));
-        assert!(!launch(&["libra"]));
-    }
-
     /// Scenario: every visible command in [`Commands`] must appear in the
     /// `Command Groups:` section of `ROOT_AFTER_HELP`. Hidden commands
     /// (e.g. `index-pack`, `hooks`) are intentionally excluded. This
@@ -11793,7 +11693,6 @@ mod tests {
             ("credential", vec!["libra", "credential", "fill"], false),
             ("log", vec!["libra", "log"], false),
             ("logfile", vec!["libra", "logfile", "info"], false),
-            ("ui", vec!["libra", "ui"], false),
             ("upgrade", vec!["libra", "upgrade"], false),
             ("ls-files", vec!["libra", "ls-files"], false),
             ("ls-tree", vec!["libra", "ls-tree", "HEAD"], false),
@@ -12484,30 +12383,10 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Issue #557 Phase 2 (CO-16 / CO-31 / CO-13 / CO-20 / CO-14):
-    // Pre-scan consumers, UI refusal, invocation scope, pre-lock workers, and
+    // Issue #557 Phase 2 (CO-16 / CO-13 / CO-20 / CO-14):
+    // Pre-scan consumers, invocation scope, pre-lock workers, and
     // zero-persistent-open reserved-key rejection
     // ─────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn cfg16_ui() {
-        assert!(ui_window_launch(&os_vec(&["libra", "ui"])));
-        assert!(ui_window_launch(&os_vec(&["libra", "--json", "ui"])));
-        // Operand spelling `ui` must not trigger desktop UI launch.
-        assert!(!ui_window_launch(&os_vec(&["libra", "-c", "ui", "status"])));
-        assert!(!ui_window_launch(&os_vec(&["libra", "-cui", "status"])));
-        assert!(!ui_window_launch(&os_vec(&[
-            "libra",
-            "-c",
-            "core.a=ui",
-            "status"
-        ])));
-        // Root `-c` with `ui` must never enter the GUI launch branch (CO-31).
-        assert!(!ui_window_launch(&os_vec(&[
-            "libra", "-c", "core.a=1", "ui"
-        ])));
-        assert!(!ui_window_launch(&os_vec(&["libra", "--", "ui"])));
-    }
 
     #[test]
     fn cfg16_telemetry() {
@@ -12696,46 +12575,6 @@ mod tests {
         assert_eq!(
             find_subcommand_index(&os_vec(&["libra", "--", "-c", "core.a=1", "status"])),
             Some((2, true))
-        );
-    }
-
-    #[tokio::test]
-    async fn cfg31_library_ui_rejected() {
-        const SENTINEL: &str = "UI_LIB_SENTINEL_31";
-        let override_arg = format!("user.name={SENTINEL}");
-        let err = parse_async(Some(&["libra", "-c", &override_arg, "ui"]))
-            .await
-            .expect_err("library dispatcher must reject `-c ... ui`");
-        assert_eq!(err.exit_code(), 129);
-        assert_eq!(
-            err.stable_code(),
-            crate::utils::error::StableErrorCode::CliInvalidArguments
-        );
-        assert!(
-            !err.message().contains(SENTINEL),
-            "UI rejection must not echo override value: {}",
-            err.message()
-        );
-
-        // Joined `-c` with `ui` is rejected identically.
-        let joined_arg = format!("-cuser.name={SENTINEL}");
-        let joined_err = parse_async(Some(&["libra", &joined_arg, "ui"]))
-            .await
-            .expect_err("library dispatcher must reject joined `-c... ui`");
-        assert_eq!(joined_err.exit_code(), 129);
-        assert_eq!(
-            joined_err.stable_code(),
-            crate::utils::error::StableErrorCode::CliInvalidArguments
-        );
-        assert!(!joined_err.message().contains(SENTINEL));
-
-        // Without `-c`, library dispatcher keeps its existing `LBR-UNSUPPORTED-001` refusal.
-        let baseline_err = parse_async(Some(&["libra", "ui"]))
-            .await
-            .expect_err("library dispatcher cannot open desktop window");
-        assert_eq!(
-            baseline_err.stable_code(),
-            crate::utils::error::StableErrorCode::Unsupported
         );
     }
 

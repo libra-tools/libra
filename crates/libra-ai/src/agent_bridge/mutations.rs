@@ -81,7 +81,7 @@ fn params_digest(params: &Option<Value>) -> String {
         .unwrap_or_else(|| "{}".to_string());
     let mut h = Sha256::new();
     h.update(text.as_bytes());
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 
 async fn dispatch_mutation(

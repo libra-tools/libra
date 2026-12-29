@@ -33,7 +33,7 @@ usage() {
 Usage: bash benchmark/worktree_fuse/abc_bench.sh [OPTIONS]
   --libra-bin <PATH>        Path to libra binary
   --sccache-bin <PATH>      Path to version-pinned sccache binary (Treatment C)
-  --fuse-holder-bin <PATH>  Path to compiled libfuse-fs 0.1.13 mount holder (built automatically if absent)
+  --fuse-holder-bin <PATH>  Path to compiled historical rfuse3 0.0.8 mount holder (built automatically if absent)
   --n-worktrees <N>         Number of FUSE worktrees (default: 8)
   --json-out <PATH>         Optional path to write raw JSON measurements
 EOF
@@ -96,6 +96,8 @@ edition = "2024"
 bytes = "1"
 futures-util = "0.3"
 libc = "0.2"
+# Historical baseline: pinned to rfuse3 0.0.8 to preserve #1069 comparability
+# (production worktree-fuse now uses libfuse-fs 0.3.0 / asyncfuse 0.1.14).
 rfuse3 = { version = "=0.0.8", features = ["tokio-runtime", "unprivileged"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 EOF
@@ -539,7 +541,7 @@ build_fuse_holder_if_needed
 
 echo "Running first-party FUSE Worktree A/B/C benchmark (N=$N_WORKTREES)..."
 echo "  libra:       $("$LIBRA_BIN" --version)"
-echo "  fuse_holder: $FUSE_HOLDER_BIN (rfuse3 0.0.8 unprivileged copy-up overlayfs)"
+echo "  fuse_holder: $FUSE_HOLDER_BIN (historical baseline: rfuse3 0.0.8 unprivileged copy-up overlayfs)"
 echo "  cargo:       $(cargo --version)"
 echo "  rustc:       $(rustc --version)"
 echo "  sccache:     $("$SCCACHE_BIN" --version) (sha256=$(sha256sum "$SCCACHE_BIN" | awk '{print $1}'))"

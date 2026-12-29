@@ -24,8 +24,6 @@
 pub mod cli;
 pub mod command;
 pub mod common_utils;
-#[cfg(feature = "gui")]
-pub use libra_gui as gui;
 pub use libra_protocol::{git_protocol, lfs_structs};
 pub mod internal;
 pub mod storage;

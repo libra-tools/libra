@@ -288,7 +288,7 @@ pub(crate) fn delete_file_handle_ignoring_readonly(file: &File) -> io::Result<()
         return Err(error);
     }
     clear_readonly_attribute(file)?;
-    let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `file` holds DELETE access and the fallback structure is initialized.
     if unsafe {
         SetFileInformationByHandle(
@@ -689,7 +689,7 @@ fn publish_private_file_with_replace(
     // SAFETY: aligned, zeroed storage is large enough for the variable-length
     // name. The checked source and destination handles remain held.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
         (*info).RootDirectory = target.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -721,7 +721,7 @@ pub fn remove_private_file_at(parent: &File, name: &OsStr) -> io::Result<()> {
     if information(&file)?.nNumberOfLinks != 1 {
         return Err(invalid("private staging file has unexpected hard links"));
     }
-    let info = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
     let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: the synchronous request references a live owned regular file.
     let status = unsafe {
@@ -984,7 +984,7 @@ pub fn rename_entry_beneath_parents(
     // SAFETY: `buffer` is `usize`-aligned and sized for `FILE_RENAME_INFORMATION`
     // plus `name`; `source` and `destination_parent` remain live for the call.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
         (*info).RootDirectory = destination_parent.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -1044,7 +1044,7 @@ fn rename_entry_kind_at(
     // checked source and destination handles remain held. Replacement is
     // explicit so non-transactional callers remain no-replace.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
         (*info).RootDirectory = destination_parent.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -1156,9 +1156,9 @@ pub fn read_directory_names_bounded(
                 buffer.as_mut_ptr().cast(),
                 std::mem::size_of_val(buffer.as_slice()) as u32,
                 FileNamesInformation,
-                false,
+                0,
                 null(),
-                restart,
+                u8::from(restart),
             )
         };
         if status == STATUS_NO_MORE_FILES {

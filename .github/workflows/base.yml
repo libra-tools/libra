@@ -70,10 +70,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure Rust toolchain is available
         shell: bash
         run: bash .github/scripts/ensure-rust-toolchain.sh
@@ -109,9 +105,6 @@ jobs:
           test "${RUNNER_OS:-}" = "Windows"
           command -v bash
           bash --version
-
-      - name: Ensure GPUI native libraries
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure Rust toolchain is available
         run: bash .github/scripts/ensure-rust-toolchain.sh
@@ -190,10 +183,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -275,10 +264,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure ripgrep is available
         shell: bash
         run: bash .github/scripts/ensure-ripgrep.sh
@@ -353,10 +338,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -433,10 +414,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure ripgrep is available
         shell: bash
         run: bash .github/scripts/ensure-ripgrep.sh
@@ -511,10 +488,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -597,10 +570,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -742,10 +711,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure ripgrep is available
         shell: bash
         run: bash .github/scripts/ensure-ripgrep.sh
@@ -811,10 +776,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -882,10 +843,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure ripgrep is available
         shell: bash
         run: bash .github/scripts/ensure-ripgrep.sh
@@ -951,10 +908,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash
@@ -1022,10 +975,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Ensure ripgrep is available
         shell: bash
         run: bash .github/scripts/ensure-ripgrep.sh
@@ -1092,10 +1041,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           submodules: recursive
-
-      - name: Ensure GPUI native libraries
-        shell: bash
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
 
       - name: Ensure ripgrep is available
         shell: bash

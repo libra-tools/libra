@@ -1879,54 +1879,6 @@ fn cfg29_local_c() {
     assert_eq!(parsed_machine["error_code"], "LBR-CLI-002");
 }
 
-#[test]
-fn cfg31_ui_bad_operand() {
-    let temp = tempdir().expect("tempdir");
-    // `run` uses `env_clear()`, so DISPLAY and WAYLAND_DISPLAY are absent.
-    let out = run(&["-c", "--machine", "ui"], temp.path());
-    assert_eq!(out.status.code(), Some(129));
-    assert!(out.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
-        "`-c --machine ui` must NOT select machine mode; stderr={stderr}"
-    );
-    assert!(
-        stderr.contains("Error-Code: LBR-CLI-002"),
-        "expected human LBR-CLI-002 rejection; stderr={stderr}"
-    );
-    assert!(
-        !stderr.contains("LBR-UNSUPPORTED-001"),
-        "must reject before GUI launch branch; stderr={stderr}"
-    );
-}
-
-#[test]
-fn cfg31_ui_json() {
-    let temp = tempdir().expect("tempdir");
-    const SENTINEL: &str = "UI_JSON_SENTINEL_31";
-    let override_arg = format!("user.name={SENTINEL}");
-
-    for args in [
-        &["--json", "-c", override_arg.as_str(), "ui"][..],
-        &["-c", override_arg.as_str(), "--json", "ui"][..],
-        &["-c", override_arg.as_str(), "ui", "--json"][..],
-    ] {
-        let out = run(args, temp.path());
-        assert_eq!(out.status.code(), Some(129), "args={args:?}");
-        assert!(out.stdout.is_empty(), "args={args:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !stderr.contains(SENTINEL),
-            "JSON UI rejection must not echo value for {args:?}: {stderr}"
-        );
-        let parsed = stderr_single_json(&out);
-        assert_eq!(parsed["ok"], false, "args={args:?}");
-        assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
-        assert_eq!(parsed["exit_code"], 129, "args={args:?}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Issue #557 Phase 2/Final (CO-15): JSON, machine, warning, tracing redaction
 // ---------------------------------------------------------------------------

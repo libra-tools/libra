@@ -10,29 +10,62 @@ use std::fs;
 
 #[test]
 fn fastcdc_feature_stays_out_of_default() {
-    let cargo = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+    let cargo_raw = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read Cargo.toml");
-    let default_line = cargo
-        .lines()
-        .find(|line| line.trim_start().starts_with("default"))
-        .expect("default feature line");
+    let cargo: toml::Value = toml::from_str(&cargo_raw).expect("parse Cargo.toml");
+    let default_features = cargo
+        .get("features")
+        .and_then(|v| v.get("default"))
+        .and_then(toml::Value::as_array)
+        .expect("[features].default array in Cargo.toml");
     assert!(
-        !default_line.contains("fastcdc"),
-        "the fastcdc feature must never join the default set: {default_line}"
+        !default_features
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|feat| feat == "fastcdc"),
+        "the fastcdc feature must never join the default set: {default_features:?}"
     );
-    let fastcdc_line = cargo
-        .lines()
-        .find(|line| line.trim_start().starts_with("fastcdc"))
-        .expect("fastcdc feature line must exist");
-    // FL-01: optional `fastcdc = "=3.2.1"` crate, wired only via this feature.
+    let fastcdc_features = cargo
+        .get("features")
+        .and_then(|v| v.get("fastcdc"))
+        .and_then(toml::Value::as_array)
+        .expect("[features].fastcdc array in Cargo.toml");
+    // FL-01: optional `fastcdc = "=5.0.0"` crate, wired only via this feature.
     assert!(
-        fastcdc_line.contains("dep:fastcdc"),
-        "the fastcdc feature must enable the optional crate via dep:fastcdc: {fastcdc_line}"
+        fastcdc_features
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|feat| feat == "dep:fastcdc"),
+        "the fastcdc feature must enable the optional crate via dep:fastcdc: {fastcdc_features:?}"
     );
-    assert!(
-        cargo.contains("fastcdc = { version = \"=3.2.1\", optional = true }"),
-        "fastcdc crate must stay optional = true at =3.2.1"
-    );
+    for (manifest_name, manifest_raw) in [
+        ("Cargo.toml", cargo_raw),
+        (
+            "crates/libra-core/Cargo.toml",
+            fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/crates/libra-core/Cargo.toml"
+            ))
+            .expect("read crates/libra-core/Cargo.toml"),
+        ),
+    ] {
+        let parsed: toml::Value = toml::from_str(&manifest_raw).expect("parse manifest");
+        let dep = parsed
+            .get("dependencies")
+            .and_then(|v| v.get("fastcdc"))
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| panic!("{manifest_name} must declare [dependencies].fastcdc"));
+        assert_eq!(
+            dep.get("optional").and_then(toml::Value::as_bool),
+            Some(true),
+            "{manifest_name} fastcdc dep must stay optional = true: {dep:?}"
+        );
+        assert_eq!(
+            dep.get("version").and_then(toml::Value::as_str),
+            Some("=5.0.0"),
+            "{manifest_name} fastcdc crate must stay pinned at =5.0.0: {dep:?}"
+        );
+    }
 }
 
 #[test]

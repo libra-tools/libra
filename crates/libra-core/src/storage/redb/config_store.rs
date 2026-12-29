@@ -825,9 +825,7 @@ mod windows_create {
                 ptr::write(
                     info_ptr,
                     FILE_RENAME_INFORMATION {
-                        Anonymous: FILE_RENAME_INFORMATION_0 {
-                            ReplaceIfExists: false,
-                        },
+                        Anonymous: FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 0 },
                         RootDirectory: parent_dir.as_raw_handle() as HANDLE,
                         FileNameLength: file_name_bytes,
                         FileName: [0],
@@ -858,7 +856,7 @@ mod windows_create {
     impl Drop for PinnedStagedFile {
         fn drop(&mut self) {
             if !self.published {
-                let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+                let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
                 let mut iosb = IO_STATUS_BLOCK::default();
                 // SAFETY: Best-effort handle-bound deletion of our unpublished staging file.
                 unsafe {

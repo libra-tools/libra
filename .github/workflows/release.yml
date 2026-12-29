@@ -46,10 +46,6 @@ jobs:
           toolchain: ${{ matrix.target.toolchain || 'stable' }}
           target: ${{ matrix.target.rust }}
 
-      - name: Install Linux dependencies
-        if: matrix.target.os == 'linux'
-        run: bash .github/scripts/ensure-gpui-build-deps.sh
-
       - name: Cache cargo registry
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -113,8 +109,8 @@ jobs:
 
           echo "Building stable (SQLite) and beta (Redb+SQLite) $BINARY_NAME for target ${{ matrix.target.rust }}..."
 
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,gui,keyring --bin libra --target ${{ matrix.target.rust }}
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring --bin libra --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
 
           # Stage both channels into isolated build directories with sidecars.
           mkdir -p build-stable build-beta
@@ -170,14 +166,13 @@ jobs:
           Write-Output "Building stable (SQLite) and beta (Redb+SQLite) $binaryName for target ${{ matrix.target.rust }}..."
 
           $env:RUSTFLAGS = "-C strip=symbols -C link-args=/STACK:0x1000000"
-          cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,gui,keyring --bin libra --target ${{ matrix.target.rust }}
+          cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
           if ($LASTEXITCODE -ne 0) { throw "stable cargo build failed with exit code $LASTEXITCODE" }
-          cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring --bin libra --target ${{ matrix.target.rust }}
+          cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
           if ($LASTEXITCODE -ne 0) { throw "beta cargo build failed with exit code $LASTEXITCODE" }
 
-          # Replace gpui-pre's embedded RT_MANIFEST (#1) with Libra's unified
-          # manifest (preserving both GPUI DPI/SegmentHeap/Common-Controls and
-          # Libra longPathAware/UTF-8 settings) before hashing & staging.
+          # Embed the unified packaging\windows\libra.exe.manifest in both binaries
+          # and verify its markers before hashing and staging.
           $mtExe = (Get-Command mt.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
           if (-not $mtExe) {
             $mtExe = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "mt.exe" -Recurse -ErrorAction SilentlyContinue |

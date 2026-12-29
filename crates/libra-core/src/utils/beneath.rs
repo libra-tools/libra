@@ -3088,7 +3088,7 @@ fn remove_empty_dir_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let set_ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
@@ -3325,7 +3325,7 @@ fn write_regular_file_atomic_beneath_windows_with(
             || status == STATUS_INVALID_PARAMETER
             || status == STATUS_NOT_SUPPORTED
         {
-            let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+            let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
             let mut fallback_iosb = IO_STATUS_BLOCK::default();
             // SAFETY: `file` is a valid owned handle with `DELETE` access and `disp` is valid.
             let fallback_status = unsafe {
@@ -3405,9 +3405,7 @@ fn write_regular_file_atomic_beneath_windows_with(
             // SAFETY: same aligned buffer and live handles; switches union field to legacy boolean.
             let fallback_status = unsafe {
                 let info_ptr = base_ptr.cast::<FILE_RENAME_INFORMATION>();
-                (*info_ptr).Anonymous = FILE_RENAME_INFORMATION_0 {
-                    ReplaceIfExists: true,
-                };
+                (*info_ptr).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
                 NtSetInformationFile(
                     file.as_raw_handle() as HANDLE,
                     &mut fallback_iosb,

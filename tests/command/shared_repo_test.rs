@@ -493,7 +493,7 @@ fn test_stash_numeric_shared_permissions() {
         let entry = entry.unwrap();
         if entry.file_type().is_file() {
             assert_eq!(
-                entry.metadata().unwrap().permissions().mode() & 0o7777,
+                fs::metadata(entry.path()).unwrap().permissions().mode() & 0o7777,
                 0o440,
                 "{}",
                 entry.path().display()

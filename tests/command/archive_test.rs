@@ -1585,7 +1585,7 @@ fn inspect_zip_entries(data: &[u8]) -> Vec<DetailedZipEntry> {
     let mut entries = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).expect("read ZIP entry");
-        let name = file.name().to_string();
+        let name = file.name().expect("valid ZIP entry name").into_owned();
         let is_dir = file.is_dir();
         let compression = file.compression();
         let unix_mode = file.unix_mode();
@@ -1597,7 +1597,7 @@ fn inspect_zip_entries(data: &[u8]) -> Vec<DetailedZipEntry> {
             is_dir,
             compression,
             unix_mode,
-            last_modified,
+            last_modified: last_modified.expect("ZIP entry last_modified"),
         });
     }
     entries
@@ -1608,7 +1608,7 @@ fn parse_zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut entries = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).expect("read ZIP entry");
-        let name = file.name().to_string();
+        let name = file.name().expect("valid ZIP entry name").into_owned();
         let mut content = Vec::new();
         file.read_to_end(&mut content).expect("read ZIP entry data");
         entries.push((name, content));

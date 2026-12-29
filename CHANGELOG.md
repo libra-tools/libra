@@ -4,12 +4,10 @@
 
 ### Breaking
 
-- Linux builds, including official release binaries, now link the GPUI desktop
-  window. The `libra` binary therefore requires `libfontconfig.so.1`,
-  `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` at runtime even when
-  `libra ui` is never used. Minimal and headless Linux hosts must install the
-  runtime packages described in `docs/installation.md`. The empty `gui`
-  Cargo feature has been removed, so `--features gui` is not accepted.
+- Removed the `libra ui` subcommand, the `crates/libra-gui` desktop crate, the
+  GPUI dependencies, and the obsolete `gui` Cargo feature. Linux binaries no
+  longer link GPUI or require `libfontconfig.so.1`, `libxkbcommon.so.0`, or
+  `libxkbcommon-x11.so.0` at runtime or build time.
 
 ### Added
 
@@ -33,22 +31,8 @@
   machine or non-TTY callers, for other hosts, or when `github.com` is already
   mapped in the SSH configuration.
 
-### Changed
-
-- `libra ui` and the GPUI desktop window are now part of every standard build.
-  Linux source builds need the fontconfig and xkbcommon development
-  headers (`libfontconfig1-dev`, `libxkbcommon-dev`, and
-  `libxkbcommon-x11-dev` on Debian/Ubuntu).
-
 ### Fixed
 
-- `libra ui` now opens the desktop window when a global flag follows the
-  subcommand (`libra ui --json`, `libra ui --no-pager`). Before, only flags
-  placed before `ui` reached the main-thread window path, so a trailing global
-  flag fell through to the dispatcher and exited 128 with a misleading
-  `LBR-UNSUPPORTED-001` "library dispatcher" message for a direct executable
-  run. Help, version, unknown flags and extra arguments keep their clap usage
-  output and exit codes.
 - `diff-index` / `diff-files` no longer mislabel a stat-invalid entry as added or
   deleted. After `read-tree` (or any operation that invalidates the index `stat`
   cache), an empty tracked file was reported as `A` and a worktree file truncated

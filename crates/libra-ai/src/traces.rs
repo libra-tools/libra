@@ -788,7 +788,7 @@ pub fn checkpoint_content_hash(sections: &[&[u8]]) -> String {
     for section in sections {
         hasher.update(section);
     }
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 /// Parse a `content_hash.txt` payload into its 64-lowercase-hex digest.

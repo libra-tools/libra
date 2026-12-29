@@ -5564,7 +5564,7 @@ mod win_tmp_guard {
                 && id_from_info(&info) == self.file_id
                 && info.nNumberOfLinks == 1
             {
-                let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+                let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
                 // SAFETY: `file_guard.0` is an open handle with `DELETE` access and `disp` is valid.
                 let _ = unsafe {
                     SetFileInformationByHandle(
@@ -5587,7 +5587,7 @@ mod win_tmp_guard {
         primary: StorageBackendError,
     ) -> StorageBackendError {
         let mut rb_errs = Vec::new();
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `file` was opened with `DELETE` access and without `FILE_SHARE_DELETE`.
         if unsafe {
             SetFileInformationByHandle(
@@ -21781,7 +21781,7 @@ fn delete_pinned_entry_windows(
             detail: format!("phase-1 cleanup refused hard-linked file ({subject})"),
         });
     }
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `guard.0` holds `DELETE` access and `disp` is valid.
     if unsafe {
         SetFileInformationByHandle(
@@ -31889,7 +31889,7 @@ fn stream_sha256_of_file(file: &mut File, label: &'static str) -> StorageResult<
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(unix)]
@@ -33502,7 +33502,7 @@ fn delete_verified_spool_entry_windows(
             ),
         });
     }
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `guard.0` is an exclusively verified regular file handle with `DELETE` access.
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -35569,7 +35569,7 @@ fn reconcile_sidecars_for_unlinked_source(
                 ));
             }
         }
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `raw` holds `DELETE` access and `disp` is valid.
         if unsafe {
             SetFileInformationByHandle(
@@ -38242,7 +38242,7 @@ fn delete_unreferenced_regular_file_windows(
             return Err(StorageBackendError::io(subject, io::Error::last_os_error()));
         }
     }
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `guard.0` holds `DELETE` access and `disp` is valid.
     if unsafe {
         SetFileInformationByHandle(
@@ -69318,7 +69318,7 @@ stderr:
     fn sha256_file_bytes_for_test(path: &Path) -> String {
         use sha2::{Digest as _, Sha256};
         let bytes = fs::read(path).expect("read sqlite file bytes for immutability check");
-        format!("{:x}", Sha256::digest(&bytes))
+        hex::encode(Sha256::digest(&bytes))
     }
 
     async fn setup_rb10e_delete_mode_fixture(
@@ -75605,7 +75605,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     fn sha256_hex_bytes(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 
     /// Assert that a finalized Layout C `RB-10k` recovery report has 100% intact

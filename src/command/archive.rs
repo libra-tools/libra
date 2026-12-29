@@ -2325,23 +2325,26 @@ fn write_zip_archive_with_origin<W: Write + Seek>(
 ) -> Result<W, CliError> {
     let mut archive = zip::ZipWriter::new(writer);
     if let Some(oid) = commit_id {
-        archive.set_comment(oid.to_string());
+        archive.set_comment(oid.to_string()).map_err(|error| {
+            CliError::fatal(format!("failed to set archive comment: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
     }
 
     let zdt = zip_datetime(mtime);
     let file_options = match level {
-        Some(0) => zip::write::FileOptions::default()
+        Some(0) => zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .last_modified_time(zdt),
-        Some(lvl) => zip::write::FileOptions::default()
+        Some(lvl) => zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(lvl as i32))
+            .compression_level(Some(lvl as i64))
             .last_modified_time(zdt),
-        None => zip::write::FileOptions::default()
+        None => zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zdt),
     };
-    let dir_options = zip::write::FileOptions::default()
+    let dir_options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
         .unix_permissions(0o755)
         .last_modified_time(zdt);
@@ -2378,7 +2381,7 @@ fn write_zip_archive_with_origin<W: Write + Seek>(
             continue;
         }
         if entry.mode == TreeItemMode::Link {
-            let symlink_options = zip::write::FileOptions::default()
+            let symlink_options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored)
                 .unix_permissions(0o120777)
                 .last_modified_time(zdt);

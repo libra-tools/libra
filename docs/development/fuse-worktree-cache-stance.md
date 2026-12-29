@@ -46,7 +46,8 @@ This document covers:
 
 - The default behavior of `libra worktree add --fuse`
   (see [`Cargo.toml:29`](../../Cargo.toml) `worktree-fuse  = ["libra-core/worktree-fuse"]`,
-  [`Cargo.toml:174,177`](../../Cargo.toml) `libfuse-fs 0.1.13` / `rfuse3 0.0.8`,
+  [`Cargo.toml:168-169`](../../Cargo.toml) `libfuse-fs 0.3.0` / `asyncfuse 0.1.14`
+  (historical #1069 benchmark baseline under `benchmark/worktree_fuse/` stays pinned to `rfuse3 0.0.8`),
   [`src/command/worktree-fuse.rs:278`](../../src/command/worktree-fuse.rs) `upper_dir`,
   and [`crates/libra-core/src/utils/fuse.rs`](../../crates/libra-core/src/utils/fuse.rs))
   when Rust projects build under `.libra/worktree/fuse/<name>/workspace`.

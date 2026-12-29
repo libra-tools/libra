@@ -1978,6 +1978,7 @@ tagger Test <test@example.com> 0 +0000\n\n"
                     },
                     range: 0..self.total_size,
                     attributes: object_store::Attributes::default(),
+                    extensions: Default::default(),
                 })
             }
 

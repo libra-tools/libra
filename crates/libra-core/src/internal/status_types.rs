@@ -29,10 +29,7 @@ pub struct WorkdirPathProjector {
 }
 
 fn absolutize_from(path: &Path, cwd: &Path) -> PathBuf {
-    match path.absolutize_from(cwd) {
-        Ok(absolutized) => absolutized.into_owned(),
-        Err(_) => cwd.join(path),
-    }
+    path.absolutize_from(cwd).into_owned()
 }
 
 impl WorkdirPathProjector {

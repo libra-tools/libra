@@ -153,7 +153,7 @@ async fn attach(
     let mut inner = load_fixture_tree(&storage, inner_entry.id);
     let sha = digest_override
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{:x}", Sha256::digest(body)));
+        .unwrap_or_else(|| hex::encode(Sha256::digest(body)));
     let oid = write_git_object(&storage, "blob", body).expect("write synthetic ciphertext");
     let leaf = TreeItem::new(TreeItemMode::Blob, oid, sha.clone());
     let encrypted = write_fixture_tree(&storage, vec![leaf]);

@@ -184,7 +184,6 @@ const KNOWN_COMMANDS: &[&str] = &[
     "switch",
     "symbolic-ref",
     "tag",
-    "ui",
     "unstage",
     "update-index",
     "update-ref",

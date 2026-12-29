@@ -2614,14 +2614,8 @@ where
     // Snapshot the current directory once so both inputs resolve against the same base
     // even if another test or thread changes the process cwd concurrently.
     let cwd = cur_dir();
-    let path_abs = match path.as_ref().absolutize_from(&cwd) {
-        Ok(p) => p.into_owned(),
-        Err(_) => cwd.join(path.as_ref()),
-    };
-    let base_abs = match base.as_ref().absolutize_from(&cwd) {
-        Ok(b) => b.into_owned(),
-        Err(_) => cwd.join(base.as_ref()),
-    };
+    let path_abs = path.as_ref().absolutize_from(&cwd).into_owned();
+    let base_abs = base.as_ref().absolutize_from(&cwd).into_owned();
 
     let path_abs = normalize_path_for_comparison(&path_abs);
     let base_abs = normalize_path_for_comparison(&base_abs);

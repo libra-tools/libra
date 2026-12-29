@@ -791,7 +791,7 @@ fn issue1057_golden(name: &str) -> &'static [u8] {
         .expect("registered golden");
     assert_eq!(bytes.len(), *len, "golden {name} length");
     assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
+        hex::encode(Sha256::digest(bytes)),
         *sha,
         "golden {name} digest"
     );

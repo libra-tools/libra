@@ -621,7 +621,7 @@ Historical note (#477): a configured local upstream (`branch.<name>.remote=.`) w
 > `clone --separate-git-dir` pointer layout: when `<worktree>/.libra` is a `gitdir:`
 > pointer file, this command is refused with `LBR-UNSUPPORTED-001` before any index,
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
-> listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
+> listing, `alternates list`, `clone`, `upgrade`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
 
 initial pull into an unborn branch records initial pull.

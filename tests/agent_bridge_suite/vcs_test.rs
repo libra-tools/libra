@@ -6321,7 +6321,7 @@ async fn vcs_stage_rejects_lfs_without_publishing_content_or_pointer() {
         error.message
     );
     assert_eq!(fs::read(dir.path().join(".libra/index")).unwrap(), before);
-    let oid = format!("{:x}", Sha256::digest(content));
+    let oid = hex::encode(Sha256::digest(content));
     let pointer = libra::utils::lfs::format_pointer_string(&oid, content.len() as u64);
     for bytes in [content.as_slice(), pointer.as_bytes()] {
         let hash = git_internal::hash::ObjectHash::from_type_and_data(

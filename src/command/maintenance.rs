@@ -37,9 +37,6 @@ use git_internal::{
 use sea_orm::EntityTrait;
 use serde::Serialize;
 use sha1::Digest;
-// Brought into scope (anonymously) so `sha2::Sha256::digest` resolves; sha1 and
-// sha2 use different `digest` trait versions here, so both must be in scope.
-use sha2::Digest as _;
 
 use crate::{
     command::{fetch::fetch_repository_safe, log::get_reachable_commits},

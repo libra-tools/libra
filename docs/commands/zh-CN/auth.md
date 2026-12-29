@@ -55,7 +55,7 @@ libra auth status --host github.com
 
 ### Secret 存储与密钥处理
 
-Token 使用全局 vault key（`~/.libra/vault-unseal-key`，0600）做 AES-256-GCM 加密，并以密文存储在全局 config DB 中 — `libra config get/list/unset` 既不能 dump、forge，也不能删除 `auth.token.*` 条目（auth 表面是唯一入口）。每个 host:port 作用域一个 token；重新 login 会覆盖。**OS-keyring backend**（lore.md 2.7）用 `libra config --global auth.backend keyring` 选择（发布二进制包含它；Linux 使用静态 vendored libdbus）：secret 随后存入平台 keychain，config store 中只保留非 secret marker。`libra auth migrate --to keyring|file` 会移动已存 token（probe、verify、幂等）；仅切换 `auth.backend` 是非破坏性的（lookup 会同时查询两边）。撤销总是触达两个 backend。`status` 会报告每个 token 的 `backend`，以及 keyring 条目缺失或服务不可用时的 `unreadable` 状态。
+Token 使用全局 vault key（`~/.libra/vault-unseal-key`，0600）做 AES-256-GCM 加密，并以密文存储在全局 config DB 中 — `libra config get/list/unset` 既不能 dump、forge，也不能删除 `auth.token.*` 条目（auth 表面是唯一入口）。每个 host:port 作用域一个 token；重新 login 会覆盖。**OS-keyring backend**（lore.md 2.7）用 `libra config --global auth.backend keyring` 选择（发布二进制包含它；Linux 使用 `keyring` v4 的纯 Rust `zbus-secret-service-keyring-store`（`crypto-rust`），无 `libdbus` 运行时依赖，但运行时仍需可用的 Secret Service 服务）：secret 随后存入平台 keychain，config store 中只保留非 secret marker。`libra auth migrate --to keyring|file` 会移动已存 token（probe、verify、幂等）；仅切换 `auth.backend` 是非破坏性的（lookup 会同时查询两边）。撤销总是触达两个 backend。`status` 会报告每个 token 的 `backend`，以及 keyring 条目缺失或服务不可用时的 `unreadable` 状态。
 
 当全局 Libra vault key 是期望的本地 secret root 时，使用默认 file backend。若希望 GitHub PAT 和其他 host tokens 存在平台 keychain 中，使用 OS keyring backend：
 

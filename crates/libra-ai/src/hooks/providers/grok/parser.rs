@@ -96,7 +96,7 @@ pub fn encode_grok_cwd(cwd: &str) -> String {
     if encoded.len() <= ENCODED_CWD_MAX {
         return encoded;
     }
-    let digest = format!("{:x}", Sha256::digest(cwd.as_bytes()));
+    let digest = hex::encode(Sha256::digest(cwd.as_bytes()));
     let hash = &digest[..32];
     let budget = ENCODED_CWD_MAX - 1 - hash.len();
     let mut slug = String::new();

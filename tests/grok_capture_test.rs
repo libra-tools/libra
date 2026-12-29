@@ -335,7 +335,7 @@ fn grok_updates_unknown_session_update_keeps_type_and_hash() {
         }
     })
     .to_string();
-    let expected_hash = format!("{:x}", Sha256::digest(unknown.as_bytes()));
+    let expected_hash = hex::encode(Sha256::digest(unknown.as_bytes()));
     let path = write_jsonl(
         session.path(),
         &[thought_line("ok", "p", "real-thought", "t"), unknown],

@@ -64,7 +64,7 @@ lore.md §1.6：token-only auth v1，令牌**生命周期同 PR 闭环**——�
 | 主机名 | 落盘/钥匙串标签泄露 | marker/账户名 | account=scope 哈希（1.6 性质延续） | 钥匙串 UI 无法辨认条目（文档化 UX 代价） | 单测 |
 | 存储真伪 | 环境变量换 mock 店 | LIBRA_AUTH_KEYRING_MOCK | 仅 debug_assertions 生效 | debug 构建仍可换（开发用途） | guard 测试 |
 | 撤销完整性 | 半撤销留活密钥 | featureless logout | keyring 标记作用域拒绝并指路 | 用户须换构建或走 OS UI | e2e |
-| 供应链 | dbus 动态依赖破坏最小环境 | Linux 发布 | VENDORED 静态 libdbus | 构建时 C 工具链需求 | release CI |
+| 供应链 | dbus 动态依赖破坏最小环境 | Linux 发布 | `keyring` v4 纯 Rust `zbus-secret-service-keyring-store`（`crypto-rust`），无 `libdbus` 依赖 | 运行时仍需可用的 Secret Service 会话 | release CI |
 
 - 后端选择/回退/迁移/双读/双撤销语义见 COMPATIBILITY auth 行；发布交付
   决策（release.yml 显式 --features keyring）为审阅 must-fix——否则行文

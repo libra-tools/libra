@@ -12,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use asyncfuse::raw::MountHandle;
 use clap::{Parser, Subcommand};
 use libfuse_fs::overlayfs::{OverlayArgs, mount_fs};
-use rfuse3::raw::MountHandle;
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;

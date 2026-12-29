@@ -6697,9 +6697,9 @@ fn log_readonly_snapshot(repo: &std::path::Path) -> String {
                     let bytes = std::fs::read(&path).expect("read ref file");
                     let digest = Sha256::digest(&bytes);
                     refs.push(format!(
-                        "{} {:x}",
+                        "{} {}",
                         path.strip_prefix(repo).unwrap().display(),
-                        digest
+                        hex::encode(digest)
                     ));
                 }
             }

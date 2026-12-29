@@ -1869,7 +1869,7 @@ fn sha256_file(path: &Path) -> String {
     let bytes = fs::read(path).expect("read pinned binary for sha256");
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn open_0600(path: &Path) -> fs::File {
