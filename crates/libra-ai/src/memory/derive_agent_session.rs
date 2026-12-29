@@ -191,7 +191,7 @@ pub fn agent_session_fingerprint(
         hasher.update((entry.len() as u64).to_le_bytes());
         hasher.update(&entry);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// Select the canonical checkpoint for an `agent_session`: max `created_at`,

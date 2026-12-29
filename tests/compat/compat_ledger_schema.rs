@@ -1562,7 +1562,7 @@ fn phrase_allowlist_sidecar_matches() {
     );
 
     let bytes = fs::read(&allowlist).expect("read the allowlist");
-    let actual = format!("{:x}", Sha256::digest(&bytes));
+    let actual = hex::encode(Sha256::digest(&bytes));
     assert_eq!(
         actual, digest,
         "PHRASE_ALLOWLIST.txt has changed since it was frozen; the sidecar no longer \

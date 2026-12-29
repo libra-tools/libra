@@ -31889,7 +31889,7 @@ fn stream_sha256_of_file(file: &mut File, label: &'static str) -> StorageResult<
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(unix)]
@@ -69318,7 +69318,7 @@ stderr:
     fn sha256_file_bytes_for_test(path: &Path) -> String {
         use sha2::{Digest as _, Sha256};
         let bytes = fs::read(path).expect("read sqlite file bytes for immutability check");
-        format!("{:x}", Sha256::digest(&bytes))
+        hex::encode(Sha256::digest(&bytes))
     }
 
     async fn setup_rb10e_delete_mode_fixture(
@@ -75605,7 +75605,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     fn sha256_hex_bytes(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 
     /// Assert that a finalized Layout C `RB-10k` recovery report has 100% intact

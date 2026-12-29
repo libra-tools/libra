@@ -1143,7 +1143,7 @@ async fn seed_reasoning_artifact(repo: &Path) -> (String, String, ObjectHash) {
         .find(|item| item.name == id[2..])
         .expect("checkpoint leaf");
     let mut inner = load_fixture_tree(&storage, inner_entry.id);
-    let sha = format!("{:x}", Sha256::digest(ARTIFACT_CANARY));
+    let sha = hex::encode(Sha256::digest(ARTIFACT_CANARY));
     let oid =
         write_git_object(&storage, "blob", ARTIFACT_CANARY).expect("write synthetic ciphertext");
     let leaf = TreeItem::new(TreeItemMode::Blob, oid, sha.clone());

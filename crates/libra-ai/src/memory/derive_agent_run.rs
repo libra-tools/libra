@@ -244,7 +244,7 @@ pub fn agent_run_fingerprint(entries: &[AgentRunFingerprintEntry]) -> String {
         hasher.update((item.len() as u64).to_le_bytes());
         hasher.update(&item);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// Empty-source fingerprint matching a repository with zero terminal agent runs.

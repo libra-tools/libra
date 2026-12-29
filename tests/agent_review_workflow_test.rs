@@ -2083,10 +2083,7 @@ async fn scoped03_database_logical_snapshot(repo: &Path) -> Vec<(String, String)
             tables.push(name);
         }
     }
-    let mut snapshot = vec![(
-        "schema".to_owned(),
-        format!("{:x}", schema_digest.finalize()),
-    )];
+    let mut snapshot = vec![("schema".to_owned(), hex::encode(schema_digest.finalize()))];
     for table in tables {
         let table_ident = format!("\"{}\"", table.replace('"', "\"\""));
         let columns = conn
@@ -2118,7 +2115,7 @@ async fn scoped03_database_logical_snapshot(repo: &Path) -> Vec<(String, String)
             digest.update((encoded.len() as u64).to_be_bytes());
             digest.update(encoded.as_bytes());
         }
-        snapshot.push((table, format!("{:x}", digest.finalize())));
+        snapshot.push((table, hex::encode(digest.finalize())));
     }
     conn.close().await.unwrap();
     snapshot.sort();

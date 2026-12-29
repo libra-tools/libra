@@ -19,19 +19,20 @@ storage-queue = ["libra-core/storage-queue", "libra-ai/storage-queue"]
 [dependencies]
 libra-core = { path = "../libra-core", default-features = false }
 libra-ai = { path = "../libra-ai", default-features = false }
-chrono = { version = "0.4.44", features = ["serde"] }
-futures = "0.3.32"
-redb = { version = "5.0.0", optional = true }
-sea-orm = { version = "2.0.0", features = [
+chrono = { version = "0.4.46", features = ["serde"] }
+futures = "0.3.34"
+hex = "0.4.3"
+redb = { version = "5.0.1", optional = true }
+sea-orm = { version = "2.0.4", features = [
     "sqlx-sqlite",
     "runtime-tokio-rustls",
     "macros",
 ] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["raw_value"] }
-sha2 = "0.10"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
+sha2 = "0.11.3"
 tempfile = "3.27.0"
-tokio = { version = "1.52.1", features = [
+tokio = { version = "1.55.1", features = [
     "io-std",
     "io-util",
     "net",
@@ -43,13 +44,13 @@ tokio = { version = "1.52.1", features = [
     "sync",
     "time",
 ] }
-uuid = { version = "1.23.1", features = ["v4", "v5", "v7"] }
+uuid = { version = "1.30.0", features = ["v4", "v5", "v7"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",

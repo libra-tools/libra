@@ -1207,7 +1207,10 @@ async fn read_stdin_unix(deadline: Option<CaptureDeadline>) -> Result<Vec<u8>> {
         return read_regular_stdin_until_deadline(stdin, deadline).await;
     }
     let stdin = AsyncHookStdin::from_owned_fd_nonblocking(stdin)?;
-    let stdin = tokio::io::unix::AsyncFd::new(stdin)
+    // SAFETY: `AsyncHookStdin` owns a live duplicated descriptor and keeps the
+    // same raw fd open for the entire lifetime of the `AsyncFd`.
+    let stdin = unsafe { tokio::io::unix::AsyncFd::register(stdin) }
+        .map_err(|err| err.into_parts().1)
         .context("register hook stdin for asynchronous readiness")?;
     let mut payload = Vec::new();
     let read_cap = MAX_STDIN_BYTES.saturating_add(1);

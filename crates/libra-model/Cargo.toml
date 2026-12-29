@@ -6,12 +6,12 @@ license = "MIT"
 publish = false
 
 [dependencies]
-sea-orm = { version = "2.0.0", features = [
+sea-orm = { version = "2.0.4", features = [
     "sqlx-sqlite",
     "runtime-tokio-rustls",
     "macros",
 ] }
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]
-serde_json = { version = "1.0.149", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }

@@ -216,7 +216,7 @@ pub fn content_digest(episode: &Episode) -> String {
         hasher.update(edge.link_confidence.as_bytes());
         hasher.update(b"\x1f");
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]

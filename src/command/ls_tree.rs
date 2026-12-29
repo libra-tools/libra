@@ -964,7 +964,7 @@ mod tests {
             .find(|row| row.0 == name)
             .expect("registered golden");
         assert_eq!(bytes.len(), *len);
-        assert_eq!(format!("{:x}", Sha256::digest(bytes)), *sha);
+        assert_eq!(hex::encode(Sha256::digest(bytes)), *sha);
         bytes
     }
     fn issue1057_size_line(path: &str) -> &'static str {

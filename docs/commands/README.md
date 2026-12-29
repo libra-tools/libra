@@ -241,7 +241,6 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra sparse-checkout` | public | Reduce the working tree to a subset of tracked files (cone/non-cone) | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |
 | `libra submodule` | public | Initialize, update, and inspect nested submodule repositories | [submodule.md](submodule.md) |
-| `libra ui` | public command; the desktop window is always built | Open the desktop window | [ui.md](ui.md) |
 | `libra upgrade` | public | Check the signed stable channel and upgrade the installation | [upgrade.md](upgrade.md) |
 
 ## Structured Output Envelope

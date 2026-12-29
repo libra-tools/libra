@@ -4217,7 +4217,7 @@ impl<'a> PiItems<'a> {
                     {
                         keys.push(pi_ident(&segment.ident));
                     }
-                    if let Some((_, path, _)) = &block.trait_
+                    if let Some((path, _)) = &block.trait_
                         && let Some(segment) = path.segments.last()
                     {
                         keys.push(pi_ident(&segment.ident));
@@ -4604,13 +4604,13 @@ fn pi_pinned_files_are_closed(root: &std::path::Path) {
         fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
             let mut idents = Idents(std::collections::BTreeSet::new());
             idents.visit_type(&block.self_ty);
-            if let Some((_, path, _)) = &block.trait_ {
+            if let Some((path, _)) = &block.trait_ {
                 idents.visit_path(path);
             }
             if !idents.0.is_disjoint(self.types) {
                 let target = pi_span_text(self.source, block.self_ty.span());
                 let head = match &block.trait_ {
-                    Some((_, path, _)) => format!("impl {} for {target}", pi_path_text(path)),
+                    Some((path, _)) => format!("impl {} for {target}", pi_path_text(path)),
                     None => format!("impl {target}"),
                 };
                 self.record(head, block.span());
@@ -5515,7 +5515,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                             || self.aliases.contains(&name)
                         {
                             let header = match &block.trait_ {
-                                Some((_, path, _)) => format!("<{name} as {}>", pi_path_text(path)),
+                                Some((path, _)) => format!("<{name} as {}>", pi_path_text(path)),
                                 None => name,
                             };
                             self.found.push(format!("{}: {header}", self.relative));
@@ -6031,7 +6031,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                         _ => "<type>".to_string(),
                     };
                     let key = match &block.trait_ {
-                        Some((_, path, _)) => {
+                        Some((path, _)) => {
                             format!("impl block <{owner} as {}>", pi_path_text(path))
                         }
                         None => format!("impl block {owner}"),
@@ -6052,7 +6052,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                         _ => "<type>".to_string(),
                     };
                     let owner = match &block.trait_ {
-                        Some((_, path, _)) => format!("<{owner} as {}>", pi_path_text(path)),
+                        Some((path, _)) => format!("<{owner} as {}>", pi_path_text(path)),
                         None => owner,
                     };
                     for member in &block.items {

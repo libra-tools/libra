@@ -512,68 +512,6 @@ fn run_capture_scope_binding_helper_if_requested() -> Option<i32> {
     Some(0)
 }
 
-/// Whether the process can reach a graphical display.
-///
-/// GPUI needs Wayland or X11 on Linux. macOS and Windows always have a window
-/// server, so the check is a no-op there.
-#[cfg(all(feature = "gui", target_os = "linux"))]
-fn desktop_display_available() -> bool {
-    let non_empty = |name: &str| {
-        std::env::var_os(name)
-            .map(|value| !value.is_empty())
-            .unwrap_or(false)
-    };
-    non_empty("WAYLAND_DISPLAY") || non_empty("DISPLAY")
-}
-
-#[cfg(all(feature = "gui", not(target_os = "linux")))]
-fn desktop_display_available() -> bool {
-    true
-}
-
-/// Open the desktop window on the process main thread.
-///
-/// GPUI owns the main thread, so this runs before the CLI worker thread
-/// starts. A window failure exits with code `128` and the standard
-/// internal-error report hint.
-#[cfg(feature = "gui")]
-fn run_desktop_ui() -> i32 {
-    if !desktop_display_available() {
-        let err = libra::command::ui::display_unavailable_error();
-        let argv: Vec<std::ffi::OsString> =
-            cli::error_render_argv().unwrap_or_else(|| std::env::args_os().collect());
-        let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
-        let output = OutputConfig::resolve_from_argv(&argv);
-        err.print_for_output(&output);
-        return err.exit_code();
-    }
-    match libra::gui::run() {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("fatal: {error:#}\n\nHint: {INTERNAL_ERROR_REPORT_HINT}");
-            128
-        }
-    }
-}
-
-/// Refusal when `libra` was compiled without the `gui` feature enabled.
-#[cfg(not(feature = "gui"))]
-fn run_desktop_ui() -> i32 {
-    let err = libra::utils::error::CliError::fatal(
-        "`libra ui` requires building Libra with the `gui` feature enabled.",
-    )
-    .with_stable_code(libra::utils::error::StableErrorCode::Unsupported)
-    .with_hint(
-        "rebuild with default features or `--features gui`, or use the CLI commands directly",
-    );
-    let argv: Vec<std::ffi::OsString> =
-        cli::error_render_argv().unwrap_or_else(|| std::env::args_os().collect());
-    let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
-    let output = OutputConfig::resolve_from_argv(&argv);
-    err.print_for_output(&output);
-    err.exit_code()
-}
-
 /// Process entry point.
 ///
 /// Functional scope:
@@ -664,28 +602,8 @@ fn main() {
     install_broken_pipe_panic_hook();
     init_tracing();
 
-    // GPUI must run on this thread. `libra ui` (with any global flag on either
-    // side) never enters the CLI worker below; `--help`, unknown flags and
-    // extra arguments stay on the clap path.
-    // Root `-c` overrides cannot bind into the desktop UI, so reject them with
-    // a fixed operand-free diagnostic before entering the GUI launch branch.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     libra::utils::trace::emit_startup_trace(&argv);
-    if let Some(err) = cli::ui_config_override_rejection(&argv) {
-        let sanitized = cli::sanitize_git_dir_and_work_tree_argv(&argv);
-        let output = OutputConfig::resolve_from_argv(&sanitized);
-        err.print_for_output(&output);
-        flush_telemetry();
-        std::process::exit(err.exit_code());
-    }
-    if cli::ui_window_launch(&argv) {
-        let exit_code = run_desktop_ui();
-        flush_telemetry();
-        if exit_code != 0 {
-            std::process::exit(exit_code);
-        }
-        return;
-    }
 
     const CLI_STACK_SIZE: usize = 32 * 1024 * 1024;
     let handle = std::thread::Builder::new()
@@ -968,28 +886,28 @@ where
 /// Functional scope:
 /// - Parses `directives` (the resolved value of `LIBRA_LOG`/`RUST_LOG`/the
 ///   `libra=debug` fallback) and, when the user did not say anything about
-///   the `rfuse3` target, pins `rfuse3::raw::session=error` so the spammy
+///   the `asyncfuse` target, pins `asyncfuse::raw::session=error` so the spammy
 ///   `"The data is not 4096 bytes aligned"` warning that fires for every
 ///   sub-page write to the worktree FUSE mount stays out of normal logs.
 ///
 /// Boundary conditions:
-/// - If the user opts in by mentioning `rfuse3` anywhere in their filter
-///   string (e.g. `LIBRA_LOG=rfuse3=warn`), we skip the suppression so the
+/// - If the user opts in by mentioning `asyncfuse` anywhere in their filter
+///   string (e.g. `LIBRA_LOG=asyncfuse=warn`), we skip the suppression so the
 ///   user's directive wins outright.
 /// - The added directive is a static literal whose parse cannot fail in any
 ///   supported `tracing-subscriber` version; the `expect` is a hard
 ///   invariant, not a runtime fallback.
 fn build_env_filter(directives: &str) -> EnvFilter {
     let env_filter = EnvFilter::new(directives);
-    if directives.contains("rfuse3") {
+    if directives.contains("asyncfuse") {
         return env_filter;
     }
     env_filter.add_directive(
-        "rfuse3::raw::session=error"
+        "asyncfuse::raw::session=error"
             .parse()
             // INVARIANT: this static directive is accepted by all supported
             // tracing-subscriber versions; it is not derived from user input.
-            .expect("static rfuse3 directive must parse"),
+            .expect("static asyncfuse directive must parse"),
     )
 }
 

@@ -2036,7 +2036,7 @@ pub fn describe_public_key(armor: &str) -> Result<String> {
         other => return Ok(format!("{other:?}")),
     };
     let bits = match key.primary_key.public_params() {
-        PublicParams::RSA(rsa) => Some(rsa.key.n().bits()),
+        PublicParams::RSA(rsa) => Some(rsa.key.n().bit_width()),
         _ => None,
     };
     Ok(match bits {
@@ -2092,7 +2092,7 @@ fn subkey_declared_expiry(signatures: &[pgp::packet::Signature]) -> Option<u64> 
             match &sub.data {
                 SubpacketData::SignatureCreationTime(ts) => created = Some(u64::from(ts.as_secs())),
                 SubpacketData::KeyExpirationTime(key_expiration) => {
-                    duration = Some(u64::from(key_expiration.as_secs()));
+                    duration = key_expiration.as_secs().map(u64::from);
                 }
                 _ => {}
             }
@@ -2291,8 +2291,8 @@ fn sign_detached<K: pgp::types::SigningKey>(
         crypto::hash::HashAlgorithm,
     };
 
-    let rng = rand::rngs::OsRng;
-    let sig = DetachedSignature::sign_binary_data(rng, key, pw, HashAlgorithm::Sha256, data)
+    let mut rng = rand::rng();
+    let sig = DetachedSignature::sign_binary_data(&mut rng, key, pw, HashAlgorithm::Sha256, data)
         .context("failed to produce detached signature")?;
     // No armor checksum: `armored_to_signature_hex` expects a bare base64 body
     // matching the legacy wire encoding produced by `signature_to_armored`.

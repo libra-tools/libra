@@ -483,7 +483,7 @@ fn resolve_commit_local_naive_in_tz(
     // Jiff's `Compatible` disambiguation matches Git/glibc
     // `mktime(tm_isdst=-1)`: earlier occurrence in a fold, and roll forward
     // with the post-transition offset across a spring-forward gap.
-    let zoned = tz.to_ambiguous_zoned(civil).compatible().ok()?;
+    let zoned = tz.to_ambiguous_zoned_datetime(civil).compatible().ok()?;
     Some(CommitLocalDate {
         timestamp: zoned.timestamp().as_second(),
         offset_seconds: zoned.offset().seconds(),

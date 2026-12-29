@@ -7368,7 +7368,7 @@ fn issue1040_canonical_snapshot_sha256(root: &Path) -> String {
 
     let mut hasher = Sha256::new();
     hasher.update(&payload);
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 #[test]

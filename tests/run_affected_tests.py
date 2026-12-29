@@ -349,13 +349,6 @@ def build_test_commands(
                 ],
             )
         )
-    if any(f.startswith("crates/libra-gui/") for f in changed_files):
-        commands.append(
-            (
-                "libra-gui:lib",
-                gate_prefix + runner + ["-p", "libra-gui", "--lib"],
-            )
-        )
 
     return commands, warnings
 

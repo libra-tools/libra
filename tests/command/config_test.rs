@@ -4800,7 +4800,7 @@ fn digest(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(std::fs::read(path).expect("read file"));
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// ADR-GCX-02: the first global-configuration access moves the legacy database

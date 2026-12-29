@@ -522,7 +522,7 @@ mod sc01_support {
                 EntryKind::Dir
             } else {
                 let bytes = fs::read(&path).expect("read file for snapshot");
-                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let digest = hex::encode(Sha256::digest(&bytes));
                 EntryKind::File(digest)
             };
             out.insert(rel, SnapshotEntry { kind, mode });

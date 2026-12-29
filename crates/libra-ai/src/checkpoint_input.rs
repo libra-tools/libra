@@ -1314,7 +1314,7 @@ mod tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         let ordinary = write_blob(&storage, "metadata.json", b"ORDINARY");
         use sha2::{Digest, Sha256};
-        let artifact_name = format!("{:x}", Sha256::digest(b"SECRET"));
+        let artifact_name = hex::encode(Sha256::digest(b"SECRET"));
         let artifact = write_blob(
             &storage,
             &format!("reasoning/encrypted/{artifact_name}"),

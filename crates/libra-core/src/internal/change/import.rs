@@ -102,7 +102,7 @@ pub fn read_manifest(path: &Path) -> Result<(HistoryManifest, String)> {
     );
     let manifest = serde_json::from_slice(&bytes)
         .context("invalid history manifest; use schema version 1 and only documented fields")?;
-    Ok((manifest, format!("{:x}", Sha256::digest(&bytes))))
+    Ok((manifest, hex::encode(Sha256::digest(&bytes))))
 }
 
 struct CommitFact {
@@ -203,10 +203,9 @@ fn validate_shape(manifest: &HistoryManifest, repo_id: &str) -> Result<()> {
         inventory.windows(2).all(|pair| pair[0] != pair[1]),
         "duplicate commit in history inventory"
     );
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!("{}\n", inventory.join("\n")).as_bytes())
-    );
+    let digest = hex::encode(Sha256::digest(
+        format!("{}\n", inventory.join("\n")).as_bytes(),
+    ));
     ensure!(
         digest == manifest.commit_inventory_sha256,
         "history commit inventory digest mismatch; regenerate the manifest"
@@ -275,7 +274,7 @@ fn validate_objects(manifest: &HistoryManifest, storage: &ClientStorage) -> Resu
     }
     object_inventory.sort();
     ensure!(
-        format!("{:x}", Sha256::digest(object_inventory.concat().as_bytes()))
+        hex::encode(Sha256::digest(object_inventory.concat().as_bytes()))
             == manifest.object_inventory_sha256,
         "history object inventory digest mismatch"
     );

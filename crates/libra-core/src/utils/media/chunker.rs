@@ -1,6 +1,6 @@
 //! Frozen `fastcdc-v2020-32k` chunker (shared Libra ↔ mega2 Media contract).
 //!
-//! Recipe: `fastcdc = "=3.2.1"`, `v2020`, `Normalization::Level1`, seed=`0`,
+//! Recipe: `fastcdc = "=5.0.0"`, `v2020`, `Normalization::Level1`, seed=`0`,
 //! min/avg/max = 32768/65536/262144 bytes. Changing any of these requires a
 //! new algorithm name and synchronized dual-repo revision.
 //!
@@ -23,9 +23,6 @@ pub const AVG_SIZE: usize = 64 * 1024;
 /// Maximum chunk size (non-tail and tail upper bound).
 pub const MAX_SIZE: usize = 256 * 1024;
 
-const MIN_U32: u32 = MIN_SIZE as u32;
-const AVG_U32: u32 = AVG_SIZE as u32;
-const MAX_U32: u32 = MAX_SIZE as u32;
 const SEED: u64 = 0;
 
 /// One content-defined chunk: byte range in the media object and lowercase-hex
@@ -49,9 +46,9 @@ where
 {
     let chunker = StreamCDC::with_level_and_seed(
         reader,
-        MIN_U32,
-        AVG_U32,
-        MAX_U32,
+        MIN_SIZE,
+        AVG_SIZE,
+        MAX_SIZE,
         Normalization::Level1,
         SEED,
     );
@@ -84,8 +81,14 @@ pub fn chunk_reader<R: Read>(reader: R) -> io::Result<Vec<Chunk>> {
 
 /// In-memory convenience over [`chunk_reader`]; must agree with the streaming path.
 pub fn chunk_bytes(data: &[u8]) -> Vec<Chunk> {
-    let chunker =
-        FastCDC::with_level_and_seed(data, MIN_U32, AVG_U32, MAX_U32, Normalization::Level1, SEED);
+    let chunker = FastCDC::with_level_and_seed(
+        data,
+        MIN_SIZE,
+        AVG_SIZE,
+        MAX_SIZE,
+        Normalization::Level1,
+        SEED,
+    );
     chunker
         .map(|c| {
             let slice = &data[c.offset..c.offset + c.length];

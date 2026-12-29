@@ -139,7 +139,7 @@ pub fn commit_fingerprint(operations: &[(String, String, Option<i64>)]) -> Strin
         hasher.update(entry.as_bytes());
         hasher.update(b"\n");
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// Report returned by a commit rebuild.

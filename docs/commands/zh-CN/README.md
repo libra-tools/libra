@@ -234,7 +234,6 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra sparse-checkout` | 公开命令 | 按 cone/non-cone 规则将工作树裁剪为已跟踪文件子集 | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | 公开命令 | 管理只读稀疏视图筛选器 | [sparse-view.md](sparse-view.md) |
 | `libra submodule` | 公开命令 | 初始化、更新与管理嵌套子模块仓库 | [submodule.md](submodule.md) |
-| `libra ui` | 命令始终存在；桌面窗口始终编入 | 打开桌面窗口 | [ui.md](ui.md) |
 | `libra upgrade` | 公开命令 | 检查签名稳定通道并更新安装 | [upgrade.md](upgrade.md) |
 | `libra whoami` | 公开命令 | 查询当前 Libra host 会话身份 | [whoami.md](whoami.md) |
 

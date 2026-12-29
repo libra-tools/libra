@@ -2046,7 +2046,7 @@ async fn seed_v1_checkpoint_with_closed_artifact(
         .expect("write artifact blob")
         .to_string();
     use sha2::{Digest, Sha256};
-    let artifact_name = format!("{:x}", Sha256::digest(artifact));
+    let artifact_name = hex::encode(Sha256::digest(artifact));
     let manifest = serde_json::json!({"schema_version":1,
         "entries":{"metadata":{"path":"metadata.json","oid":metadata_oid},
             "transcript":{"path":"transcript/claude_code","oid":transcript_oid}},
@@ -2429,7 +2429,10 @@ async fn fix_rg_scoped_02_binary_legacy_full_list_resume() {
         artifact,
     )
     .await;
-    let artifact_path = format!("reasoning/encrypted/{:x}", Sha256::digest(artifact));
+    let artifact_path = format!(
+        "reasoning/encrypted/{}",
+        hex::encode(Sha256::digest(artifact))
+    );
     let loose = repo
         .join(".libra/objects")
         .join(&artifact_oid[..2])

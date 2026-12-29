@@ -3404,7 +3404,7 @@ fn test_clone_separate_git_dir_and_bare_mutex() {
             .map(|path| {
                 let out = run_libra_command(&["cat-file", "-p", &format!("HEAD:{path}")], dir);
                 assert_cli_success(&out, "cat-file HEAD path");
-                (path.clone(), format!("{:x}", Sha256::digest(&out.stdout)))
+                (path.clone(), hex::encode(Sha256::digest(&out.stdout)))
             })
             .collect()
     }
@@ -3428,7 +3428,7 @@ fn test_clone_separate_git_dir_and_bare_mutex() {
                         .to_string_lossy()
                         .into_owned();
                     let bytes = std::fs::read(&path).expect("read worktree file");
-                    out.push((relative, format!("{:x}", Sha256::digest(&bytes))));
+                    out.push((relative, hex::encode(Sha256::digest(&bytes))));
                 }
             }
         }

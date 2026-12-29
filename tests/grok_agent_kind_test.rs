@@ -422,5 +422,5 @@ async fn digest(conn: &DatabaseConnection, sql: &str) -> String {
         hasher.update(row.as_bytes());
         hasher.update([0]);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }

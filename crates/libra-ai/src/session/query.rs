@@ -1,18 +1,17 @@
-//! Read-only capture session/attribution queries shared between `libra agent session`
-//! and `libra-gui`.
+//! Read-only capture session/attribution queries for `libra agent session`.
 
 use std::collections::HashMap;
 
 use crate::capture_scope::CaptureScope;
 
-/// The column list shared by `session list` and the window's Sessions read.
+/// The column list used by `session list`.
 #[doc(hidden)]
 pub const SESSION_PAGE_COLUMNS: &str = "SELECT s.session_id, s.agent_kind, s.state, s.working_dir, s.started_at, \
      s.last_event_at, s.stopped_at FROM agent_session s WHERE 1=1";
 
 /// Per-commit attribution derived from the capture catalog: how many captured
 /// sessions and checkpoints link to a commit. Capture-only read (no repository
-/// connection), used by the desktop History surface.
+/// connection).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CommitAttribution {

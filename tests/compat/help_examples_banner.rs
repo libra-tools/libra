@@ -124,7 +124,6 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "service",
     "revision",
     "auth",
-    "ui",
     "checkout-index",
     "merge-tree",
     "mktag",

@@ -569,10 +569,11 @@ impl ConnectionTrait for CaptureSqliteTransaction {
 
 #[async_trait::async_trait]
 impl TransactionTrait for CaptureSqliteTransaction {
-    type Transaction = DatabaseTransaction;
+    type Transaction = Self;
 
     async fn begin(&self) -> Result<Self::Transaction, DbErr> {
-        self.inner()?.begin().await
+        let txn = in_capture_sqlite_runtime(self.inner()?.begin()).await?;
+        Ok(Self::new(txn))
     }
 
     async fn begin_with_config(
@@ -580,16 +581,20 @@ impl TransactionTrait for CaptureSqliteTransaction {
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
     ) -> Result<Self::Transaction, DbErr> {
-        self.inner()?
-            .begin_with_config(isolation_level, access_mode)
-            .await
+        let txn = in_capture_sqlite_runtime(
+            self.inner()?
+                .begin_with_config(isolation_level, access_mode),
+        )
+        .await?;
+        Ok(Self::new(txn))
     }
 
     async fn begin_with_options(
         &self,
         options: TransactionOptions,
     ) -> Result<Self::Transaction, DbErr> {
-        self.inner()?.begin_with_options(options).await
+        let txn = in_capture_sqlite_runtime(self.inner()?.begin_with_options(options)).await?;
+        Ok(Self::new(txn))
     }
 
     async fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
@@ -601,7 +606,14 @@ impl TransactionTrait for CaptureSqliteTransaction {
         T: Send,
         E: std::fmt::Display + std::fmt::Debug + Send,
     {
-        self.inner()?.transaction(callback).await
+        let txn = self.begin().await.map_err(TransactionError::Connection)?;
+        let result = callback(&txn).await.map_err(TransactionError::Transaction);
+        if result.is_ok() {
+            txn.commit().await.map_err(TransactionError::Connection)?;
+        } else {
+            txn.rollback().await.map_err(TransactionError::Connection)?;
+        }
+        result
     }
 
     async fn transaction_with_config<F, T, E>(
@@ -618,9 +630,17 @@ impl TransactionTrait for CaptureSqliteTransaction {
         T: Send,
         E: std::fmt::Display + std::fmt::Debug + Send,
     {
-        self.inner()?
-            .transaction_with_config(callback, isolation_level, access_mode)
+        let txn = self
+            .begin_with_config(isolation_level, access_mode)
             .await
+            .map_err(TransactionError::Connection)?;
+        let result = callback(&txn).await.map_err(TransactionError::Transaction);
+        if result.is_ok() {
+            txn.commit().await.map_err(TransactionError::Connection)?;
+        } else {
+            txn.rollback().await.map_err(TransactionError::Connection)?;
+        }
+        result
     }
 }
 
@@ -3939,5 +3959,148 @@ mod create_guard_tests {
             guard.committed = true;
         }
         assert!(dest.exists(), "committed guard must preserve destination");
+    }
+
+    #[test]
+    fn capture_sqlite_transaction_supports_nested_begin_and_transaction_on_current_thread_runtime()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture-nested.db");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+
+        runtime.block_on(async {
+            let store = SqliteCaptureStore::create(&db_path)
+                .await
+                .expect("create sqlite capture store");
+            store
+                .conn
+                .execute_unprepared(
+                    "CREATE TABLE _nested_txn_test (id INTEGER PRIMARY KEY, val TEXT NOT NULL)",
+                )
+                .await
+                .expect("create nested txn test table");
+
+            async fn read_ids(store: &SqliteCaptureStore) -> Vec<i64> {
+                let rows = store
+                    .conn
+                    .query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT id FROM _nested_txn_test ORDER BY id".to_string(),
+                    ))
+                    .await
+                    .expect("query nested txn test ids");
+                rows.into_iter()
+                    .map(|row| row.try_get_by_index::<i64>(0).expect("read id column"))
+                    .collect()
+            }
+
+            // 1. Nested commit persists once the outer transaction commits.
+            let outer = store.begin_write().await.expect("begin outer 1");
+            outer
+                .execute_unprepared("INSERT INTO _nested_txn_test (id, val) VALUES (1, 'outer')")
+                .await
+                .expect("insert outer row 1");
+            outer
+                .transaction::<_, (), DbErr>(|inner| {
+                    Box::pin(async move {
+                        inner
+                            .execute_unprepared(
+                                "INSERT INTO _nested_txn_test (id, val) VALUES (2, 'inner')",
+                            )
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .expect("nested commit");
+            outer.commit().await.expect("commit outer 1");
+            assert_eq!(read_ids(&store).await, vec![1, 2]);
+
+            // 2. Nested callback error rolls back only the savepoint; parent continues and commits.
+            let outer = store.begin_write().await.expect("begin outer 2");
+            outer
+                .execute_unprepared("INSERT INTO _nested_txn_test (id, val) VALUES (3, 'outer-ok')")
+                .await
+                .expect("insert outer row 3");
+            let inner_err = outer
+                .transaction::<_, (), &'static str>(|inner| {
+                    Box::pin(async move {
+                        inner
+                            .execute_unprepared(
+                                "INSERT INTO _nested_txn_test (id, val) VALUES (4, 'inner-fail')",
+                            )
+                            .await
+                            .expect("insert row 4");
+                        Err("inner failure")
+                    })
+                })
+                .await;
+            assert!(
+                matches!(inner_err, Err(TransactionError::Transaction("inner failure"))),
+                "expected inner callback error, got {inner_err:?}"
+            );
+            outer
+                .execute_unprepared(
+                    "INSERT INTO _nested_txn_test (id, val) VALUES (5, 'outer-after-err')",
+                )
+                .await
+                .expect("insert outer row 5");
+            outer.commit().await.expect("commit outer 2");
+            assert_eq!(read_ids(&store).await, vec![1, 2, 3, 5]);
+
+            // 3. Outer rollback after nested commit reverts both outer and inner writes.
+            let outer = store.begin_write().await.expect("begin outer 3");
+            outer
+                .execute_unprepared(
+                    "INSERT INTO _nested_txn_test (id, val) VALUES (6, 'outer-rollback')",
+                )
+                .await
+                .expect("insert outer row 6");
+            outer
+                .transaction::<_, (), DbErr>(|inner| {
+                    Box::pin(async move {
+                        inner
+                            .execute_unprepared(
+                                "INSERT INTO _nested_txn_test (id, val) VALUES (7, 'inner-committed-before-outer-rollback')",
+                            )
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .expect("nested commit before outer rollback");
+            outer.rollback().await.expect("rollback outer 3");
+            assert_eq!(read_ids(&store).await, vec![1, 2, 3, 5]);
+
+            // 4. Dropped nested transaction does not persist its uncommitted write on outer commit.
+            let outer = store.begin_write().await.expect("begin outer 4");
+            outer
+                .execute_unprepared(
+                    "INSERT INTO _nested_txn_test (id, val) VALUES (8, 'outer-before-drop')",
+                )
+                .await
+                .expect("insert outer row 8");
+            {
+                let dropped_inner = outer.begin().await.expect("begin dropped nested txn");
+                dropped_inner
+                    .execute_unprepared(
+                        "INSERT INTO _nested_txn_test (id, val) VALUES (9, 'inner-dropped')",
+                    )
+                    .await
+                    .expect("insert row 9");
+                drop(dropped_inner);
+            }
+            outer
+                .execute_unprepared(
+                    "INSERT INTO _nested_txn_test (id, val) VALUES (10, 'outer-after-drop')",
+                )
+                .await
+                .expect("insert outer row 10");
+            outer.commit().await.expect("commit outer 4");
+            assert_eq!(read_ids(&store).await, vec![1, 2, 3, 5, 8, 10]);
+        });
     }
 }

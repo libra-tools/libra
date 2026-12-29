@@ -1,7 +1,9 @@
-//! Unprivileged `rfuse3 0.0.8` copy-up overlayfs mount holder for the #1069 (BAT-03) A/B/C benchmark.
+//! Historical baseline unprivileged `rfuse3 0.0.8` copy-up overlayfs mount holder for the
+//! #1069 (BAT-03) A/B/C benchmark.
 //!
-//! Uses the exact same `rfuse3 0.0.8` (`tokio-runtime`, `unprivileged`) FUSE transport and
-//! protocol capabilities as Libra's `worktree-fuse` build (`max_write = 128 KiB`,
+//! Retained for reproducibility against the original #1069 measurement after production
+//! `worktree-fuse` moved to `libfuse-fs 0.3.0` / `asyncfuse 0.1.14`. Originally matched
+//! Libra's `worktree-fuse` transport and protocol capabilities (`max_write = 128 KiB`,
 //! `FUSE_WRITEBACK_CACHE` off, `FUSE_FLOCK_LOCKS` off, `FUSE_PASSTHROUGH` absent,
 //! `fsname = "libra-worktree-fuse"`), while avoiding `libfuse-fs 0.1.13`'s Linux
 //! `open_by_handle_at(2)` `CAP_DAC_READ_SEARCH` (`EPERM`) bug so unprivileged Linux hosts
