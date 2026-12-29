@@ -2839,14 +2839,10 @@ mod tests {
         let locker = Database::connect(locker_opts)
             .await
             .expect("connect locker");
-        locker
-            .execute_raw(Statement::from_string(
-                sea_orm::DatabaseBackend::Sqlite,
-                "BEGIN EXCLUSIVE".to_string(),
-            ))
-            .await
-            .expect("acquire exclusive lock");
 
+        // Connect reader before acquiring BEGIN EXCLUSIVE because sea-orm 2.x
+        // runs `SELECT sqlite_version()` during `Database::connect()` under
+        // its default `sqlite-use-returning-for-3_35` feature.
         // Connection B has busy_timeout=0 so every SQLite attempt hits SQLITE_BUSY immediately.
         let mut reader_opts = ConnectOptions::new(url);
         reader_opts.max_connections(1).sqlx_logging(false);
@@ -2860,6 +2856,14 @@ mod tests {
             ))
             .await
             .expect("disable sqlite busy_timeout");
+
+        locker
+            .execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "BEGIN EXCLUSIVE".to_string(),
+            ))
+            .await
+            .expect("acquire exclusive lock");
 
         // Fast-retry verification of the exact retry exhaustion loop.
         let fast_err = Head::query_remote_head_with_conn_retries(&reader, "origin", 2, 10)
