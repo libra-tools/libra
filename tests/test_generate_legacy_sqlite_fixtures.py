@@ -1384,6 +1384,187 @@ def test_manifest_publish_guard_refuses_collision_that_appears_after_prevalidati
     assert not [p for p in tmp_path.rglob("*.tmp")]  # no temp file left behind
 
 
+# ---------------------------------------------------------------------------
+# Round 5 P2-01: a prospective --json-manifest path must not conflict with the protected fixture
+# layout as a file/directory prefix in EITHER direction (requested or unrequested roles), while
+# ordinary sibling destinations stay allowed.
+# ---------------------------------------------------------------------------
+
+PREFIX_CONFLICT_DESTINATIONS = {
+    # The destination itself occupies a path a fixture needs as a directory.
+    "fixture-dir-global": ("global", "must remain a directory"),
+    "fixture-dir-repo-libra": ("repo/.libra", "must remain a directory"),
+    # The destination requires a protected fixture file / sidecar / marker to become a directory.
+    "db-descendant": ("global/config.db/report.json", "to become a directory"),
+    "sidecar-descendant": ("global/config.db-wal/sub.json", "to become a directory"),
+    "unrequested-db-descendant": ("system/config.db/sub.json", "to become a directory"),
+    "marker-descendant": (f"{OWNERSHIP_MARKER_NAME}/manifest.json", "to become a directory"),
+}
+
+ALLOWED_SIBLING_DESTINATIONS = [
+    "manifest.json",              # sibling of the ownership marker / role directories
+    "global/manifest.json",       # sibling of the role G database inside its fixture directory
+    "global/config.db.tmp",       # similarly named file, not a prefix conflict
+    "repo/.libra/notes.json",     # inside a fixture directory, collides with nothing protected
+]
+
+
+@pytest.mark.parametrize("case", sorted(PREFIX_CONFLICT_DESTINATIONS))
+def test_json_manifest_refuses_file_directory_prefix_conflicts(tmp_path, case):
+    rel, needle = PREFIX_CONFLICT_DESTINATIONS[case]
+    # The reported scenario: an R-only run against an absent output tree, where the manifest would
+    # create a regular file where role G needs a directory (or directories where its database and
+    # sidecar must reside). Nothing may be created at all.
+    out_dir = tmp_path / "fresh"
+    dest = out_dir / rel
+    before = _snapshot_files(tmp_path)
+    proc = _run_generator(out_dir, "--roles", "R", seed=301, manifest=dest)
+    _refusing_manifest(proc, str(dest), "nothing was generated or deleted", needle)
+    assert not out_dir.exists(), "a prefix conflict must be refused before --output-dir is created"
+    assert _snapshot_files(tmp_path) == before
+
+    # Same destinations against a fully generated tree (both --clean and non-clean runs).
+    out_dir = _generate_all_roles_for_manifest_tests(tmp_path, seed=302)
+    marker = _read_marker(out_dir)
+    dest = out_dir / rel
+    before = _snapshot_files(tmp_path)
+    for extra in ([], ["--clean"]):
+        proc = _run_generator(out_dir, *extra, "--roles", "R", seed=303, manifest=dest)
+        _refusing_manifest(proc, str(dest), "nothing was generated or deleted")
+        assert _snapshot_files(tmp_path) == before
+    for role, relpath in EXPECTED_RELATIVE_PATHS.items():
+        assert _sha256(out_dir / relpath) == marker["roles"][role]["sha256"]
+    assert _read_marker(out_dir) == marker
+
+
+def test_json_manifest_prefix_conflict_is_case_folded_and_component_wise(tmp_path):
+    # Unit level: no file on disk at all, so the check must hold on a case-sensitive filesystem too,
+    # and a merely similarly named sibling must never be mistaken for a prefix conflict.
+    gen = _load_module("gen_prefix_conflict_unit", GENERATOR_SCRIPT)
+    absent_out = (tmp_path / "not-created-yet").resolve()
+    for rel in ("GLOBAL", "GLOBAL/Config.Db/report.json", "Global/config.db-WAL/sub.json", "REPO/.Libra"):
+        fault = gen._json_manifest_destination_fault(absent_out / rel, absent_out)
+        assert fault is not None, rel
+        assert "directory" in str(fault), (rel, fault)
+    for rel in ALLOWED_SIBLING_DESTINATIONS:
+        assert gen._json_manifest_destination_fault(absent_out / rel, absent_out) is None, rel
+
+
+@pytest.mark.parametrize("rel", ALLOWED_SIBLING_DESTINATIONS)
+def test_json_manifest_allows_ordinary_sibling_destinations(tmp_path, rel):
+    out_dir = _generate_all_roles_for_manifest_tests(tmp_path, seed=304)
+    dest = out_dir / rel
+    proc = _run_generator(out_dir, "--roles", "G", "--clean", seed=305, manifest=dest)
+    assert proc.returncode == 0, proc.stderr
+    written = json.loads(dest.read_text(encoding="utf-8"))
+    assert written["roles_generated"] == ["G"] and written["seed"] == 305
+    assert Path(written["json_manifest"]) == dest.absolute()
+    assert dest.is_file() and not dest.is_symlink()
+    marker = _read_marker(out_dir)
+    assert sorted(marker["roles"]) == sorted(ALL_ROLES)
+    for role, relpath in EXPECTED_RELATIVE_PATHS.items():
+        assert _sha256(out_dir / relpath) == marker["roles"][role]["sha256"]
+        assert (out_dir / relpath).is_file()
+    assert (out_dir / "global" / "config.db").read_bytes()[:16] == b"SQLite format 3\x00"
+
+
+def test_json_manifest_allows_sibling_inside_unrequested_role_directory(tmp_path):
+    # R-only run into an absent tree: writing a manifest *inside* the directory role G needs is
+    # still fine — it only ever creates a directory where a directory is required.
+    out_dir = tmp_path / "fresh"
+    dest = out_dir / "global" / "manifest.json"
+    proc = _run_generator(out_dir, "--roles", "R", seed=306, manifest=dest)
+    assert proc.returncode == 0, proc.stderr
+    assert dest.is_file() and json.loads(dest.read_text(encoding="utf-8"))["roles_generated"] == ["R"]
+    assert (out_dir / "global").is_dir()
+    assert (out_dir / EXPECTED_RELATIVE_PATHS["R"]).read_bytes()[:16] == b"SQLite format 3\x00"
+
+
+def test_manifest_publish_guard_refuses_prefix_conflict_after_prevalidation(tmp_path, monkeypatch):
+    # The prefix conflict must also be caught by the pre-publish guard, not only up front: the
+    # destination was safe before generation (nothing existed), and the fixtures are built before
+    # the manifest would be published.
+    gen = _load_module("gen_prefix_guard", GENERATOR_SCRIPT)
+    out_dir = tmp_path / "fixtures"
+    _run_cli(out_dir, seed=310, extra=["--roles", "R"])
+    dest = out_dir / "global" / "config.db" / "report.json"  # role G is not requested: still absent
+    monkeypatch.setattr(gen, "_validate_json_manifest_destination", lambda raw, out: Path(raw).absolute())
+    with pytest.raises(PermissionError) as excinfo:
+        gen.generate_fixtures(out_dir, seed=311, roles=["R"], clean_output=True, json_manifest=dest)
+    err = str(excinfo.value)
+    assert err.startswith("refusing --json-manifest: ") and "after the fixtures were generated" in err
+    assert "to become a directory" in err and "the JSON manifest was not written" in err
+    assert "nothing was generated or deleted" not in err  # would be a lie at this point
+    assert not dest.exists() and not (out_dir / "global").exists()
+    assert (out_dir / EXPECTED_RELATIVE_PATHS["R"]).read_bytes()[:16] == b"SQLite format 3\x00"
+    assert not [p for p in tmp_path.rglob("*.tmp")]  # no temp file left behind
+
+
+def test_manifest_publish_guard_refuses_directory_occupancy_after_prevalidation(tmp_path, monkeypatch):
+    gen = _load_module("gen_prefix_guard_dir", GENERATOR_SCRIPT)
+    out_dir = tmp_path / "fixtures"
+    dest = out_dir / "global"  # role G is not requested: the directory does not exist yet
+    monkeypatch.setattr(gen, "_validate_json_manifest_destination", lambda raw, out: Path(raw).absolute())
+    with pytest.raises(PermissionError) as excinfo:
+        gen.generate_fixtures(out_dir, seed=312, roles=["R"], json_manifest=dest)
+    err = str(excinfo.value)
+    assert err.startswith("refusing --json-manifest: ") and "after the fixtures were generated" in err
+    assert "must remain a directory" in err and "the JSON manifest was not written" in err
+    assert not dest.exists(), "the guard must not leave a regular file where role G needs a directory"
+    assert (out_dir / EXPECTED_RELATIVE_PATHS["R"]).read_bytes()[:16] == b"SQLite format 3\x00"
+    assert not [p for p in tmp_path.rglob("*.tmp")]
+
+
+# ---------------------------------------------------------------------------
+# Round 5 P2-02: a failing unlink() during --clean must report the same partial-cleanup state and
+# recovery guidance as a re-verification abort, and must not claim the failed role was removed.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_role", ["G", "S"])
+def test_clean_unlink_failure_reports_partial_cleanup_state(tmp_path, monkeypatch, fail_role):
+    gen = _load_module("gen_unlink_failure", GENERATOR_SCRIPT)
+    out_dir = tmp_path / "fixtures"
+    _run_cli(out_dir, seed=320, extra=["--roles", "G,S"])
+    g_db, s_db = (out_dir / EXPECTED_RELATIVE_PATHS[r] for r in ("G", "S"))
+    original = {"G": g_db.read_bytes(), "S": s_db.read_bytes()}
+    marker_bytes = (out_dir / OWNERSHIP_MARKER_NAME).read_bytes()
+    target = g_db if fail_role == "G" else s_db
+    other = s_db if fail_role == "G" else g_db
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if os.path.realpath(str(self)) == os.path.realpath(str(target)):
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(PermissionError) as excinfo:
+        gen.generate_fixtures(out_dir, seed=321, roles=["G", "S"], clean_output=True)
+    err = str(excinfo.value)
+
+    assert "refusing --clean" in err and "could not be unlinked" in err and "was not removed" in err
+    assert str(target) in err and f"role {fail_role}" in err
+    assert "generation was aborted" in err and "no database was regenerated" in err
+    assert "re-run with --clean to regenerate every requested role" in err  # recovery guidance
+    assert "will be regenerated" not in err
+    # The failed role is never claimed as removed: it is recorded only after a successful unlink.
+    assert target.exists() and target.read_bytes() == original[fail_role]
+    if fail_role == "S":
+        assert not g_db.exists()  # G was verified and unlinked before S failed
+        assert "1 earlier verified database(s) were already removed" in err
+        assert f"role G ({g_db})" in err
+        assert "role S" not in err.split("already removed")[1].split("—")[0]
+        assert "nothing was deleted" not in err
+    else:
+        assert s_db.exists() and s_db.read_bytes() == original["S"]
+        assert "nothing was deleted" in err and "already removed" not in err
+    assert other.exists() is (fail_role == "G")
+    # Nothing was regenerated and the ownership marker was not rewritten.
+    assert (out_dir / OWNERSHIP_MARKER_NAME).read_bytes() == marker_bytes
+    assert not [p for p in out_dir.rglob("*.tmp")]
+
+
 def test_sqr29_check_self_test_passes(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(SQR29_SCRIPT), "--self-test"],

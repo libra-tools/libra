@@ -17,19 +17,19 @@
   "waivers": [],
   "counts": {
     "targets": 45,
-    "tests": 13687,
+    "tests": 13676,
     "ignored": 293,
     "gating": {
-      "ungated": 12718,
+      "ungated": 12707,
       "sqlite-only": 902,
       "redb-only": 57,
       "dual-only": 10,
       "unreachable": 0
     },
     "runnable": {
-      "sqlite": 13330,
-      "redb": 12494,
-      "dual": 13393
+      "sqlite": 13319,
+      "redb": 12483,
+      "dual": 13382
     }
   },
   "targets": {
@@ -207,11 +207,11 @@
       "file": "tests/command_test.rs",
       "required_features": [],
       "crate_level_backend_gate": "",
-      "tests_total": 10463,
-      "runnable_sqlite": 10404,
-      "runnable_redb": 10195,
-      "runnable_dual": 10433,
-      "runnable_any": 10434
+      "tests_total": 10452,
+      "runnable_sqlite": 10393,
+      "runnable_redb": 10184,
+      "runnable_dual": 10422,
+      "runnable_any": 10423
     },
     "compat_ledger_schema": {
       "file": "tests/compat/compat_ledger_schema.rs",
@@ -55630,6 +55630,24 @@
     {
       "target": "command_test",
       "file": "tests/command/checkout_test.rs",
+      "name": "clone_and_checkout_many_files_under_low_nofile_limit",
+      "test_path": "command::checkout_test::clone_and_checkout_many_files_under_low_nofile_limit",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/checkout_test.rs",
       "name": "committed_same_branch_refs_unchanged",
       "test_path": "command::checkout_test::committed_same_branch_refs_unchanged",
       "compiled_lanes": {
@@ -61806,114 +61824,6 @@
       "file": "tests/command/cli_error_test.rs",
       "name": "cfg28_token",
       "test_path": "command::cli_error_test::cfg28_token",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg29_ui_error",
-      "test_path": "command::cli_error_test::cfg29_ui_error",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg31_no_window",
-      "test_path": "command::cli_error_test::cfg31_no_window",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg31_ui_help",
-      "test_path": "command::cli_error_test::cfg31_ui_help",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg31_ui_no_override",
-      "test_path": "command::cli_error_test::cfg31_ui_no_override",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg31_ui_override_rejected",
-      "test_path": "command::cli_error_test::cfg31_ui_override_rejected",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/cli_error_test.rs",
-      "name": "cfg31_ui_protected",
-      "test_path": "command::cli_error_test::cfg31_ui_protected",
       "compiled_lanes": {
         "sqlite": true,
         "redb": true,
@@ -149014,42 +148924,6 @@
     {
       "target": "command_test",
       "file": "tests/command/output_flags_test.rs",
-      "name": "cfg31_ui_bad_operand",
-      "test_path": "command::output_flags_test::cfg31_ui_bad_operand",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/output_flags_test.rs",
-      "name": "cfg31_ui_json",
-      "test_path": "command::output_flags_test::cfg31_ui_json",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/output_flags_test.rs",
       "name": "checkout_invalid_index_preserves_status_error",
       "test_path": "command::output_flags_test::checkout_invalid_index_preserves_status_error",
       "compiled_lanes": {
@@ -207642,78 +207516,6 @@
       "file": "tests/command/tag_test.rs",
       "name": "tg16_ui_dense_only",
       "test_path": "command::tag_test::tg16_ui_dense_only",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/ui_test.rs",
-      "name": "gui_module_is_available_in_default_builds",
-      "test_path": "command::ui_test::gui_module_is_available_in_default_builds",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/ui_test.rs",
-      "name": "ui_help_shows_examples",
-      "test_path": "command::ui_test::ui_help_shows_examples",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/ui_test.rs",
-      "name": "ui_rejects_extra_arguments_without_opening_a_window",
-      "test_path": "command::ui_test::ui_rejects_extra_arguments_without_opening_a_window",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/ui_test.rs",
-      "name": "ui_without_display_refuses_before_opening_a_window",
-      "test_path": "command::ui_test::ui_without_display_refuses_before_opening_a_window",
       "compiled_lanes": {
         "sqlite": true,
         "redb": true,

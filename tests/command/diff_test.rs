@@ -10623,7 +10623,6 @@ fn diff_p7_run_libra(
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
     cmd.args(args)
         .current_dir(cwd)
-        .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
         .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
@@ -10638,6 +10637,9 @@ fn diff_p7_run_libra(
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Restore the private HOME last so no dynamic `extra_env` key can leak the
+    // ambient host HOME into the launched child.
+    cmd.env("HOME", home);
     cmd.output().expect("run libra diff")
 }
 

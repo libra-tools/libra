@@ -50,6 +50,29 @@ impl IsolatedEnv {
         self.run_with_env(cwd, args, &[], &[])
     }
 
+    fn run_without_home(&self, cwd: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("LIBRA_MAINTENANCE_AGENT_DIR")
+            .env_remove("LIBRA_SYNC_DATA")
+            .env_remove("LIBRA_HOME")
+            .env_remove("LIBRA_STORAGE_TYPE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("HOME")
+            .env("USERPROFILE", &self.home)
+            .env("LOCALAPPDATA", &self.local_app_data)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
+            .env(libra::utils::pager::LIBRA_TEST_ENV, "1")
+            .env(LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+        command.output().expect("execute libra binary")
+    }
+
     fn run_with_env(
         &self,
         cwd: &Path,
@@ -68,8 +91,6 @@ impl IsolatedEnv {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
             .env("LOCALAPPDATA", &self.local_app_data)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
@@ -82,6 +103,9 @@ impl IsolatedEnv {
         for key in removed_env {
             command.env_remove(key);
         }
+        command
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home);
         command.output().expect("execute libra binary")
     }
 }
@@ -513,16 +537,7 @@ fn maintenance_start_without_home_never_writes_config_into_worktree() {
     let repo = env._root.path().join("maintenance-repo");
     init_repo(&env, &repo);
 
-    let local_app_data = env
-        .local_app_data
-        .to_str()
-        .expect("local app data path is UTF-8");
-    let output = env.run_with_env(
-        &repo,
-        &["maintenance", "start"],
-        &[("LOCALAPPDATA", local_app_data)],
-        &["HOME", "LIBRA_MAINTENANCE_AGENT_DIR"],
-    );
+    let output = env.run_without_home(&repo, &["maintenance", "start"]);
     assert_success(&output, "libra maintenance start without HOME");
 
     assert!(

@@ -51,8 +51,6 @@ fn run_with_envs(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Outpu
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -60,6 +58,9 @@ fn run_with_envs(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Outpu
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic key
+    // can never redirect the child at the ambient host home.
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command.output().expect("failed to execute libra binary")
 }
 

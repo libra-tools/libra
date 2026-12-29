@@ -71,8 +71,6 @@ fn run_libra(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LANG", "C")
@@ -84,6 +82,7 @@ fn run_libra(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command.output().expect("failed to execute libra binary")
 }
 

@@ -143,8 +143,6 @@ fn run_libra_isolated_trace(
         .current_dir(work_dir)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -158,6 +156,9 @@ fn run_libra_isolated_trace(
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic key
+    // can never redirect the child at the ambient host home.
+    command.env("HOME", home_dir).env("USERPROFILE", home_dir);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

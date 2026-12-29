@@ -464,11 +464,11 @@ class LauncherAuditCase(unittest.TestCase):
         cleared = 'cmd.env_clear(); ' + bundle
         for setter in ('env("USERPROFILE", std::env::var_os("USERPROFILE").unwrap())',
                        'env("USERPROFILE", "/tmp/bad")', 'envs([("USERPROFILE", "/tmp/bad")])',
-                       'env("USERPROFILE", 42)'):
+                       'env("USERPROFILE", home)', 'env("USERPROFILE", 42)'):
             with self.subTest(setter=setter):
                 findings = self.check_flow(f'{cleared} cmd.{setter};\ncmd.spawn();', [4])
                 self.assertIn('USERPROFILE', findings[0])
-        for setter in ('env("USERPROFILE", home)', 'env("USERPROFILE", "")',
+        for setter in ('env("USERPROFILE", "")',
                        'env("USERPROFILE", home).env_remove("USERPROFILE")',
                        'env("USERPROFILE", "/tmp").env_remove("USERPROFILE")',
                        'env_remove("HOME")', 'env("HOME", "")'):
@@ -477,10 +477,316 @@ class LauncherAuditCase(unittest.TestCase):
         removed = 'cmd.env_remove("HOME"); ' + bundle
         self.assertIn('USERPROFILE', self.check_flow(removed + ' cmd.spawn();', [3])[0])
         self.check_flow(removed + ' cmd.env_remove("USERPROFILE").spawn();', [])
-        self.check_flow(removed + ' cmd.env("USERPROFILE", home).spawn();', [])
+        self.check_flow(removed + ' cmd.env("USERPROFILE", home).spawn();', [3])
         self.check_flow(cleared + ' cmd.envs(map).spawn();', [3])
         self.check_flow(cleared + ' cmd.envs(map).env_remove("HOME").env_remove("USERPROFILE").spawn();', [3])
         self.check_flow('cmd.envs(map); ' + cleared + ' cmd.spawn();', [])
+
+    def test_windows_only_file_allows_omitted_home_with_private_userprofile(self):
+        body = (
+            'fn t(home: &Path, xdg: &Path, g: &Path, s: &Path) {\n'
+            '    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));\n'
+            '    cmd.env_remove("HOME").env("USERPROFILE", home)'
+            '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", g)'
+            '.env("LIBRA_CONFIG_SYSTEM_DB", s).spawn();\n'
+            '}\n'
+        )
+        self.assert_clean(
+            '#![cfg(windows)]\n' + body,
+            {"entries": 1, "libra_launches_checked": 1, "env_clear_sites_checked": 0, "helper_delegations": 0},
+        )
+        for prefix in ('', '#![cfg(any(windows, unix))]\n', '#![cfg(not(windows))]\n', 'foo!(#![cfg(windows)]);\n'):
+            with self.subTest(prefix=prefix.strip() or '<none>'):
+                findings, _ = audit.audit_source('tests/t.rs', prefix + body)
+                self.assertEqual(len(findings), 1, findings)
+                self.assertIn('USERPROFILE', findings[0])
+        shared = (
+            '#![cfg(windows)]\n'
+            'fn t(xdg: &Path, g: &Path, s: &Path) {\n'
+            '    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));\n'
+            '    cmd.env_remove("HOME").env("USERPROFILE", "C:/Users/Public")'
+            '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", g)'
+            '.env("LIBRA_CONFIG_SYSTEM_DB", s).spawn();\n'
+            '}\n'
+        )
+        self.assertEqual(len(audit.audit_source('tests/t.rs', shared)[0]), 1)
+        missing_cfg = (
+            '#![cfg(windows)]\n'
+            'fn t(home: &Path, xdg: &Path, g: &Path) {\n'
+            '    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));\n'
+            '    cmd.env_remove("HOME").env("USERPROFILE", home)'
+            '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", g).spawn();\n'
+            '}\n'
+        )
+        self.assertEqual(len(audit.audit_source('tests/t.rs', missing_cfg)[0]), 1)
+
+    def test_short_circuit_setup_is_optional(self):
+        for op in ("&&", "||"):
+            with self.subTest(op=op):
+                rhs = 'cmd.env("HOME", home).get_program().is_empty()'
+                self.check_flow(f'let _ = flag {op} {rhs}; cmd.spawn();', [3])
+                self.check_flow(f'let _ = (flag {op} {rhs}); cmd.spawn();', [3])
+                self.check_flow(f'let _ = {rhs} {op} flag; cmd.spawn();', [])
+                self.check_flow(f'let _ = flag {op} {rhs}; cmd.env("HOME", p).spawn();', [])
+
+    def test_async_setup_requires_polling(self):
+        block = 'async { cmd.env("HOME", home); }'
+        setup = f'let setup = {block}; '
+        for call in ('', 'if flag { setup.await; }', 'drop(setup);'):
+            self.check_flow(setup + call + ' cmd.spawn();', [3])
+        for call in ('setup.await;', 'runtime.block_on(setup);'):
+            self.check_flow(setup + call + ' cmd.spawn();', [])
+        self.check_flow('cmd.env("HOME", home); let f = async { cmd.env_clear(); }; drop(f); cmd.spawn();', [])
+        self.check_flow(f'{block}.await; cmd.spawn();', [])
+        self.check_flow(f'runtime.block_on({block}); cmd.spawn();', [])
+        self.check_flow('async move { cmd.spawn(); }.await;', [3])
+        self.check_flow('cmd.env("HOME", home); let f = async { cmd.env_clear(); }; f.await; cmd.spawn();', [3])
+
+    def test_direct_closure_calls(self):
+        setup = 'let mut configure = || cmd.env("HOME", home).get_program().to_owned(); '
+        for call in ('configure();', 'if flag { configure(); } else { configure(); }'):
+            self.check_flow(setup + call + ' cmd.spawn();', [])
+        for call in ('if flag { configure(); }', 'consume(configure);', 'let alias = configure; alias();'):
+            self.check_flow(setup + call + ' cmd.spawn();', [3])
+        self.check_flow('let mut f = || { if flag { return; } cmd.env("HOME", home); }; f(); cmd.spawn();', [3])
+
+    def test_dynamic_keys_and_reisolation(self):
+        for change in ('const K: &str = "HOME"; cmd.env_remove(K);',
+                       'const K: &str = "Home"; cmd.env(K, "/tmp");',
+                       'cmd.env_remove(key);', 'cmd.env(key, value);',
+                       'for (key, value) in std::env::vars_os() { cmd.env(key, value); }',
+                       'for key in ["PATH", "Home"] { cmd.env_remove(key); }'):
+            with self.subTest(change=change):
+                prefix = 'cmd.env("HOME", home); ' + change
+                self.check_flow(prefix + ' cmd.spawn();', [3])
+                self.check_flow(prefix + ' cmd.env("HOME", home).spawn();', [])
+        self.check_flow('const K: &str = "HOME"; cmd.env(K, home).spawn();', [])
+        for change in ('const K: &str = "PATH"; cmd.env_remove(K);',
+                       'for key in ["PATH", "LANG"] { cmd.env_remove(key); }',
+                       'const KEYS: &[&str] = &["LANG", "PATH"]; for key in KEYS { cmd.env(key, v); }',
+                       'for &key in ["LANG", "PATH"].iter() { cmd.env_remove(key); }',
+                       'for (key, v) in [("LANG", a), ("PATH", b)] { cmd.env(key, v); }'):
+            self.check_flow('cmd.env("HOME", home); ' + change + ' cmd.spawn();', [])
+
+    def test_windows_key_order(self):
+        for change in ('env("Home", "/tmp")', 'env_remove("hOmE")', 'envs([("Home", "C:/Users/Public")])'):
+            self.check_flow(f'cmd.env("HOME", home).{change}.spawn();', [3])
+            self.check_flow(f'cmd.{change}.env("HOME", home).spawn();', [])
+        self.check_flow('cmd.env("Home", home).spawn();', [3])
+        bundle = ('cmd.env_clear().env("LIBRA_TEST_HOME", home).env("LIBRA_TEST", "1")'
+                  '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", global)'
+                  '.env("LIBRA_CONFIG_SYSTEM_DB", system)')
+        for change in ('env("UserProfile", home)', 'envs([("UserProfile", "/tmp")])'):
+            self.check_flow(f'{bundle}.env_remove("USERPROFILE").{change}.spawn();', [3])
+            self.check_flow(f'{bundle}.{change}.env_remove("USERPROFILE").spawn();', [])
+        self.check_flow(f'{bundle}.env("USERPROFILE", home).env_remove("UserProfile").spawn();', [3])
+
+    def test_ambient_reads_follow_local_bindings(self):
+        for expr in ('std::env::var_os("HOME")', 'std::env::var_os ("HOME")',
+                     'std::env::var("USERPROFILE")', 'var_os("USERPROFILE")'):
+            self.check_flow(f'cmd.env("HOME", {expr}.unwrap()).spawn();', [3])
+            self.check_flow(f'let old = {expr}.unwrap(); cmd.env("HOME", old).spawn();', [3])
+            self.check_flow(f'let old = {expr}.unwrap(); let old = old.clone(); cmd.env("HOME", old).spawn();', [3])
+            self.check_flow(f'let old = {expr}.unwrap(); let copy = &old; cmd.env("HOME", copy).spawn();', [3])
+        self.check_flow('cmd.env("HOME", std::env::var_os\n("HOME").unwrap()).spawn();', [4])
+
+    def test_profile_path_aliases_preserve_classification(self):
+        for value, reason in (('"/tmp"', 'system_temp'), ('"C:/Users/Public"', 'shared_profile'),
+                              ('""', 'empty'), ('std::env::var_os("HOME").unwrap()', 'inherited'),
+                              ('"/home/private"', 'private')):
+            for expr in (value, 'p', 'copy.clone()'):
+                with self.subTest(value=value, expr=expr):
+                    setup = f'let p = {value}; let p = p.clone(); let copy = &p;'
+                    source = f'{setup} cmd.env("HOME", {expr}).spawn();'
+                    self.check_flow(source, [] if reason == 'private' else [3])
+                    model = audit.FileModel(source, audit.lex(source))
+                    events = []
+                    model._record_method(next(i for i in range(len(model.tokens))
+                                              if model.text(i) == "env" and model.text(i - 1) == "."), events)
+                    self.assertEqual(events[0][2], reason)
+                    windows = ('#![cfg(windows)]\nfn run() { let mut cmd = Command::new("libra"); '
+                               f'{setup} cmd.env_remove("HOME").env("USERPROFILE", {expr})'
+                               '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", g)'
+                               '.env("LIBRA_CONFIG_SYSTEM_DB", s).spawn(); }')
+                    findings, stats = audit.audit_source("windows.rs", windows)
+                    self.assertEqual(stats["libra_launches_checked"], 1)
+                    self.assertEqual(self.lines(findings), [] if reason == 'private' else [2], findings)
+
+    def test_pattern_profile_paths(self):
+        for pattern, expr in (("ref p", "v"), ("ref mut p", "v"), ("(p, _)", '(v, "/tmp")'),
+                              ("[p]", "[v]"), ("Pair { path: p, .. }", 'Pair { other: "/tmp", path: v }'),
+                              ("Pair { p }", "Pair { p: v }")):
+            for value, expected in (('"/tmp"', [3]), ('"/home/private"', []), ('opaque()', [3])):
+                with self.subTest(pattern=pattern, value=value):
+                    self.check_flow(f'let v = {value}; let {pattern} = {expr}; cmd.env("HOME", p).spawn();',
+                                    expected)
+        self.check_flow('let (p, _) = opaque(); cmd.env("HOME", p).spawn();', [3])
+        self.check_flow('let ref p = "/tmp"; cmd.env("HOME", p).spawn();', [3])
+        self.check_flow('let pair = ("/tmp", 1); let (p, _) = pair; cmd.env("HOME", p).spawn();', [3])
+        self.check_flow('let Ok(git_home) = tempfile::tempdir() else { return false; }; '
+                        'cmd.env("HOME", git_home.path()).spawn();', [])
+        self.check_flow('for (dir, tag) in repos { cmd.env("HOME", crate::command::test_home_dir(dir)).spawn(); }', [])
+
+    def test_windows_pattern_profile_and_write(self):
+        for setup in ('let ref profile = "C:/Users/Public";',
+                      'let mut profile = home.to_path_buf(); if flag { (profile,) = ("C:/Users/Public".into(),); }'):
+            source = ('#![cfg(windows)]\nfn run() { let mut cmd = Command::new("libra"); '
+                      f'{setup} cmd.env_remove("HOME").env("USERPROFILE", profile)'
+                      '.env("XDG_CONFIG_HOME", xdg).env("LIBRA_CONFIG_GLOBAL_DB", g)'
+                      '.env("LIBRA_CONFIG_SYSTEM_DB", s).spawn(); }')
+            findings, stats = audit.audit_source("windows.rs", source)
+            self.assertEqual(stats["libra_launches_checked"], 1)
+            self.assertEqual(self.lines(findings), [2], findings)
+
+    def test_system_temp_calls_are_shared(self):
+        for setup, call in (("", "std::env::temp_dir ()"), ("", "env::temp_dir()"),
+                            ("use std::env::temp_dir;", "temp_dir()"),
+                            ("use std::env as e;", "e::temp_dir()"),
+                            ("use std::env::*;", "temp_dir()"),
+                            ("let shared = std::env::temp_dir;", "shared()"),
+                            ("let shared = std::env::temp_dir; let copy_fn = shared;", "copy_fn()"),
+                            ("use env::{temp_dir, var};", "temp_dir()"),
+                            ("use std::env::temp_dir as shared;", "shared()")):
+            for suffix in ("", '.join("home")', ".to_path_buf()", ".into()"):
+                expr = f'{setup} let p = {call}{suffix}; let copy = &p; cmd.env("HOME", copy).spawn();'
+                self.check_flow(expr, [3])
+                model = audit.FileModel(expr, audit.lex(expr))
+                use = max(i for i in range(len(model.tokens)) if model.text(i) == "copy")
+                self.assertEqual(model.env_var_value([use]), "system_temp")
+        self.check_flow('cmd.env("HOME", std::env::temp_dir\n()).spawn();', [4])
+        for expr in ('tempfile::TempDir::new()', 'tempfile::tempdir()'):
+            self.check_flow(f'let p = {expr}.unwrap(); cmd.env("HOME", p.path()).spawn();', [])
+
+        self.check_flow('cmd.env("HOME", temp_dir().path()).spawn();', [],
+                        helper='fn temp_dir() -> TempDir { tempfile::tempdir().unwrap() }')
+
+    def test_private_tempdir_parent_is_not_the_profile(self):
+        start = 'let temp = tempfile::Builder::new().prefix("test").tempdir_in("/tmp").unwrap(); '
+        self.check_flow(start + 'cmd.env("HOME", temp.path().join("home")).spawn();', [])
+        self.check_flow(start + 'cmd.env("HOME", temp.path().join("/tmp")).spawn();', [3])
+
+    def test_path_reassignment_joins_reaching_values(self):
+        start = 'let mut dir = home.to_path_buf(); '
+        launch = ' let copy = &dir; cmd.env("HOME", copy).spawn();'
+        for value in ('std::env::var_os("USERPROFILE").unwrap().into()',
+                      'std::env::var("HOME").unwrap().into()', '"/tmp".into()',
+                      '"C:/Users/Public".into()', 'unknown_path()', 'unresolved'):
+            for branch in ('if flag', 'while flag', 'for item in items', ''):
+                with self.subTest(value=value, branch=branch):
+                    self.check_flow(start + f'{branch} {{ dir = {value}; }}' + launch, [3])
+        self.check_flow('let mut dir: PathBuf; dir = home.to_path_buf(); dir = unknown();' + launch, [3])
+        self.check_flow(start + 'let dir = "/tmp";' + launch, [3])
+        self.check_flow(start + 'match x { A => dir = "/tmp".into(), _ => () }' + launch, [3])
+        self.check_flow(start + 'if flag { dir += suffix; }' + launch, [3])
+        self.check_flow(start + 'while flag { cmd.env("HOME", &dir).spawn(); dir = "/tmp".into(); }', [3])
+        self.check_flow(start + 'if flag { let mut dir = home; dir = "/tmp"; }' + launch, [])
+        self.check_flow(start + 'if flag { dir = "/tmp".into(); return; }' + launch, [])
+        self.check_flow(start + 'if flag { dir = "/tmp".into(); } dir = home.to_path_buf();' + launch, [])
+        self.check_flow('let mut dir = "/tmp"; dir = "/home/private";' + launch, [])
+        self.check_flow(start + 'let before = dir.clone(); dir = unknown(); cmd.env("HOME", before).spawn();', [])
+
+    def test_indirect_and_destructuring_path_writes(self):
+        start = 'let mut dir = home.to_path_buf(); '
+        launch = ' cmd.env("HOME", dir).spawn();'
+        for write in ('let target = &mut dir; *target = "/tmp".into();', 'change(&mut dir);',
+                      '(dir,) = ("/tmp".into(),);', '[dir] = ["/tmp".into()];',
+                      '(other, dir) = values();', '(dir,) = (unresolved,);'):
+            self.check_flow(start + write + launch, [3])
+            self.check_flow(start + f'if flag {{ {write} }}' + launch, [3])
+            self.check_flow(start + write + ' dir = home.to_path_buf();' + launch, [])
+        self.check_flow(start + 'let target = &mut dir; *target = "/tmp".into(); '
+                        'cmd.env("HOME", target).spawn();', [3])
+        self.check_flow(start + 'let target = &mut dir; let alias = target; *alias = "/tmp".into(); '
+                        'cmd.env("HOME", alias).spawn();', [3])
+        self.check_flow('let (mut dir,) = (home.to_path_buf(),); change(&mut dir);' + launch, [3])
+        self.check_flow(start + 'if flag { let (dir,) = ("/tmp",); }' + launch, [])
+        self.check_flow(start + '(dir, other) = (home.to_path_buf(), "/tmp");' + launch, [3])
+
+    def test_mutable_paths_require_readonly_uses(self):
+        start = 'let mut dir = home.to_path_buf(); '
+        launch = ' cmd.env("HOME", dir).spawn();'
+        for change in ('let ref mut target = dir; *target = "/tmp".into();',
+                       'change(&mut (dir));', 'change(&mut (((dir))));',
+                       'Pair { path: dir } = Pair { path: "/tmp".into() };',
+                       'dir.push("/tmp");', 'dir.clone_from(&PathBuf::from("/tmp"));',
+                       'std::mem::swap(&mut dir, &mut other);', 'opaque(dir);',
+                       'dir.join("/root");', 'dir.join(part);', 'dir.join("../outside");'):
+            with self.subTest(change=change):
+                self.check_flow(start + change + launch, [3])
+                self.check_flow(start + f'if flag {{ {change} }}' + launch, [3])
+                self.check_flow(start + change + ' if flag { dir = home.to_path_buf(); }' + launch, [3])
+                self.check_flow(start + change + ' dir = home.to_path_buf();' + launch, [])
+        for read in ('dir.path()', 'dir.as_path()', 'dir.to_path_buf()', 'dir.clone()', 'dir.display()',
+                     'dir.to_str()', 'dir.to_string_lossy()', 'dir.as_os_str()', 'dir.as_ref()', 'dir.into()',
+                     'dir.join("child")', 'inspect(&dir)', 'cmd.current_dir(dir)', 'cmd.env("LANG", dir)',
+                     'assert_eq!(dir, expected)'):
+            with self.subTest(read=read):
+                self.check_flow(start + read + ';' + launch, [])
+        self.check_flow('let dir = home.to_path_buf(); inspect(dir);' + launch, [])
+        for setup in ('ref dir = "/tmp"', '(dir, _) = ("/tmp", 1)', '[dir] = ["/tmp"]', 'mut dir = "/tmp"'):
+            self.check_flow('let ' + setup + ';' + launch, [3])
+
+    def test_mutable_struct_path_field(self):
+        helper = ('struct Fixture { home: PathBuf, source: PathBuf } '
+                  'impl Fixture { fn inspect(&self) {} fn change(&mut self) {} }')
+        start = 'let mut f = Fixture::new(); f.inspect(); f.source = other; '
+        launch = 'cmd.env("HOME", &f.home).spawn();'
+        self.check_flow(start + launch, [], helper=helper)
+        for change in ('f.change();', 'f.opaque();', 'f.home.push("/tmp");',
+                       'f.home = other;', 'change(&mut f);', 'change(&mut f.home);'):
+            self.check_flow(start + change + launch, [3], helper=helper)
+
+    def test_nested_initializer_key_scopes(self):
+        for outer in ('', 'let k = "LANG"; '):
+            for keyword in ('if', 'while'):
+                for init in ('if flag { args.next() } else { None }',
+                             'if flag { None } else if other { args.next() } else { None }',
+                             'match flag { true => args.next(), false => None }',
+                             'loop { break args.next(); }', '{ args.next() }',
+                             'while flag { work(); }', 'for x in xs { work(); }'):
+                    with self.subTest(outer=outer, keyword=keyword, init=init):
+                        prefix = 'cmd.env("HOME", home); ' + outer + f'{keyword} let Some(k) = {init} '
+                        findings = self.check_flow(prefix + '{ cmd.env_remove(k); } cmd.spawn();', [3])
+                        self.assertIn('dynamic environment key', findings[0])
+                        if outer:
+                            self.check_flow(prefix + '{} cmd.env_remove(k).spawn();', [])
+
+        self.check_flow('cmd.env("HOME", home); let k = "LANG"; '
+                        "if let Some(k) = 'init: { args.next() } { cmd.env_remove(k); } cmd.spawn();", [3])
+
+    def test_block_expression_key_scopes(self):
+        for outer in ('', 'let k = "LANG"; '):
+            for change in ('if let Some(k) = { std::env::args().next() } { cmd.env_remove(k); }',
+                           'match arg { None => if flag {} Some(k) => { cmd.env_remove(k); } }',
+                           'match arg { None => {} Some(k) => { cmd.env_remove(k); } }',
+                           'match arg { None => if flag {} else {} Some(k) => cmd.env_remove(k) }'):
+                prefix = 'cmd.env("HOME", home); ' + outer + change
+                findings = self.check_flow(prefix + ' cmd.spawn();', [3])
+                self.assertIn('dynamic environment key', findings[0])
+                self.check_flow(prefix + ' cmd.env("HOME", home).spawn();', [])
+
+    def test_pattern_keys_shadow_outer_constants_only_within_scope(self):
+        setup = 'cmd.env("HOME", home); let k = "LANG"; '
+        for change in (
+            'if let Some(k) = std::env::args().next() { cmd.env_remove(k); }',
+            'if let Some(k) = arg && cmd.env_remove(k).get_args().len() == 0 {}',
+            'while let Some(ref k) = iter.next() { cmd.env_remove(k); }',
+            'for (_, k) in std::env::vars() { cmd.env_remove(k); }',
+            'match arg { Some(k) => cmd.env_remove(k), _ => () }',
+            'match arg { None => {} Some(mut k) => { cmd.env(k, v); } }',
+            'if let Pair { key: k, .. } = arg { cmd.env_remove(k); }',
+            '{ let (ref k, _) = pair; cmd.env_remove(k); }',
+            '{ let [mut k, _] = array; cmd.env_remove(k); }',
+            '{ let Pair { k, .. } = pair; cmd.env_remove(k); }',
+            'for &mut k in keys { cmd.env_remove(k); }',
+        ):
+            with self.subTest(change=change):
+                findings = self.check_flow(setup + change + ' cmd.spawn();', [3])
+                self.assertIn('dynamic environment key', findings[0])
+                self.check_flow(setup + change + ' cmd.env("HOME", home).env_remove(k).spawn();', [])
+        self.check_flow(setup + 'for (_, k) in [(a, "PATH"), (b, "LANG")] { cmd.env_remove(k); } cmd.spawn();', [])
+        self.check_flow(setup + 'match arg { Some(k) => {}, _ => cmd.env_remove(k) } cmd.spawn();', [])
+        self.check_flow(setup + 'if let Some(k) = arg { let k = "PATH"; cmd.env_remove(k); } cmd.spawn();', [])
 
     def test_approved_helper_delegation_passes(self):
         self.assert_clean(

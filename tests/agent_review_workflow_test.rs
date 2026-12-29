@@ -63,8 +63,6 @@ fn libra_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Comma
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LANG", "C")
@@ -76,6 +74,7 @@ fn libra_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Comma
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command
 }
 

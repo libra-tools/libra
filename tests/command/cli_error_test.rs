@@ -305,8 +305,6 @@ fn run_libra_with_env(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
     cmd.args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env_remove("RUST_LOG")
         .env_remove("LIBRA_LOG")
@@ -314,6 +312,8 @@ fn run_libra_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Private HOME must be restored after any dynamic `extra_env` key.
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     cmd.output().expect("spawn libra")
 }
 

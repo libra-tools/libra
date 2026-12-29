@@ -2645,8 +2645,6 @@ impl PlEnv {
         cmd.args(args)
             .current_dir(cwd)
             .env_clear()
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
@@ -2665,6 +2663,9 @@ impl PlEnv {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic
+        // key can never redirect the child at the ambient host home.
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
         cmd.output().expect("spawn isolated libra process")
     }
 

@@ -27,7 +27,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tests" / "gc14_preflight.py"
 sys.path.insert(0, str(SCRIPT.parent))
-from test_sqr472_source import recipe_mutations
+from test_approved_source_distinction import recipe_mutations
 import gc14_preflight as pf  # noqa: E402
 
 SHA = "a" * 40
@@ -181,6 +181,19 @@ class IsolationTest(unittest.TestCase):
     def test_isolated_environment_passes(self):
         result = self.preflight(self.sb.env())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_source_alias_uses_filesystem_identity(self):
+        alias = self.sb.repo.with_name(self.sb.repo.name.upper())
+        alias.mkdir(exist_ok=True)
+        same = os.path.samefile(alias, self.sb.repo)
+        existing = alias / "existing"
+        existing.mkdir()
+        for target in (existing, existing / "absent"):
+            with self.subTest(target=target, same=same):
+                self.assertEqual(pf.is_within(target, self.sb.repo), same)
+                result = self.preflight(self.sb.env(CARGO_TARGET_DIR=str(target)))
+                self.assertEqual("cargo_target_dir" in self.failed(result), same, result.stdout)
+        self.assertEqual(pf.is_within(existing / "absent" / "child", self.sb.repo), same)
 
     def test_host_home_rejected(self):
         result = self.preflight(self.sb.env(HOME=str(HOST_HOME)))
@@ -727,6 +740,13 @@ class PermitIntegrationTest(unittest.TestCase):
         self.assertEqual(self.ledger_head(), self.head)
 
 class WorkflowCasesTest(unittest.TestCase):
+    def setUp(self):
+        # The synthetic isolation case must run outside the system temp roots.
+        scratch = Sandbox(self)
+        tmp = mock.patch.dict(os.environ, {"TMPDIR": str(scratch.tmp)})
+        tmp.start()
+        self.addCleanup(tmp.stop)
+
     def test_every_group_passes_against_the_real_workflows(self):
         result = run("--workflow-cases")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -807,6 +827,19 @@ class WorkflowCasesTest(unittest.TestCase):
                                                       "release.yml": pf.Workflow(mutated)})
                 self.assertTrue(failures, label)
 
+    def test_official_release_flag_is_required_per_platform(self):
+        original = RELEASE_YML.read_text()
+        flag = '          LIBRA_OFFICIAL_RELEASE_BUILD: "1"\n'
+        self.assertEqual(original.count(flag), 2)
+        for platform, mutated in (("Unix", original.replace(flag, "", 1)),
+                                  ("Windows", "".join(original.rsplit(flag, 1)))):
+            with self.subTest(platform=platform):
+                failures = pf.static_workflow_checks({"base.yml": pf.Workflow(BASE_YML.read_text()),
+                                                      "release.yml": pf.Workflow(mutated)})
+                self.assertEqual([reason for reason in failures if "LIBRA_OFFICIAL_RELEASE_BUILD" in reason],
+                                 [f"release.yml: Build Dual-Channel Binaries ({platform}) "
+                                  'expected exactly one LIBRA_OFFICIAL_RELEASE_BUILD: "1" in step env'])
+
     def test_regression_comments_and_continuations(self):
         text = RELEASE_YML.read_text().replace(
             "cargo test --locked", "cargo test `\n              --locked", 1
@@ -861,6 +894,12 @@ class WorkflowCasesTest(unittest.TestCase):
         for anchor, indent in [("  windows-regression-test:", 4), (regression, 8), (verify, 8)]:
             for gate in ("if: false", "continue-on-error: true", "if: github.ref"):
                 changes.append((anchor, anchor + "\n" + " " * indent + gate))
+        for anchor in (regression, verify, "      - name: Verify Windows suffixless object"):
+            for gate in ("if : false", '"if": false', "'if' : false", "continue-on-error : true",
+                         "'continue-on-error': true", '"continue-on-error" : true',
+                         'continue-on-error: false\n        "continue-on-error" : false'):
+                changes.append((anchor, anchor + "\n        " + gate))
+        changes.append((verify, verify + "\n        'name' : Verify release candidates"))
         for old, new in changes:
             with self.subTest(old=old, new=new):
                 mutated = text.replace(old, new, 1)
@@ -873,7 +912,7 @@ class WorkflowCasesTest(unittest.TestCase):
         text = RELEASE_YML.read_text()
         windows_recipe = '@("storage-sqlite", "storage-redb,storage-queue")'
         self.assertEqual(text.count(windows_recipe), 1)
-        stable_build = "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,gui,keyring --bin libra"
+        stable_build = "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra"
         self.assertEqual(text.count(stable_build), 1)
         controls = {
             "deleted-windows-regression-test": (remove_job(text, "windows-regression-test"), "missing jobs ['windows-regression-test']"),
@@ -884,13 +923,13 @@ class WorkflowCasesTest(unittest.TestCase):
             "build-candidates-needs-test-job": (text.replace("    needs: [windows-regression-test]\n", ""), "build-candidates must need windows-regression-test"),
             "build-candidates-id-token": (text.replace("      contents: read\n    strategy:", "      contents: read\n      id-token: write\n    strategy:"), "build-candidates holds id-token: write (only build-and-upload may)"),
             "build-candidates-environment": (text.replace("    permissions:\n      contents: read\n    strategy:\n      fail-fast: true", "    permissions:\n      contents: read\n    environment: release-candidates\n    strategy:\n      fail-fast: true"), "build-candidates declares a release environment"),
-            "quoted-test-upgrade": (text.replace(stable_build, 'RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features "storage-sqlite,gui,keyring,test-upgrade" --bin libra'), "builds with test-upgrade"),
-            "single-quoted-test-upgrade": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features='storage-sqlite,gui,keyring,test-upgrade' --bin libra"), "builds with test-upgrade"),
-            "short-flag-test-upgrade": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features -F storage-sqlite,gui,test-upgrade --bin libra"), "builds with test-upgrade"),
+            "quoted-test-upgrade": (text.replace(stable_build, 'RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features "storage-sqlite,keyring,test-upgrade" --bin libra'), "builds with test-upgrade"),
+            "single-quoted-test-upgrade": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features='storage-sqlite,keyring,test-upgrade' --bin libra"), "builds with test-upgrade"),
+            "short-flag-test-upgrade": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features -F storage-sqlite,test-upgrade --bin libra"), "builds with test-upgrade"),
             "all-features": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --all-features --bin libra"), "builds with --all-features"),
             "unresolved-github-expression": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features ${{ matrix.features }} --bin libra"), "unresolved"),
             "unresolved-shell-variable": (text.replace(stable_build, "RUSTFLAGS=\"-C strip=symbols\" cargo build --locked --release --target-dir target-stable --no-default-features --features $RELEASE_FEATURES --bin libra"), "unresolved"),
-            "unapproved-feature": (text.replace("--features storage-sqlite,storage-redb,storage-queue,gui,keyring --bin libra", "--features storage-sqlite,storage-redb,storage-queue,gui,keyring,fastcdc --bin libra", 1), "outside the approved set"),
+            "unapproved-feature": (text.replace("--features storage-sqlite,storage-redb,storage-queue,keyring --bin libra", "--features storage-sqlite,storage-redb,storage-queue,keyring,fastcdc --bin libra", 1), "outside the approved set"),
             "upload-needs-no-build-job": (text.replace("    needs: [windows-regression-test, build-candidates]\n", "    needs: [windows-regression-test]\n"), "build-and-upload must need build-candidates"),
             "upload-needs-no-test-job": (text.replace("    needs: [windows-regression-test, build-candidates]\n", "    needs: [build-candidates]\n"), "build-and-upload must need windows-regression-test"),
             "upload-with-cargo-build": (insert_step(text, "build-and-upload", "      - name: Sneaky build\n        run: cargo build --release\n"), "build-and-upload runs a cargo build (compilation must live in build-candidates)"),
@@ -926,7 +965,7 @@ class WorkflowCasesTest(unittest.TestCase):
     def test_feature_recipe_parser_shapes(self):
         """P1-09: quoted, =-joined, -F, variable-bound and unresolved recipes are all parsed."""
         release = pf.Workflow(RELEASE_YML.read_text())
-        self.assertEqual(sorted(release.build_features("build-candidates")), ["gui", "keyring", "storage-queue", "storage-redb", "storage-sqlite"])
+        self.assertEqual(sorted(release.build_features("build-candidates")), ["keyring", "storage-queue", "storage-redb", "storage-sqlite"])
         body = (
             "  job:\n    steps:\n      - run: |\n          cargo build --no-default-features --features 'a,b'\n"
             "          cargo build --no-default-features --features=\"c\"\n"
@@ -1015,7 +1054,10 @@ class WorkflowCasesTest(unittest.TestCase):
         self.assertIs(report["diagnostic_only"], False)
         self.assertEqual(result.returncode, 0 if not report["findings"] else 3)
         for finding in report["findings"]:
-            self.assertRegex(finding, r"^tests/[^:]+:\d+: env_clear\(\) (without a private HOME|HOME points at a system temp root)")
+            self.assertRegex(finding, r"^tests/[^:]+:\d+: (?:env_clear\(\) "
+                             r"(?:without a private HOME|HOME points at a system temp root|HOME is copied from the ambient environment)"
+                             r"|direct Libra launch Command::new\(.+\) "
+                             r"(?:without a private HOME|with HOME at a system temp root|with HOME copied from the ambient environment))")
         diagnostic = run("--audit-launchers", "--json", "--diagnostic-launchers")
         self.assertEqual(diagnostic.returncode, 0, diagnostic.stdout)
         self.assertIs(json.loads(diagnostic.stdout)["diagnostic_only"], True)
@@ -1324,8 +1366,17 @@ class RealSandboxSmokeTest(unittest.TestCase):
             self.assertEqual(result.returncode, pf.EXIT_FAILED)
             self.assertFalse(report["ok"])
             self.assertIn("home_marker", {r["check"] for r in failed})
-        self.assertTrue(all(r["check"] in ("home_marker", "cargo_target_dir", "host_libra_unwritable")
-                            for r in failed), failed)
+        allowed = {"home_marker", "cargo_target_dir", "host_libra_unwritable"}
+        if os.path.samefile(env["HOME"], HOST_HOME):
+            self.assertEqual(result.returncode, pf.EXIT_FAILED)
+            self.assertFalse(by_check(result)["home_not_host"]["ok"])
+            allowed.add("home_not_host")
+        if env.get("TMPDIR") and any(Path(root).resolve() in Path(env["TMPDIR"]).resolve().parents
+                                     for root in pf.SYSTEM_TEMP_ROOTS):
+            self.assertEqual(result.returncode, pf.EXIT_FAILED)
+            self.assertFalse(by_check(result)["tmpdir_not_system"]["ok"])
+            allowed.add("tmpdir_not_system")
+        self.assertTrue(all(r["check"] in allowed for r in failed), failed)
 
 
 def main(argv: list) -> int:

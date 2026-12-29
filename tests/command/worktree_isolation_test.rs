@@ -5258,8 +5258,6 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     );
     #[cfg(not(windows))]
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    cmd.env("HOME", &home);
-    cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env(
         "LIBRA_CONFIG_GLOBAL_DB",
@@ -5271,6 +5269,10 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
+    // Re-assert the private home after the dynamic keys so no caller can leak
+    // the ambient HOME into the pty-hosted launcher.
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
 
     let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
     drop(pair.slave);

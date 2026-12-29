@@ -1077,8 +1077,6 @@ impl DoctorRepo {
             .current_dir(&self.repo)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("LIBRA_TEST_HOME", &self.home)
             .env("LIBRA_COMMITTER_NAME", "Doctor Test")
             .env("LIBRA_COMMITTER_EMAIL", "doctor@test.libra")
             .stdin(if stdin.is_some() {
@@ -1091,6 +1089,8 @@ impl DoctorRepo {
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        cmd.env("HOME", &self.home)
+            .env("LIBRA_TEST_HOME", &self.home);
         let mut child = cmd.spawn().expect("spawn libra binary");
         if let Some(payload) = stdin {
             child

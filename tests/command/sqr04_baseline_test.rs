@@ -1,7 +1,7 @@
 //! SQR-04 deterministic workload and fresh-process CLI samples.
 use std::{
     fs,
-    io::{self, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -35,8 +35,16 @@ fn verified_pair(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<[Cli; 2
         let prefix = format!("SQR04_FROZEN_{}", backend.to_ascii_uppercase());
         let path = PathBuf::from(required(&format!("{prefix}_BIN"))?).canonicalize()?;
         let expected = required(&format!("{prefix}_SHA256"))?;
+        let mut file = fs::File::open(&path)?;
         let mut hash = Sha256::new();
-        io::copy(&mut fs::File::open(&path)?, &mut hash)?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
         let actual = hex::encode(hash.finalize());
         anyhow::ensure!(
             actual.eq_ignore_ascii_case(&expected),

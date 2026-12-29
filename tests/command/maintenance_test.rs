@@ -1770,8 +1770,6 @@ pub(super) mod auto_maint_helpers {
             .current_dir(cwd)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -1790,6 +1788,9 @@ pub(super) mod auto_maint_helpers {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic
+        // key can never redirect the child at the ambient host home.
+        cmd.env("HOME", &home).env("USERPROFILE", &home);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -9,6 +9,11 @@ inherits the host environment passed the audit.  This module replaces it with
 an engine that tracks **every** Rust ``Command::new(...)`` expression in the
 ``*.rs`` files under a scan root and judges each command on its own evidence.
 
+This conservative static hygiene guard fails closed on unrecognized mutation,
+aliasing and shadowing patterns without attempting to interpret rustc MIR.
+Runtime isolation checks live in tests/sqr470_identity_isolation_test.rs
+and tests/compat/sqr92_isolation.rs.
+
 What is tracked
 ---------------
 * Every ``<path>::Command::new(...)`` / ``CommandBuilder::new(...)`` site and
@@ -30,15 +35,15 @@ What is tracked
 
 Isolation evidence for one command (evaluated in source order on that command
 only): ``.env("HOME", <private>)`` / ``.envs([...("HOME", <private>)...])`` whose
-value is not a system temp root literal (``/tmp``, ``/private/tmp``, ``/var/tmp``,
+value is not a system temp directory call or root literal (``/tmp``, ``/private/tmp``, ``/var/tmp``,
 ``/var/folders``, ``/dev/shm`` or a sub-directory of them), not empty and not a
 copy of the ambient ``HOME``; or delegation of that command to an approved
 helper (``gc14::`` helpers, ``apply_isolated_env``, ``libra_command``,
 ``run_libra_command``, ``with_isolated_home``) or to a local function in the
 same file whose ``&mut Command`` parameter it isolates.  At each execution (or at builder exit), every
 reaching path must isolate HOME. Both env_clear() and env_remove("HOME")
-discard earlier evidence. Dynamic envs() also discards all isolation evidence.
-An omitted HOME requires an isolated USERPROFILE and a complete test-home bundle.
+discard earlier evidence. Unknown environment keys also discard isolation evidence.
+An omitted HOME requires an absent or empty USERPROFILE and a complete test-home bundle.
 
 Findings are ``file:line: reason`` strings.  The audit fails closed when no
 Libra launch or ``env_clear()`` site was inspected at all.
@@ -75,6 +80,15 @@ APPROVED_HELPERS = ("apply_isolated_env", "libra_command", "run_libra_command", 
 # ``gc14::<name>(...)`` calls that launch Libra through the shared isolated identity.
 GC14_LAUNCHERS = frozenset({"repo_command", "run_probe", "command", "probe", "spawn"})
 EXEC_METHODS = {"spawn", "status", "output", "exec"}
+# Explicit exports only. An arbitrary *_ENV identifier can still name HOME.
+EXPORTED_KEYS = {
+    "libra::utils::pager::LIBRA_TEST_ENV": "LIBRA_TEST",
+    "libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV": "LIBRA_NO_AUTO_MAINTENANCE",
+    "libra::storage::LIBRA_CONFIG_GLOBAL_DB_ENV": "LIBRA_CONFIG_GLOBAL_DB",
+    "libra::storage::LIBRA_CONFIG_SYSTEM_DB_ENV": "LIBRA_CONFIG_SYSTEM_DB",
+    "libra::storage::LIBRA_STORAGE_BACKEND_ENV": "LIBRA_STORAGE_BACKEND",
+    "libra::internal::operation::COMMIT_EDITOR_REENTRY_TOKEN_ENV": "LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN",
+}
 COMMAND_TYPES = frozenset({"Command", "CommandBuilder", "TokioCommand"})
 
 # --------------------------------------------------------------------------- #
@@ -216,7 +230,14 @@ class FileModel:
         self.enc_block = [-1] * n  # innermost enclosing ``{`` token index
         self.inner_open = [-1] * n  # innermost enclosing ``(`/``[``/``{`` token index
         self._build_pairs()
+        self.patterns = None
+        self.pattern_declarations = set()
+        self.temp_imports = None
+        # A reference can move through several immutable aliases before a write.
+        self.deref_targets = {strip_raw(self.text(i)) for i in range(1, n)
+                              if self.text(i - 1) == "*" and self.is_ident(i)}
         self.lets: List[Let] = self._find_lets()
+        self.declarations = {binding.name_idx for binding in self.lets}
         self.fns: List[FnDef] = self._find_fns()
         self.fn_ends = {fn.idx: fn.body_close for fn in self.fns if fn.body_open >= 0}
         self.fn_by_name: Dict[str, List[FnDef]] = {}
@@ -239,7 +260,7 @@ class FileModel:
         return self.line(self.tokens[idx][1])
 
     def is_ident(self, idx: int, text: Optional[str] = None) -> bool:
-        if not (0 <= idx < len(self.tokens)) or self.tokens[idx][0] != "ident":
+        if not (0 <= idx < len(self.tokens)) or self.tokens[idx][0] not in ("ident", "rawident"):
             return False
         return text is None or strip_raw(self.tokens[idx][3]) == text
 
@@ -321,24 +342,27 @@ class FileModel:
         for i, tok in enumerate(self.tokens):
             if tok[0] != "ident" or tok[3] not in ("let", "const", "static"):
                 continue
-            if tok[3] == "let" and self.is_ident(i - 1, "if") or self.is_ident(i - 1, "while"):
+            if tok[3] == "let" and self.text(i - 1) in ("if", "while", "&&"):
                 continue
             j = i + 1
             while self.text(j) == "mut":
                 j += 1
-            if not self.is_ident(j):
+            if not self.is_ident(j) or self.text(j + 1) not in (":", "=", ";"):
                 continue
             name = strip_raw(self.text(j))
             name_idx = j
-            eq = self.find_eq(j + 1, n)
-            if eq is None:
-                continue
             block_open = self.enc_block[i]
-            limit = self.pairs.get(block_open, n) if block_open != -1 else n
-            end = self.statement_end(eq + 1, limit)
+            limit = self.pairs.get(block_open, n)
+            end = self.statement_end(j + 1, limit)
             if self.text(end) != ";":
                 continue
-            lets.append(Let(name, i, name_idx, eq, eq + 1, end, block_open))
+            eq = self.find_eq(j + 1, end)
+            if eq is None:
+                # A deferred initializer must not consume the next statement.
+                if tok[3] == "let":
+                    lets.append(Let(name, i, name_idx, end, end, end, block_open))
+            else:
+                lets.append(Let(name, i, name_idx, eq, eq + 1, end, block_open))
         return lets
 
     def _split_top_level(self, start: int, end: int) -> List[List[int]]:
@@ -435,7 +459,7 @@ class FileModel:
         best: Optional[Let] = None
         ancestors = self.block_ancestors(use_idx)
         for let in self.lets:
-            if let.name != name or let.idx >= use_idx:
+            if let.name != name or let.expr_end >= use_idx:
                 continue
             if let.block_open == -1 or let.block_open in ancestors:
                 if best is None or let.idx > best.idx:
@@ -546,19 +570,188 @@ class FileModel:
             events.append((end, "delegate", call))
             return
 
-    def _record_env_kv(self, idx: int, key: str, val_idxs: Sequence[int], events: List[Tuple[int, str, object]]) -> None:
+    def _pattern_scopes(self):
+        """Index pattern bindings by their actual scope, including unbraced arms."""
+        scopes = {}
+        flow = Flow(self, (), set())
+        n = len(self.tokens)
+
+        def record(first, stop, start, end, iterator=None, source=None):
+            for k in range(first, stop):
+                if self.kind(k) not in ("ident", "rawident") or self.text(k) in ("mut", "ref", "_"):
+                    continue
+                if self.text(k - 1) == "::" or self.text(k + 1) in ("::", "(", "{"):
+                    continue
+                if self.text(k + 1) == ":" and k + 1 < stop:
+                    continue  # struct field label
+                self.pattern_declarations.add(k)
+                scopes.setdefault(strip_raw(self.text(k)), []).append((k, start, end, iterator, source))
+
+        for i, tok in enumerate(self.tokens):
+            word = tok[3]
+            if word not in ("let", "for", "match"):
+                continue
+            end = self.pairs.get(self.enc_block[i], n)
+            if word == "let" and i + 1 + int(self.text(i + 1) == "mut") in self.declarations:
+                continue
+            if word == "match":
+                body = flow.body_open(i, end)
+                if body < end and body in self.pairs:
+                    for first, arrow, stop in flow.arm_ranges(body + 1, self.pairs[body]):
+                        guard = next((k for k in flow.top_level(first, arrow) if self.text(k) == "if"), arrow)
+                        record(first, guard, guard, stop)
+                continue
+            sep = "in" if word == "for" else "="
+            split = next((k for k in flow.top_level(i + 1, end)
+                          if self.text(k) in (sep, ";", ":")), end)
+            if word == "for" and self.text(split) != "in":
+                continue
+            if word == "for" or self.text(i - 1) in ("if", "while", "&&"):
+                body = flow.body_open(split, end)
+                if body < end and body in self.pairs:
+                    iterator = (i + 1, split, body) if word == "for" else None
+                    start = body + 1
+                    if word == "let":
+                        start = next((k for k in flow.top_level(split + 1, body)
+                                      if self.text(k) == "&&"), start)
+                    record(i + 1, split, start, self.pairs[body], iterator)
+                else:
+                    # An ambiguous body must never expose an outer constant.
+                    record(i + 1, split, split + 1, end)
+            elif split < end:
+                stop = self.statement_end(split, end)
+                eq = self.find_eq(split, stop)
+                source = (i + 1, split, eq + 1, stop) if eq is not None else None
+                record(i + 1, split, stop + 1, end, source=source)
+        return scopes
+
+    def _pattern_for(self, name, use, binding):
+        if self.patterns is None:
+            self.patterns = self._pattern_scopes()
+        return max((scope for scope in self.patterns.get(name, ())
+                    if scope[1] <= use < scope[2] and (not binding or scope[0] > binding.name_idx)),
+                   default=None)
+
+    def key_list(self, start, end, column, depth):
+        """Resolve an immutable literal slice used by a for loop."""
+        if depth > 12:
+            return None
+        start += int(self.text(start) == "&")
+        if [self.text(j) for j in range(end - 4, end)] == [".", "iter", "(", ")"]:
+            end -= 4
+        if end == start + 1 and self.is_ident(start):
+            binding = self._binding_for(strip_raw(self.text(start)), start)
+            if binding and not self._pattern_for(binding.name, start, binding) and self.text(binding.idx + 1) != "mut":
+                return self.key_list(binding.expr_start, binding.expr_end, column, depth + 1)
+        if self.text(start) != "[" or self.pairs.get(start) != end - 1:
+            return None
+        keys = set()
+        for item in self._split_top_level(start + 1, end - 1):
+            if not item:
+                continue
+            if column is not None:
+                if self.text(item[0]) != "(" or self.pairs.get(item[0]) != item[-1]:
+                    return None
+                fields = self._split_top_level(item[0] + 1, item[-1])
+                if column >= len(fields):
+                    return None
+                item = fields[column]
+            values = self.env_keys(item, depth + 1)
+            if values is None:
+                return None
+            keys.update(values)
+        return keys
+
+    def env_keys(self, args, depth=0):
+        if not args or depth > 12:
+            return None
+        if len(args) != 1:
+            path = "".join(self.text(j) for j in args)
+            return {EXPORTED_KEYS[path]} if path in EXPORTED_KEYS else None
+        i = args[0]
+        if self.kind(i) in ("str", "raw"):
+            key = string_value(self.text(i))
+            return {key} if "\\" not in key else None
+        if not self.is_ident(i):
+            return None
+        name = strip_raw(self.text(i))
+        binding = self._binding_for(name, i)
+        pattern = self._pattern_for(name, i, binding)
+        if pattern:
+            k, _, _, iterator, _ = pattern
+            if iterator is None:
+                return None
+            first, split, body = iterator
+            first += int(self.text(first) == "&")
+            column = None
+            if self.text(first) == "(" and self.pairs.get(first) == split - 1:
+                fields = self._split_top_level(first + 1, split - 1)
+                column = next((j for j, field in enumerate(fields) if field in ([k], [k - 1, k])
+                               and (len(field) == 1 or self.text(k - 1) in ("&", "ref"))), None)
+                if column is None or any(self.text(j) == ".." for j in range(first, split)):
+                    return None
+            elif first != k or split != k + 1:
+                return None
+            keys = self.key_list(split + 1, body, column, depth + 1)
+            if column is not None and keys and any(key.upper() in TRACKED_KEYS for key in keys):
+                return None
+            return keys
+        if binding:
+            if self.text(binding.idx + 1) != "mut":
+                return self.env_keys(range(binding.expr_start, binding.expr_end), depth + 1)
+            return None
+        if any(path.endswith("::" + name) for path in EXPORTED_KEYS):
+            for j in range(i):
+                if self.text(j) == "use" and self.text(j + 1) == "libra":
+                    for path in self.import_paths(j + 1, self.statement_end(j + 1, i)):
+                        if path.endswith("::" + name) and path in EXPORTED_KEYS:
+                            return {EXPORTED_KEYS[path]}
+        return None
+
+    def import_paths(self, start, end, aliases=False):
+        """Expand grouped use trees, excluding glob imports and optionally aliases."""
+        for item in self._split_top_level(start, end):
+            if not item:
+                continue
+            if self.text(item[-1]) == "}" and item[-1] in self.pairs:
+                group = self.pairs[item[-1]]
+                prefix = "".join(self.text(j) for j in range(item[0], group))
+                for suffix in self.import_paths(group + 1, item[-1], aliases):
+                    yield prefix + suffix
+            elif aliases and len(item) >= 3 and self.text(item[-2]) == "as":
+                yield "".join(self.text(j) for j in item[:-2]) + " as " + self.text(item[-1])
+            elif all(self.text(j) not in ("as", "*") for j in item):
+                yield "".join(self.text(j) for j in item)
+
+    def _record_env_kv(self, idx, key, val_idxs, events):
+        # A mixed-case spelling overwrites its uppercase counterpart only on Windows.
+        if key != key.upper():
+            changes = []
+            self._record_env_kv(idx, key.upper(), val_idxs, changes)
+            events.extend((idx, "windows", (kind, value)) for _, kind, value in changes)
+            return
+        if val_idxs is None:
+            if key in CONFIG_BITS:
+                events.append((idx, "env_remove_cfg", CONFIG_BITS[key]))
+            elif key == "HOME":
+                events.append((idx, "env_remove_home", None))
+            elif key == "USERPROFILE":
+                events.append((idx, "userprofile", "env_remove"))
+            elif key in ("LIBRA_TEST", "LIBRA_TEST_HOME"):
+                events.append((idx, "env_remove_" + key[6:].lower(), None))
+            return
         if key == "HOME":
-            events.append((idx, "home", self.home_value(val_idxs)))
+            events.append((idx, "home", self.env_var_value(val_idxs)))
         elif key == "USERPROFILE":
-            events.append((idx, "userprofile", self.env_var_value(key, val_idxs)))
+            events.append((idx, "userprofile", self.env_var_value(val_idxs)))
         elif key == "LIBRA_TEST":
             lits = self._string_literals(self.tokens, val_idxs)
             raw = self.src[self.tokens[val_idxs[0]][1]:self.tokens[val_idxs[-1]][2]].strip() if val_idxs else ""
             events.append((idx, "libra_test", lits == ["1"] and raw == '"1"'))
         elif key == "LIBRA_TEST_HOME":
-            events.append((idx, "libra_test_home", self.env_var_value("LIBRA_TEST_HOME", val_idxs)))
+            events.append((idx, "libra_test_home", self.env_var_value(val_idxs)))
         elif key in CONFIG_BITS:
-            events.append((idx, "libra_cfg", (CONFIG_BITS[key], self.env_var_value(key, val_idxs) == "private")))
+            events.append((idx, "libra_cfg", (CONFIG_BITS[key], self.env_var_value(val_idxs) == "private")))
 
     def _record_method(self, name_idx: int, events: List[Tuple[int, str, object]]) -> None:
         name = strip_raw(self.text(name_idx))
@@ -568,26 +761,22 @@ class FileModel:
             return
         if name in EXEC_METHODS:
             events.append((name_idx, "exec", None))
-        elif name == "env_remove":
-            if self.kind(open_paren + 1) in ("str", "raw"):
-                key = string_value(self.text(open_paren + 1))
-                if key == "HOME":
-                    events.append((name_idx, "env_remove_home", None))
-                elif key == "USERPROFILE":
-                    events.append((name_idx, "userprofile", "env_remove"))
-                elif key == "LIBRA_TEST":
-                    events.append((name_idx, "env_remove_test", None))
-                elif key == "LIBRA_TEST_HOME":
-                    events.append((name_idx, "env_remove_test_home", None))
-                elif key in CONFIG_BITS:
-                    events.append((name_idx, "env_remove_cfg", CONFIG_BITS[key]))
         elif name == "env_clear":
             events.append((name_idx, "env_clear", None))
-        elif name == "env":
+        elif name in ("env", "env_remove"):
             args = self._split_top_level(open_paren + 1, close)
-            if len(args) >= 2 and args[0] and self.kind(args[0][0]) in ("str", "raw"):
-                key = string_value(self.tokens[args[0][0]][3])
-                self._record_env_kv(name_idx, key, args[1], events)
+            keys = self.env_keys(args[0])
+            if keys is None:
+                events.append((name_idx, "dynamic_key", None))
+            elif name == "env_remove" or len(args) >= 2:
+                changes = []
+                for key in keys:
+                    self._record_env_kv(name_idx, key, None if name == "env_remove" else args[1], changes)
+                if len(keys) > 1 and changes:
+                    # An iteration can select any key, so no single write is guaranteed.
+                    events.extend((idx, "optional", (kind, value)) for idx, kind, value in changes)
+                else:
+                    events.extend(changes)
         elif name == "envs":
             start = open_paren + 1
             end = close - int(self.text(close - 1) == ",")
@@ -628,30 +817,263 @@ class FileModel:
     def _string_literals(tokens: Sequence[Token], idxs) -> List[str]:
         return [string_value(tokens[j][3]) for j in idxs if tokens[j][0] in ("str", "raw")]
 
-    def env_var_value(self, var_name: str, idxs) -> str:
-        """Classify an isolated path env value: private / system_temp / inherited / empty / unknown."""
+    def projected_path(self, target, pattern, expr, seen, depth=0):
+        """Follow one field of a literal destructuring, never its siblings."""
+        if not expr or not pattern or depth > 12:
+            return "unknown"
+        text = self.text
+        while pattern and text(pattern[0]) in ("&", "ref", "mut"):
+            pattern = pattern[1:]
+        if pattern == [target]:
+            return self.env_var_value(expr, seen, strict=True)
+        if not pattern:
+            return "unknown"
+        if len(expr) == 1 and self.is_ident(expr[0]):
+            name = strip_raw(text(expr[0]))
+            alias = self._binding_for(name, expr[0])
+            if alias and text(alias.idx + 1) != "mut" and not self._pattern_for(name, expr[0], alias):
+                return self.projected_path(target, pattern, list(range(alias.expr_start, alias.expr_end)),
+                                           seen, depth + 1)
+            return "unknown"
+        left = self.pairs.get(pattern[-1])
+        right = self.pairs.get(expr[-1])
+        if left is None or right is None or text(left) != text(right):
+            return "unknown"
+        if [text(j) for j in pattern if j < left] != [text(j) for j in expr if j < right]:
+            return "unknown"
+        fields = self._split_top_level(left + 1, pattern[-1])
+        values = self._split_top_level(right + 1, expr[-1])
+        for column, field in enumerate(fields):
+            if target not in field:
+                continue
+            if text(left) == "{":
+                label = next((text(j) for j in field if text(j) not in ("mut", "ref")), None)
+                value = next((v for v in values if v and text(v[0]) == label), [])
+                if len(field) > 1 and text(field[1]) == ":":
+                    field = field[2:]
+                if len(value) > 1 and text(value[1]) == ":":
+                    value = value[2:]
+            elif column < len(values) and not any(text(j) == ".." for j in pattern):
+                value = values[column]
+            else:
+                return "unknown"
+            return self.projected_path(target, field, value, seen, depth + 1)
+        return "unknown"
+
+    def pattern_path(self, pattern, use, seen):
+        target, start, _, _, source = pattern
+        if not source or target in seen or len(seen) >= 48:
+            return "unknown"
+        first, split, rhs, stop = source
+        # A successful let-else unwraps a newly allocated private directory.
+        if ([self.text(j) for j in range(first, split)] == ["Ok", "(", self.text(target), ")"]
+                and [self.text(j) for j in range(rhs, rhs + 6)] == ["tempfile", "::", "tempdir", "(", ")", "else"]):
+            return "private"
+        seen = seen | {target}
+        initial = self.projected_path(target, list(range(first, split)), list(range(rhs, stop)), seen)
+        name = strip_raw(self.text(target))
+        if self.text(target - 1) != "mut" and name not in self.deref_targets:
+            return initial
+        return self.path_writes(name, start, pattern[2], use, initial, seen, pattern=pattern)
+
+    def path_binding(self, binding, use, seen, strict):
+        if binding.idx in seen or len(seen) >= 48:
+            return "unknown"
+        seen = seen | {binding.idx}
+        deferred = binding.expr_start == binding.expr_end
+        initial = "unknown" if deferred else self.env_var_value(range(binding.expr_start, binding.expr_end), seen, strict)
+        # Even an immutable name may hold a writable reference.
+        if not deferred and binding.name not in self.deref_targets and self.text(binding.idx + 1) != "mut":
+            return initial
+        end = self.pairs.get(binding.block_open, len(self.tokens))
+        return self.path_writes(binding.name, binding.expr_end + 1, end, use, initial, seen, binding=binding)
+
+    def projected_path_field(self, binding, use):
+        """Distinguish a mutable aggregate from its owned PathBuf field."""
+        text = self.text
+        if not binding or text(use + 1) != "." or text(use + 3) == "(":
+            return None
+        start = binding.expr_start
+        if [text(i) for i in range(start + 1, binding.expr_end)] != ["::", "new", "(", ")"]:
+            return None
+        owner, field = text(start), text(use + 2)
+        bodies = [i + 2 for i, tok in enumerate(self.tokens)
+                  if tok[3] == "struct" and text(i + 1) == owner and text(i + 2) == "{"]
+        if len(bodies) != 1 or bodies[0] not in self.pairs:
+            return None
+        fields = {}
+        for item in self._split_top_level(bodies[0] + 1, self.pairs[bodies[0]]):
+            if len(item) >= 3 and text(item[1]) == ":":
+                fields[text(item[0])] = "".join(text(j) for j in item[2:])
+        if fields.get(field) in ("PathBuf", "std::path::PathBuf"):
+            return owner, field, fields
+        return None
+
+    def shared_receiver(self, owner, method):
+        candidates = []
+        for fn in self.fn_by_name.get(method, ()):
+            block = self.enc_block[fn.idx]
+            if self.text(block - 2) == "impl" and self.text(block - 1) == owner:
+                candidates.append(fn.idx)
+        if len(candidates) != 1:
+            return False
+        i = candidates[0]
+        return ([self.text(j) for j in range(i + 2, i + 5)] == ["(", "&", "self"]
+                and self.text(i + 5) in (",", ")"))
+
+    def readonly_path_use(self, i, projection=None):
+        text = self.text
+        if projection and text(i + 1) == ".":
+            owner, field, fields = projection
+            member = text(i + 2)
+            if text(i + 3) == "(":
+                return self.shared_receiver(owner, member)
+            if member != field:
+                return member in fields  # distinct owned struct fields
+            # Apply the same allowlist to the selected field itself.
+            if text(i + 3) != ".":
+                return text(i - 1) == "&" and text(i + 3) in (",", ")", ";")
+            i += 2
+        if text(i + 1) == ".":
+            method = text(i + 2)
+            close = self.pairs.get(i + 3)
+            if text(i + 3) != "(" or close is None:
+                return False
+            if method == "join":
+                if self.kind(i + 4) not in ("str", "raw") or close != i + 5:
+                    return False
+                part = string_value(text(i + 4))
+                return bool(part and not re.match(r"[/\\]|[a-zA-Z]:", part)
+                            and ".." not in re.split(r"[/\\]", part))
+            return close == i + 4 and method in (
+                "path", "as_path", "to_path_buf", "clone", "display", "to_str",
+                "to_string_lossy", "as_os_str", "as_ref", "into",
+            )
+        if text(i - 1) == "&":
+            return True
+        opener = self.inner_open[i]
+        if text(i - 1) not in ("(", "[", "{", ",") or text(i + 1) not in (")", "]", "}", ","):
+            return False
+        if text(opener - 1) == "!":
+            return text(opener - 2).startswith("assert")
+        return text(opener) == "(" and (
+            (text(opener - 2) == "." and text(opener - 1) in ("env", "current_dir"))
+            or text(opener - 1).startswith("assert")
+        )
+
+    def path_writes(self, name, start, end, use, initial, seen, binding=None, pattern=None):
+        # Replay only writes to this binding. Branch joins and loop back edges
+        # use the same control flow as command execution.
+        flow = PathFlow(self, use)
+        projection = self.projected_path_field(binding, use)
+        for j in range(start, end):
+            if j in self.declarations or not self.is_ident(j, name) or self.text(j - 1) in (".", "::"):
+                continue
+            local = self._binding_for(name, j)
+            if binding and local is not binding:
+                continue
+            if self._pattern_for(name, j, local) != pattern or j in self.pattern_declarations:
+                continue
+            if self.text(j + 1) == "=" and self.text(j - 1) in (";", "{", "}"):
+                stop = flow.expression_end(j + 2, end)
+                if self.text(stop) == ";":
+                    flow.writes[j] = self.env_var_value(range(j + 2, stop), seen, strict=True)
+                    continue
+            if not self.readonly_path_use(j, projection):
+                if j == use:
+                    return "unknown"
+                flow.writes[j] = "unknown"
+        if not flow.writes:
+            return initial
+        flow.walk(start, end, {State(home=initial)})
+        return next(iter(flow.values)) if len(flow.values) == 1 else "unknown"
+
+    def env_var_value(self, idxs, seen=frozenset(), strict=False) -> str:
+        """Follow path provenance through aliases, references and conversions."""
         idxs = list(idxs)
         if not idxs:
             return "empty"
-        start, end = self.tokens[idxs[0]][1], self.tokens[idxs[-1]][2]
-        raw = self.src[start:end]
-        if re.search(rf'\bvar(?:_os)?\(\s*(?:"{re.escape(var_name)}"|\'{re.escape(var_name)}\')\s*\)', raw):
-            return "inherited"
+        # A fresh TempDir owns its new directory. The parent passed to
+        # tempfile::Builder::tempdir_in is not the resulting profile path.
+        if [self.text(i) for i in idxs[:5]] == ["tempfile", "::", "Builder", "::", "new"]:
+            for i in idxs:
+                if (self.text(i) == "tempdir_in" and self.text(i - 1) == "."
+                        and self.inner_open[i] == self.inner_open[idxs[0]] and i + 1 in self.pairs):
+                    idxs = [j for j in idxs if not (i + 1 < j < self.pairs[i + 1])]
+                    break
+        # The GC-14 helper creates a private identity for the supplied repo.
+        if [self.text(i) for i in idxs[:6]] == ["crate", "::", "command", "::", "test_home_dir", "("]:
+            close = self.pairs.get(idxs[5])
+            if close is not None:
+                idxs = [j for j in idxs if not (idxs[5] < j < close)]
+        values = set()
+        for i in idxs:
+            if not self.is_ident(i):
+                continue
+            if self.system_temp_producer(i):
+                values.add("system_temp")
+            if self.text(i - 1) == ".":
+                continue
+            if self.text(i) in ("var", "var_os", "vars", "vars_os") and self.text(i + 1) == "(":
+                return "inherited"
+            if self.text(i - 1) == "::" or self.text(i + 1) == "::":
+                continue
+            name = strip_raw(self.text(i))
+            binding = self._binding_for(name, i)
+            pattern = self._pattern_for(name, i, binding)
+            if pattern:
+                values.add(self.pattern_path(pattern, i, seen))
+            elif binding:
+                values.add(self.path_binding(binding, i, seen, strict))
+            elif strict and self.text(i + 1) != "(" and name not in ("mut", "home", "tmp"):
+                fn = self.enclosing_fn(i)
+                if not fn or not any(p == name and t in ("Path", "PathBuf", "TempDir") for p, t in fn.params):
+                    values.add("unknown")
         literals = self._string_literals(self.tokens, idxs)
-        if literals:
-            for literal in literals:
-                if is_system_temp(literal):
-                    return "system_temp"
-                if literal.strip() == "":
-                    return "empty"
-            return "private"
-        if self._has_ident(idxs):
-            return "private"
-        return "unknown"
+        for literal in literals:
+            if re.match(r"(?i)^[a-z]:/users/public(?:/|$)", literal.replace("\\", "/")):
+                values.add("shared_profile")
+            elif is_system_temp(literal):
+                values.add("system_temp")
+            elif not literal.strip():
+                values.add("empty")
+        for reason in ("inherited", "shared_profile", "system_temp", "unknown", "empty"):
+            if reason in values:
+                return reason
+        # A new opaque producer cannot establish that a reassignment is safe.
+        if strict:
+            for i in idxs:
+                if not self.is_ident(i) or self.text(i + 1) != "(":
+                    continue
+                if self.text(i - 1) == "." and self.text(i) in (
+                    "path", "as_path", "to_path_buf", "clone", "to_owned", "into", "join",
+                    "to_string", "as_os_str", "to_os_string", "unwrap", "expect",
+                ):
+                    continue
+                if self.text(i - 1) == "::" and (
+                    (self.text(i) in ("from", "new") and self.text(i - 2) in ("Path", "PathBuf", "OsString", "String", "TempDir"))
+                    or (self.text(i) == "tempdir" and self.text(i - 2) == "tempfile")
+                ):
+                    continue
+                return "unknown"
+        return "private" if literals or self._has_ident(idxs) else "unknown"
 
-    def home_value(self, idxs) -> str:
-        """Classify a ``HOME`` value expression: private / system_temp / inherited / empty / unknown."""
-        return self.env_var_value("HOME", idxs)
+    def system_temp_producer(self, i):
+        # Function values carry the same provenance as calls, including
+        # through module aliases, glob imports and local callable bindings.
+        name = strip_raw(self.text(i))
+        if name == "temp_dir":
+            return self.text(i - 1) == "::" or name not in self.fn_by_name
+        if self.temp_imports is None:
+            self.temp_imports = set()
+            for j, token in enumerate(self.tokens):
+                if token[3] != "use":
+                    continue
+                for path in self.import_paths(j + 1, self.statement_end(j + 1, len(self.tokens)), aliases=True):
+                    original, _, alias = path.partition(" as ")
+                    if original.split("::")[-1] == "temp_dir":
+                        self.temp_imports.add(alias or "temp_dir")
+        return name in self.temp_imports
 
     def _has_ident(self, idxs) -> bool:
         return any(self.tokens[j][0] in ("ident", "rawident") and strip_raw(self.tokens[j][3]) not in ("&", "mut") for j in idxs)
@@ -674,6 +1096,9 @@ CONFIG_BITS = {
 }
 
 
+TRACKED_KEYS = {"HOME", "USERPROFILE", "LIBRA_TEST", "LIBRA_TEST_HOME", *CONFIG_BITS}
+
+
 class State(NamedTuple):
     home: str = "ambient"
     userprofile: str = "ambient"
@@ -682,15 +1107,18 @@ class State(NamedTuple):
     test_home: str = "unset"
     libra_test_ok: bool = False
     config_mask: int = 0
+    windows: bool = False
 
 
 States = Set[State]
-SAFE_PROFILES = ("cleared", "env_remove", "empty", "private")
+SAFE_PROFILES = ("cleared", "env_remove", "empty")
 OMITTED_HOME = ("cleared", "env_remove_home", "empty")
 
 
-def _state_safe(st: State) -> bool:
+def _state_safe(st: State, *, windows_only: bool = False) -> bool:
     if st.home == "private":
+        return True
+    if windows_only and st.windows and st.home in OMITTED_HOME and st.userprofile == "private" and st.config_mask == 7:
         return True
     return (
         st.home in OMITTED_HOME
@@ -704,19 +1132,22 @@ def _state_safe(st: State) -> bool:
 class Flow:
     """Forward may-analysis. A launch is safe only if every reaching state is safe."""
 
-    def __init__(self, model: FileModel, events, visiting: Set[int]):
+    def __init__(self, model: FileModel, events, visiting: Set[int], *, windows_only: bool = False):
         self.model = model
         self.visiting = visiting
+        self.windows_only = windows_only
         self.events = {}
         for idx, kind, payload in events:
             self.events.setdefault(idx, []).append((kind, payload))
         self.executions: Dict[int, States] = {}
         self.exits: States = set()
         self.delegated = False
+        self.calls = {}
 
     def isolates(self) -> bool:
         return bool(self.exits) and all(
-            _state_safe(st) for states in [self.exits, *self.executions.values()]
+            _state_safe(st, windows_only=self.windows_only)
+            for states in [self.exits, *self.executions.values()]
             for st in states
         )
 
@@ -738,7 +1169,8 @@ class Flow:
                 results.update(states)
                 continue
             child = evaluate_events(self.model, self.model.parameter_events(fn, param),
-                                    fn.body_open + 1, fn.body_close, self.visiting | {fn.idx}, states)
+                                    fn.body_open + 1, fn.body_close, self.visiting | {fn.idx}, states,
+                                    windows_only=self.windows_only)
             for idx, reaching in child.executions.items():
                 self.execute(idx, reaching)
             results.update(child.exits)
@@ -763,6 +1195,42 @@ class Flow:
             yield i
             i = max(i, self.model.pairs.get(i, i)) + 1
 
+    def body_open(self, i, end):
+        # Braces in a struct pattern precede the condition or iterator.
+        text = self.model.text
+        if text(i) == "for" or text(i + 1) == "let":
+            separator = "in" if text(i) == "for" else "="
+            i = next((j for j in self.top_level(i + 1, end) if text(j) == separator), end)
+        pairs = self.model.pairs
+        j = i + 1
+        while j < end:
+            token = text(j)
+            if token in (";", "=>"):
+                return end
+            if token in ("if", "match", "loop", "while", "for"):
+                # Consume the entire initializer, including every else-if arm.
+                nested = self.body_open(j, end)
+                if nested >= end or nested not in pairs:
+                    return end
+                j = pairs[nested] + 1
+                if token == "if" and text(j) == "else":
+                    j += 1
+                    if text(j) == "if":
+                        continue
+                    if text(j) != "{" or j not in pairs:
+                        return end
+                    j = pairs[j] + 1
+                continue
+            if token == "{":
+                if text(j - 1) == ":":
+                    return end  # unresolved labeled block
+                if text(i) in ("unsafe", "async", "const") or text(j - 1) not in (
+                        "=", "in", "if", "while", "match", "&&", "||",
+                        "unsafe", "async", "move", "const", "!"):
+                    return j
+            j = max(j, pairs.get(j, j)) + 1
+        return end
+
     def expression_end(self, start: int, end: int) -> int:
         # A closure parameter list may itself contain top-level commas.
         text = self.model.text
@@ -776,23 +1244,32 @@ class Flow:
         return next((j for j in self.top_level(start, end)
                      if text(j) in (";", ",", ")", "]", "}")), end)
 
-    def match_arms(self, start: int, end: int, states: States, loop) -> States:
+    def arm_ranges(self, start: int, end: int):
         text = self.model.text
-        joined = set()
         i = start
         while i < end:
             arrow = next((j for j in self.top_level(i, end) if text(j) == "=>"), None)
             if arrow is None:
                 break
-            entry = self.walk(i, arrow, states, loop)
+            pattern = i
             first = arrow + 1
             # Rust permits omission of the comma after a block arm.
-            if text(first) == "{":
-                i = self.model.pairs.get(first, end - 1) + 1
+            if text(first) in ("{", "if", "match", "while", "loop", "for", "unsafe", "async", "const"):
+                body = first if text(first) == "{" else self.body_open(first, end)
+                i = self.model.pairs.get(body, end - 1) + 1 if body < end else end
+                while text(i) == "else" and i < end:
+                    body = i + 1 if text(i + 1) == "{" else self.body_open(i + 1, end)
+                    i = self.model.pairs.get(body, end - 1) + 1 if body < end else end
             else:
                 i = self.expression_end(first, end)
-            joined.update(self.walk(first, i, entry, loop))
+            yield pattern, arrow, i
             i += int(text(i) == ",")
+
+    def match_arms(self, start: int, end: int, states: States, loop) -> States:
+        joined = set()
+        for pattern, arrow, stop in self.arm_ranges(start, end):
+            entry = self.walk(pattern, arrow, states, loop)
+            joined.update(self.walk(arrow + 1, stop, entry, loop))
         return joined
 
     def conditional(self, body: int, end: int, states: States, loop) -> Tuple[int, States]:
@@ -808,7 +1285,7 @@ class Flow:
             if text(other) == "{" and other in self.model.pairs:
                 close = self.model.pairs[other]
                 return close + 1, joined | self.walk(other + 1, close, states, loop)
-            body = next((j for j in self.top_level(other + 1, end) if text(j) == "{"), end)
+            body = self.body_open(other, end)
             if body >= end or body not in self.model.pairs:
                 return other, joined | states
             states = self.walk(other + 1, body, states, loop)
@@ -862,6 +1339,86 @@ class Flow:
                 return header | breaks
             header = updated
 
+    def run_body(self, start, end, states):
+        # Returns and ? inside a closure/future return to its caller.
+        outer = self.exits
+        self.exits = set()
+        tail = self.walk(start, end, states) | self.exits
+        self.exits = outer
+        return tail
+
+    def polled(self, start, stop):
+        text = self.model.text
+        return (text(stop) == "." and text(stop + 1) == "await") or (
+            text(start - 2) == "block_on" and text(start - 1) == "("
+            and self.model.pairs.get(start - 1) == stop + int(text(stop) == ",")
+        )
+
+    def bind_body(self, start, body, stop, resume, future):
+        """Only replay a local initializer when all uses are direct calls or polls."""
+        m = self.model
+        binding = next((b for b in m.lets if b.expr_start == start and b.expr_end == resume), None)
+        if binding is None or binding.name == "_":
+            return False
+        calls = []
+        for j in range(resume + 1, m.pairs.get(binding.block_open, resume)):
+            if not m.is_ident(j, binding.name) or m.text(j - 1) in (".", "::"):
+                continue
+            if m._binding_for(binding.name, j) is not binding:
+                continue
+            if future:
+                if m.text(j - 2) == "drop" and m.text(j - 1) == "(" and m.text(j + 1) == ")":
+                    continue
+                if not self.polled(j, j + 1):
+                    return False
+                calls.append(j)
+            elif m.text(j + 1) == "(" and j + 1 in m.pairs:
+                calls.append(m.pairs[j + 1])
+            else:
+                return False
+        for j in calls:
+            self.calls[j] = (body, stop)
+        # An unused local future cannot be polled. Unused closures are
+        # still inspected for embedded launches under the existing audit.
+        return future or bool(calls)
+
+    def step(self, i, states):
+        for kind, value in self.events.get(i, ()):
+            skipped = set()
+            if kind == "optional":
+                kind, value = value
+                skipped.update(states)
+            if kind == "windows":
+                kind, value = value
+                skipped.update(st for st in states if not st.windows)
+                states = {st for st in states if st.windows}
+            if kind == "exec":
+                self.execute(i, states)
+            elif kind == "delegate":
+                states = self.delegate(value, states)
+            elif kind == "env_clear":
+                states = {State("cleared", "cleared", i, windows=st.windows) for st in states}
+            elif kind in ("bulk_envs", "dynamic_key"):
+                states = {State(kind, kind, st.clear_idx, windows=st.windows) for st in states}
+            elif kind == "userprofile":
+                states = {st._replace(userprofile=value) for st in states}
+            elif kind in ("libra_test", "env_remove_test"):
+                states = {st._replace(libra_test_ok=bool(value)) for st in states}
+            elif kind in ("libra_test_home", "env_remove_test_home"):
+                states = {st._replace(test_home=value or "unset") for st in states}
+            elif kind in ("libra_cfg", "env_remove_cfg"):
+                bit, ok = value if kind == "libra_cfg" else (value, False)
+                states = {st._replace(config_mask=st.config_mask | bit if ok else st.config_mask & ~bit)
+                          for st in states}
+            elif kind == "approved":
+                self.delegated = True
+                states = {st._replace(home="private", userprofile="private") for st in states}
+            else:
+                states = {st._replace(home=value if kind == "home" else kind) for st in states}
+            states |= skipped
+
+        return states
+
     def walk(self, start: int, end: int, states: States, loop=None) -> States:
         text = self.model.text
         pairs = self.model.pairs
@@ -873,37 +1430,34 @@ class Flow:
                 i = self.model.fn_ends[i] + 1
                 continue
             token = text(i)
-            for kind, value in self.events.get(i, ()):
-                if kind == "exec":
-                    self.execute(i, states)
-                elif kind == "delegate":
-                    states = self.delegate(value, states)
-                elif kind == "env_clear":
-                    states = {State("cleared", "cleared", i)}
-                elif kind == "bulk_envs":
-                    states = {State("bulk_envs", "bulk_envs", st.clear_idx) for st in states}
-                elif kind == "userprofile":
-                    states = {st._replace(userprofile=value) for st in states}
-                elif kind in ("libra_test", "env_remove_test"):
-                    states = {st._replace(libra_test_ok=bool(value)) for st in states}
-                elif kind in ("libra_test_home", "env_remove_test_home"):
-                    states = {st._replace(test_home=value or "unset") for st in states}
-                elif kind in ("libra_cfg", "env_remove_cfg"):
-                    bit, ok = value if kind == "libra_cfg" else (value, False)
-                    states = {st._replace(config_mask=st.config_mask | bit if ok else st.config_mask & ~bit)
-                              for st in states}
-                elif kind == "approved":
-                    self.delegated = True
-                    states = {st._replace(home="private", userprofile="private") for st in states}
-                else:
-                    states = {st._replace(home=value if kind == "home" else kind) for st in states}
+            states = self.step(i, states)
 
+            if i in self.calls:
+                states = self.run_body(*self.calls[i], states)
+            if token == "async":
+                body = i + 1 + int(text(i + 1) == "move")
+                if text(body) == "{" and body in pairs:
+                    stop = pairs[body]
+                    if self.polled(i, stop + 1):
+                        states = self.run_body(body + 1, stop, states)
+                    elif not self.bind_body(i, body + 1, stop, stop + 1, True):
+                        # An escaping future may be polled, but setup is not guaranteed.
+                        states = states | self.run_body(body + 1, stop, states)
+                    i = stop + 1
+                    continue
             if token in ("|", "||"):
                 span = self.closure_span(i, start, end)
                 if span is not None:
+                    prefix = i - int(text(i - 1) == "move")
                     body, stop, i = span
-                    states = self.repeat(body, stop, states, True)
+                    if not self.bind_body(prefix, body, stop, i, False):
+                        states = self.repeat(body, stop, states, True)
                     continue
+            if token in ("&&", "||"):
+                stop = self.expression_end(i + 1, end)
+                states = states | self.walk(i + 1, stop, states, loop)
+                i = stop
+                continue
             if token in ("return", "break", "continue") and (token == "return" or loop):
                 stop = self.expression_end(i + 1, end)
                 target = self.exits if token == "return" else loop[int(token == "continue")]
@@ -912,8 +1466,8 @@ class Flow:
             if token == "?":
                 self.exits.update(states)
             if token in ("if", "match", "while", "for", "loop"):
-                body = next((j for j in self.top_level(i + 1, end) if text(j) == "{"), None)
-                if body in pairs and pairs[body] < end:
+                body = self.body_open(i, end)
+                if body < end and body in pairs and pairs[body] < end:
                     close = pairs[body]
                     if token == "while":
                         # A later iteration can execute in the condition itself.
@@ -930,6 +1484,13 @@ class Flow:
                         states = self.repeat(body + 1, close, states, False)
                     i = close + 1
                     continue
+            # Ordinary if/else chains are consumed by conditional(). A
+            # let-else failure diverges, while success skips its block.
+            if token == "else" and text(i + 1) == "{" and i + 1 in pairs:
+                close = pairs[i + 1]
+                self.walk(i + 2, close, states, loop)
+                i = close + 1
+                continue
             if token == "{" and i in pairs and pairs[i] < end:
                 states = self.walk(i + 1, pairs[i], states, loop)
                 i = pairs[i] + 1
@@ -938,10 +1499,27 @@ class Flow:
         return states
 
 
+class PathFlow(Flow):
+    """Collect the possible classifications reaching one path use."""
+
+    def __init__(self, model, use):
+        super().__init__(model, (), set())
+        self.use = use
+        self.writes = {}
+        self.values = set()
+
+    def step(self, i, states):
+        if i == self.use:
+            self.values.update(st.home for st in states)
+        if i in self.writes:
+            return {State(home=self.writes[i])}
+        return states
+
+
 def evaluate_events(model: FileModel, events, start: int, end: int, visiting: Set[int],
-                    initial: Optional[States] = None) -> Flow:
-    flow = Flow(model, events, visiting)
-    flow.exits.update(flow.walk(start, end, initial if initial is not None else {State()}))
+                    initial: Optional[States] = None, *, windows_only: bool = False) -> Flow:
+    flow = Flow(model, events, visiting, windows_only=windows_only)
+    flow.exits.update(flow.walk(start, end, initial if initial is not None else {State(), State(windows=True)}))
     return flow
 
 
@@ -1045,10 +1623,30 @@ def neutral_parameters(src: str) -> Set[Tuple[str, int]]:
     return result
 
 
+def _file_is_windows_only(model: FileModel) -> bool:
+    """Return True only for an exact crate-level ``#![cfg(windows)]`` attribute."""
+    target = ("#", "!", "[", "cfg", "(", "windows", ")", "]")
+    tokens = model.tokens
+    limit = len(tokens) - len(target) + 1
+    for i in range(max(0, limit)):
+        if model.enc_block[i] != -1 or model.inner_open[i] != -1:
+            continue
+        if (
+            all(model.enc_block[i + offset] == -1 for offset in range(len(target)))
+            and all(model.inner_open[i + offset] == -1 for offset in range(3))
+            and all(tokens[i + offset][0] in ("punct", "ident", "rawident") for offset in range(len(target)))
+            and tuple(tokens[i + offset][3] for offset in range(len(target))) == target
+        ):
+            return True
+    return False
+
+
 def audit_source(rel: str, src: str, parent_helpers=()) -> Tuple[List[str], Dict[str, int]]:
     """Audit one Rust source text; ``rel`` prefixes findings."""
     tokens = lex(src)
     model = FileModel(src, tokens)
+    windows_only = _file_is_windows_only(model)
+    initial_states: Optional[States] = {State(windows=True)} if windows_only else None
     for name, pos in parent_helpers:
         model.neutral_calls.add((("super",), name, pos))
         model.neutral_calls.add((("crate", *Path(rel).parts[1:-1]), name, pos))
@@ -1061,13 +1659,24 @@ def audit_source(rel: str, src: str, parent_helpers=()) -> Tuple[List[str], Dict
     def check(events, start, end, origin, program, where, libra):
         clears = {idx for idx, kind, _ in events if kind == "env_clear"}
         handled_env_clear.update(clears)
-        flow = evaluate_events(model, events, start, end, set())
+        flow = evaluate_events(
+            model,
+            events,
+            start,
+            end,
+            set(),
+            initial=initial_states,
+            windows_only=windows_only,
+        )
         stats["entries"] += 1
         stats["libra_launches_checked"] += int(libra)
         stats["env_clear_sites_checked"] += int(bool(clears))
         stats["helper_delegations"] += int(flow.delegated)
         for point, states in (flow.executions or {None: flow.exits}).items():
-            unsafe = [st for st in states if not _state_safe(st) and (libra or st.clear_idx is not None)]
+            unsafe = [
+                st for st in states
+                if not _state_safe(st, windows_only=windows_only) and (libra or st.clear_idx is not None)
+            ]
             if not unsafe:
                 continue
             bad = min(unsafe, key=lambda st: (st.clear_idx is None, st.home, st.clear_idx, st.userprofile))
@@ -1093,12 +1702,16 @@ def audit_source(rel: str, src: str, parent_helpers=()) -> Tuple[List[str], Dict
                     message += " without a private HOME"
                     if reason == "ambient":
                         message += " (inherits the ambient environment)"
+            if reason == "shared_profile":
+                message += " (shared Windows Public profile)"
             if reason == "env_remove_home":
                 message += ' after env_remove("HOME")'
+            if reason == "dynamic_key":
+                message += " after dynamic environment key; set private HOME afterward"
             if reason == "bulk_envs" or (reason in OMITTED_HOME and bad.userprofile == "bulk_envs"):
                 message += " after dynamic .envs(...) restoration; set private HOME afterward"
             if reason in OMITTED_HOME and bad.userprofile not in SAFE_PROFILES:
-                message += f"; unsafe USERPROFILE ({bad.userprofile}) can override LIBRA_TEST_HOME; remove it or set a private path"
+                message += f"; unsafe USERPROFILE ({bad.userprofile}) can override LIBRA_TEST_HOME; remove it or set it to empty"
             findings.append(f"{rel}:{model.line_of_token(idx)}: {message}")
 
     for site in sites:

@@ -3480,8 +3480,6 @@ fn run_isolated_libra(
     cmd.current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -3492,6 +3490,10 @@ fn run_isolated_libra(
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
+    // Re-assert the private home after the dynamic keys so no caller can leak
+    // the ambient HOME into the isolated launcher.
+    cmd.env("HOME", home);
+    cmd.env("USERPROFILE", home);
     cmd.output().expect("spawn isolated libra binary")
 }
 

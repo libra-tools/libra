@@ -477,8 +477,9 @@ def test_release_version_surface_strings_and_root_defaults_intact() -> None:
     assert ps1_match.group(1) == f"v{cargo_version}"
     assert len(cargo_version.split(".")) == 3
 
-    # Wave 1 must not flip Cargo default features or the v0.30.50 historical README notice.
-    assert 'default = ["storage-sqlite", "gui"]' in cargo
+    # Wave 1 must not flip Cargo default storage backend (PR #1475 removed `gui`)
+    # or the v0.30.50 historical README notice.
+    assert 'default = ["storage-sqlite"]' in cargo
     readme = _read("README.md")
     assert "This is not a stable-release announcement" in readme
 

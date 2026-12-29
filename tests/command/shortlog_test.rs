@@ -1355,13 +1355,15 @@ fn shortlog_group_options_match_git() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1112875200 +0000")
             .env("GIT_COMMITTER_DATE", "1112875200 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());
@@ -1458,13 +1460,15 @@ fn shortlog_group_dedups_within_commit() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1000000000 +0000")
             .env("GIT_COMMITTER_DATE", "1000000000 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());
@@ -1506,13 +1510,15 @@ fn shortlog_group_dedups_within_commit() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1000000000 +0000")
             .env("GIT_COMMITTER_DATE", "1000000000 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());
@@ -1560,13 +1566,15 @@ fn shortlog_max_count_shorthand() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1112875200 +0000")
             .env("GIT_COMMITTER_DATE", "1112875200 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());
@@ -1636,13 +1644,15 @@ fn shortlog_max_count_shorthand() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1000000000 +0000")
             .env("GIT_COMMITTER_DATE", "1000000000 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());
@@ -1689,13 +1699,15 @@ fn shortlog_and_check_mailmap_apply_mailmap() {
         let mut cmd = Command::new(libra);
         cmd.args(args)
             .current_dir(p)
-            .env("HOME", &home)
             .env("LIBRA_TEST", "1")
             .env("GIT_AUTHOR_DATE", "1112875200 +0000")
             .env("GIT_COMMITTER_DATE", "1112875200 +0000");
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        // Re-assert the private HOME after the dynamic keys so no caller can
+        // leak the ambient home into the launched binary.
+        cmd.env("HOME", &home);
         cmd.output().unwrap()
     };
     assert!(run(&["init", "--vault", "false"], &[]).status.success());

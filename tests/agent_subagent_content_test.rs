@@ -99,8 +99,6 @@ impl Fixture {
             .current_dir(&self.repo)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("LIBRA_TEST_HOME", &self.home)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -111,6 +109,9 @@ impl Fixture {
         for (key, value) in env {
             command.env(key, value);
         }
+        command
+            .env("HOME", &self.home)
+            .env("LIBRA_TEST_HOME", &self.home);
         let mut child = command.spawn().expect("spawn libra");
         if let Some(stdin) = stdin {
             child

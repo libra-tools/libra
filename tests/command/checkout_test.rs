@@ -13744,12 +13744,10 @@ fn run_libra_command_isolated_with_nofile(
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
     command.args(args).current_dir(cwd).env_clear();
-    apply_windows_runtime_env(&mut command);
+    super::apply_windows_runtime_env(&mut command);
     #[cfg(not(windows))]
     command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     command
-        .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -13766,6 +13764,8 @@ fn run_libra_command_isolated_with_nofile(
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Private HOME must be restored after any dynamic `extra_env` key.
+    command.env("HOME", home).env("USERPROFILE", home);
     #[cfg(unix)]
     if let Some(limit) = max_nofile {
         use std::os::unix::process::CommandExt;
@@ -13797,9 +13797,12 @@ fn run_libra_command_isolated_with_nofile(
     #[cfg(not(unix))]
     let _ = max_nofile;
 
-    LimitedCommand { inner: command }
-        .output()
-        .expect("failed to execute libra binary")
+    LimitedCommand {
+        inner: command,
+        identity: None,
+    }
+    .output()
+    .expect("failed to execute libra binary")
 }
 
 /// Regression test for unbounded directory-FD accumulation (`EMFILE`) during

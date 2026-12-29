@@ -99,8 +99,6 @@ fn run_libra_isolated(
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
         .env(
@@ -113,6 +111,7 @@ fn run_libra_isolated(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     cmd.output().expect("spawn libra binary")
 }
 

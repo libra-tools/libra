@@ -27,8 +27,10 @@ generator name, the seed and, per role, the relative path, SHA-256 digest and si
   directories / intermediate components / targets (and any target that resolves outside
   ``--output-dir``) are rejected before anything is generated or cleaned. ``--json-manifest`` is
   validated before any cleanup or generation and must not name the output directory, the
-  ownership marker, or any role database / sidecar path (requested or not); it is written
-  atomically. Entries for untouched roles are preserved when regenerating a subset with
+  ownership marker, or any role database / sidecar path (requested or not), nor may it conflict
+  with the fixture layout as a file/directory prefix in either direction (it may not occupy a
+  path a fixture needs as a directory, nor require a fixture file to become a directory); it is
+  written atomically. Entries for untouched roles are preserved when regenerating a subset with
   ``--roles``.
   """
 
@@ -1685,6 +1687,25 @@ def _removed_roles_state(removed: Sequence[tuple[str, Path]]) -> str:
     )
 
 
+def _partial_clean_abort(
+    db_path: Path, role: str, reason: str, already_removed: Sequence[tuple[str, Path]]
+) -> PermissionError:
+    """Build the ``PermissionError`` for a ``--clean`` run that aborted after validating a role.
+
+    Shared by every phase-2 abort (re-verification failure *and* a failing ``unlink``), so a
+    partial cleanup always reports the same truthful facts: which earlier databases were already
+    removed, that the failing role was *not* removed, that generation was aborted (nothing was
+    regenerated) and how to recover. ``already_removed`` must only contain roles whose ``unlink``
+    actually succeeded.
+    """
+    return PermissionError(
+        f"refusing --clean: fixture {db_path} (role {role}) {reason} after validation; "
+        f"{_removed_roles_state(already_removed)} — generation was aborted and no database was "
+        "regenerated; inspect and resolve the conflicting or modified file manually (or remove it), "
+        "then re-run with --clean to regenerate every requested role"
+    )
+
+
 def _reverify_before_unlink(
     db_path: Path, role: str, expected: dict[str, Any], already_removed: Sequence[tuple[str, Path]]
 ) -> None:
@@ -1695,12 +1716,7 @@ def _reverify_before_unlink(
     ``(role, path)`` pairs already unlinked in this run so the failure message stays truthful.
     """
     def _abort(reason: str) -> PermissionError:
-        return PermissionError(
-            f"refusing --clean: fixture {db_path} (role {role}) {reason} after validation; "
-            f"{_removed_roles_state(already_removed)} — generation was aborted and no database was "
-            "regenerated; inspect and resolve the conflicting or modified file manually (or remove it), "
-            "then re-run with --clean to regenerate every requested role"
-        )
+        return _partial_clean_abort(db_path, role, reason, already_removed)
 
     appeared = _existing_sidecar_files(db_path)
     if appeared:
@@ -1733,7 +1749,9 @@ def _clean_requested_roles(out: Path, requested: Sequence[str], marker: dict[str
     requested roles (atomic fail closed). Phase 2 re-verifies each database's inode identity,
     digest and size via ``os.lstat`` + ``O_NOFOLLOW`` immediately before unlinking it and aborts
     if anything changed in between. Unrecognized files and roles outside ``requested`` are never
-    touched.
+    touched. A failing ``unlink`` aborts with the same partial-cleanup summary (earlier removals,
+    no regeneration, recovery guidance) as a re-verification failure, and a role is recorded as
+    removed only after its ``unlink`` actually succeeded.
     """
     owned_roles = marker["roles"] if marker is not None else {}
     verified: list[tuple[Path, str, dict[str, Any]]] = []
@@ -1751,7 +1769,15 @@ def _clean_requested_roles(out: Path, requested: Sequence[str], marker: dict[str
     removed: list[tuple[str, Path]] = []
     for db_path, role, expected in verified:
         _reverify_before_unlink(db_path, role, expected, removed)
-        db_path.unlink()
+        try:
+            db_path.unlink()
+        except OSError as exc:
+            # A failing unlink must not reach the generic CLI handler bare: report the same partial
+            # cleanup state and recovery guidance as a re-verification abort, and never list this
+            # role as removed (it is recorded only after the unlink actually succeeded).
+            raise _partial_clean_abort(
+                db_path, role, f"could not be unlinked ({exc}), so it was not removed", removed
+            ) from exc
         removed.append((role, db_path))
 
 
@@ -1811,6 +1837,32 @@ def _protected_manifest_targets(out: Path) -> dict[Path, str]:
     return protected
 
 
+def _protected_fixture_layout(out: Path) -> tuple[dict[Path, str], dict[Path, str]]:
+    """Split the protected fixture paths into ``(must_stay_files, must_stay_directories)``.
+
+    ``must_stay_files``: the ownership marker plus every role database and sidecar (requested or
+    not). ``must_stay_directories``: ``out`` itself and every intermediate directory a role
+    database needs (e.g. ``global``, ``repo/.libra/private``), again for every role whether or not
+    it is requested by this run — an R-only run must not be able to place a manifest where role G
+    later needs a directory.
+    """
+    files: dict[Path, str] = {out / OWNERSHIP_MARKER_NAME: "ownership marker"}
+    dirs: dict[Path, str] = {out: "--output-dir itself"}
+    dir_roles: dict[Path, set[str]] = {}
+    for role in ALL_ROLES:  # requested AND unrequested roles alike
+        db_path = out / ROLE_RELATIVE_PATHS[role]
+        files.setdefault(db_path, f"role {role} database")
+        for p in _sidecar_paths(db_path):
+            files.setdefault(p, f"role {role} database sidecar")
+        parent = db_path.parent
+        while parent != out and parent != parent.parent:
+            dir_roles.setdefault(parent, set()).add(role)
+            parent = parent.parent
+    for path, roles in dir_roles.items():
+        dirs[path] = "fixture directory for role " + ", ".join(sorted(roles))
+    return files, dirs
+
+
 def _same_existing_file(a: Path, b: Path) -> bool:
     try:
         return os.path.samefile(a, b)  # also catches hard links to a protected inode
@@ -1850,6 +1902,66 @@ def _folded_path_identities(path: Path) -> set[str]:
     return identities
 
 
+def _folded_path_components(key: str) -> tuple[str, ...]:
+    """Split a folded path key into components so containment is never a raw string prefix."""
+    normalized = key
+    for sep in {os.sep, os.altsep or os.sep}:
+        normalized = normalized.replace(sep, "/")
+    return tuple(part for part in normalized.split("/") if part)
+
+
+def _folded_contains(ancestor: set[str], other: set[str], *, strict: bool) -> bool:
+    """True when some identity in ``ancestor`` is a (strict) component-wise ancestor of one in ``other``."""
+    for a in ancestor:
+        ca = _folded_path_components(a)
+        for b in other:
+            cb = _folded_path_components(b)
+            shorter = len(ca) < len(cb) if strict else len(ca) <= len(cb)
+            if shorter and cb[: len(ca)] == ca:
+                return True
+    return False
+
+
+def _manifest_prefix_conflict_fault(manifest_path: Path, out: Path) -> PermissionError | None:
+    """Return the reason ``manifest_path`` would conflict with the fixture layout, or ``None``.
+
+    The manifest is published with ``os.replace`` after creating its parent directories, so it can
+    corrupt the output tree in both directions even when it never *names* a protected path:
+
+    * the destination is (or is an ancestor of) a protected fixture directory — a regular file
+      would be created where a directory is required (``global``);
+    * the destination is an ancestor of a protected fixture file — a regular file would be created
+      where a directory holding that database/sidecar/marker is required (``repo/.libra``);
+    * a protected fixture file is a strict ancestor of the destination — publishing would require
+      turning that database or sidecar into a directory (``global/config.db/report.json``).
+
+    A destination *inside* a protected directory that collides with no protected file stays
+    allowed (ordinary sibling manifest destinations such as ``manifest.json`` or
+    ``global/manifest.json``). Comparison is component-wise on case-folded identities, so a merely
+    similarly named sibling (``global/config.db.tmp``) is never mistaken for a prefix conflict.
+    """
+    files, dirs = _protected_fixture_layout(out)
+    identities = _folded_path_identities(manifest_path)
+    for protected, label in dirs.items():
+        if _folded_contains(identities, _folded_path_identities(protected), strict=False):
+            return PermissionError(
+                f"destination {manifest_path} would be created as a regular file where the "
+                f"{label} {protected} must remain a directory"
+            )
+    for protected, label in files.items():
+        protected_ids = _folded_path_identities(protected)
+        if _folded_contains(identities, protected_ids, strict=True):
+            return PermissionError(
+                f"destination {manifest_path} would be created as a regular file where the "
+                f"{label} {protected} requires a directory"
+            )
+        if _folded_contains(protected_ids, identities, strict=True):
+            return PermissionError(
+                f"destination {manifest_path} would require the {label} {protected} to become a directory"
+            )
+    return None
+
+
 def _json_manifest_destination_fault(manifest_path: Path, out: Path) -> PermissionError | None:
     """Return the reason the absolute ``manifest_path`` must not receive the manifest, or ``None``.
 
@@ -1859,6 +1971,9 @@ def _json_manifest_destination_fault(manifest_path: Path, out: Path) -> Permissi
     A protected path is matched by lexical path, ``os.path.realpath``, inode identity
     (``samefile`` also catches hard links) and a conservative case-folded comparison of both
     paths and of their longest existing ancestor's ``realpath`` joined with the remaining tail.
+    File/directory prefix conflicts against the protected fixture layout (in both directions, for
+    requested and unrequested roles) are rejected as well; see
+    ``_manifest_prefix_conflict_fault``.
     """
     # Any symlinked component (existing or dangling) is refused: resolving through it could
     # redirect the atomic replace onto a protected location.
@@ -1894,7 +2009,7 @@ def _json_manifest_destination_fault(manifest_path: Path, out: Path) -> Permissi
         ):
             hint = " (resolved / case-insensitive path match)" if str(manifest_path) != str(protected) else ""
             return PermissionError(f"destination {manifest_path} names the {label} {protected}{hint}")
-    return None
+    return _manifest_prefix_conflict_fault(manifest_path, out)
 
 
 def _validate_json_manifest_destination(raw_manifest: Path, out: Path) -> Path:
@@ -2130,7 +2245,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Write JSON manifest to this path atomically; the path is validated before anything is "
         "generated or cleaned and must not be a symlink, a directory, the --output-dir, the ownership "
-        "marker, or any role database / sidecar file (always prints compact JSON summary to stdout)",
+        "marker, or any role database / sidecar file, nor may it occupy (or require) a path that a "
+        "fixture needs as a directory / file (always prints compact JSON summary to stdout)",
     )
     parser.add_argument(
         "--roles",

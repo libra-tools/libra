@@ -5236,8 +5236,6 @@ impl Wc11aFixture {
         cmd.current_dir(&self.root)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -5248,6 +5246,10 @@ impl Wc11aFixture {
         for (k, v) in extra_envs {
             cmd.env(k, v);
         }
+        // Re-assert the private home after the dynamic keys so no caller can
+        // leak the ambient HOME into the isolated launcher.
+        cmd.env("HOME", &self.home);
+        cmd.env("USERPROFILE", &self.home);
         cmd.output().expect("spawn isolated libra binary")
     }
 

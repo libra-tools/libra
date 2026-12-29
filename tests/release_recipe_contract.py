@@ -4,10 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import shlex
+from textwrap import dedent
 
 CHANNELS = {
-    "stable": frozenset({"storage-sqlite", "gui", "keyring"}),
-    "beta": frozenset({"storage-sqlite", "storage-redb", "storage-queue", "gui", "keyring"}),
+    "stable": frozenset({"storage-sqlite", "keyring"}),
+    "beta": frozenset({"storage-sqlite", "storage-redb", "storage-queue", "keyring"}),
 }
 WINDOWS = "matrix.target.os == 'windows'"
 PLATFORMS = {
@@ -39,16 +40,20 @@ def jobs(text: str) -> dict[str, list[str]]:
     return result
 
 
-def fields(lines: list[str], indent: int) -> dict[str, str]:
+def fields(lines: list[str], indent: int, *, case_sensitive: bool = False) -> dict[str, str]:
     """Only direct mapping keys count. Keep nested inputs and script data separate."""
     result = {}
     for index, line in enumerate(lines):
-        match = re.fullmatch(" " * indent + r"([\w-]+):\s*(.*)", line)
+        match = re.fullmatch(" " * indent + r"""(['"]?)([\w-]+)\1[ \t]*:(?:\s+(.*))?""", line)
         if not match:
+            if re.match(" " * indent + r"\S", line):
+                result["<unsupported key>"] = line
             continue
-        key, value = match.groups()
+        key, value = match[2], match[3] or ""
+        if not case_sensitive:
+            key = key.lower()
         value = re.split(r"\s+#", value, 1)[0].strip()
-        if key == "run" and value.startswith(("|", ">")):
+        if indent == 8 and key == "run" and value.startswith(("|", ">")):
             block = []
             for child in lines[index + 1:]:
                 if not child.startswith(" " * (indent + 1)):
@@ -56,14 +61,26 @@ def fields(lines: list[str], indent: int) -> dict[str, str]:
                 block.append(child)
             # Folded YAML changes statement boundaries.
             value = "\n".join(block) if value in ("|", "|-", "|+") else "<unsupported block>\n" + "\n".join(block)
+        elif (index + 1 < len(lines) and lines[index + 1].startswith(" " * (indent + 1))
+              and (value or indent == 10 or key not in {
+                  "env", "with", "steps", "permissions", "strategy", "needs",
+              })):
+            # Never approve just the first line of a plain, folded or literal scalar.
+            result["<unsupported key>"] = line
+            value = "<unsupported continuation>"
         elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
             value = value[1:-1]
         result[key] = "<duplicate>" if key in result else value
     return result
 
 
+def valid_fields(mapping: dict[str, str]) -> bool:
+    return "<unsupported key>" not in mapping and "<duplicate>" not in mapping.values()
+
+
 def active(mapping: dict[str, str], condition: str = "") -> bool:
-    return (mapping.get("continue-on-error", "false").lower() == "false"
+    return (valid_fields(mapping)
+            and mapping.get("continue-on-error", "false").lower() == "false"
             and mapping.get("if", None) == (condition or None))
 
 
@@ -71,6 +88,7 @@ def active(mapping: dict[str, str], condition: str = "") -> bool:
 class Step:
     keys: dict[str, str]
     inputs: dict[str, str]
+    env: dict[str, str]
 
     @property
     def name(self) -> str:
@@ -87,26 +105,28 @@ def steps(lines: list[str]) -> list[Step]:
     for line in lines:
         if re.match(r"^    \S", line):
             inside = line.strip() == "steps:"
-        elif inside and line.startswith("      - "):
-            blocks.append(["        " + line[8:]])
+        elif inside and re.match(r"^      -(?:\s|$)", line):
+            blocks.append(["        " + line[8:]] if line[8:].strip() else [])
         elif inside and blocks:
             blocks[-1].append(line)
     result = []
     for block in blocks:
-        inputs = []
-        in_with = False
+        nested = {"with:": [], "env:": []}
+        section = None
         for line in block:
             if re.match(r"^        \S", line):
-                in_with = line.strip() == "with:"
-            elif in_with:
-                inputs.append(line)
-        result.append(Step(fields(block, 8), fields(inputs, 10)))
+                section = nested.get(line.strip())
+            elif section is not None:
+                section.append(line)
+        result.append(Step(fields(block, 8), fields(nested["with:"], 10), fields(nested["env:"], 10, case_sensitive=True)))
     return result
 
 
 def required_step(items: list[Step], name: str, condition: str = ""):
     matches = [step for step in items if step.name == name]
-    if len(matches) == 1 and active(matches[0].keys, condition):
+    if (len(matches) == 1 and "working-directory" not in matches[0].keys
+            and valid_fields(matches[0].env) and valid_fields(matches[0].inputs)
+            and active(matches[0].keys, condition)):
         return matches[0]
     return None
 
@@ -115,7 +135,9 @@ def artifact_ok(items: list[Step], channel: str, action: str) -> bool:
     suffix = " artifact" if action == "upload" else ""
     step = required_step(items, f"{action.title()} {channel} release candidate{suffix}")
     name = f"release-candidate-{channel}-" + "${{ matrix.target.os }}-${{ matrix.target.arch }}"
-    return bool(step and re.fullmatch(f"actions/{action}-artifact@" + r"\S+", step.keys.get("uses", ""))
+    return bool(step and set(step.keys) <= {"name", "uses", "with", "continue-on-error"}
+                and active(step.inputs)
+                and re.fullmatch(f"actions/{action}-artifact@" + r"\S+", step.keys.get("uses", ""))
                 and step.inputs.get("name") == name and step.inputs.get("path") == f"build-{channel}")
 
 
@@ -202,15 +224,153 @@ def build_errors(args: list[str], features: set[str]) -> list[str]:
     return errors
 
 
+# Both jobs must expand to exactly these legs. Keep the accepted flow-map
+# syntax narrow so extra axes, include/exclude and repeated keys fail closed.
+TARGET_ROWS = {
+    "- { rust: x86_64-unknown-linux-gnu, os: linux, arch: amd64, runner: ubuntu-latest }",
+    "- { rust: aarch64-unknown-linux-gnu, os: linux, arch: arm64, runner: ubuntu-24.04-arm }",
+    "- { rust: aarch64-apple-darwin, os: darwin, arch: arm64, runner: macos-latest }",
+    "- { rust: x86_64-pc-windows-msvc, os: windows, arch: amd64, runner: windows-latest, toolchain: nightly }",
+}
+
+
+def approved_matrix(lines: list[str], runner: str) -> bool:
+    mapping = fields(lines, 4)
+    if not active(mapping) or mapping.get("runs-on") != runner or mapping.get("strategy") != "":
+        return False
+    if "    strategy:" not in lines:
+        return False
+    strategy = []
+    for line in lines[lines.index("    strategy:") + 1:]:
+        if not line.startswith("     "):
+            break
+        strategy.append(line.partition("#")[0].rstrip())
+    return (strategy[:4] == ["      fail-fast: true", "      matrix:",
+                             "        component: [libra]", "        target:"]
+            and len(strategy[4:]) == len(TARGET_ROWS)
+            and set(strategy[4:]) == {"          " + row for row in TARGET_ROWS})
+
+
+BROKER = "Upload dual-channel release objects via the credential broker"
+RESTORE_SCRIPT = r"""
+set -euo pipefail
+find build-stable build-beta -type f ! -name '*.sha256' ! -name '*.size' -exec chmod +x {} +
+"""
+
+# The broker embeds multiline jq strings. Compare the whole literal script
+# including its helper, argument bindings and unconditional final calls.
+BROKER_SCRIPT = r"""
+set -euo pipefail
+upload_channel_dir() {
+  local channel="$1"
+  local build_dir="$2"
+  local key_prefix="$3"
+  local objects body response oidc_jwt code attempt
+  objects="$(cd "$build_dir" && for f in *; do
+    case "$f" in
+      *.sha256|*.size) sha="$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | awk '{print $1}')" ;;
+      *) sha="$(cat "$f.sha256")" ;;
+    esac
+    [[ "$f" == *.size ]] && continue
+    jq -n --arg key "${key_prefix}/$f" \
+      --arg sha "$sha" --argjson size "$(wc -c < "$f" | tr -d '[:space:]')" \
+      '{object_key: $key, sha256: $sha, size: $size}'
+  done | jq -s '.')"
+  body="$(jq -n --arg channel "$channel" --arg tag "$GITHUB_REF_NAME" \
+    --arg run_id "${GITHUB_RUN_ID}" --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+    --arg workflow_sha "${GITHUB_WORKFLOW_SHA}" --arg commit_sha "${GITHUB_SHA}" \
+    --argjson objects "$objects" \
+    '{channel: $channel, tag: $tag, run_id: $run_id, run_attempt: $run_attempt,
+      workflow_sha: $workflow_sha, commit_sha: $commit_sha, objects: $objects}')"
+  response=""
+  for attempt in 1 2 3; do
+    oidc_jwt="$(curl -fsSL "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=libra-release-upload" \
+      -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" | jq -r .value)"
+    [ -n "$oidc_jwt" ] && [ "$oidc_jwt" != "null" ]
+    code="$(curl -sS -o "credential-response-${channel}.json" -w '%{http_code}' \
+      -X POST "${LIBRA_RELEASE_API_BASE}/api/internal/release/upload-credential" \
+      -H "Authorization: Bearer ${oidc_jwt}" -H "Content-Type: application/json" \
+      --data-binary "$body")" || code=000
+    case "$code" in
+      2??) response="$(cat "credential-response-${channel}.json")"; break ;;
+      5??|000)
+        echo "::warning::credential broker (${channel}) returned HTTP ${code} (attempt ${attempt}/3)"
+        cat "credential-response-${channel}.json" 2>/dev/null || true
+        [ "$attempt" -lt 3 ] && sleep $((attempt * 15)) ;;
+      *)
+        echo "::error::credential broker (${channel}) rejected the request with HTTP ${code}"
+        cat "credential-response-${channel}.json" 2>/dev/null || true
+        exit 1 ;;
+    esac
+  done
+  [ -n "$response" ] || { echo "::error::credential broker (${channel}) unavailable after 3 attempts"; exit 1; }
+  echo "$response" | jq -c '.objects[]' | while read -r entry; do
+    key="$(echo "$entry" | jq -r '.object_key')"
+    url="$(echo "$entry" | jq -r '.url')"
+    checksum="$(echo "$entry" | jq -r '.headers["x-amz-checksum-sha256"]')"
+    file="${build_dir}/$(basename "$key")"
+    code="$(curl -sS -o /tmp/put-response -w '%{http_code}' -X PUT "$url" \
+      -H "If-None-Match: *" -H "x-amz-checksum-sha256: ${checksum}" \
+      -T "$file")"
+    if [ "$code" = "412" ]; then
+      echo "::error::object ${key} already exists (immutable release prefix); publish a NEW tag instead of re-running"
+      exit 1
+    fi
+    if [ "$code" != "200" ]; then
+      echo "::error::upload of ${key} failed with HTTP ${code}"
+      cat /tmp/put-response || true
+      exit 1
+    fi
+    echo "uploaded ${key}"
+  done
+}
+upload_channel_dir "stable" "build-stable" "libra/releases/${GITHUB_REF_NAME}"
+upload_channel_dir "beta" "build-beta" "libra/releases/beta/${GITHUB_REF_NAME}"
+"""
+
+
+def handoff_errors(candidates: list[Step], uploads: list[Step]) -> list[str]:
+    errors = []
+    collection = [*PLATFORMS, *(f"Upload {channel} release candidate artifact" for channel in CHANNELS)]
+    if [step.name for step in candidates[-len(collection):]] != collection:
+        errors.append("release.yml: platform builds must lead directly to stable and beta artifact collection")
+    publication = [*(f"Download {channel} release candidate" for channel in CHANNELS),
+                   "Restore executable bits", "Verify release candidates", "Verify Windows suffixless object", BROKER]
+    if [step.name for step in uploads[:len(publication)]] != publication:
+        errors.append("release.yml: expected uninterrupted candidate downloads, restoration, verification and publication")
+    for channel in CHANNELS:
+        if not artifact_ok(uploads, channel, "download"):
+            errors.append(f"release.yml: missing active {channel} candidate download into build-{channel}")
+    for name, condition in (("Verify release candidates", ""), ("Verify Windows suffixless object", WINDOWS)):
+        if not required_step(uploads, name, condition):
+            errors.append(f"release.yml: missing or gated {name}")
+    for name, expected in (("Restore executable bits", RESTORE_SCRIPT), (BROKER, BROKER_SCRIPT)):
+        step = required_step(uploads, name)
+        env = {"GITHUB_REF_NAME": "${{ github.ref_name }}"} if name == BROKER else {}
+        if (not step or step.keys.get("shell") != "bash" or step.env != env
+                or dedent(step.run) != expected.strip()):
+            errors.append(f"release.yml: expected unconditional approved script for {name}")
+    return errors
+
+
 def audit_release_workflow(release: str) -> list[str]:
     failures = []
     if not re.search(r"tags:\s*\n\s*-\s*['\"]?v\*", release):
         failures.append("release workflow is not triggered by v* tags")
     workflow = jobs(release)
+    regression = workflow.get("windows-regression-test", [])
+    if not active(fields(regression, 4)) or not required_step(steps(regression), "Run Windows pinned-workdir regression test"):
+        failures.append("release.yml: missing or gated Windows pinned-workdir regression test")
     build = workflow.get("build-candidates", [])
     if not build or not active(fields(build, 4)):
         failures.append("release.yml: missing or gated build-candidates job")
     candidates = steps(build)
+    upload = workflow.get("build-and-upload", [])
+    for job, lines, runner in (("build-candidates", build, "${{ matrix.target.runner }}"),
+                               ("build-and-upload", upload, "ubuntu-latest")):
+        if not approved_matrix(lines, runner):
+            failures.append(f"release.yml: {job} must use the approved runner and four unique matrix legs")
+    failures.extend(handoff_errors(candidates, steps(upload)))
     for channel in CHANNELS:
         if not artifact_ok(candidates, channel, "upload"):
             failures.append(f"release.yml: missing active {channel} candidate upload from build-{channel}")
@@ -431,6 +591,8 @@ function Stage-WindowsBinary {
 
 def platform_errors(step: Step) -> list[str]:
     windows = PLATFORMS[step.name] == WINDOWS
+    if step.env.get("LIBRA_OFFICIAL_RELEASE_BUILD") != "1":
+        return ['expected exactly one LIBRA_OFFICIAL_RELEASE_BUILD: "1" in step env']
     if step.keys.get("shell") != ("pwsh" if windows else "bash"):
         return ["unexpected shell"]
     lines = statements(step.run, windows=windows)

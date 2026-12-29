@@ -460,8 +460,6 @@ fn run_libra_clone_in_pty(
     cmd.cwd(cwd);
     cmd.env_clear();
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    cmd.env("HOME", &home);
-    cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env(
         "LIBRA_CONFIG_GLOBAL_DB",
@@ -478,6 +476,9 @@ fn run_libra_clone_in_pty(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Private HOME must be restored after any dynamic `extra_env` key.
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
 
     let mut child = pair.slave.spawn_command(cmd).expect("spawn clone in pty");
     drop(pair.slave);

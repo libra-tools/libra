@@ -180,12 +180,14 @@ fn command(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     super::apply_windows_runtime_env(&mut command);
     command
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", dir)
         .env("LANG", "C")
         .env("LC_ALL", "C");
     for (key, value) in env {
         command.env(key, value);
     }
+    // Private HOME is re-applied after `env` so a dynamic key can never
+    // redirect the child at the ambient host home.
+    command.env("HOME", dir);
     command
 }
 

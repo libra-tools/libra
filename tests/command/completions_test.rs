@@ -1900,9 +1900,7 @@ fn run_dynamic_complete_callback(
         .env("COMPLETE", shell)
         .env("_CLAP_COMPLETE_INDEX", cursor_index.to_string())
         .env("_CLAP_IFS", "\n")
-        .env("HOME", isolated_home)
         .env("XDG_CONFIG_HOME", isolated_home.join(".config"))
-        .env("LIBRA_TEST_HOME", isolated_home)
         .env("CODEX_HOME", isolated_home.join(".codex"))
         .env("GROK_HOME", isolated_home.join(".grok"))
         .env("HERMES_HOME", isolated_home.join(".hermes"))
@@ -1923,6 +1921,10 @@ fn run_dynamic_complete_callback(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Restore the private HOME last so no dynamic `extra_env` key can leak the
+    // ambient host HOME/LIBRA_TEST_HOME into the launched child.
+    cmd.env("HOME", isolated_home)
+        .env("LIBRA_TEST_HOME", isolated_home);
     cmd.output()
         .expect("spawn libra dynamic completion callback")
 }

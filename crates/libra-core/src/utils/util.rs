@@ -2189,12 +2189,9 @@ pub fn home_dir() -> Option<PathBuf> {
             }
         }
     }
-    let has_home_env = ["HOME", "USERPROFILE"].iter().any(|key| {
-        env::var_os(key)
-            .map(|value| !value.is_empty())
-            .unwrap_or(false)
-    });
-    if !has_home_env
+    // Only Windows uses USERPROFILE, handled above. On Unix it must not
+    // suppress the isolated fallback when HOME is absent or empty.
+    if env::var_os("HOME").is_none_or(|value| value.is_empty())
         && env::var_os("LIBRA_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
         && let Some(test_home) = env::var_os("LIBRA_TEST_HOME")
         && !test_home.is_empty()
@@ -11344,9 +11341,16 @@ mod home_dir_test_isolation_tests {
         {
             let profile_home = std::env::temp_dir().join("libra-util-userprofile-override");
             let _profile_set = ScopedEnvVar::set("USERPROFILE", &profile_home);
-            assert_ne!(home_dir().as_deref(), Some(test_home.as_path()));
+            #[cfg(not(windows))]
+            assert_eq!(home_dir().as_deref(), Some(test_home.as_path()));
             #[cfg(windows)]
             assert_eq!(home_dir().as_deref(), Some(profile_home.as_path()));
+        }
+
+        {
+            let _profile_empty = ScopedEnvVar::set("USERPROFILE", "");
+            let _home_empty = ScopedEnvVar::set("HOME", "");
+            assert_eq!(home_dir().as_deref(), Some(test_home.as_path()));
         }
 
         let _libra_test_off = ScopedEnvVar::unset("LIBRA_TEST");

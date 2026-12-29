@@ -174,12 +174,22 @@ class CheckFailed(Exception):
 
 
 def is_within(path: Path, root: Path) -> bool:
-    """Lexical containment after resolving symlinks (works for not-yet-existing paths)."""
-    try:
-        Path(os.path.realpath(str(path))).relative_to(Path(os.path.realpath(str(root))))
+    """Resolve links and compare existing ancestors even for a prospective path."""
+    path = real(str(path))
+    root = real(str(root))
+    if path == root or root in path.parents:
         return True
-    except ValueError:
+    try:
+        identity = root.stat()
+    except FileNotFoundError:
         return False
+    for ancestor in (path, *path.parents):
+        try:
+            if os.path.samestat(ancestor.stat(), identity):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return False
 
 
 def real(path: str) -> Path:
@@ -881,12 +891,12 @@ def _check_test_job(release: Workflow) -> List[str]:
     """``windows-regression-test``: read-only, on Windows, BOTH recipes."""
     job = TEST_JOB
     failures = _read_only_permissions(release, job)
-    body = release.body(job)
-    if not re.search(r"^    runs-on:\s*.*windows", body, re.M):
+    mapping = contract.fields(release.jobs[job], 4)
+    if not re.fullmatch(r"windows-[\w-]+", mapping.get("runs-on", "")):
         failures.append(f"release.yml job {job} must run on a Windows runner")
     name = "Run Windows pinned-workdir regression test"
     step = contract.required_step(release.steps[job], name)
-    if not contract.active(contract.fields(release.jobs[job], 4)) or not step or not step.run:
+    if not contract.active(mapping) or not step or not step.run:
         return failures + [f"release.yml job {job} requires an active job and step {name}"]
 
     lines = contract.statements(step.run, windows=True)

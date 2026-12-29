@@ -12558,8 +12558,6 @@ fn log_tty_pty_matches_piped_without_no_pager_tc1730() {
         cmd.cwd(&repo);
         cmd.env_clear();
         cmd.env("PATH", path_env);
-        cmd.env("HOME", &home);
-        cmd.env("USERPROFILE", &home);
         cmd.env("XDG_CONFIG_HOME", &config_home);
         cmd.env("LIBRA_CONFIG_GLOBAL_DB", libra_home.join("config.db"));
         cmd.env(
@@ -12576,6 +12574,10 @@ fn log_tty_pty_matches_piped_without_no_pager_tc1730() {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Restore the private HOME last so no dynamic `extra_env` key can leak
+        // the ambient host HOME/USERPROFILE into the launched child.
+        cmd.env("HOME", &home);
+        cmd.env("USERPROFILE", &home);
 
         let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
         drop(pair.slave);

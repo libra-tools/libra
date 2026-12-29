@@ -59,13 +59,13 @@ impl HookRepo {
             .current_dir(&self.repo)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("LIBRA_TEST_HOME", &self.home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        cmd.env("HOME", &self.home)
+            .env("LIBRA_TEST_HOME", &self.home);
         cmd
     }
 

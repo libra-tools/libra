@@ -348,7 +348,7 @@ static CLI_SPAWN_LIMITER: LazyLock<CliSpawnLimiter> = LazyLock::new(|| {
 /// `Command` wrapper that holds a limiter permit for the life of the child.
 pub(crate) struct LimitedCommand {
     inner: Command,
-    identity: Arc<gc14::Gc14TestEnv>,
+    identity: Option<Arc<gc14::Gc14TestEnv>>,
 }
 
 impl LimitedCommand {
@@ -400,7 +400,7 @@ impl LimitedCommand {
         let permit = CLI_SPAWN_LIMITER.acquire();
         Ok(LimitedChild {
             child: self.inner.spawn()?,
-            _identity: Arc::clone(&self.identity),
+            _identity: self.identity.clone(),
             permit: Some(permit),
         })
     }
@@ -408,7 +408,7 @@ impl LimitedCommand {
 
 pub(crate) struct LimitedChild {
     child: Child,
-    _identity: Arc<gc14::Gc14TestEnv>,
+    _identity: Option<Arc<gc14::Gc14TestEnv>>,
     permit: Option<CliSpawnPermit<'static>>,
 }
 
@@ -545,7 +545,10 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
     };
     let mut inner = identity.command(if probe { &identity.probe_cwd } else { cwd }, args);
     inner.env(LIBRA_TEST_ENV, "1");
-    LimitedCommand { inner, identity }
+    LimitedCommand {
+        inner,
+        identity: Some(identity),
+    }
 }
 
 /// Run the Libra binary with an isolated HOME so host config never leaks into tests.

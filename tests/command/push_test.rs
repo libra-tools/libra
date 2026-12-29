@@ -5629,14 +5629,15 @@ impl Ps01Fixture {
         isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
             .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"));
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic
+        // key can never redirect the child at the ambient host home.
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
         cmd.output().expect("execute libra")
     }
 
@@ -6535,14 +6536,15 @@ impl Ps02Fixture {
         isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
             .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"));
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Private HOME/USERPROFILE is re-applied after `extra_env` so a dynamic
+        // key can never redirect the child at the ambient host home.
+        cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
         cmd.output().expect("execute libra")
     }
 

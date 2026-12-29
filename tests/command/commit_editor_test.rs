@@ -10,8 +10,12 @@ use std::{fs, path::Path, process::Command};
 
 use tempfile::tempdir;
 
-fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::process::Output {
-    let home = cwd.join(".libra-test-home");
+fn run_libra_env_at(
+    args: &[&str],
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let config_home = home.join(".config");
     fs::create_dir_all(&config_home).unwrap();
 
@@ -19,8 +23,6 @@ fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::proces
     command
         .args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
         .env_remove("RUST_LOG")
@@ -31,7 +33,14 @@ fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::proces
     for (k, v) in env {
         command.env(k, v);
     }
+    // Re-assert the private home after the dynamic keys so no caller can
+    // leak the ambient HOME into the isolated launcher.
+    command.env("HOME", home).env("USERPROFILE", home);
     command.output().unwrap()
+}
+
+fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::process::Output {
+    run_libra_env_at(args, cwd, &cwd.join(".libra-test-home"), env)
 }
 
 fn run_libra(args: &[&str], cwd: &Path) -> std::process::Output {
@@ -1185,8 +1194,8 @@ fn commit_verbatim_unedited_template_commits() {
     );
 }
 
-fn head_commit_msg_normalized(repo: &Path, extra_env: &[(&str, &str)]) -> String {
-    let raw = run_libra_env(&["cat-file", "commit", "HEAD"], repo, extra_env);
+fn head_commit_msg_normalized_at(repo: &Path, home: &Path, extra_env: &[(&str, &str)]) -> String {
+    let raw = run_libra_env_at(&["cat-file", "commit", "HEAD"], repo, home, extra_env);
     assert!(
         raw.status.success(),
         "cat-file commit HEAD failed: {}",
@@ -1198,6 +1207,10 @@ fn head_commit_msg_normalized(repo: &Path, extra_env: &[(&str, &str)]) -> String
         .map(|(_, body)| body)
         .expect("commit object has a message body");
     body.strip_suffix('\n').unwrap_or(body).to_string()
+}
+
+fn head_commit_msg_normalized(repo: &Path, extra_env: &[(&str, &str)]) -> String {
+    head_commit_msg_normalized_at(repo, &repo.join(".libra-test-home"), extra_env)
 }
 
 /// CS-14 (#794): `--cleanup=whitespace`, `commit.cleanup=whitespace`,
@@ -1443,7 +1456,6 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     let global_s = global_db.to_string_lossy().into_owned();
     let system_s = system_db.to_string_lossy().into_owned();
     let base_env: Vec<(&str, &str)> = vec![
-        ("HOME", &home_s),
         ("XDG_CONFIG_HOME", &home_s),
         ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
         ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
@@ -1454,17 +1466,27 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     ];
 
     assert!(
-        run_libra_env(&["config", "core.commentChar", ";"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["config", "core.commentChar", ";"],
+            &repo,
+            &home,
+            &base_env
+        )
+        .status
+        .success()
     );
 
     // Seed initial commit so branches can diverge for AC5 later.
     stage_file(&repo, "a", "base\n");
     assert!(
-        run_libra_env(&["commit", "--no-gpg-sign", "-m", "init"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["commit", "--no-gpg-sign", "-m", "init"],
+            &repo,
+            &home,
+            &base_env,
+        )
+        .status
+        .success()
     );
 
     // Editor script that captures the template, inserts `headline\n\n; keep\n`
@@ -1486,9 +1508,10 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     stage_file(&repo, "a", "ac1\n");
     let mut env_ed1 = base_env.clone();
     env_ed1.push(("GIT_EDITOR", &ed1));
-    let out = run_libra_env(
+    let out = run_libra_env_at(
         &["commit", "--no-gpg-sign", "--cleanup=scissors"],
         &repo,
+        &home,
         &env_ed1,
     );
     assert_eq!(
@@ -1502,28 +1525,33 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
         template_text.lines().any(|line| line == CUT_LINE),
         "AC1: template must contain exact cut-line `{CUT_LINE}`:\n{template_text}"
     );
-    let msg_ac2 = head_commit_msg_normalized(&repo, &base_env);
+    let msg_ac2 = head_commit_msg_normalized_at(&repo, &home, &base_env);
     assert_eq!(msg_ac2, EXPECTED_AC2_AC3, "AC2 MSG mismatch");
 
     // AC3: `commit.cleanup=scissors` via editor produces identical MSG byte-for-byte.
     assert!(
-        run_libra_env(&["config", "commit.cleanup", "scissors"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["config", "commit.cleanup", "scissors"],
+            &repo,
+            &home,
+            &base_env,
+        )
+        .status
+        .success()
     );
     let tpl3 = temp.path().join("tpl-ac3.txt");
     let ed3 = make_editor("ed-ac3.sh", &tpl3);
     stage_file(&repo, "a", "ac3\n");
     let mut env_ed3 = base_env.clone();
     env_ed3.push(("GIT_EDITOR", &ed3));
-    let out = run_libra_env(&["commit", "--no-gpg-sign"], &repo, &env_ed3);
+    let out = run_libra_env_at(&["commit", "--no-gpg-sign"], &repo, &home, &env_ed3);
     assert_eq!(
         out.status.code(),
         Some(0),
         "AC3 commit failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let msg_ac3 = head_commit_msg_normalized(&repo, &base_env);
+    let msg_ac3 = head_commit_msg_normalized_at(&repo, &home, &base_env);
     assert_eq!(msg_ac3, msg_ac2, "AC3 MSG must match AC2 byte-for-byte");
 
     // AC4a (CSN-13 / #982): explicit `--cleanup=scissors` on `-F <msg>` truncates
@@ -1536,7 +1564,7 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     .unwrap();
     let msg_file_explicit_s = msg_file_explicit.to_string_lossy().into_owned();
     stage_file(&repo, "a", "ac4a\n");
-    let out = run_libra_env(
+    let out = run_libra_env_at(
         &[
             "commit",
             "--no-gpg-sign",
@@ -1545,6 +1573,7 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
             "--cleanup=scissors",
         ],
         &repo,
+        &home,
         &base_env,
     );
     assert_eq!(
@@ -1554,7 +1583,7 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        head_commit_msg_normalized(&repo, &base_env),
+        head_commit_msg_normalized_at(&repo, &home, &base_env),
         EXPECTED_AC4_EXPLICIT,
         "AC4a explicit --cleanup=scissors must truncate at column-0 cut-line and keep indented cut-line"
     );
@@ -1565,9 +1594,10 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     fs::write(&msg_file, format!("body\n{CUT_LINE}\ntail\n")).unwrap();
     let msg_file_s = msg_file.to_string_lossy().into_owned();
     stage_file(&repo, "a", "ac4b\n");
-    let out = run_libra_env(
+    let out = run_libra_env_at(
         &["commit", "--no-gpg-sign", "-F", &msg_file_s],
         &repo,
+        &home,
         &base_env,
     );
     assert_eq!(
@@ -1577,7 +1607,7 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        head_commit_msg_normalized(&repo, &base_env),
+        head_commit_msg_normalized_at(&repo, &home, &base_env),
         EXPECTED_AC4_CONFIG_NO_EDIT,
         "AC4b config-only scissors without editor must retain cut-line and tail"
     );
@@ -1585,36 +1615,38 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
     // AC5: conflicted merge state with `commit.cleanup=scissors` and self-written
     // `MERGE_MSG` containing `Merge branch 'x'`, blank line, cut-line, and `; Conflicts:`.
     assert!(
-        run_libra_env(&["switch", "-c", "x"], &repo, &base_env)
+        run_libra_env_at(&["switch", "-c", "x"], &repo, &home, &base_env)
             .status
             .success()
     );
     stage_file(&repo, "a", "branch x\n");
     assert!(
-        run_libra_env(
+        run_libra_env_at(
             &["commit", "--no-gpg-sign", "-m", "x commit"],
             &repo,
+            &home,
             &base_env
         )
         .status
         .success()
     );
     assert!(
-        run_libra_env(&["switch", "main"], &repo, &base_env)
+        run_libra_env_at(&["switch", "main"], &repo, &home, &base_env)
             .status
             .success()
     );
     stage_file(&repo, "a", "branch main\n");
     assert!(
-        run_libra_env(
+        run_libra_env_at(
             &["commit", "--no-gpg-sign", "-m", "main commit"],
             &repo,
+            &home,
             &base_env
         )
         .status
         .success()
     );
-    let merge_out = run_libra_env(&["merge", "x"], &repo, &base_env);
+    let merge_out = run_libra_env_at(&["merge", "x"], &repo, &home, &base_env);
     assert!(
         !merge_out.status.success(),
         "expected merge conflict to create stopped merge state"
@@ -1625,7 +1657,12 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
         format!("Merge branch 'x'\n\n{CUT_LINE}\n; Conflicts:\n;\ta\n"),
     )
     .unwrap();
-    let out = run_libra_env(&["commit", "--no-gpg-sign", "--no-edit"], &repo, &base_env);
+    let out = run_libra_env_at(
+        &["commit", "--no-gpg-sign", "--no-edit"],
+        &repo,
+        &home,
+        &base_env,
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1633,7 +1670,7 @@ fn commit_cleanup_scissors_editor_and_no_edit() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        head_commit_msg_normalized(&repo, &base_env),
+        head_commit_msg_normalized_at(&repo, &home, &base_env),
         EXPECTED_AC5,
         "AC5 MSG mismatch"
     );
@@ -1660,7 +1697,6 @@ fn commit_cleanup_scissors_squash_msg() {
     let global_s = global_db.to_string_lossy().into_owned();
     let system_s = system_db.to_string_lossy().into_owned();
     let base_env: Vec<(&str, &str)> = vec![
-        ("HOME", &home_s),
         ("XDG_CONFIG_HOME", &home_s),
         ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
         ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
@@ -1671,54 +1707,71 @@ fn commit_cleanup_scissors_squash_msg() {
     ];
 
     assert!(
-        run_libra_env(&["config", "core.commentChar", ";"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["config", "core.commentChar", ";"],
+            &repo,
+            &home,
+            &base_env
+        )
+        .status
+        .success()
     );
     assert!(
-        run_libra_env(&["config", "commit.cleanup", "scissors"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["config", "commit.cleanup", "scissors"],
+            &repo,
+            &home,
+            &base_env,
+        )
+        .status
+        .success()
     );
 
     stage_file(&repo, "a", "base\n");
     assert!(
-        run_libra_env(&["commit", "--no-gpg-sign", "-m", "base"], &repo, &base_env)
-            .status
-            .success()
+        run_libra_env_at(
+            &["commit", "--no-gpg-sign", "-m", "base"],
+            &repo,
+            &home,
+            &base_env,
+        )
+        .status
+        .success()
     );
     assert!(
-        run_libra_env(&["switch", "-c", "feat"], &repo, &base_env)
+        run_libra_env_at(&["switch", "-c", "feat"], &repo, &home, &base_env)
             .status
             .success()
     );
     stage_file(&repo, "a", "feat\n");
     assert!(
-        run_libra_env(
+        run_libra_env_at(
             &["commit", "--no-gpg-sign", "-m", "feat change"],
             &repo,
+            &home,
             &base_env
         )
         .status
         .success()
     );
     assert!(
-        run_libra_env(&["switch", "main"], &repo, &base_env)
+        run_libra_env_at(&["switch", "main"], &repo, &home, &base_env)
             .status
             .success()
     );
     stage_file(&repo, "a", "main\n");
     assert!(
-        run_libra_env(
+        run_libra_env_at(
             &["commit", "--no-gpg-sign", "-m", "main change"],
             &repo,
+            &home,
             &base_env
         )
         .status
         .success()
     );
 
-    let sq_out = run_libra_env(&["merge", "--squash", "feat"], &repo, &base_env);
+    let sq_out = run_libra_env_at(&["merge", "--squash", "feat"], &repo, &home, &base_env);
     assert!(
         !sq_out.status.success(),
         "expected squash merge conflict to generate SQUASH_MSG with Conflicts list"
@@ -1740,7 +1793,7 @@ fn commit_cleanup_scissors_squash_msg() {
         ),
         "SQUASH_MSG must contain scissors block above semicolon-prefixed Conflicts section:\n{raw_squash_msg}"
     );
-    let feat_oid_out = run_libra_env(&["rev-parse", "feat"], &repo, &base_env);
+    let feat_oid_out = run_libra_env_at(&["rev-parse", "feat"], &repo, &home, &base_env);
     assert!(feat_oid_out.status.success());
     let feat_oid = String::from_utf8_lossy(&feat_oid_out.stdout)
         .trim()
@@ -1763,7 +1816,12 @@ fn commit_cleanup_scissors_squash_msg() {
     );
 
     stage_file(&repo, "a", "resolved\n");
-    let out = run_libra_env(&["commit", "--no-gpg-sign", "--no-edit"], &repo, &base_env);
+    let out = run_libra_env_at(
+        &["commit", "--no-gpg-sign", "--no-edit"],
+        &repo,
+        &home,
+        &base_env,
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1771,7 +1829,7 @@ fn commit_cleanup_scissors_squash_msg() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        head_commit_msg_normalized(&repo, &base_env),
+        head_commit_msg_normalized_at(&repo, &home, &base_env),
         expected_msg,
         "AC6 MSG mismatch"
     );
@@ -2016,8 +2074,6 @@ async fn commit_optional_template_prefix() {
         command
             .args(args)
             .current_dir(repo)
-            .env("HOME", home)
-            .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
             .env(
@@ -2032,6 +2088,9 @@ async fn commit_optional_template_prefix() {
         for (k, v) in extra_env {
             command.env(k, v);
         }
+        // Restore the private HOME last so no dynamic `extra_env` key can leak
+        // the ambient host HOME/USERPROFILE into the launched child.
+        command.env("HOME", home).env("USERPROFILE", home);
         command.output().unwrap()
     }
 
@@ -2313,8 +2372,6 @@ fn build_nested_editor_cmd(
     command
         .args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -2333,6 +2390,9 @@ fn build_nested_editor_cmd(
     for (k, v) in extra_env {
         command.env(k, v);
     }
+    // Restore the private HOME last so no dynamic `extra_env` key can leak the
+    // ambient host HOME/USERPROFILE into the launched child.
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command
 }
 

@@ -57,8 +57,12 @@ fn public_key_user_ids(public_key: &str) -> Vec<String> {
         .collect()
 }
 
-fn run_libra_command_with_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
-    let home = cwd.join(".libra-test-home");
+fn run_libra_command_with_home_and_env(
+    args: &[&str],
+    cwd: &Path,
+    home: &Path,
+    envs: &[(&str, &str)],
+) -> Output {
     let config_home = home.join(".config");
     fs::create_dir_all(&config_home).expect("failed to create isolated config directory");
 
@@ -68,8 +72,6 @@ fn run_libra_command_with_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) 
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -78,10 +80,17 @@ fn run_libra_command_with_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) 
     for (key, value) in envs {
         command.env(key, value);
     }
+    // Re-assert the private home after the dynamic keys so no caller can
+    // leak the ambient HOME into the isolated launcher.
+    command.env("HOME", home).env("USERPROFILE", home);
 
     command
         .output()
         .expect("failed to execute libra command with extra env")
+}
+
+fn run_libra_command_with_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
+    run_libra_command_with_home_and_env(args, cwd, &cwd.join(".libra-test-home"), envs)
 }
 
 #[tokio::test]
@@ -973,22 +982,19 @@ async fn init_from_home_ignores_libra_home_artifact_and_honors_global_config() {
     fs::create_dir_all(&libra_home).unwrap();
     seed_libra_home_artifact_db(&libra_home.join("libra.db")).await;
 
-    let envs = [
-        ("HOME", home.to_str().unwrap()),
-        ("USERPROFILE", home.to_str().unwrap()),
-    ];
     let artifact_before = fs::read(libra_home.join("libra.db")).unwrap();
 
     // A distinct branch name proves the value came from the global scope (the
     // built-in default is `main`).
-    let set = run_libra_command_with_env(
+    let set = run_libra_command_with_home_and_env(
         &["config", "--global", "init.defaultBranch", "trunk"],
         &home,
-        &envs,
+        &home,
+        &[],
     );
     assert_cli_success(&set, "seed global init.defaultBranch");
 
-    let output = run_libra_command_with_env(&["init", "linked"], &home, &envs);
+    let output = run_libra_command_with_home_and_env(&["init", "linked"], &home, &home, &[]);
     assert_cli_success(
         &output,
         "init must succeed from a directory whose .libra is the Libra home",
@@ -1047,12 +1053,8 @@ async fn init_refuses_to_initialize_inside_the_global_config_dir() {
     fs::create_dir_all(&config_dir).unwrap();
 
     let xdg_config = home.join(".config");
-    let envs = [
-        ("HOME", home.to_str().unwrap()),
-        ("USERPROFILE", home.to_str().unwrap()),
-        ("XDG_CONFIG_HOME", xdg_config.to_str().unwrap()),
-    ];
-    let output = run_libra_command_with_env(&["init"], &config_dir, &envs);
+    let envs = [("XDG_CONFIG_HOME", xdg_config.to_str().unwrap())];
+    let output = run_libra_command_with_home_and_env(&["init"], &config_dir, &home, &envs);
     assert!(
         !output.status.success(),
         "initializing inside the global config directory must be refused"

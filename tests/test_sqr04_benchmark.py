@@ -475,7 +475,7 @@ def test_version_probe_is_private_and_empty(tmp_path, monkeypatch):
         assert cmd == [str(binary.resolve()), "--version"]
         assert not list(cwd.iterdir()) and cwd != Path.cwd()
         assert "SSH_AUTH_SOCK" not in env and env["LIBRA_TEST"] == "1"
-        assert Path(env["HOME"]).parent.parent == cwd.parent
+        assert Path(env["HOME"]).parent.parent.resolve() == cwd.parent.resolve()
         probes.append(cwd)
         return subprocess.CompletedProcess(cmd, 0, "libra v1", "")
 
