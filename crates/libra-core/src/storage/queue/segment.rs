@@ -6558,7 +6558,7 @@ mod non_unix_seg {
         /// deletion via `SetFileInformationByHandle(FileDispositionInfo)` and
         /// close it, eliminating any path-reopen TOCTOU replacement window.
         fn delete_windows_file_by_handle(file: File, context: &'static str) -> StorageResult<()> {
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: `file` is a valid open Win32 handle opened with `DELETE`
             // access and without `FILE_SHARE_DELETE`; `info` matches
             // `FileDispositionInfo` layout.

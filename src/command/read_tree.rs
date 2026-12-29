@@ -2943,7 +2943,7 @@ fn write_regular_file_stream_atomic_in_dir<R: Read>(
                 || status == STATUS_INVALID_PARAMETER
                 || status == STATUS_NOT_SUPPORTED
             {
-                let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+                let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
                 let mut fallback_iosb = IO_STATUS_BLOCK::default();
                 // SAFETY: `file` has `DELETE` access and `disp` is valid.
                 let fallback_status = unsafe {
@@ -3023,9 +3023,7 @@ fn write_regular_file_stream_atomic_in_dir<R: Read>(
                 // SAFETY: same aligned buffer and live handles; switches to legacy union field.
                 let fallback_status = unsafe {
                     let info_ptr = base_ptr.cast::<FILE_RENAME_INFORMATION>();
-                    (*info_ptr).Anonymous = FILE_RENAME_INFORMATION_0 {
-                        ReplaceIfExists: true,
-                    };
+                    (*info_ptr).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
                     NtSetInformationFile(
                         file.as_raw_handle() as HANDLE,
                         &mut fallback_iosb,
