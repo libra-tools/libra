@@ -5654,6 +5654,7 @@ fn gic09_tc0146_bare_repo_info_attributes_and_attr_source_guard() {
 
     // Invalid GIT_ATTR_SOURCE must fail closed with exit 128.
     let bad_attr_source = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(root.path()))
         .current_dir(root.path())
         .env("GIT_ATTR_SOURCE", "no-such-treeish")
         .args(["--git-dir", bare.to_str().unwrap(), "archive", "HEAD"])

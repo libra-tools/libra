@@ -22,6 +22,8 @@ use libra::{
 };
 use tempfile::tempdir;
 
+use crate::gc14;
+
 fn oid(label: &[u8]) -> ObjectHash {
     ObjectHash::from_type_and_data(ObjectType::Blob, label)
 }
@@ -345,6 +347,7 @@ async fn doctor_recovers_a_running_publish_journal_once() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -551,6 +554,7 @@ async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(&main))
             .args(args)
             .current_dir(&main)
             .output()
@@ -562,6 +566,7 @@ async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
         );
     }
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(&main))
         .args([
             "worktree",
             "add",
@@ -809,6 +814,7 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
 
     fn run_output(repository: &std::path::Path, args: &[&str]) -> std::process::Output {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository)
@@ -932,6 +938,7 @@ async fn undo_crash_matrix_recovers_each_journal_phase() {
     libra::utils::test::setup_with_new_libra_in(repository.path()).await;
     fs::write(repository.path().join("a.txt"), "one\n").expect("file");
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["add", "a.txt"])
         .current_dir(repository.path())
@@ -939,6 +946,7 @@ async fn undo_crash_matrix_recovers_each_journal_phase() {
         .expect("add");
     assert!(output.status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["commit", "-m", "first", "--no-verify"])
         .current_dir(repository.path())
@@ -1047,6 +1055,7 @@ async fn doctor_dry_run_does_not_repair_and_fix_rebuilds_a_missing_pointer() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -1151,6 +1160,7 @@ async fn doctor_recovers_crash_between_head_cas_and_pointer_save() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -1302,6 +1312,7 @@ async fn doctor_fails_orphaned_running_command_but_not_foreign_scope_head() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -1419,6 +1430,7 @@ async fn undo_restores_symbolic_head_branch_tip_to_exact_commit() {
 
     fn run(repository: &std::path::Path, args: &[&str]) {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository)

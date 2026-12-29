@@ -25,23 +25,10 @@
 //! meta-leak phrases fails the test with a pointer at the
 //! `src/command/<cmd>.rs` doc comment to fix.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
-fn libra_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(libra_bin())
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/tmp")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .output()
-        .expect("failed to spawn libra binary")
-}
+use gc14::run_probe as run;
 
 /// Mirrors `tests/compat/help_examples_banner.rs::VISIBLE_COMMANDS`.
 /// Kept hand-maintained so this file does not silently lose coverage

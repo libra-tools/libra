@@ -1,5 +1,8 @@
 //! Cross-command Git object/revision compatibility for plan-20260708 P1-09.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,40 +14,22 @@ use tempfile::{TempDir, tempdir};
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
-    home: PathBuf,
+    env: gc14::Gc14TestEnv,
 }
 
 impl Fixture {
     fn new() -> Self {
         let temp = tempdir().expect("create temp directory");
         let root = temp.path().to_path_buf();
-        let home = root.join("home");
-        fs::create_dir_all(&home).expect("create isolated home");
         Self {
             _temp: temp,
             root,
-            home,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
         }
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-        command
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join(".libra/config.db"))
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C");
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
-        command
+        self.env.command(cwd, args)
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {

@@ -12,7 +12,66 @@ env:
   LIBRA_RELEASE_API_BASE: 'https://libra.tools'
 
 jobs:
-  build-and-upload:
+  # GC-14 / SQR-470 (P1-03): cargo tests never run under the release identity.
+  # The Windows pinned-workdir regression test used to live inside
+  # `build-and-upload`, which holds `id-token: write` and a release
+  # `environment`; it now runs here with a read-only identity and must pass
+  # before any release leg starts building or uploading.
+  windows-regression-test:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          submodules: recursive
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          toolchain: nightly
+          target: x86_64-pc-windows-msvc
+
+      # Dedicated cache keys: this job never writes to the release legs' caches.
+      - name: Cache cargo registry
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-windows-regression-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-windows-regression-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Windows pinned-workdir regression test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "-C link-args=/STACK:0x1000000"
+          $env:RUST_MIN_STACK = "16777216"
+          $testName = "utils::util::test::windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points"
+          foreach ($features in @("storage-sqlite", "storage-redb,storage-queue")) {
+            Write-Output "Running Windows regression test ($features): $testName"
+            $out = (& cargo test --locked --target x86_64-pc-windows-msvc --no-default-features --features $features -p libra-core --lib $testName -- --exact --nocapture)
+            $out | ForEach-Object { Write-Output $_ }
+            if ($LASTEXITCODE -ne 0) { throw "Windows regression test ($features) failed with exit code $LASTEXITCODE" }
+            if (-not (($out -join "`n") -match 'test result: ok\. 1 passed; 0 failed;')) {
+              throw "Expected 1 passed Windows regression test ($features)"
+            }
+          }
+
+  # GC-14 / SQR-470 ER-05 (P1-06 / P1-05): compilation is unprivileged. This
+  # job checks out the source, builds both channels for every platform and
+  # publishes them as per-leg release-candidate artifacts. It holds only
+  # `contents: read`: it never mints an OIDC token and runs in no release
+  # environment, so a compromised build step cannot reach the upload identity.
+  build-candidates:
+    name: build-candidates (${{ matrix.component }}, ${{ matrix.target.rust }}, ${{ matrix.target.os }}, ${{ matrix.target.arch }}, ${{ matrix.target.runner }})
+    needs: [windows-regression-test]
     runs-on: ${{ matrix.target.runner }}
     env:
       # Override .cargo/config.toml's 16 GiB [build] jobs = 2 guardrail on
@@ -20,10 +79,6 @@ jobs:
       CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '4' }}
     permissions:
       contents: read
-      id-token: write # only to obtain short-term upload URLs from the broker
-    # Per-leg environments: the broker derives the write scope from this
-    # claim, so each leg can only presign its OWN platform's objects.
-    environment: release-artifacts-${{ matrix.target.os }}-${{ matrix.target.arch }}
     strategy:
       fail-fast: true # if it is set to true, then one job failed the other jobs will be cancelled  together.
       matrix:
@@ -109,6 +164,8 @@ jobs:
 
           echo "Building stable (SQLite) and beta (Redb+SQLite) $BINARY_NAME for target ${{ matrix.target.rust }}..."
 
+          rm -f "target-stable/${{ matrix.target.rust }}/release/${{ matrix.component }}" \
+                "target-beta/${{ matrix.target.rust }}/release/${{ matrix.component }}"
           RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
           RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
 
@@ -132,25 +189,6 @@ jobs:
           stage_unix_binary "target-stable/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-stable" "$BINARY_NAME"
           stage_unix_binary "target-beta/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-beta" "$BINARY_NAME"
 
-      - name: Run Windows pinned-workdir regression test
-        if: matrix.target.os == 'windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:RUSTFLAGS = "-C link-args=/STACK:0x1000000"
-          $env:RUST_MIN_STACK = "16777216"
-          $testName = "utils::util::test::windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points"
-          foreach ($features in @("storage-sqlite", "storage-redb,storage-queue")) {
-            Write-Output "Running Windows regression test ($features): $testName"
-            $out = (& cargo test --locked --target ${{ matrix.target.rust }} --no-default-features --features $features -p libra-core --lib $testName -- --exact --nocapture)
-            $out | ForEach-Object { Write-Output $_ }
-            if ($LASTEXITCODE -ne 0) { throw "Windows regression test ($features) failed with exit code $LASTEXITCODE" }
-            if (-not (($out -join "`n") -match 'test result: ok\. 1 passed; 0 failed;')) {
-              throw "Expected 1 passed Windows regression test ($features)"
-            }
-          }
-
       - name: Build Dual-Channel Binaries (Windows)
         if: matrix.target.os == 'windows'
         shell: pwsh
@@ -166,6 +204,7 @@ jobs:
           Write-Output "Building stable (SQLite) and beta (Redb+SQLite) $binaryName for target ${{ matrix.target.rust }}..."
 
           $env:RUSTFLAGS = "-C strip=symbols -C link-args=/STACK:0x1000000"
+          Remove-Item -Force -ErrorAction SilentlyContinue "target-stable\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe", "target-beta\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe"
           cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
           if ($LASTEXITCODE -ne 0) { throw "stable cargo build failed with exit code $LASTEXITCODE" }
           cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
@@ -223,6 +262,9 @@ jobs:
             # The upload loop reads "<file>.sha256" per file; give the .exe its
             # own (byte-identical) sidecar so both binaries resolve digests.
             Set-Content -NoNewline -Path "$OutDir\$OutName.exe.sha256" -Value $exeHash
+            # The trusted upload job requires BOTH sidecars on every payload
+            # file, so the .exe copy carries its own byte size too.
+            Set-Content -NoNewline -Path "$OutDir\$OutName.exe.size" -Value ((Get-Item "$OutDir\$OutName.exe").Length)
             Set-Content -NoNewline -Path "$OutDir\$OutName.size" -Value ((Get-Item "$OutDir\$OutName").Length)
             Write-Output "Built $OutDir\$OutName"
           }
@@ -230,8 +272,119 @@ jobs:
           Stage-WindowsBinary -SourceBinary "target-stable\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe" -OutDir "build-stable" -OutName $binaryName
           Stage-WindowsBinary -SourceBinary "target-beta\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe" -OutDir "build-beta" -OutName $binaryName
 
-      - name: Upload dual-channel release objects via the credential broker (Unix)
-        if: matrix.target.os != 'windows'
+      # Per-leg release candidates: the stable and beta channel objects with
+      # their `.sha256` / `.size` sidecars (on Windows also the byte-identical
+      # `.exe` copy and its sidecar). The trusted upload job re-verifies every
+      # file before anything is published, so these artifacts are the only
+      # hand-off between the build identity and the upload identity.
+      - name: Upload stable release candidate artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: release-candidate-stable-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: build-stable
+          if-no-files-found: error
+
+      - name: Upload beta release candidate artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: release-candidate-beta-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: build-beta
+          if-no-files-found: error
+
+  # GC-14 / SQR-470 ER-05 (P1-06 / P1-05): the trusted upload job. It is the only
+  # job that mints the release OIDC token and runs in a per-leg release
+  # environment. It never checks out source, never compiles and never runs the
+  # test suite: it downloads the per-leg release-candidate artifacts produced
+  # by `build-candidates`, re-verifies every payload file independently (sha256
+  # and exact byte size against the sidecars, non-empty; on Windows the `.exe`
+  # and the suffixless object must be byte-identical) and only then uploads
+  # through the credential broker. All four legs upload from Linux, so one
+  # bash loop covers every platform.
+  build-and-upload:
+    name: build-and-upload (${{ matrix.component }}, ${{ matrix.target.rust }}, ${{ matrix.target.os }}, ${{ matrix.target.arch }}, ${{ matrix.target.runner }})
+    needs: [windows-regression-test, build-candidates]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # only to obtain short-term upload URLs from the broker
+    # Per-leg environments: the broker derives the write scope from this
+    # claim, so each leg can only presign its OWN platform's objects.
+    environment: release-artifacts-${{ matrix.target.os }}-${{ matrix.target.arch }}
+    strategy:
+      fail-fast: true # if it is set to true, then one job failed the other jobs will be cancelled  together.
+      matrix:
+        component: [libra]
+        target:
+          - { rust: x86_64-unknown-linux-gnu, os: linux, arch: amd64, runner: ubuntu-latest }
+          - { rust: aarch64-unknown-linux-gnu, os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { rust: aarch64-apple-darwin, os: darwin, arch: arm64, runner: macos-latest }
+          - { rust: x86_64-pc-windows-msvc, os: windows, arch: amd64, runner: windows-latest, toolchain: nightly }
+
+    steps:
+      - name: Download stable release candidate
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-candidate-stable-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: build-stable
+
+      - name: Download beta release candidate
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-candidate-beta-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: build-beta
+
+      - name: Restore executable bits
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Artifacts do not carry the executable bit; the Unix binaries need
+          # it back (the Windows objects are uploaded as plain bytes, so the
+          # bit is harmless there).
+          find build-stable build-beta -type f ! -name '*.sha256' ! -name '*.size' -exec chmod +x {} +
+
+      - name: Verify release candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          verify_dir() {
+            local dir="$1"
+            local payloads f expected actual want got
+            [ -d "$dir" ] || fail "$dir is missing; the release-candidate artifact was not downloaded"
+            payloads="$(find "$dir" -maxdepth 1 -type f ! -name '*.sha256' ! -name '*.size' | sort)"
+            [ -n "$payloads" ] || fail "$dir holds no release object"
+            for f in $payloads; do
+              [ -s "$f" ] || fail "$f is empty"
+              [ -f "$f.sha256" ] || fail "$f.sha256 sidecar is missing"
+              [ -f "$f.size" ] || fail "$f.size sidecar is missing"
+              expected="$(tr -d '[:space:]' < "$f.sha256")"
+              [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "$f.sha256 is not a sha256 digest"
+              actual="$(sha256sum "$f" | awk '{print $1}')"
+              [ "$actual" = "$expected" ] || fail "$f sha256 $actual != sidecar $expected"
+              want="$(tr -d '[:space:]' < "$f.size")"
+              [[ "$want" =~ ^[0-9]+$ ]] || fail "$f.size is not a byte size"
+              got="$(wc -c < "$f" | tr -d '[:space:]')"
+              [ "$got" = "$want" ] || fail "$f size $got != sidecar $want"
+              echo "verified $f ($got bytes, sha256 $actual)"
+            done
+          }
+          verify_dir build-stable
+          verify_dir build-beta
+
+      - name: Verify Windows suffixless object
+        if: matrix.target.os == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in build-stable build-beta; do
+            cmp "$dir/libra-windows-amd64" "$dir/libra-windows-amd64.exe" \
+              || { echo "::error::$dir: libra-windows-amd64 and libra-windows-amd64.exe are not byte-identical"; exit 1; }
+            cmp "$dir/libra-windows-amd64.sha256" "$dir/libra-windows-amd64.exe.sha256" \
+              || { echo "::error::$dir: the .exe sha256 sidecar differs from the suffixless digest"; exit 1; }
+          done
+          echo "verified suffixless Windows objects"
+
+      - name: Upload dual-channel release objects via the credential broker
         shell: bash
         env:
           GITHUB_REF_NAME: ${{ github.ref_name }}
@@ -314,7 +467,6 @@ jobs:
           upload_channel_dir "beta" "build-beta" "libra/releases/beta/${GITHUB_REF_NAME}"
 
       - name: Upload stable release sha256 artifact
-        if: matrix.target.os != 'windows'
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: homebrew-sha256-${{ matrix.target.os }}-${{ matrix.target.arch }}
@@ -324,7 +476,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload beta release sha256 artifact
-        if: matrix.target.os != 'windows'
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: beta-sha256-${{ matrix.target.os }}-${{ matrix.target.arch }}
@@ -332,103 +483,6 @@ jobs:
             build-beta/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.sha256
             build-beta/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.size
           if-no-files-found: error
-
-      - name: Upload Windows stable release sha256 artifact
-        if: matrix.target.os == 'windows'
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: homebrew-sha256-windows-amd64
-          path: |
-            build-stable/libra-windows-amd64.sha256
-            build-stable/libra-windows-amd64.size
-          if-no-files-found: error
-
-      - name: Upload Windows beta release sha256 artifact
-        if: matrix.target.os == 'windows'
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: beta-sha256-windows-amd64
-          path: |
-            build-beta/libra-windows-amd64.sha256
-            build-beta/libra-windows-amd64.size
-          if-no-files-found: error
-
-      - name: Upload dual-channel release objects via the credential broker (Windows)
-        if: matrix.target.os == 'windows'
-        shell: pwsh
-        env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          function Upload-ChannelDir {
-            param([string]$Channel, [string]$BuildDir, [string]$KeyPrefix)
-            $objects = @()
-            foreach ($f in Get-ChildItem $BuildDir -File) {
-              if ($f.Name.EndsWith(".size")) { continue }
-              if ($f.Name.EndsWith(".sha256")) {
-                $sha = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
-              } else {
-                $sha = (Get-Content -Raw "$($f.FullName).sha256").Trim()
-              }
-              $objects += @{ object_key = "$KeyPrefix/$($f.Name)"; sha256 = $sha; size = $f.Length }
-            }
-            $body = @{
-              channel = $Channel
-              tag = $env:GITHUB_REF_NAME
-              run_id = "$($env:GITHUB_RUN_ID)"
-              run_attempt = "$($env:GITHUB_RUN_ATTEMPT)"
-              workflow_sha = $env:GITHUB_WORKFLOW_SHA
-              commit_sha = $env:GITHUB_SHA
-              objects = $objects
-            } | ConvertTo-Json -Depth 5
-
-            # OIDC mint + credential exchange, retried on 5xx with a FRESH token
-            # per attempt (a jti is one-time; reusing one would replay-401).
-            $response = $null
-            for ($attempt = 1; $attempt -le 3; $attempt++) {
-              $oidc = Invoke-RestMethod -Uri "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=libra-release-upload" `
-                -Headers @{ Authorization = "Bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" }
-              if (-not $oidc.value) { throw "no OIDC token" }
-              try {
-                $response = Invoke-RestMethod -Method Post `
-                  -Uri "$($env:LIBRA_RELEASE_API_BASE)/api/internal/release/upload-credential" `
-                  -Headers @{ Authorization = "Bearer $($oidc.value)"; "Content-Type" = "application/json" } `
-                  -Body $body
-                break
-              } catch {
-                $status = $null
-                if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
-                if ($status -ge 500 -or $null -eq $status) {
-                  Write-Warning "credential broker ($Channel) returned HTTP $status (attempt $attempt/3)"
-                  if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 15); continue }
-                }
-                throw
-              }
-            }
-            if ($null -eq $response) { throw "credential broker ($Channel) unavailable after 3 attempts" }
-
-            foreach ($entry in $response.objects) {
-              $file = Join-Path $BuildDir (Split-Path $entry.object_key -Leaf)
-              $headers = @{
-                "If-None-Match" = "*"
-                "x-amz-checksum-sha256" = $entry.headers."x-amz-checksum-sha256"
-              }
-              try {
-                Invoke-WebRequest -Method Put -Uri $entry.url -InFile $file -Headers $headers -UseBasicParsing | Out-Null
-              } catch {
-                $status = $null
-                if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
-                if ($status -eq 412) {
-                  throw "object $($entry.object_key) already exists (immutable release prefix); publish a NEW tag instead of re-running"
-                }
-                throw "upload of $($entry.object_key) failed: $($_.Exception.Message)"
-              }
-              Write-Output "uploaded $($entry.object_key)"
-            }
-          }
-
-          Upload-ChannelDir -Channel "stable" -BuildDir "build-stable" -KeyPrefix "libra/releases/$($env:GITHUB_REF_NAME)"
-          Upload-ChannelDir -Channel "beta" -BuildDir "build-beta" -KeyPrefix "libra/releases/beta/$($env:GITHUB_REF_NAME)"
 
   upload-install-scripts:
     needs: build-and-upload

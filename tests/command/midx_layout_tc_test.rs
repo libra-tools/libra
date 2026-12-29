@@ -278,7 +278,19 @@ fn run_libra_midx_layout_adapter(
         ));
     }
 
-    let version_out = run_bin(&canonical_bin, &["--version"], &std::env::temp_dir())?;
+    let probe = super::gc14::Gc14TestEnv::new().map_err(|err| format!("version probe: {err}"))?;
+    let mut version = Command::new(&canonical_bin);
+    probe.apply_isolated_env(&mut version);
+    let version_out = version
+        .current_dir(&probe.probe_cwd)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to run '{}' --version: {err}",
+                canonical_bin.display()
+            )
+        })?;
     require_ok(&version_out, "libra --version")?;
     let version_str = String::from_utf8_lossy(&version_out.stdout);
     if !version_str.to_ascii_lowercase().contains("libra") {

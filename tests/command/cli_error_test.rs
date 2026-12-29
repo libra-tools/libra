@@ -102,17 +102,13 @@ fn version_output_is_not_treated_as_an_error() {
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some(expected_first.as_str()));
     let channel_line = lines.next().expect("--version should report channel line");
-    if cfg!(feature = "storage-redb") {
-        assert!(
-            channel_line.contains("beta") && channel_line.contains("redb"),
-            "expected beta/redb channel line, got: {channel_line}"
-        );
-    } else {
-        assert!(
-            channel_line.contains("stable") && channel_line.contains("sqlite"),
-            "expected stable/sqlite channel line, got: {channel_line}"
-        );
-    }
+    let expected_channel = libra::storage::StorageBackendKind::compiled_release_channel();
+    let expected_default = libra::storage::StorageBackendKind::compiled_default().as_str();
+    assert_eq!(
+        channel_line,
+        format!("channel: {expected_channel} (default storage: {expected_default})"),
+        "expected {expected_channel}/{expected_default} channel line, got: {channel_line}"
+    );
     assert!(lines.next().is_none(), "unexpected extra lines: {stdout}");
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }

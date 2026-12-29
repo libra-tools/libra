@@ -2592,6 +2592,7 @@ async fn test_log_abbrev_params() {
     // Helper function to run log command and get the output
     let run_log_command = |args: &[&str]| -> String {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(temp_path.path()))
             .arg("log")
             .args(args)
             .output()
@@ -2885,6 +2886,7 @@ async fn test_log_stat_and_graph_combined() {
 
 fn run_log_cmd(args: &[&str], cwd: &std::path::Path) -> (std::process::ExitStatus, String, String) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(cwd))
         .current_dir(cwd)
         .arg("log")
         .args(args)
@@ -2901,6 +2903,7 @@ fn run_libra_cmd(
     cwd: &std::path::Path,
 ) -> (std::process::ExitStatus, String, String) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(cwd))
         .current_dir(cwd)
         .args(args)
         .output()
@@ -8690,6 +8693,7 @@ fn tty_output_no_stray_escape_sequences() {
     if script_available {
         let binary = env!("CARGO_BIN_EXE_libra");
         let pty = std::process::Command::new("script")
+            .env("HOME", crate::command::test_home_dir(&repo))
             .arg("-qec")
             .arg(format!(
                 "{binary} log --no-pager --color=always --decorate=short"

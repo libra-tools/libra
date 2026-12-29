@@ -9,18 +9,15 @@
 
 #![cfg(unix)]
 
-use std::{fs, path::Path, process::Command};
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
+use std::{fs, path::Path};
 
 use tempfile::tempdir;
 
-fn libra_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
 fn run(args: &[&str], dir: &Path) -> std::process::Output {
-    Command::new(libra_bin())
-        .args(args)
-        .current_dir(dir)
+    gc14::repo_command(dir, args)
         .output()
         .expect("failed to spawn libra binary")
 }

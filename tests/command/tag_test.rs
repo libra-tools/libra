@@ -1829,6 +1829,7 @@ fn tag_column_lays_out_in_column_major_order() {
     //   v1  v3
     //   v2  v4
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("COLUMNS", "10")
         .args(["tag", "--column=always"])
@@ -1851,6 +1852,7 @@ fn tag_column_lays_out_in_column_major_order() {
     //   v1  v2
     //   v3  v4
     let row = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("COLUMNS", "10")
         .args(["tag", "--column=always,row"])
@@ -1865,6 +1867,7 @@ fn tag_column_lays_out_in_column_major_order() {
 
     // `never` falls back to one tag per line.
     let never = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("COLUMNS", "8")
         .args(["tag", "--column=never"])
@@ -2212,6 +2215,7 @@ fn test_tag_annotate_flag_matrix() {
 /// and return the output lines.
 fn tag_column_lines(p: &std::path::Path, spec: &str, columns: &str) -> Vec<String> {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("COLUMNS", columns)
         .args(["tag", "-l", "--sort=refname", &format!("--column={spec}")])

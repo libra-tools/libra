@@ -8627,6 +8627,7 @@ fn non_utf8_arguments_do_not_abort_the_process() {
     let mut find = OsString::from("--find-renames=");
     find.push(&bad);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(repo.path()))
         .arg("status")
         .arg(&find)
         .arg("--find-renames=80")
@@ -8646,6 +8647,7 @@ fn non_utf8_arguments_do_not_abort_the_process() {
 
     // The same value as the WINNER is a clean usage error, not a panic.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(repo.path()))
         .arg("status")
         .arg("--find-renames=80")
         .arg(&find)
@@ -8664,6 +8666,7 @@ fn non_utf8_arguments_do_not_abort_the_process() {
     // type to keep source compatibility. What matters is that the refusal is
     // a clean usage error and NOT a panic, which is what it used to be.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(repo.path()))
         .arg("status")
         .arg("--porcelain")
         .arg("--")

@@ -119,6 +119,7 @@ release() {
   gh run watch "$RID" -R libra-tools/libra --exit-status || true
   gh run view "$RID" -R libra-tools/libra \
     --json status,conclusion,jobs,event,headBranch,headSha >/tmp/issue-vg/vg09/run.json
+  local tap_exception=false
   jq -e --arg v "$V" --arg sha "$SHA" \
     '.status=="completed" and .conclusion=="success" and .event=="push" and .headBranch==("v"+$v) and .headSha==$sha' \
     /tmp/issue-vg/vg09/run.json >/dev/null || {
@@ -138,9 +139,10 @@ release() {
           if [ "${LIBRA_ALLOW_TAP_ONLY_FAILURE:-0}" != "1" ]; then
             fail "a Homebrew-only failure still fails the run; inspect the tap token, then re-run with LIBRA_ALLOW_TAP_ONLY_FAILURE=1 to accept it (the CDN gate still verifies the published artifacts)"
           fi
+          tap_exception=true
           echo "  accepted: Homebrew-only failure (LIBRA_ALLOW_TAP_ONLY_FAILURE=1)" >&2
           jq -e --arg v "$V" --arg sha "$SHA" \
-            '.status=="completed" and .event=="push" and .headBranch==("v"+$v) and .headSha==$sha' \
+            '.status=="completed" and .conclusion=="failure" and .event=="push" and .headBranch==("v"+$v) and .headSha==$sha' \
             /tmp/issue-vg/vg09/run.json >/dev/null || fail "run fields mismatch beyond conclusion"
           ;;
         *)
@@ -148,13 +150,35 @@ release() {
           ;;
       esac
     }
-  # The documented eight-job set: four platform builds plus the four
-  # release-side jobs. A renamed, dropped or extra job fails this gate, so a
-  # silently skipped platform cannot ship as a green release.
-  local EXPECTED_JOBS='["build-and-upload (libra, aarch64-apple-darwin, darwin, arm64, macos-latest)","build-and-upload (libra, aarch64-unknown-linux-gnu, linux, arm64, ubuntu-24.04-arm)","build-and-upload (libra, x86_64-pc-windows-msvc, windows, amd64, windows-latest)","build-and-upload (libra, x86_64-unknown-linux-gnu, linux, amd64, ubuntu-latest)","upload-install-scripts","update-homebrew-tap","verify-homebrew-formula","request-stable-manifest"]'
+  # The documented fourteen-job set (GC-14 / SQR-470 ER-05): the read-only
+  # Windows regression test, four unprivileged `build-candidates` legs (compile
+  # + release-candidate artifacts), four trusted `build-and-upload` legs
+  # (re-verify + upload, no compilation), plus the five release-side jobs. A
+  # renamed, dropped or extra job fails this gate, so a silently skipped
+  # platform cannot ship as a green release.
+  local EXPECTED_JOBS='[
+    "windows-regression-test",
+    "build-candidates (libra, aarch64-apple-darwin, darwin, arm64, macos-latest)",
+    "build-candidates (libra, aarch64-unknown-linux-gnu, linux, arm64, ubuntu-24.04-arm)",
+    "build-candidates (libra, x86_64-pc-windows-msvc, windows, amd64, windows-latest)",
+    "build-candidates (libra, x86_64-unknown-linux-gnu, linux, amd64, ubuntu-latest)",
+    "build-and-upload (libra, aarch64-apple-darwin, darwin, arm64, macos-latest)",
+    "build-and-upload (libra, aarch64-unknown-linux-gnu, linux, arm64, ubuntu-24.04-arm)",
+    "build-and-upload (libra, x86_64-pc-windows-msvc, windows, amd64, windows-latest)",
+    "build-and-upload (libra, x86_64-unknown-linux-gnu, linux, amd64, ubuntu-latest)",
+    "upload-install-scripts",
+    "update-homebrew-tap",
+    "verify-homebrew-formula",
+    "request-stable-manifest",
+    "request-beta-manifest"
+  ]'
   jq -e --argjson exp "$EXPECTED_JOBS" \
     '[.jobs[].name] | sort == ($exp | sort)' /tmp/issue-vg/vg09/run.json >/dev/null \
-    || fail "release run job set mismatch (expected the eight documented jobs)"
+    || fail "release run job set mismatch (expected the 14 documented jobs, got $(jq -r '[.jobs[].name] | length' /tmp/issue-vg/vg09/run.json))"
+  jq -e --argjson tap "$tap_exception" \
+    'all(.jobs[]; .conclusion == "success" or
+      ($tap and (.name == "update-homebrew-tap" or .name == "verify-homebrew-formula")))' \
+    /tmp/issue-vg/vg09/run.json >/dev/null || fail "a mandatory release job did not succeed"
   jq -r '[.jobs[].name] | sort | .[]' /tmp/issue-vg/vg09/run.json >/tmp/issue-vg/vg09/jobs.txt
   bash "$CDN_GATE" "$tag" | tee /tmp/issue-vg/vg09/cdn.log
   # The release workflow's Homebrew job degrades to a warning (exit 0) when its

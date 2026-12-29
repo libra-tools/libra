@@ -764,6 +764,10 @@ fn next_reflog_id(wtx: &WriteTransaction) -> StorageResult<u64> {
         .ok_or_else(|| StorageBackendError::BackendInternal {
             detail: "reflog sequence counter overflow".to_string(),
         })?;
+    // Every writer shares this counter, but public readers identify rows by i64.
+    i64::try_from(next).map_err(|_| StorageBackendError::BackendInternal {
+        detail: "reflog id exceeds i64 capacity; preserve the repository and use a compatible Libra version".to_string(),
+    })?;
     let encoded = encode_versioned(GIT_SEQ_CODEC_VERSION, &GitSequenceValue { last_id: next })?;
     seq_table
         .insert(SEQ_KEY_REFLOG, encoded.as_slice())
@@ -9973,6 +9977,395 @@ impl RedbGitStore {
         match read_result {
             Ok(inner) => inner,
             Err(storage_err) => Err(RedbSymbolicResolveError::Storage(storage_err)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sqr443_tests {
+    use super::*;
+
+    #[test]
+    fn sqr443_writers_next_reflog_id_checks_before_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbGitStore::create(dir.path().join("git.redb")).unwrap();
+        let tx = store.begin_checked_write_tx().unwrap();
+        for last_id in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let bytes =
+                encode_versioned(GIT_SEQ_CODEC_VERSION, &GitSequenceValue { last_id }).unwrap();
+            tx.open_table(GIT_SEQ_TABLE)
+                .unwrap()
+                .insert(SEQ_KEY_REFLOG, bytes.as_slice())
+                .unwrap();
+            let err = next_reflog_id(&tx).unwrap_err();
+            assert_eq!(err.stable_code_str(), "LBR-IO-001");
+            let seq = tx.open_table(GIT_SEQ_TABLE).unwrap();
+            assert_eq!(
+                seq.get(SEQ_KEY_REFLOG).unwrap().unwrap().value(),
+                bytes.as_slice()
+            );
+        }
+    }
+
+    use crate::storage::git_store::UpdateRefLogMeta;
+
+    const MAX: u64 = i64::MAX as u64;
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        valid: Vec<u64>,
+        invalid: Vec<u64>,
+        v1_bytes: Vec<u8>,
+        row: ReflogWrite,
+    }
+
+    fn fixture() -> Fixture {
+        serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/sqr443_reflog.json"
+        ))
+        .unwrap()
+    }
+
+    fn seed_counter(tx: &WriteTransaction, last_id: u64) {
+        let bytes = encode_versioned(GIT_SEQ_CODEC_VERSION, &GitSequenceValue { last_id }).unwrap();
+        tx.open_table(GIT_SEQ_TABLE)
+            .unwrap()
+            .insert(SEQ_KEY_REFLOG, bytes.as_slice())
+            .unwrap();
+    }
+
+    fn counter(store: &RedbGitStore) -> u64 {
+        let tx = store.begin_checked_read_tx().unwrap();
+        let seq = tx.open_table(GIT_SEQ_TABLE).unwrap();
+        decode_seq_value(seq.get(SEQ_KEY_REFLOG).unwrap().unwrap().value()).unwrap()
+    }
+
+    // Snapshot raw keys and values, including secondary entries and per-ref generations.
+    fn snapshot(store: &RedbGitStore) -> Vec<Vec<Vec<u8>>> {
+        let tx = store.begin_checked_read_tx().unwrap();
+        macro_rules! rows {
+            ($table:expr) => {
+                tx.open_table($table)
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .map(|item| {
+                        let (k, v) = item.unwrap();
+                        postcard::to_stdvec(&(k.value(), v.value())).unwrap()
+                    })
+                    .collect()
+            };
+        }
+        vec![
+            rows!(REFERENCE_TABLE),
+            rows!(REFLOG_TABLE),
+            rows!(REFLOG_BY_REF_INDEX),
+            rows!(GIT_SEQ_TABLE),
+        ]
+    }
+
+    async fn create_branch(store: &RedbGitStore, name: &str) -> StorageResult<()> {
+        let mut row = fixture().row;
+        row.ref_name = format!("refs/heads/{name}");
+        let key = RefKey::LocalBranch { name: name.into() };
+        let target = RefTarget::Direct(row.new_oid.clone());
+        let result = store
+            .update_ref_cas(&key, None, Some(&target), &[row])
+            .await?;
+        assert!(matches!(result, RefCasOutcome::Applied { .. }));
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Writer {
+        Cas,
+        Rename,
+        Batch,
+        Attached,
+        Detached,
+    }
+
+    async fn write(store: &RedbGitStore, writer: Writer) -> StorageResult<()> {
+        let reflog_meta = UpdateRefLogMeta {
+            committer_name: Some("Test".into()),
+            committer_email: Some("t@example.org".into()),
+            timestamp: 43,
+            action: "update-ref".into(),
+            message: "advance".into(),
+        };
+        match writer {
+            Writer::Cas => create_branch(store, "next").await?,
+            Writer::Rename => {
+                let outcome = store
+                    .rename_local_branch_atomic(&RenameBranchRequest {
+                        old_name: "main".into(),
+                        new_name: "next".into(),
+                        force: false,
+                        current_worktree_id: None,
+                        append_reflog: fixture().row,
+                    })
+                    .await?;
+                assert!(
+                    matches!(outcome, RenameBranchOutcome::Applied { .. }),
+                    "{outcome:?}"
+                );
+            }
+            Writer::Batch => {
+                let outcome = store
+                    .apply_update_ref_batch_atomic(&UpdateRefBatchRequest {
+                        worktree_id: None,
+                        hash_kind: HashKind::Sha1,
+                        reflog_meta,
+                        commands: ["first", "second"]
+                            .into_iter()
+                            .map(|name| UpdateRefBatchCommand {
+                                target: UpdateRefBatchTarget::LocalBranch { name: name.into() },
+                                op: UpdateRefBatchOp::Create {
+                                    new_oid: "b".repeat(40),
+                                },
+                                no_deref: false,
+                            })
+                            .collect(),
+                        notes_sync: vec![],
+                    })
+                    .await?;
+                assert!(
+                    matches!(outcome, UpdateRefBatchOutcome::Applied(_)),
+                    "{outcome:?}"
+                );
+            }
+            Writer::Attached | Writer::Detached => {
+                let outcome = store
+                    .publish_commit_fenced_atomic(&FencedCommitRequest {
+                        worktree_id: None,
+                        hash_kind: HashKind::Sha1,
+                        reflog_meta,
+                        expected_head_ref: Some(if matches!(writer, Writer::Attached) {
+                            FencedExpectedHeadRef::Branch("main".into())
+                        } else {
+                            FencedExpectedHeadRef::Detached
+                        }),
+                        expected_parent: Some(FencedExpectedParent::Commit("a".repeat(40))),
+                        commit_id: "b".repeat(40),
+                    })
+                    .await?;
+                assert!(
+                    matches!(outcome, FencedCommitOutcome::Applied { .. }),
+                    "{outcome:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepared(path: &Path, writer: Writer, last: u64) -> RedbGitStore {
+        let store = RedbGitStore::create(path).unwrap();
+        create_branch(&store, "main").await.unwrap();
+        let head = if matches!(writer, Writer::Detached) {
+            RefTarget::Direct("a".repeat(40))
+        } else {
+            RefTarget::Symbolic("main".into())
+        };
+        let result = store
+            .update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                None,
+                Some(&head),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RefCasOutcome::Applied { .. }));
+        let tx = store.begin_checked_write_tx().unwrap();
+        // Atomic update-ref enforces branch policies against the repository metadata tables.
+        crate::storage::redb::config_store::initialize_config_tables(&tx, DatabaseRole::Repository)
+            .unwrap();
+        crate::storage::git_state_store::redb::initialize_rb05_state_tables(&tx).unwrap();
+        crate::storage::git_state_store::redb::initialize_rb05b_state_tables(&tx).unwrap();
+        seed_counter(&tx, last);
+        tx.commit().unwrap();
+        drop(store);
+        RedbGitStore::open_read_write(path).unwrap()
+    }
+
+    fn assert_exhausted(error: StorageBackendError) {
+        assert_eq!(error.stable_code_str(), "LBR-IO-001");
+        assert!(
+            error.to_string().contains("reflog id exceeds i64 capacity"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr443_writers_ceiling_for_each_allocation_path() {
+        use Writer::*;
+        for (writer, needed) in [
+            (Cas, 1),
+            (Rename, 2),
+            (Batch, 2),
+            (Attached, 2),
+            (Detached, 1),
+        ] {
+            for free in 0..=needed {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("git.redb");
+                let store = prepared(&path, writer, MAX - free).await;
+                let before = snapshot(&store);
+                let result = write(&store, writer).await;
+                drop(store);
+                let reopened = RedbGitStore::open_read_only(&path).unwrap();
+                if free == needed {
+                    result.unwrap();
+                    assert_eq!(counter(&reopened), MAX);
+                    let logs = reopened.list_all_reflogs().await.unwrap();
+                    assert_eq!(
+                        logs.iter()
+                            .filter(|row| row.id > i64::MAX - needed as i64)
+                            .count(),
+                        needed as usize
+                    );
+                } else {
+                    assert_exhausted(result.unwrap_err());
+                    assert_eq!(snapshot(&reopened), before, "{writer:?}, {free} slots");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr443_atomic_last_id_and_rollback_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git.redb");
+        let store = prepared(&path, Writer::Cas, MAX - 1).await;
+        create_branch(&store, "last").await.unwrap();
+        assert_eq!(counter(&store), MAX);
+        let before = snapshot(&store);
+        assert_exhausted(create_branch(&store, "overflow").await.unwrap_err());
+        assert_eq!(snapshot(&store), before);
+        drop(store);
+        let reopened = RedbGitStore::open_read_only(path).unwrap();
+        assert_eq!(snapshot(&reopened), before);
+        let logs = reopened
+            .list_reflog("refs/heads/last", None, None)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].id, i64::MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqr443_atomic_two_writers_share_last_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git.redb");
+        let store = prepared(&path, Writer::Cas, MAX - 1).await;
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let threads = ["left", "right"].map(|name| {
+            let store = store.clone();
+            let gate = gate.clone();
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                gate.wait();
+                (name, runtime.block_on(create_branch(&store, name)))
+            })
+        });
+        let results = threads.map(|thread| thread.join().unwrap());
+        assert_eq!(
+            results.iter().filter(|(_, result)| result.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        drop(store);
+        let reopened = RedbGitStore::open_read_only(path).unwrap();
+        assert_eq!(counter(&reopened), MAX);
+        for (name, result) in results {
+            let key = RefKey::LocalBranch { name: name.into() };
+            assert_eq!(
+                reopened.get_ref(&key).await.unwrap().is_some(),
+                result.is_ok()
+            );
+            let logs = reopened
+                .list_reflog(&format!("refs/heads/{name}"), None, None)
+                .await
+                .unwrap();
+            if let Err(error) = result {
+                assert_exhausted(error);
+                assert!(logs.is_empty());
+            } else {
+                assert_eq!(logs.len(), 1);
+                assert_eq!(logs[0].id, i64::MAX);
+            }
+        }
+    }
+
+    fn persist(path: &Path, fixture: &Fixture, ids: &[u64]) {
+        let store = RedbGitStore::create(path).unwrap();
+        let tx = store.begin_checked_write_tx().unwrap();
+        let marker = encode_versioned(GIT_REFLOG_INDEX_CODEC_VERSION, &ReflogIndexMarker).unwrap();
+        for &id in ids {
+            tx.open_table(REFLOG_TABLE)
+                .unwrap()
+                .insert(id, fixture.v1_bytes.as_slice())
+                .unwrap();
+            tx.open_table(REFLOG_BY_REF_INDEX)
+                .unwrap()
+                .insert((fixture.row.ref_name.as_str(), "", id), marker.as_slice())
+                .unwrap();
+        }
+        seed_counter(&tx, *ids.last().unwrap());
+        tx.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr443_read_frozen_v1_sparse_history() {
+        let fixture = fixture();
+        assert_eq!(fixture.valid, [0, 1, MAX]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git.redb");
+        persist(&path, &fixture, &fixture.valid);
+        let store = RedbGitStore::open_read_only(path).unwrap();
+        let expected: Vec<ReflogEntry> = fixture
+            .valid
+            .iter()
+            .rev()
+            .map(|&id| {
+                let mut row = serde_json::to_value(&fixture.row).unwrap();
+                row["id"] = id.into();
+                serde_json::from_value(row).unwrap()
+            })
+            .collect();
+        assert_eq!(store.list_all_reflogs().await.unwrap(), expected);
+        let name = &fixture.row.ref_name;
+        assert_eq!(store.list_reflog(name, None, None).await.unwrap(), expected);
+        assert_eq!(
+            store.reflog_fence_summary(name, None).await.unwrap(),
+            (3, expected.first().cloned())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr443_read_rejects_unrepresentable_ids() {
+        let fixture = fixture();
+        assert_eq!(fixture.invalid, [MAX + 1, u64::MAX]);
+        for &id in &fixture.invalid {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("git.redb");
+            persist(&path, &fixture, &[1, id]);
+            let store = RedbGitStore::open_read_only(path).unwrap();
+            let before = snapshot(&store);
+            let name = &fixture.row.ref_name;
+            for err in [
+                store.list_all_reflogs().await.unwrap_err(),
+                store.list_reflog(name, None, Some(1)).await.unwrap_err(),
+                store.reflog_fence_summary(name, None).await.unwrap_err(),
+            ] {
+                assert_eq!(err.stable_code_str(), "LBR-IO-001");
+                assert!(
+                    err.to_string()
+                        .contains("reflog sequence id exceeded i64::MAX"),
+                    "{err}"
+                );
+            }
+            assert_eq!(snapshot(&store), before);
         }
     }
 }

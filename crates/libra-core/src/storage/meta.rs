@@ -23,13 +23,11 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    internal::db::schema::DatabaseRole,
-    storage::{
-        codec::{decode_versioned, encode_versioned},
-        error::{StorageBackendError, StorageResult},
-        opener::{begin_write_bounded, begin_write_bounded_blocking},
-    },
+use crate::storage::{
+    DatabaseRole,
+    codec::{decode_versioned, encode_versioned},
+    error::{StorageBackendError, StorageResult},
+    opener::{begin_write_bounded, begin_write_bounded_blocking},
 };
 
 /// `redb` table storing the singleton `META_SCHEMA` ledger record for each database.
@@ -88,6 +86,10 @@ impl MetaSchemaRole {
             DatabaseRole::GlobalConfig => Ok(Self::GlobalConfig),
             DatabaseRole::SystemConfig => Ok(Self::SystemConfig),
             DatabaseRole::Capture => Ok(Self::Capture),
+            DatabaseRole::WorktreeConfig => Err(StorageBackendError::BackendInternal {
+                detail: "worktree configuration cannot own a redb file; use repository storage"
+                    .to_string(),
+            }),
             DatabaseRole::Derived => Err(StorageBackendError::BackendInternal {
                 detail:
                     "derived database role is forbidden from persistent redb storage (GC-RB-02)"
@@ -109,7 +111,23 @@ pub struct MetaSchemaRecord {
     pub min_reader_version: u32,
 }
 
+/// Recognized repository formats. Recognition alone never authorizes opening v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryMetaVersion {
+    V1,
+    V2,
+}
+
 impl MetaSchemaRecord {
+    /// Only exact repository pairs are assigned. Other roles have their own contracts.
+    pub const fn repository_version(&self) -> Option<RepositoryMetaVersion> {
+        match (self.role, self.format_version, self.min_reader_version) {
+            (MetaSchemaRole::Repository, 1, 1) => Some(RepositoryMetaVersion::V1),
+            (MetaSchemaRole::Repository, 2, 2) => Some(RepositoryMetaVersion::V2),
+            _ => None,
+        }
+    }
+
     /// Construct a fresh `META_SCHEMA` record for `role` at the current format version.
     pub fn current_for(role: DatabaseRole) -> StorageResult<Self> {
         Ok(Self {
@@ -158,10 +176,16 @@ pub fn validate_meta_schema(
         });
     }
 
-    if record.format_version == 0 || record.min_reader_version == 0 {
+    let supported = match record.role {
+        MetaSchemaRole::Repository => {
+            record.repository_version() == Some(RepositoryMetaVersion::V1)
+        }
+        _ => (record.format_version, record.min_reader_version) == (1, 1),
+    };
+    if !supported {
         return Err(StorageBackendError::BackendInternal {
             detail: format!(
-                "invalid {expected_role} META_SCHEMA record: format_version={} min_reader_version={}",
+                "invalid {expected_role} META_SCHEMA record: format_version={} min_reader_version={}; use a compatible Libra version",
                 record.format_version, record.min_reader_version
             ),
         });
@@ -297,13 +321,7 @@ pub fn write_migration_tombstone(
         return Ok(existing);
     }
 
-    if existing.min_reader_version > MAX_SUPPORTED_READER_VERSION {
-        return Err(StorageBackendError::SchemaTooNew {
-            role: expected_role,
-            found: existing.min_reader_version,
-            max_supported: MAX_SUPPORTED_READER_VERSION,
-        });
-    }
+    validate_meta_schema(&existing, expected_role)?;
 
     let tombstoned = MetaSchemaRecord {
         role: existing.role,
@@ -513,6 +531,76 @@ mod tests {
     const MULTIMAP_KV: MultimapTableDefinition<&str, &str> =
         MultimapTableDefinition::new("meta_test_multimap");
 
+    #[test]
+    fn sqr67_role_and_reader_matrix() {
+        use DatabaseRole::*;
+        type Case<'a> = (&'a str, u32, u32, Option<&'a str>, &'a str);
+        let cases: Vec<Case<'_>> =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/sqr67_roles.json"))
+                .unwrap();
+        let roles = [
+            Repository,
+            GlobalConfig,
+            SystemConfig,
+            Capture,
+            WorktreeConfig,
+            Derived,
+        ];
+        for role in roles {
+            let name = format!("{role:?}");
+            let mut pairs = std::collections::HashSet::new();
+            for &(label, format_version, min_reader_version, version, outcome) in &cases {
+                if label != name {
+                    continue;
+                }
+                assert!(pairs.insert((format_version, min_reader_version)));
+                let stored = match MetaSchemaRole::try_from_database_role(role) {
+                    Ok(stored) => stored,
+                    Err(StorageBackendError::BackendInternal { .. })
+                        if matches!(role, WorktreeConfig | Derived) =>
+                    {
+                        // These roles must also reject a real repository ledger.
+                        MetaSchemaRole::Repository
+                    }
+                    other => panic!("{other:?}"),
+                };
+                let record = MetaSchemaRecord {
+                    role: stored,
+                    format_version,
+                    min_reader_version,
+                };
+                if matches!(role, WorktreeConfig | Derived) {
+                    assert!(MetaSchemaRecord::current_for(role).is_err());
+                } else {
+                    let expected = version.map(|v| match v {
+                        "V1" => RepositoryMetaVersion::V1,
+                        "V2" => RepositoryMetaVersion::V2,
+                        _ => panic!("unknown version {v}"),
+                    });
+                    assert_eq!(record.repository_version(), expected, "{record:?}");
+                }
+                let actual = match validate_meta_schema(&record, role) {
+                    Ok(()) => "Ok",
+                    Err(StorageBackendError::RepositoryMigrated { role: r }) if r == role => {
+                        "RepositoryMigrated"
+                    }
+                    Err(StorageBackendError::SchemaTooNew {
+                        role: r,
+                        found,
+                        max_supported: 1,
+                    }) if r == role && found == min_reader_version => "SchemaTooNew",
+                    Err(StorageBackendError::BackendInternal { .. }) => "BackendInternal",
+                    other => panic!("{record:?}: {other:?}"),
+                };
+                assert_eq!(actual, outcome, "{label}: {record:?}");
+            }
+            assert!(pairs.contains(&(1, 1)) && pairs.contains(&(2, 2)));
+            if !matches!(role, WorktreeConfig | Derived) {
+                assert!(pairs.contains(&(2, u32::MAX)) && pairs.contains(&(2, 1)));
+            }
+        }
+    }
+
     fn seed_db_with_record(path: &std::path::Path, record: &MetaSchemaRecord) {
         let db = create_redb_writable(path, DatabaseRole::Repository, RedbRepairContext::Migrate)
             .expect("create test redb file");
@@ -530,6 +618,48 @@ mod tests {
                 .expect("insert META_SCHEMA record");
         }
         wtx.commit().expect("commit seed META_SCHEMA");
+    }
+
+    // Deliberately test-only until repository initialization supports v2.
+    fn promote_repository_v2(wtx: &WriteTransaction) -> StorageResult<()> {
+        let mut record = verify_meta_schema_write(wtx, DatabaseRole::Repository)?;
+        record.format_version = 2;
+        record.min_reader_version = 2;
+        let bytes = encode_versioned(META_SCHEMA_CODEC_VERSION, &record)?;
+        wtx.open_table(META_SCHEMA_TABLE)
+            .map_err(|err| map_table_error(err, "open META_SCHEMA for v2"))?
+            .insert(META_SCHEMA_SINGLETON_KEY, bytes.as_slice())
+            .map_err(|err| map_storage_error(err, "write repository v2"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqr67_promotion_is_atomic_and_checked_per_transaction() {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path().join("repo.redb")).unwrap();
+        let role = DatabaseRole::Repository;
+        let tx = db.begin_write().unwrap();
+        let original = init_meta_schema(&tx, role).unwrap();
+        tx.commit().unwrap();
+        let tx = db.begin_write().unwrap();
+        promote_repository_v2(&tx).unwrap();
+        tx.abort().unwrap();
+        let snapshot = begin_checked_read(&db, role).unwrap();
+        assert_eq!(verify_meta_schema_read(&snapshot, role).unwrap(), original);
+        let tx = db.begin_write().unwrap();
+        promote_repository_v2(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(verify_meta_schema_read(&snapshot, role).unwrap(), original);
+        assert!(matches!(
+            begin_checked_read(&db, role),
+            Err(StorageBackendError::SchemaTooNew { found: 2, .. })
+        ));
+        let tx = db.begin_write().unwrap();
+        assert!(matches!(
+            verify_meta_schema_write(&tx, role),
+            Err(StorageBackendError::SchemaTooNew { found: 2, .. })
+        ));
+        assert!(write_migration_tombstone(&tx, role).is_err());
     }
 
     #[test]
@@ -720,8 +850,8 @@ mod tests {
             let p = dir.path().join(name);
             let future_record = MetaSchemaRecord {
                 role: MetaSchemaRole::try_from_database_role(role).expect("persistent role"),
-                format_version: MAX_SUPPORTED_READER_VERSION + 1,
-                min_reader_version: MAX_SUPPORTED_READER_VERSION + 1,
+                format_version: 4,
+                min_reader_version: 4,
             };
             seed_db_with_record(&p, &future_record);
 
@@ -735,7 +865,7 @@ mod tests {
                     found,
                     max_supported,
                 } if r == role
-                    && found == MAX_SUPPORTED_READER_VERSION + 1
+                    && found == 4
                     && max_supported == MAX_SUPPORTED_READER_VERSION
             ));
             assert_eq!(ro_err.stable_code_str(), expected_code);

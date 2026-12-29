@@ -665,6 +665,7 @@ impl SmokeAgent {
     /// Run the pinned libra binary inside the smoke repo.
     fn libra(&self, args: &[&str]) -> std::process::Output {
         let mut cmd = Command::new(&self.libra_bin);
+        cmd.env("HOME", &self.root);
         cmd.args(args)
             .current_dir(&self.repo)
             .stdin(Stdio::null())

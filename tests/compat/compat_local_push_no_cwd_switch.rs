@@ -2,17 +2,13 @@
 //! working directory. The target is opened by path (path-addressed storage), so
 //! pushing from any cwd leaves cwd untouched.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
-fn libra(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_libra"))
-        .current_dir(cwd)
-        .args(args)
-        .env("HOME", cwd.join(".h"))
-        .env("XDG_CONFIG_HOME", cwd.join(".h/.config"))
-        .env("LIBRA_TEST", "1")
-        .output()
-        .expect("spawn libra")
+use std::process::Output;
+
+fn libra(cwd: &std::path::Path, args: &[&str]) -> Output {
+    gc14::repo_command(cwd, args).output().expect("spawn libra")
 }
 
 #[test]

@@ -24,23 +24,10 @@
 //!   they MUST NOT appear. If a future change adds them, this guard flips red
 //!   and forces a `COMPATIBILITY.md` update in the same PR.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
-fn libra_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(libra_bin())
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/tmp")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .output()
-        .expect("failed to spawn libra binary")
-}
+use gc14::run_probe as run;
 
 #[test]
 fn pull_help_exposes_ff_only_and_rebase() {

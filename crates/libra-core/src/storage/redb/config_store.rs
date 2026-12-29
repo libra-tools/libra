@@ -554,6 +554,7 @@ mod windows_create {
                 DatabaseRole::Repository
                 | DatabaseRole::GlobalConfig
                 | DatabaseRole::Capture
+                | DatabaseRole::WorktreeConfig
                 | DatabaseRole::Derived => format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)"),
             };
             let wide_sddl: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();

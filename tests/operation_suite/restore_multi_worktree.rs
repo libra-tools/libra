@@ -27,6 +27,8 @@ use libra::{
 };
 use tempfile::tempdir;
 
+use crate::gc14;
+
 static CLI_REPOSITORY_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 async fn lock_cli_repository_tests() -> tokio::sync::MutexGuard<'static, ()> {
@@ -528,6 +530,7 @@ async fn reconcile_conflict_exits_non_zero_with_stable_code() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -620,6 +623,7 @@ async fn reconcile_conflict_exits_non_zero_with_stable_code() {
     drop(store);
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["op", "reconcile", "--json"])
         .current_dir(repository.path())
@@ -659,6 +663,7 @@ async fn reconcile_nothing_to_do_on_single_head() {
     libra::utils::test::setup_with_new_libra_in(repository.path()).await;
     fs::write(repository.path().join("a.txt"), "one\n").expect("file");
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["add", "a.txt"])
         .current_dir(repository.path())
@@ -666,6 +671,7 @@ async fn reconcile_nothing_to_do_on_single_head() {
         .expect("add");
     assert!(output.status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["commit", "-m", "first", "--no-verify"])
         .current_dir(repository.path())
@@ -697,6 +703,7 @@ async fn restore_is_available_after_reconcile_converges() {
         &["commit", "-m", "first", "--no-verify"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repository.path()))
             .env("LIBRA_SKIP_WEB_BUILD", "1")
             .args(args)
             .current_dir(repository.path())
@@ -781,6 +788,7 @@ async fn restore_is_available_after_reconcile_converges() {
 
     // While the head set is forked, the transition refuses to guess.
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["op", "undo", "reconcile-a", "--dry-run", "--force"])
         .current_dir(repository.path())
@@ -798,6 +806,7 @@ async fn restore_is_available_after_reconcile_converges() {
 
     // Reconcile converges the head set.
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["op", "reconcile", "--json"])
         .current_dir(repository.path())
@@ -818,6 +827,7 @@ async fn restore_is_available_after_reconcile_converges() {
 
     // A dry-run undo of the converged head is available again.
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repository.path()))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
         .args(["op", "undo", &heads[0], "--dry-run", "--force"])
         .current_dir(repository.path())

@@ -14,6 +14,9 @@ const _: () = assert!(
     "Enabling `storage-redb` must implicitly enable `storage-queue`."
 );
 
+#[cfg(all(feature = "redb-default", not(feature = "storage-redb")))]
+compile_error!("redb-default requires storage-redb");
+
 pub mod backend;
 pub mod capture_store;
 #[cfg(any(feature = "storage-redb", feature = "storage-queue"))]
@@ -33,6 +36,7 @@ pub mod opener;
 pub mod queue;
 #[cfg(feature = "storage-redb")]
 pub mod redb;
+pub mod role;
 pub mod runtime;
 #[cfg(feature = "storage-sqlite")]
 pub mod sqlite;
@@ -225,6 +229,7 @@ pub use queue::{
 pub use queue::{CAPTURE_SPOOL_TOMBSTONE_MODE, QUEUE_DIR_MODE, QUEUE_FILE_MODE};
 #[cfg(feature = "storage-redb")]
 pub use redb::RedbConfigStore;
+pub use role::DatabaseRole;
 #[cfg(feature = "storage-sqlite")]
 pub use sqlite::SqliteConfigStore;
 

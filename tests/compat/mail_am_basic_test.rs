@@ -1,5 +1,8 @@
 //! Minimal mail-patch sequencer contracts for plan-20260708 P2-01.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -649,7 +652,8 @@ fn mail_replay_is_hash_kind_neutral_in_sha256_repo() {
 #[test]
 fn json_output_and_help_expose_the_minimal_surface() {
     let fixture = CliFixture::new();
-    let help = fixture.success(&fixture.root, &["am", "--help"]);
+    let help = gc14::run_probe(&["am", "--help"]);
+    assert!(help.status.success(), "{help:?}");
     let help = String::from_utf8_lossy(&help.stdout);
     for expected in ["--continue", "--skip", "--abort", "EXAMPLES:"] {
         assert!(

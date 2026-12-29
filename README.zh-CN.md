@@ -54,13 +54,13 @@ reasoning typed turn，普通 v1 字节保持不变。中断的旧动作先结�
 ### 安装
 
 ```bash
-# macOS（Apple Silicon）/ Linux（amd64、arm64，推荐；默认 stable / SQLite）
-# Intel macOS 无预编译二进制，请按下方步骤从源码构建。
+# macOS（Apple Silicon）/ Linux（amd64、arm64，推荐；默认发布通道 stable，默认存储后端 SQLite）
+# Intel macOS 无预编译二进制，请按下方源码构建说明编译。
 # 安装器先验证 Ed25519 签名的 release manifest 及二进制 sha256/size 再安装；
 # 信任模型见 docs/installation.zh-CN.md。
 curl -fsSL https://download.libra.tools/install.sh | sh
 
-# Beta 通道（默认 Redb 存储引擎；无条件强制 Ed25519 验签，不回退未验签路径，并自动持久化 upgrade.channel=beta）
+# Beta 通道（同时编入 SQLite 与 Redb 双后端，新建仓库默认 Redb；强制 Ed25519 验签，绝不回退未验签路径，并持久化 upgrade.channel=beta）
 curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
 # 或通过环境变量：curl -fsSL https://download.libra.tools/install.sh | LIBRA_CHANNEL=beta sh
 
@@ -69,26 +69,121 @@ curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
 # & ([scriptblock]::Create((irm https://download.libra.tools/install.ps1))) -Channel beta
 # 或通过环境变量：$env:LIBRA_CHANNEL="beta"; irm https://download.libra.tools/install.ps1 | iex
 
-# 跨通道切换（降级目标须显式加 --allow-downgrade；从 beta 切回 stable 后已有 Redb 仓库请运行 libra-migrate --to sqlite）
+# 跨通道切换（只改变更新通道，不会自动转换既有仓库的物理后端；降级目标须显式加 --allow-downgrade）
 # libra upgrade --channel beta
 # libra upgrade --channel stable
 
 # Homebrew（macOS / Linux，追踪 stable / SQLite）
 brew install libra-tools/libra/libra
-
-# 从源码编译（需要 Rust）
-git clone https://github.com/libra-tools/libra.git
-cd libra
-cargo build --release --locked
 ```
 
-源码构建生成 `target/release/libra`；可直接运行该二进制，或运行
-`cargo install --path . --locked` 将其安装到 Cargo 的二进制目录。
+<!-- verify-source-approval -->
+**源码构建在独立核验通过前只是源码候选。** 公开分支、版本标签或源码压缩包只用于
+定位*源码候选*，并不代表已批准安装。正式普通源码安装必须先从该版本的官方发行/安装
+页面条目选定通道、平台、精确版本与放行记录号 `RELEASE_ID`，并在运行 Cargo 之前
+使用独立获取的核验器完成核验：
+`"$SOURCE_VERIFY" verify-source --release "$RELEASE_ID" --root "$SOURCE" --purpose ordinary`
+（`SOURCE_VERIFY` 为经独立渠道核验的核验器绝对路径，`SOURCE` 为本仓库之外的独立
+只读源码目录）。若核验失败、被暂停、被撤销或已过期，必须立即停止：不得改用其他或
+“最新”标签，不得覆盖现有可用二进制，并保留先前可用版本。求助路径：参见
+[docs/installation.zh-CN.md](docs/installation.zh-CN.md) 与
+[官方发行页面](https://github.com/libra-tools/libra/releases)；反馈时请提供平台、
+精确版本/提交及错误码。在某个版本尚未提供官方 `SOURCE_VERIFY` 核验器与已签名的
+源码放行记录时，源码构建仍属于本地候选构建（不带官方安装标记，绝不自动升级）。
+
+```bash
+# 从源码编译（需要 Rust；默认 Cargo 特性只构建默认 SQLite 的 libra）。
+# 必须先通过上方的 SOURCE_VERIFY 核验只读源码树 /path/to/verified-source（含 Cargo.lock 摘要），
+# 然后 Cargo 才能启动；仅有 checkout 或标签仍是未批准的源码候选。
+# 请在空的临时（scratch）目录中运行 Cargo，绝不要在源码树内部运行，以免未经验证的
+# .cargo/config.toml 悄悄改变已核验的构建配方。
+cd /path/to/empty-scratch-dir
+CARGO_TARGET_DIR=/path/to/external-target cargo build --manifest-path /path/to/verified-source/Cargo.toml --locked --release --bin libra
+```
+
+构建产物为 `/path/to/external-target/release/libra`，可直接运行；也可在同一个空 scratch
+目录中，将其安装到全新的专用 `CARGO_INSTALL_ROOT`：
+`CARGO_TARGET_DIR=/path/to/external-target CARGO_INSTALL_ROOT=/path/to/fresh-empty-root cargo install --path /path/to/verified-source --locked --bin libra`
+（二进制位于 `/path/to/fresh-empty-root/bin/libra`）。不要在 checkout 目录内执行裸
+`cargo build`/`cargo install`：Cargo 的配置发现基于当前目录而非 `--manifest-path`，
+未经验证的源码树中的 `.cargo/config.toml` 会静默改变实际构建内容。Cargo 默认特性
+（`default = ["storage-sqlite", "gui"]`）使默认源码构建为 SQLite 默认后端，`libra --version`
+恰好输出两行：`libra <version>` 与随后的一行 `channel: stable (default storage: sqlite)`。
+若要从源码构建与 `beta` 发行配方一致、同时编入双后端且新仓默认 Redb 的二进制，请传入
+`--no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring`。
 
 脚本安装器还会创建可选短命令 `~/.libra/bin/lba -> libra`（相对 symlink）。
 重复安装同一版本会修复缺失的 alias，不替换二进制。使用 `--no-alias` 或
 `LIBRA_NO_ALIAS=1` 可关闭；已存在的用户自有 `lba` 绝不会被覆盖。详见
 [安装器行为与选项](docs/installation.zh-CN.md)。
+
+官方脚本安装器只交付 `libra`（以及可选的 `lba` 短命令），不安装 `libra-migrate`
+（它不在四平台发行二进制矩阵中）。切换通道或升级不会转换既有仓库的物理后端。
+如需将既有 Redb 仓库迁移到 SQLite（或反向迁移），不要依赖切换通道，也不要执行
+不带 `--repo` 的裸 `libra-migrate --to ...`（它会向上搜索目录并误选仓库）：
+必须使用经批准的核验迁移构建，显式指定仓库（`--repo`），先做 `--dry-run` 预检，
+并准备独立的可用备份。
+
+### 存储后端与发布通道
+
+在当前 `v0.30.812` 过渡状态下，以下三个概念必须严格区分，不能混为一谈：
+
+1. **物理仓库后端（`sqlite` 与 `redb`）** —— 仓库元数据实际存放的引擎：
+   - SQLite 后端仓库把元数据存放在 `.libra/libra.db`（另有捕获存储）。纯
+     `storage-sqlite` 构建、`stable` 发布通道，以及不带 `redb-default` 的双后端
+     `stable-channel` 构建，新建仓库均默认使用 `sqlite`。
+   - Redb 后端仓库使用 `.libra/redb/git.gen-00000001.redb`、
+     `.libra/private/capture.gen-00000001.redb` 与 `.libra/storage-format.json`。
+   - 只有两种配方会把**新仓库**默认设为 `redb`：双后端 `beta` 配方
+     （`storage-sqlite,storage-redb,storage-queue`，编译时不启用 `stable-channel`），
+     以及显式启用 `redb-default` 的任何构建。编入 `stable-channel` 但**不带**
+     `redb-default` 的双后端构建，新仓库仍默认 `sqlite`，并报告
+     `channel: stable (default storage: sqlite)`；同时仍接受 `--ref-storage-format=redb`，
+     并在该构建的 Redb 运行时解锁生效后，对新仓库接受 `LIBRA_STORAGE_BACKEND=redb`。
+   - 凡编译默认为 `redb` 的构建，新仓库仍可用 `LIBRA_STORAGE_BACKEND=sqlite` 覆盖；
+     既有仓库始终按其已记录的权威后端打开，冲突的 `LIBRA_STORAGE_BACKEND` 会
+     显式拒绝（`LBR-CLI-003`），不会强行覆盖或迁移仓库。
+   - `vault.db`（加密的签名密钥与认证凭据）在**所有**后端下都经 `libvault` 使用
+     SQLite；存在 `vault.db` 不代表仓库元数据引擎是 SQLite。
+2. **构建 / 发布通道（`stable` 与 `beta`）** —— 你安装的发行配方与二进制能力
+   （既不是 Git 引用格式，也不是自动迁移命令）：
+   - `stable` 发行二进制以 `--no-default-features --features storage-sqlite,gui,keyring`
+     构建（仅编入 SQLite；默认存储为 `sqlite`）。
+   - `beta` 发行二进制以 `--no-default-features --features
+     storage-sqlite,storage-redb,storage-queue,gui,keyring` 构建（同时编入两种
+     引擎；新建仓库默认存储为 `redb`）。
+   - 编入 `stable-channel`（因此报告 `stable`）但不带 `redb-default` 的双后端构建，
+     新仓库仍默认 `sqlite`；只有 `redb-default` 或 `beta` 配方才会把新仓库默认值
+     切换为 `redb`。
+   - `LIBRA_STORAGE_BACKEND=sqlite`（或已编入的 `redb`）只对没有既有 manifest、
+     `libra.db` 或 Redb 碎片的*新仓库*选择后端；在既有仓库上与权威后端冲突时会
+     显式失败关闭（`LBR-CLI-003`），绝不静默切换引擎。
+   - 后续的 SQLite 退役里程碑（在 `v0.30.812` / Wave 1 尚未生效）可能调整通道
+     默认值；SQLite 在 Wave 1 **尚未移除**。
+3. **逻辑引用存储格式** —— Git 引用格式兼容元数据（`extensions.refstorage`），
+   不同于物理引擎。Libra 在两种后端下都把引用持久化在仓库数据库内；
+   `--ref-storage-format` 接受 `files`、`reftable`、`sqlite` 或 `redb`。
+
+检查当前二进制身份与默认值：
+
+```bash
+libra -V                      # 只输出：libra <version>
+libra version                 # 与 -V 相同的身份行
+libra --version               # 恰好输出两行：libra <version>，随后一行 channel: <stable|beta> (default storage: <sqlite|redb>)
+# 例如 stable 发行版：libra 0.30.812 / channel: stable (default storage: sqlite)
+# 例如 beta 发行版：  libra 0.30.812 / channel: beta (default storage: redb)
+libra version --build-options # 身份行 + default-hash: sha1 + default-ref-storage-format: files
+```
+
+`beta` 发行配方（双引擎、不启用 `stable-channel`）输出 `channel: beta (default storage: redb)`。
+不带 `redb-default` 的双后端 `stable-channel` 构建与纯 SQLite 的 stable 发行版一样输出
+`channel: stable (default storage: sqlite)`；启用 `redb-default` 后通道名仍为 `stable`，
+但默认存储变为 `redb`。`libra --version` 是你实际运行的二进制编译期默认值的权威来源。
+
+`libra version --build-options` 输出的 `default-ref-storage-format: files` 是供
+上游 Git `test-lib.sh` 探测的 Git 兼容逻辑引用格式默认值，**不是** SQLite 或
+Redb 物理存储后端名称。查看编译后的通道/默认存储用 `libra --version`；确认
+既有仓库的物理后端请查看 `.libra/storage-format.json`（或仓库 manifest）。
 
 ### 初始化你的第一个仓库
 
@@ -140,8 +235,9 @@ libra agent checkpoint list
 
 ```
 .libra/
-├── libra.db              # SQLite：VCS 状态 + Agent 捕获元数据
-├── vault.db              # 加密的签名密钥与认证凭据
+├── libra.db              # SQLite 后端仓库：VCS 状态（Redb 仓库使用 redb/ 与 private/capture.gen-*.redb）
+├── storage-format.json   # Redb 仓库存在：manifest / 后端权威记录
+├── vault.db              # 加密的签名密钥与认证凭据（所有后端下均经 libvault 使用 SQLite）
 ├── objects/              # 对象存储（loose + pack，与 Git 兼容）
 └── sessions/agent/       # 本地 Agent 捕获事件日志
 ```

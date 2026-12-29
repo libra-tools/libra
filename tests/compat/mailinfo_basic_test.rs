@@ -1,5 +1,8 @@
 //! Minimal `mailinfo` plumbing contracts for plan-20260708 P2-02.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     io::Write,
@@ -35,11 +38,8 @@ index 3367afd..3e75765 100644\n\
 libra 0.18.84\n";
 
 fn run_mailinfo(cwd: &Path, args: &[&str], stdin: &[u8]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    let mut command = gc14::repo_command(cwd, args);
     command
-        .args(args)
-        .current_dir(cwd)
-        .env("LIBRA_TEST", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -267,12 +267,7 @@ fn unsupported_multipart_and_non_utf8_input_fail_closed() {
 
 #[test]
 fn help_documents_the_minimal_stdin_contract() {
-    let temp = tempdir().expect("create tempdir");
-    let output = Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(["mailinfo", "--help"])
-        .current_dir(temp.path())
-        .output()
-        .expect("run mailinfo help");
+    let output = gc14::run_probe(&["mailinfo", "--help"]);
     assert_success(&output);
     let stdout = String::from_utf8(output.stdout).expect("help is utf8");
     let expected_usage = if cfg!(windows) {

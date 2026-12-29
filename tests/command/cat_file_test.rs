@@ -36,6 +36,7 @@ fn init_temp_repo() -> tempfile::TempDir {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["init", "--vault", "false"])
         .output()
@@ -55,6 +56,7 @@ fn init_temp_repo() -> tempfile::TempDir {
 /// commits can be authored. Required before `create_commit()`.
 fn configure_user_identity(temp_path: &std::path::Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["config", "user.name", "Test User"])
         .output()
@@ -62,6 +64,7 @@ fn configure_user_identity(temp_path: &std::path::Path) {
     assert!(output.status.success(), "Failed to configure user.name");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["config", "user.email", "test@example.com"])
         .output()
@@ -76,6 +79,7 @@ fn create_commit(temp_path: &std::path::Path, filename: &str, content: &str, mes
     std::fs::write(temp_path.join(filename), content).expect("Failed to create file");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["add", filename])
         .output()
@@ -87,6 +91,7 @@ fn create_commit(temp_path: &std::path::Path, filename: &str, content: &str, mes
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["commit", "-m", message, "--no-verify"])
         .output()
@@ -109,6 +114,7 @@ async fn test_cat_file_type_commit() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", "HEAD"])
         .output()
@@ -140,6 +146,7 @@ async fn test_cat_file_size_commit() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-s", "HEAD"])
         .output()
@@ -168,6 +175,7 @@ async fn test_cat_file_batch_check_reports_type_size_and_missing() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -175,6 +183,7 @@ async fn test_cat_file_batch_check_reports_type_size_and_missing() {
     let head_hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--batch-check"])
         .stdin(Stdio::piped())
@@ -225,6 +234,7 @@ async fn test_cat_file_batch_check_surfaces_corrupt_object() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -269,6 +279,7 @@ async fn test_cat_file_batch_reports_header_and_contents() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -276,6 +287,7 @@ async fn test_cat_file_batch_reports_header_and_contents() {
     let head_hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -330,6 +342,7 @@ async fn test_cat_file_batch_check_custom_format_expands_atoms() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -337,6 +350,7 @@ async fn test_cat_file_batch_check_custom_format_expands_atoms() {
     let head_hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--batch-check=%(objecttype) %(objectsize)"])
         .stdin(Stdio::piped())
@@ -380,6 +394,7 @@ async fn test_cat_file_type_json_output() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", "HEAD", "--json"])
         .output()
@@ -411,6 +426,7 @@ async fn test_cat_file_pretty_commit() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", "HEAD"])
         .output()
@@ -459,6 +475,7 @@ async fn test_cat_file_pretty_tree() {
 
     // Get the tree hash from the commit
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", "HEAD"])
         .output()
@@ -475,6 +492,7 @@ async fn test_cat_file_pretty_tree() {
 
     // Now cat-file -p the tree
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", tree_hash])
         .output()
@@ -499,6 +517,7 @@ async fn test_cat_file_pretty_tree() {
 
     // cat-file -t the tree should return "tree"
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", tree_hash])
         .output()
@@ -524,6 +543,7 @@ async fn test_cat_file_pretty_blob() {
 
     // Get tree hash, then blob hash from tree
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", "HEAD"])
         .output()
@@ -538,6 +558,7 @@ async fn test_cat_file_pretty_blob() {
         .trim();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", tree_hash])
         .output()
@@ -559,6 +580,7 @@ async fn test_cat_file_pretty_blob() {
 
     // cat-file -p the blob
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", blob_hash])
         .output()
@@ -573,6 +595,7 @@ async fn test_cat_file_pretty_blob() {
 
     // cat-file -t the blob should return "blob"
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", blob_hash])
         .output()
@@ -582,6 +605,7 @@ async fn test_cat_file_pretty_blob() {
 
     // cat-file -s the blob should be 14 bytes ("Hello, Libra!\n" = 14)
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-s", blob_hash])
         .output()
@@ -602,6 +626,7 @@ async fn test_cat_file_panic_handling() {
     // Test that the command reports a structured invalid-target error rather than panicking
     // when accessing a non-existent object in a valid repository.
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", "0000000000000000000000000000000000000000"])
         .output()
@@ -620,6 +645,7 @@ async fn test_cat_file_json_invalid_object_returns_cli_003() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args([
             "cat-file",
@@ -650,6 +676,7 @@ async fn test_cat_file_exist_check() {
 
     // HEAD exists
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .env(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -670,6 +697,7 @@ async fn test_cat_file_exist_check() {
 
     // Non-existent hash
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .env(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -700,6 +728,7 @@ async fn test_cat_file_exist_check_json() {
 
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(temp_path))
             .current_dir(temp_path)
             .env(
                 "LIBRA_CONFIG_GLOBAL_DB",
@@ -763,6 +792,7 @@ async fn test_cat_file_mutual_exclusion() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", "-s", "HEAD"])
         .output()
@@ -787,6 +817,7 @@ async fn test_cat_file_tree_multiple_files() {
     std::fs::write(temp_path.join("b.txt"), "bbb\n").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["add", "."])
         .output()
@@ -794,6 +825,7 @@ async fn test_cat_file_tree_multiple_files() {
     assert!(output.status.success());
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["commit", "-m", "two files", "--no-verify"])
         .output()
@@ -802,6 +834,7 @@ async fn test_cat_file_tree_multiple_files() {
 
     // Get tree hash
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", "HEAD"])
         .output()
@@ -817,6 +850,7 @@ async fn test_cat_file_tree_multiple_files() {
 
     // Pretty-print tree
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", tree_hash])
         .output()
@@ -900,6 +934,7 @@ fn test_cat_file_pretty_tree_prints_git_modes_and_types() {
     let tree = write_raw_object(temp_path, "tree", &raw_tree);
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", &tree])
         .output()
@@ -916,6 +951,7 @@ fn test_cat_file_pretty_tree_prints_git_modes_and_types() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["--json", "cat-file", "-p", &tree])
         .output()
@@ -970,6 +1006,7 @@ fn test_cat_file_pretty_commit_prints_raw_object() {
     let commit = write_raw_object(temp_path, "commit", raw_commit.as_bytes());
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", &commit])
         .output()
@@ -982,6 +1019,7 @@ fn test_cat_file_pretty_commit_prints_raw_object() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), raw_commit);
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["--json", "cat-file", "-p", &commit])
         .output()
@@ -1010,6 +1048,7 @@ async fn test_cat_file_nonexistent_ref() {
     create_commit(temp_path, "f.txt", "data", "commit");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-t", "nonexistent-branch"])
         .output()
@@ -1032,6 +1071,7 @@ async fn test_cat_file_ai_list_types_empty() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai-list-types"])
         .output()
@@ -1058,6 +1098,7 @@ async fn test_cat_file_ai_list_empty_type() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai-list", "intent"])
         .output()
@@ -1083,6 +1124,7 @@ async fn test_cat_file_ai_list_invalid_type() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai-list", "foobar"])
         .output()
@@ -1106,6 +1148,7 @@ async fn test_cat_file_ai_list_invalid_type_json_returns_cli_003() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai-list", "foobar", "--json"])
         .output()
@@ -1125,6 +1168,7 @@ async fn test_cat_file_json_pretty_print_io_read_failed_when_object_body_corrupt
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head_output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1164,6 +1208,7 @@ async fn test_cat_file_json_pretty_print_io_read_failed_when_object_body_corrupt
     std::fs::write(&object_path, encoded).expect("Failed to write corrupted commit object");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-p", &head, "--json"])
         .output()
@@ -1181,6 +1226,7 @@ async fn test_cat_file_ai_nonexistent_uuid() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai", "00000000-0000-0000-0000-000000000000"])
         .output()
@@ -1205,6 +1251,7 @@ async fn test_cat_file_ai_type_nonexistent() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args([
             "cat-file",
@@ -1227,6 +1274,7 @@ async fn test_cat_file_ai_git_mutual_exclusion() {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--ai-list-types", "-t", "HEAD"])
         .output()
@@ -1244,6 +1292,7 @@ fn test_cat_file_cli_outside_repository_returns_fatal_128() {
     let temp = tempfile::tempdir().unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .args(["cat-file", "-t", "HEAD"])
         .output()
@@ -1268,6 +1317,7 @@ fn test_cat_file_batch_command_dispatches_info_and_contents() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1276,6 +1326,7 @@ fn test_cat_file_batch_command_dispatches_info_and_contents() {
 
     let run_bc = |stdin_body: String| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(temp_path))
             .current_dir(temp_path)
             .args(["cat-file", "--batch-command"])
             .stdin(Stdio::piped())
@@ -1334,6 +1385,7 @@ fn test_cat_file_buffer_enables_flush_and_requires_batch_mode() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1342,6 +1394,7 @@ fn test_cat_file_buffer_enables_flush_and_requires_batch_mode() {
 
     let run = |args: &[&str], stdin_body: String| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(temp_path))
             .current_dir(temp_path)
             .args(args)
             .stdin(Stdio::piped())
@@ -1404,6 +1457,7 @@ fn test_cat_file_buffer_enables_flush_and_requires_batch_mode() {
 
     // --buffer without a batch mode is a usage error (exit 129).
     let bad = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--buffer", &head_hash])
         .output()
@@ -1424,6 +1478,7 @@ fn test_cat_file_batch_all_objects_lists_sorted_objects() {
     create_commit(temp_path, "hello.txt", "hello world\n", "first commit");
 
     let head = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1431,6 +1486,7 @@ fn test_cat_file_batch_all_objects_lists_sorted_objects() {
     let head_hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
     let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--batch-check", "--batch-all-objects"])
         .output()
@@ -1471,6 +1527,7 @@ fn test_cat_file_batch_all_objects_lists_sorted_objects() {
 
     // Without --batch / --batch-check it is a usage error.
     let bad = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "--batch-all-objects"])
         .output()
@@ -1488,6 +1545,7 @@ fn commit_and_read_head(temp_path: &std::path::Path) -> (String, String) {
 
     let read = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(temp_path))
             .current_dir(temp_path)
             .args(args)
             .output()
@@ -1588,6 +1646,7 @@ fn cat_file_storage_read_error_is_not_absent() {
     std::fs::create_dir_all(&pack_dir).expect("pack dir");
     std::fs::write(pack_dir.join("orphan.pack"), b"not-a-pack").expect("unindexed pack");
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["cat-file", "-e", "0123456789abcdef0123456789abcdef01234567"])
         .output()
@@ -1616,6 +1675,7 @@ fn assert_batch_answers_each_line(
     };
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(args)
         .stdin(Stdio::piped())

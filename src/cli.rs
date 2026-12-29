@@ -885,17 +885,15 @@ fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi
     argv
 }
 
-#[cfg(feature = "storage-redb")]
-const LONG_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "\nchannel: beta (default storage: redb)"
-);
-
-#[cfg(not(feature = "storage-redb"))]
-const LONG_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "\nchannel: stable (default storage: sqlite)"
-);
+static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use crate::storage::StorageBackendKind;
+    format!(
+        "{}\nchannel: {} (default storage: {})",
+        env!("CARGO_PKG_VERSION"),
+        StorageBackendKind::compiled_release_channel(),
+        StorageBackendKind::compiled_default()
+    )
+});
 
 /// Build the live compiled root `clap::Command` tree (read-only).
 ///
@@ -910,7 +908,7 @@ pub fn build_cli_command() -> clap::Command {
 #[command(
     about = "Libra: An AI native version control system for monorepo and trunk-based development.",
     version = env!("CARGO_PKG_VERSION"),
-    long_version = LONG_VERSION,
+    long_version = LONG_VERSION.as_str(),
     after_help = ROOT_AFTER_HELP,
     arg_required_else_help = true,
 )]

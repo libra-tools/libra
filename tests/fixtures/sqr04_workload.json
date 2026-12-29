@@ -1,0 +1,71 @@
+{
+  "seed": 20261227,
+  "generator": "UTF-8 sqr04-{seed}-{i} followed by LF for i in [0, records)",
+  "tiers": [
+    {
+      "records": 1000,
+      "sha256": "bef216a22b3a73287be8cb8ac0f41e8dcdf76b05efaa1709f2867d835e6ac62f"
+    },
+    {
+      "records": 100000,
+      "sha256": "9b16646d2e6a6c07bd6c8b90601f6858bcbe5f73621231bdde9971237c4a661c"
+    },
+    {
+      "records": 1000000,
+      "sha256": "2f36b6231e6386569f2430101c2f2846c7daa5e1c7a924b921b493c937fa0d35"
+    }
+  ],
+  "batch_size": 1000,
+  "page_size": 500,
+  "concurrency": 4,
+  "rounds_per_phase": 5,
+  "phases": [
+    "cold",
+    "warm"
+  ],
+  "warmup": [
+    "status",
+    "log",
+    "for-each-ref"
+  ],
+  "operations": [
+    "init",
+    "add",
+    "commit",
+    "rev-parse",
+    "status",
+    "log",
+    "for-each-ref",
+    "update-ref",
+    "queue_reopen",
+    "frozen_memory_query"
+  ],
+  "p1": {
+    "p95_ratio_max": 1.2,
+    "p99_ratio_max": 1.5,
+    "reads": [
+      "status",
+      "log",
+      "for-each-ref"
+    ]
+  },
+  "p3": {
+    "event": "SessionStart",
+    "session_prefix": "claude__",
+    "rss_ratio_max": 1.25,
+    "throughput_ratio_min": 0.9,
+    "lost": 0,
+    "duplicates": 0
+  },
+  "frozen_memory_query": {
+    "term": "sqrrareterm",
+    "limit": 1,
+    "candidates": 1,
+    "pages": 1,
+    "sqlite": {
+      "hits": 1,
+      "title": "sqrrareterm"
+    },
+    "redb": "LBR-MEMORY-004"
+  }
+}

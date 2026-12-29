@@ -140,10 +140,13 @@ if [[ "$FAIL_STEP" == wrong-version ]]; then echo 'libra 0.0.0'; else echo 'libr
         executable(&bin.join("libra"), "#!/bin/bash\nexit 97\n");
         let script = dir.join("verify.sh");
         fs::write(&script, verification_script()).expect("actual workflow script");
+        let scenario_home = dir.join("home");
+        fs::create_dir_all(&scenario_home).expect("create scenario home");
         let output = Command::new("bash")
             .arg(&script)
             .current_dir(dir)
             .env_clear()
+            .env("HOME", &scenario_home)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("GITHUB_WORKSPACE", dir)
             .env("GITHUB_STEP_SUMMARY", dir.join("summary.txt"))

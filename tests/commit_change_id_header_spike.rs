@@ -36,6 +36,7 @@ impl GitFixture {
             .args(args)
             .current_dir(cwd)
             .env_clear()
+            .env("HOME", &self.root)
             .env("PATH", GIT_PATH)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -50,6 +51,7 @@ impl GitFixture {
             .args(args)
             .current_dir(cwd)
             .env_clear()
+            .env("HOME", &self.root)
             .env("PATH", GIT_PATH)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -113,9 +115,11 @@ fn stdout_trim(output: Output) -> String {
 }
 
 fn require_git_available() {
+    let git_home = tempfile::tempdir().expect("isolated git home");
     let available = Command::new("git")
         .arg("--version")
         .env_clear()
+        .env("HOME", git_home.path())
         .env("PATH", GIT_PATH)
         .env("LANG", "C")
         .env("LC_ALL", "C")

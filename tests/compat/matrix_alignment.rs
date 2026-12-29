@@ -1,6 +1,9 @@
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 mod matrix_alignment_support;
 
-use std::{fs, process::Command};
+use std::fs;
 
 use matrix_alignment_support::{
     assert_contains, cli_commands, command_development_public_commands,
@@ -65,12 +68,7 @@ fn send_email_policy_is_explicit_and_non_sending() {
         "P2-04 / D19 requires send-email to remain absent until a reviewed transport RFC lands"
     );
 
-    let outside_repo = tempfile::tempdir().expect("create no-repository send-email test directory");
-    let output = Command::new(env!("CARGO_BIN_EXE_libra"))
-        .args(["send-email", "--dry-run", "0001-example.patch"])
-        .current_dir(outside_repo.path())
-        .output()
-        .expect("run libra send-email negative-path guard");
+    let output = gc14::run_probe(&["send-email", "--dry-run", "0001-example.patch"]);
     assert_eq!(
         output.status.code(),
         Some(129),
@@ -466,7 +464,7 @@ mod sc01_support {
         collections::BTreeMap,
         fs,
         path::{Path, PathBuf},
-        process::{Command, Output},
+        process::Output,
     };
 
     use sha2::{Digest, Sha256};
@@ -531,7 +529,8 @@ mod sc01_support {
 
     pub struct ScFixture {
         _work_guard: tempfile::TempDir,
-        _home_guard: tempfile::TempDir,
+        env: super::gc14::Gc14TestEnv,
+        is_repo: bool,
         pub work_dir: PathBuf,
         pub home_dir: PathBuf,
     }
@@ -539,13 +538,14 @@ mod sc01_support {
     impl ScFixture {
         pub fn non_repo() -> Self {
             let work_guard = tempfile::tempdir().expect("create non-repo tempdir");
-            let home_guard = tempfile::tempdir().expect("create isolated home tempdir");
+            let env = super::gc14::Gc14TestEnv::new().expect("create matrix CLI identity");
             let work_dir = work_guard.path().to_path_buf();
-            let home_dir = home_guard.path().to_path_buf();
+            let home_dir = env.home.clone();
             fs::write(work_dir.join("note.txt"), b"untouched\n").expect("seed non-repo file");
             Self {
                 _work_guard: work_guard,
-                _home_guard: home_guard,
+                env,
+                is_repo: false,
                 work_dir,
                 home_dir,
             }
@@ -553,12 +553,13 @@ mod sc01_support {
 
         pub fn repo() -> Self {
             let work_guard = tempfile::tempdir().expect("create repo tempdir");
-            let home_guard = tempfile::tempdir().expect("create isolated home tempdir");
+            let env = super::gc14::Gc14TestEnv::new().expect("create matrix CLI identity");
             let work_dir = work_guard.path().to_path_buf();
-            let home_dir = home_guard.path().to_path_buf();
+            let home_dir = env.home.clone();
             let fixture = Self {
                 _work_guard: work_guard,
-                _home_guard: home_guard,
+                env,
+                is_repo: true,
                 work_dir,
                 home_dir,
             };
@@ -586,29 +587,31 @@ mod sc01_support {
         }
 
         pub fn run(&self, args: &[&str], fine_exit_codes: bool) -> Output {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
-            cmd.args(args)
-                .current_dir(&self.work_dir)
-                .env_remove("LIBRA_FINE_EXIT_CODES")
-                .env_remove("LIBRA_OUTPUT")
-                .env_remove("NO_COLOR")
-                .env_remove("CLICOLOR")
-                .env_remove("CLICOLOR_FORCE")
-                .env("HOME", &self.home_dir)
-                .env("XDG_CONFIG_HOME", self.home_dir.join(".config"))
-                .env("LIBRA_HOME", self.home_dir.join(".libra-home"))
-                .env(
-                    "LIBRA_CONFIG_GLOBAL_DB",
-                    self.home_dir.join("global-config.db"),
-                )
-                .env(
-                    "LIBRA_CONFIG_SYSTEM_DB",
-                    self.home_dir.join("system-config.db"),
-                );
+            let probe = !self.is_repo || args.contains(&"--help");
+            let fresh;
+            let (env, cwd) = if probe {
+                fresh = super::gc14::Gc14TestEnv::new().expect("allocate matrix probe");
+                (&fresh, &fresh.probe_cwd)
+            } else {
+                (&self.env, &self.work_dir)
+            };
+            let mut cmd = env.command(cwd, &[]);
+            // Keep the seeded side-effect control separate from the actual empty cwd.
+            if !self.is_repo && args.contains(&"sparse-checkout") && !args.contains(&"--help") {
+                cmd.arg("-C").arg(&self.work_dir);
+            }
+            cmd.args(args);
             if fine_exit_codes {
                 cmd.env("LIBRA_FINE_EXIT_CODES", "1");
             }
-            cmd.output().expect("execute libra binary")
+            let before = probe.then(|| (snapshot_tree(cwd), snapshot_tree(&env.home)));
+            let output = cmd.output().expect("execute libra binary");
+            if let Some((work, home)) = before {
+                assert!(work.is_empty());
+                assert_eq!(snapshot_tree(cwd), work);
+                assert_eq!(snapshot_tree(&env.home), home);
+            }
+            output
         }
     }
 
@@ -790,31 +793,7 @@ fn sc01_a28() {
 // ---------------------------------------------------------------------------
 
 fn sm_run(fixture: &ScFixture, args: &[&str], fine_exit_codes: bool) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
-    cmd.args(args)
-        .current_dir(&fixture.work_dir)
-        .env_remove("LIBRA_FINE_EXIT_CODES")
-        .env_remove("LIBRA_OUTPUT")
-        .env_remove("LIBRA_LOG_FILE")
-        .env_remove("LIBRA_ERROR_JSON")
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR")
-        .env_remove("CLICOLOR_FORCE")
-        .env("HOME", &fixture.home_dir)
-        .env("XDG_CONFIG_HOME", fixture.home_dir.join(".config"))
-        .env("LIBRA_HOME", fixture.home_dir.join(".libra-home"))
-        .env(
-            "LIBRA_CONFIG_GLOBAL_DB",
-            fixture.home_dir.join("global-config.db"),
-        )
-        .env(
-            "LIBRA_CONFIG_SYSTEM_DB",
-            fixture.home_dir.join("system-config.db"),
-        );
-    if fine_exit_codes {
-        cmd.env("LIBRA_FINE_EXIT_CODES", "1");
-    }
-    cmd.output().expect("execute libra binary")
+    fixture.run(args, fine_exit_codes)
 }
 
 #[test]

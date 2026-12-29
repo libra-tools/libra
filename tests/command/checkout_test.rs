@@ -12891,6 +12891,7 @@ fn checkout_parallel_workers_tc0352() {
     let trace_dir = tempdir().expect("trace2 tempdir");
     let trace_noop = trace_dir.path().join("noop.jsonl");
     let noop_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_TRACE2_EVENT", &trace_noop)
         .args([
@@ -12916,6 +12917,7 @@ fn checkout_parallel_workers_tc0352() {
 
     let trace_force = trace_dir.path().join("force.jsonl");
     let force_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_TRACE2_EVENT", &trace_force)
         .args([
@@ -13082,6 +13084,7 @@ fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
         // 1. Non-force checkout fails closed with 0 workers and untouched `untracked/`.
         let trace_nonforce = trace_dir.path().join("nonforce.jsonl");
         let nonforce_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(p))
             .current_dir(p)
             .env("GIT_TRACE2_EVENT", &trace_nonforce)
             .args([
@@ -13120,6 +13123,7 @@ fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
         //    & `D/B.t` via 2 parallel workers, and leaves `untracked/` untouched.
         let trace_force = trace_dir.path().join("force.jsonl");
         let force_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(p))
             .current_dir(p)
             .env("GIT_TRACE2_EVENT", &trace_force)
             .args([

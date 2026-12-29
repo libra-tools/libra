@@ -1,13 +1,8 @@
 //! Storage backend selection, compile-time feature dispatch, and runtime
 //! cutover gate (`ADR-RB-01` #3, `RB-29a`).
 //!
-//! While [`REDB_RUNTIME_UNLOCKED`] was `false` (Track A through `RB-28`), any
-//! runtime request selecting [`StorageBackendKind::Redb`] or calling
-//! [`assert_redb_runtime_unlocked`] failed closed with `LBR-CLI-003`. As of
-//! `RB-29a`, [`REDB_RUNTIME_UNLOCKED`] is `true`, and as of `RB-33`
-//! (`REL-RB-03`), [`StorageBackendKind::compiled_default`] selects
-//! [`StorageBackendKind::Redb`] whenever `storage-redb` is compiled (while
-//! pure `storage-sqlite` builds continue defaulting to `Sqlite`).
+//! The release channel and new-repository default are independent of
+//! the runtime gate and never override existing repository authority.
 
 use std::{env, ffi::OsString, fmt, path::Path};
 
@@ -26,10 +21,16 @@ pub const LIBRA_STORAGE_BACKEND_ENV: &str = "LIBRA_STORAGE_BACKEND";
 /// Compile-time pre-integration lock for the `redb` runtime and `libra-migrate`
 /// live cutover commands (`ADR-RB-01` #3).
 ///
-/// Unlocked in `RB-29a`; as of `RB-33`, `compiled_default()` selects `Redb`
-/// whenever `storage-redb` is compiled while pure `storage-sqlite` builds
-/// continue defaulting to `Sqlite`.
+/// Unlocked in RB-29a.
 pub const REDB_RUNTIME_UNLOCKED: bool = true;
+
+pub const fn has_stable_channel() -> bool {
+    cfg!(feature = "stable-channel")
+}
+
+pub const fn has_redb_default() -> bool {
+    cfg!(feature = "redb-default")
+}
 
 /// Supported metadata storage engine backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,21 +63,47 @@ impl StorageBackendKind {
 
     /// Compile-time default backend for newly initialized repositories when no
     /// manifest, legacy database, or environment override applies.
-    ///
-    /// Defaults to `Sqlite` in pure `storage-sqlite` (`stable` channel) builds
-    /// and `Redb` whenever `storage-redb` (`beta` channel / dual-backend) is
-    /// compiled.
     #[must_use]
     pub const fn compiled_default() -> Self {
-        Self::compiled_default_for(has_sqlite_backend(), has_redb_backend())
+        Self::compiled_default_for_caps(
+            has_sqlite_backend(),
+            has_redb_backend(),
+            has_stable_channel(),
+            has_redb_default(),
+        )
     }
 
-    /// Compile-time release channel identifier for the current binary
-    /// (`"stable"` for pure SQLite builds, `"beta"` when `storage-redb` is
-    /// compiled in).
+    /// Stable dual builds keep SQLite until redb-default is explicitly selected.
+    pub const fn compiled_default_for_caps(
+        sqlite_compiled: bool,
+        redb_compiled: bool,
+        stable_channel: bool,
+        redb_default: bool,
+    ) -> Self {
+        if sqlite_compiled && stable_channel && !redb_default {
+            Self::Sqlite
+        } else {
+            Self::compiled_default_for(sqlite_compiled, redb_compiled)
+        }
+    }
+
     #[must_use]
     pub const fn compiled_release_channel() -> &'static str {
-        Self::compiled_release_channel_for(has_redb_backend())
+        Self::compiled_release_channel_for_caps(
+            has_sqlite_backend(),
+            has_redb_backend(),
+            has_stable_channel(),
+            has_redb_default(),
+        )
+    }
+
+    pub const fn compiled_release_channel_for_caps(
+        _sqlite_compiled: bool,
+        redb_compiled: bool,
+        stable_channel: bool,
+        _redb_default: bool,
+    ) -> &'static str {
+        Self::compiled_release_channel_for(redb_compiled && !stable_channel)
     }
 
     /// Pure helper for [`Self::compiled_release_channel`].
@@ -263,7 +290,12 @@ impl StorageBackendKind {
             }
             StorageAuthority::FreshEmpty => match parsed_override {
                 Some(requested) => Ok(requested),
-                None => Ok(Self::compiled_default_for(sqlite_compiled, redb_compiled)),
+                None => Ok(Self::compiled_default_for_caps(
+                    sqlite_compiled,
+                    redb_compiled,
+                    has_stable_channel(),
+                    has_redb_default(),
+                )),
             },
         }
     }
@@ -323,7 +355,7 @@ impl StorageBackendKind {
         Ok(selected)
     }
 
-    const fn compiled_default_for(_sqlite_compiled: bool, redb_compiled: bool) -> Self {
+    pub const fn compiled_default_for(_sqlite_compiled: bool, redb_compiled: bool) -> Self {
         if redb_compiled {
             Self::Redb
         } else {
@@ -350,6 +382,55 @@ pub fn assert_redb_runtime_unlocked() -> StorageResult<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn sqr29_channel_and_default_recipes() {
+        use StorageBackendKind::{Redb, Sqlite};
+        let live = (
+            has_sqlite_backend(),
+            has_redb_backend(),
+            has_stable_channel(),
+            has_redb_default(),
+        );
+        for (caps, channel, engine) in [
+            ((true, true, true, false), "stable", Sqlite),
+            ((true, true, false, false), "beta", Redb),
+            ((true, false, false, false), "stable", Sqlite),
+            ((true, true, true, true), "stable", Redb),
+            ((false, true, false, false), "beta", Redb),
+            ((false, true, true, false), "stable", Redb),
+            ((false, true, true, true), "stable", Redb),
+        ] {
+            let (sqlite, redb, stable, override_default) = caps;
+            assert_eq!(
+                StorageBackendKind::compiled_default_for_caps(
+                    sqlite,
+                    redb,
+                    stable,
+                    override_default
+                ),
+                engine
+            );
+            assert_eq!(
+                StorageBackendKind::compiled_release_channel_for_caps(
+                    sqlite,
+                    redb,
+                    stable,
+                    override_default
+                ),
+                channel
+            );
+            if caps == live {
+                assert_eq!(StorageBackendKind::compiled_default(), engine);
+                assert_eq!(StorageBackendKind::compiled_release_channel(), channel);
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "storage-redb"))]
@@ -392,10 +473,9 @@ mod tests {
                     return;
                 }
                 Some("default_unset") => {
-                    let kind = StorageBackendKind::resolve(&storage_dir).expect(
-                        "public resolve() with unset env must select redb after RB-33 cutover",
-                    );
-                    assert_eq!(kind, StorageBackendKind::Redb);
+                    let kind = StorageBackendKind::resolve(&storage_dir)
+                        .expect("public resolve() with unset env must select the compiled default");
+                    assert_eq!(kind, StorageBackendKind::compiled_default());
                     println!("RB01C_CHILD_OK:default_unset");
                     return;
                 }
@@ -1004,11 +1084,11 @@ mod tests {
             &empty_fresh_dir,
             &fragmented_fresh_dir,
         ] {
-            // Unset env uses compiled default (`Redb` as of RB-33 when `storage-redb` is compiled).
+            // Unset env uses compiled default.
             assert_eq!(
                 StorageBackendKind::resolve_from_override(fresh_dir, None)
                     .expect("fresh empty repo with unset env must select compiled default"),
-                StorageBackendKind::Redb
+                StorageBackendKind::compiled_default()
             );
 
             // Explicit `sqlite` override succeeds via live public `resolve()`.
@@ -1210,8 +1290,7 @@ mod tests {
         }
     }
 
-    /// `RB-29a` AC1, AC2, AC4: verifies `REDB_RUNTIME_UNLOCKED == true` (while
-    /// dual-feature `compiled_default()` remains `Sqlite` until `RB-33`), live
+    /// `RB-29a` AC1, AC2, AC4: verifies `REDB_RUNTIME_UNLOCKED == true`, live
     /// `LIBRA_STORAGE_BACKEND=redb` resolution succeeds via public `resolve()`
     /// and `resolve_without_repo()`, and an unmigrated legacy SQLite repository
     /// (`.libra/libra.db` without `storage-format.json`) on a pure `storage-redb`
@@ -1290,7 +1369,7 @@ mod tests {
         }
 
         // AC1: compile-time unlock flag is true, runtime gate passes, and
-        // compiled_default() selects Redb whenever storage-redb is compiled (`RB-33`).
+        // compiled_default() respects the build flags.
         const {
             assert!(
                 REDB_RUNTIME_UNLOCKED,
@@ -1301,8 +1380,11 @@ mod tests {
             .expect("assert_redb_runtime_unlocked() must succeed in RB-29a");
         assert_eq!(
             StorageBackendKind::compiled_default(),
-            StorageBackendKind::Redb,
-            "compiled_default() must select Redb whenever storage-redb is compiled (RB-33)"
+            if has_sqlite_backend() && has_stable_channel() && !has_redb_default() {
+                StorageBackendKind::Sqlite
+            } else {
+                StorageBackendKind::Redb
+            }
         );
 
         let root = tempdir().expect("create RB-29a tempdir");
@@ -1312,8 +1394,12 @@ mod tests {
         // Verify capability matrix defaults and explicit overrides (`RB-33`).
         assert_eq!(
             StorageBackendKind::resolve_with_capabilities(&fresh_dir, None, true, true)
-                .expect("dual-feature unset default must select Redb after RB-33"),
-            StorageBackendKind::Redb
+                .expect("dual-feature default"),
+            if has_stable_channel() && !has_redb_default() {
+                StorageBackendKind::Sqlite
+            } else {
+                StorageBackendKind::Redb
+            }
         );
         assert_eq!(
             StorageBackendKind::resolve_with_capabilities(&fresh_dir, None, true, false)
@@ -1431,8 +1517,15 @@ mod tests {
     }
 
     #[test]
-    fn compiled_release_channel_reports_beta_when_redb_compiled() {
-        assert_eq!(StorageBackendKind::compiled_release_channel(), "beta");
+    fn compiled_release_channel_respects_stable_channel() {
+        assert_eq!(
+            StorageBackendKind::compiled_release_channel(),
+            if has_stable_channel() {
+                "stable"
+            } else {
+                "beta"
+            }
+        );
         assert_eq!(
             StorageBackendKind::compiled_release_channel_for(false),
             "stable"

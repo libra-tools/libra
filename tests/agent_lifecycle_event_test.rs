@@ -7243,13 +7243,13 @@ for (let i = 0; i < {count}; i++) {{
         .arg(work.join("runner.mjs"))
         .current_dir(&work)
         .env_clear()
+        .envs(env.iter().copied())
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", repo.home.join("decoy-bin").display()),
         )
         .env("HOME", &repo.home)
         .env("LIBRA_TEST_PI_LOG", &log)
-        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

@@ -1,6 +1,9 @@
 #![cfg(feature = "storage-sqlite")]
 //! Configuration-role compatibility policy and read-only dispatch guards.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -602,7 +605,7 @@ fn directory_files(path: &Path) -> Vec<PathBuf> {
 #[test]
 fn config_doctor_command_exists() {
     let fixture = CliFixture::new();
-    let help = fixture.run(&fixture.root, &["config", "doctor", "--help"]);
+    let help = gc14::run_probe(&["config", "doctor", "--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("--global-schema"));
     assert_eq!(doctor_data(&fixture)["classification"], "absent");

@@ -1,5 +1,8 @@
 //! Pretty-format placeholder compatibility guards for plan-20260708 P1-04.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -17,7 +20,7 @@ struct Fixture {
     _temp: TempDir,
     root: PathBuf,
     git_home: PathBuf,
-    libra_home: PathBuf,
+    env: gc14::Gc14TestEnv,
     git_repo: PathBuf,
     libra_repo: PathBuf,
 }
@@ -32,17 +35,15 @@ impl Fixture {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path().to_path_buf();
         let git_home = root.join("git-home");
-        let libra_home = root.join("libra-home");
         let git_repo = root.join("git-repo");
         let libra_repo = root.join("libra-repo");
         fs::create_dir_all(&git_home).expect("create git home");
-        fs::create_dir_all(&libra_home).expect("create libra home");
 
         let fixture = Self {
             _temp: temp,
             root,
             git_home,
-            libra_home,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
             git_repo,
             libra_repo,
         };
@@ -115,27 +116,7 @@ impl Fixture {
     }
 
     fn libra_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let config_home = self.libra_home.join(".config");
-        let global_db = self.libra_home.join(".libra").join("config.db");
-        fs::create_dir_all(&config_home).expect("create isolated config dir");
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-        command
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", PATH_ENV)
-            .env("HOME", &self.libra_home)
-            .env("USERPROFILE", &self.libra_home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C");
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
-        command
+        self.env.command(cwd, args)
     }
 
     fn git_success(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -172,9 +153,13 @@ impl Fixture {
 }
 
 fn git_available() -> bool {
+    let Ok(git_home) = tempfile::tempdir() else {
+        return false;
+    };
     Command::new("git")
         .arg("--version")
         .env_clear()
+        .env("HOME", git_home.path())
         .env("PATH", PATH_ENV)
         .output()
         .is_ok_and(|output| output.status.success())

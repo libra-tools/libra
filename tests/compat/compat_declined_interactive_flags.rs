@@ -7,44 +7,19 @@
 //! - table-miss unknown flags stay `LBR-CLI-002` (X6)
 //! - `--help` does not advertise the declined flags
 
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
+use std::{fs, path::Path, process::Output};
+
+use gc14::run_probe as run;
 use libra::cli::DECLINED_INTERACTIVE_FLAGS;
 use tempfile::tempdir;
 
-fn libra() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
 fn run_at(args: &[&str], cwd: &Path) -> Output {
-    let home = cwd.join(".compat-home");
-    fs::create_dir_all(&home).unwrap();
-    Command::new(libra())
-        .args(args)
-        .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env_remove("RUST_LOG")
-        .env_remove("LIBRA_LOG")
+    gc14::repo_command(cwd, args)
         .output()
-        .unwrap()
-}
-
-fn run(args: &[&str]) -> Output {
-    Command::new(libra())
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/tmp")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap()
+        .expect("run isolated Libra command")
 }
 
 fn init_repo(repo: &Path) {

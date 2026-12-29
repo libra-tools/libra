@@ -796,7 +796,10 @@ fn check_ignore_fails_closed_on_invalid_or_corrupt_quotepath_config() {
         &run_libra_command(&["config", "--global", "custom.ok", "v"], p),
         "seed global config",
     );
-    let global_dir = p.join(".libra-test-home").join(".libra");
+    let global_dir = super::test_global_config_db(p)
+        .parent()
+        .expect("global config dir")
+        .to_path_buf();
     let active_global_db = if global_dir.join("config.redb").exists() {
         global_dir.join("config.redb")
     } else {

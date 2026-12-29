@@ -4422,6 +4422,7 @@ async fn findings_object_repair_waits_for_the_maintenance_lock() {
     let barrier = repo.repo.join(".libra").join("publication-barrier");
     let mut repair = ChildGuard(
         std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &repo.home)
             .args(["agent", "doctor", "--repair", "--json"])
             .current_dir(&repo.repo)
             .env("LIBRA_TEST", "1")
@@ -4548,6 +4549,7 @@ async fn the_contention_marker_never_follows_a_planted_symlink() {
 
     let mut repair = ChildGuard(
         std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &repo.home)
             .args(["agent", "doctor", "--repair", "--json"])
             .current_dir(&repo.repo)
             .env("LIBRA_TEST", "1")

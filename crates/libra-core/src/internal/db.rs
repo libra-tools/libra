@@ -1067,7 +1067,7 @@ pub async fn open_sqlite_readonly_checked_with_timeout(
                 Ok(inspection) if inspection.issue.is_none()
             )
         }
-        schema::DatabaseRole::Derived => false,
+        schema::DatabaseRole::WorktreeConfig | schema::DatabaseRole::Derived => false,
     };
     if !valid {
         let _ = conn.close().await;

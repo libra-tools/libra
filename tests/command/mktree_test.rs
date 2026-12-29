@@ -13,6 +13,7 @@ use super::{assert_cli_success, configure_identity_via_cli, init_repo_via_cli, r
 
 fn run_libra_with_stdin(args: &[&str], cwd: &Path, stdin_bytes: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(cwd))
         .args(args)
         .current_dir(cwd)
         .env("LIBRA_TEST", "1")

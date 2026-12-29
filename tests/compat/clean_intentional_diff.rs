@@ -5,17 +5,15 @@
 //! COMPATIBILITY.md clean row, `-i` provides a menu-based selection loop and is
 //! mutually exclusive with `-n` and `--json` per LBR-CLI-002.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::path::PathBuf;
 
 /// Verify that `clean -i` / `--interactive` flag is recognized by the parser.
 #[test]
 fn clean_interactive_flag_recognized() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let help = std::process::Command::new("cargo")
-        .args(["run", "--", "clean", "--help"])
-        .current_dir(&repo)
-        .output()
-        .expect("run 'cargo run -- clean --help'");
+    let help = gc14::run_probe(&["clean", "--help"]);
 
     let help_text = String::from_utf8_lossy(&help.stdout);
 
@@ -30,12 +28,7 @@ fn clean_interactive_flag_recognized() {
 /// In Libra, `clean` requires `-f` or `-n` or `-i` to proceed safely.
 #[test]
 fn clean_interactive_mode_documented() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let help = std::process::Command::new("cargo")
-        .args(["run", "--", "clean", "--help"])
-        .current_dir(&repo)
-        .output()
-        .expect("run 'cargo run -- clean --help'");
+    let help = gc14::run_probe(&["clean", "--help"]);
 
     let help_text = String::from_utf8_lossy(&help.stdout);
 
@@ -52,16 +45,9 @@ fn clean_interactive_mode_documented() {
 /// Per COMPATIBILITY.md: "mutually exclusive with `--json` and `-n` (`LBR-CLI-002`)".
 #[test]
 fn clean_interactive_rejects_dry_run() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Try to run: libra clean -i -n
     // This should fail with LBR-CLI-002 (mutual exclusion error)
-    let output = std::process::Command::new("cargo")
-        .args(["run", "--", "clean", "-i", "-n"])
-        .current_dir(&repo)
-        .env("LIBRA_SKIP_WEB_BUILD", "1")
-        .output()
-        .expect("run 'cargo run -- clean -i -n'");
+    let output = gc14::run_probe(&["clean", "-i", "-n"]);
 
     // Must fail (non-zero exit)
     assert!(
@@ -87,16 +73,9 @@ fn clean_interactive_rejects_dry_run() {
 /// Per COMPATIBILITY.md: "mutually exclusive with `--json` and `-n` (`LBR-CLI-002`)".
 #[test]
 fn clean_interactive_rejects_json() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
     // Try to run: libra clean -i --json
     // This should fail with LBR-CLI-002 (mutual exclusion error)
-    let output = std::process::Command::new("cargo")
-        .args(["run", "--", "clean", "-i", "--json"])
-        .current_dir(&repo)
-        .env("LIBRA_SKIP_WEB_BUILD", "1")
-        .output()
-        .expect("run 'cargo run -- clean -i --json'");
+    let output = gc14::run_probe(&["clean", "-i", "--json"]);
 
     // Must fail (non-zero exit)
     assert!(
@@ -155,12 +134,7 @@ fn clean_command_docs_mention_interactive_difference() {
 /// Libra's -i is menu-based selection, not Git's filter-by-pattern regex.
 #[test]
 fn clean_help_distinguishes_libra_behavior() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let help = std::process::Command::new("cargo")
-        .args(["run", "--", "clean", "--help"])
-        .current_dir(&repo)
-        .output()
-        .expect("run 'cargo run -- clean --help'");
+    let help = gc14::run_probe(&["clean", "--help"]);
 
     let help_text = String::from_utf8_lossy(&help.stdout);
 

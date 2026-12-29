@@ -776,6 +776,7 @@ fn non_utf8_repository_is_rejected_with_stable_io_code_before_import() {
         return;
     }
     let init = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", tmp.path())
         .current_dir(&repo)
         .arg("init")
         .output()

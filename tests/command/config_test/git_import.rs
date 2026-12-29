@@ -89,8 +89,7 @@ pub(super) fn import_reserved_from_git_fixture() {
         eprintln!("skipped (git binary not available)");
         return;
     }
-    let home = p.join(".libra-test-home");
-    std::fs::create_dir_all(&home).unwrap();
+    let identity = crate::command::gc14::repo_identity(p).expect("resolve GC-14 identity");
     let caller_config = p.join("caller.gitconfig");
     std::fs::write(&caller_config, CALLER_GIT_CONFIG).unwrap();
 
@@ -104,8 +103,8 @@ pub(super) fn import_reserved_from_git_fixture() {
         writer
             .args(["config", "--global", kv[0], kv[1]])
             .current_dir(p)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("HOME", &identity.home)
+            .env("XDG_CONFIG_HOME", &identity.xdg_config_home)
             .env("GIT_CONFIG_GLOBAL", &caller_config);
         let out = run_git_global_writer(&mut writer).unwrap();
         assert!(out.status.success(), "git config {kv:?}");

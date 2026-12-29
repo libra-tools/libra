@@ -5,7 +5,8 @@
 //! consumers may resolve its automatic result tree; the six historical names
 //! remain unavailable to public object resolution.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
 /// Every name the service declares, from `src/internal/pseudo_ref.rs`'s own
 /// table. Kept here as a literal on purpose: a guard that imported the list
@@ -143,18 +144,13 @@ fn the_service_declares_exactly_the_same_names() {
 #[test]
 fn rev_parse_refuses_the_declared_names() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let libra = env!("CARGO_BIN_EXE_libra");
-    let init = Command::new(libra)
-        .args(["init", "--vault=false", "-q"])
-        .current_dir(temp.path())
+    let init = gc14::repo_command(temp.path(), &["init", "--vault=false", "-q"])
         .output()
         .expect("init runs");
     assert!(init.status.success(), "init: {init:?}");
 
     for name in REJECTED {
-        let out = Command::new(libra)
-            .args(["rev-parse", name])
-            .current_dir(temp.path())
+        let out = gc14::repo_command(temp.path(), &["rev-parse", name])
             .output()
             .expect("rev-parse runs");
         assert!(

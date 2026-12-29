@@ -249,8 +249,9 @@ fn check_attr_global_sources_follow_git() {
     let repo = tempdir().expect("failed to create repository root");
     init_repo_via_cli(repo.path());
     let p = repo.path();
-    let home = p.join(".libra-test-home");
-    let xdg_git = home.join(".config").join("git");
+    let identity = super::gc14::repo_identity(p).expect("resolve GC-14 identity");
+    let home = identity.home.clone();
+    let xdg_git = identity.xdg_config_home.join("git");
     std::fs::create_dir_all(&xdg_git).expect("mkdir xdg git");
     std::fs::write(p.join("f"), "x\n").expect("write f");
 
@@ -265,11 +266,9 @@ fn check_attr_global_sources_follow_git() {
     );
 
     // AC2: an empty XDG_CONFIG_HOME falls back to $HOME/.config/git.
-    std::fs::write(
-        home.join(".config").join("git").join("attributes"),
-        "f attr_f=home\n",
-    )
-    .expect("write home attrs");
+    let home_git = home.join(".config").join("git");
+    std::fs::create_dir_all(&home_git).expect("mkdir home config git");
+    std::fs::write(home_git.join("attributes"), "f attr_f=home\n").expect("write home attrs");
     let out = run_libra_command_with_env(&["check-attr", "-a", "f"], p, &[("XDG_CONFIG_HOME", "")]);
     assert_cli_success(&out, "AC2");
     assert_eq!(

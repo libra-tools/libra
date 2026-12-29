@@ -387,10 +387,28 @@ impl Cache {
         let tree = stage.path().join("repo");
         fs::create_dir(&tree)?;
         let digest = copy_tree(repo, &tree, true)?;
-        validate_layout(&tree, storage)?;
+        let (home_stage, home_tree) = if repo
+            .join(storage.home)
+            .join(".libra")
+            .join("vault-keys")
+            .exists()
+        {
+            (None, None)
+        } else if let Some(identity) = super::gc14::try_existing_repo_identity(repo)
+            && identity.home.join(".libra").join("vault-keys").exists()
+        {
+            let staged_home = stage.path().join("home");
+            fs::create_dir(&staged_home)?;
+            let home_digest = copy_tree(&identity.home, &staged_home, true)?;
+            (Some(staged_home), Some(home_digest.to_hex().to_string()))
+        } else {
+            (None, None)
+        };
+        validate_layout_with_home(&tree, home_stage.as_deref(), storage)?;
         let ready = Manifest {
             key: key.to_owned(),
             tree: digest.to_hex().to_string(),
+            home_tree,
         };
         let mut file = File::create(stage.path().join(READY))?;
         serde_json::to_writer(&mut file, &ready)?;
@@ -504,6 +522,8 @@ fn sharing_retry<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<
 struct Manifest {
     key: String,
     tree: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_tree: Option<String>,
 }
 
 fn read_small(path: &Path) -> io::Result<Vec<u8>> {
@@ -542,7 +562,18 @@ fn clone_entry(entry: &Path, key: &str, storage: FixtureStorage) -> io::Result<T
     if tree.to_hex().as_str() != manifest.tree {
         return Err(invalid("fixture cache contents do not match manifest"));
     }
-    validate_layout(copy.path(), storage)?;
+    let home_override = if let Some(expected_home) = &manifest.home_tree {
+        let staged_home = entry.join("home");
+        let identity = super::gc14::repo_identity(copy.path())?;
+        let home_digest = copy_tree(&staged_home, &identity.home, false)?;
+        if home_digest.to_hex().as_str() != expected_home {
+            return Err(invalid("fixture cache home contents do not match manifest"));
+        }
+        Some(identity.home.clone())
+    } else {
+        None
+    };
+    validate_layout_with_home(copy.path(), home_override.as_deref(), storage)?;
     Ok(copy)
 }
 
@@ -695,7 +726,16 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn validate_layout(root: &Path, storage: impl Into<FixtureStorage>) -> io::Result<()> {
+    validate_layout_with_home(root, None, storage)
+}
+
+fn validate_layout_with_home(
+    root: &Path,
+    home_override: Option<&Path>,
+    storage: impl Into<FixtureStorage>,
+) -> io::Result<()> {
     use libra::storage::runtime;
 
     let layout = storage.into();
@@ -711,7 +751,19 @@ fn validate_layout(root: &Path, storage: impl Into<FixtureStorage>) -> io::Resul
     let backend = layout.backend;
     let storage = root.join(layout.repo).join(".libra");
     check_file(&fs::symlink_metadata(storage.join("vault.db"))?)?;
-    let keys = root.join(layout.home).join(".libra/vault-keys");
+    let keys = match home_override {
+        Some(home) => home.join(".libra/vault-keys"),
+        None => {
+            let embedded = root.join(layout.home).join(".libra/vault-keys");
+            if embedded.exists() {
+                embedded
+            } else if let Some(identity) = super::gc14::try_existing_repo_identity(root) {
+                identity.home.join(".libra/vault-keys")
+            } else {
+                embedded
+            }
+        }
+    };
     check_directory(&fs::symlink_metadata(&keys)?)?;
     let mut keys = fs::read_dir(keys)?;
     check_file(

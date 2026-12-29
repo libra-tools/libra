@@ -6,6 +6,8 @@ license = "MIT"
 publish = false
 
 [features]
+stable-channel = []
+redb-default = []
 default = ["storage-sqlite"]
 storage-sqlite = []
 storage-redb = ["storage-queue", "dep:redb", "dep:postcard", "dep:crc32c"]
