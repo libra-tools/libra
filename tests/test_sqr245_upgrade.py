@@ -34,15 +34,11 @@ if str(TESTS) not in sys.path:
 import check_sqr235_trust as hub  # noqa: E402
 import sqr245_upgrade as upgrade  # noqa: E402
 from test_check_sqr235_trust import (  # noqa: E402
-    AS_OF,
-    CARD_PREFIX,
     OBSERVER,
     PHASE,
-    PHASE_STARTED_AT,
     bind_plan,
     digest_of,
     load_card_fixtures,
-    make_receipt,
     scaffold,
 )
 

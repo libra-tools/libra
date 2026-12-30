@@ -38,7 +38,6 @@ from test_check_sqr235_trust import (  # noqa: E402
     OBSERVER,
     PHASE,
     bind_plan,
-    digest_of,
     load_card_fixtures,
     scaffold,
 )

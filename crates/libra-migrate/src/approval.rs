@@ -2587,8 +2587,8 @@ fn verify_trusted_directory(
     if status != 0 {
         return Err(untrusted(reason));
     }
-    let mode = u32::from(stat.st_mode);
-    if mode & (libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+    let mode = stat.st_mode;
+    if mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(untrusted(reason));
     }
     // SAFETY: `geteuid` is always safe to call and never fails.
@@ -2709,7 +2709,7 @@ fn open_trusted_directory_chain(
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if status != 0 || u32::from(stat.st_mode) & (libc::S_IFMT as u32) != libc::S_IFLNK as u32 {
+        if status != 0 || stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
             return Err(untrusted("ancestor-directory-cannot-be-opened"));
         }
         if depth != 0 {
@@ -2816,7 +2816,7 @@ fn open_trusted_regular_file(
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if status == 0 && u32::from(stat.st_mode) & (libc::S_IFMT as u32) == libc::S_IFLNK as u32 {
+        if status == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
             return Err(untrusted("ledger-path-is-a-link"));
         }
         return Err(untrusted("ledger-open-failed"));
@@ -3555,7 +3555,7 @@ fn reserve_restage_attempt_in_protected_history_at(
     if status != 0 {
         return Err(denied("restage-history-path-no-longer-resolves"));
     }
-    if u32::from(path_stat.st_mode) & (libc::S_IFMT as u32) != libc::S_IFREG as u32
+    if path_stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || path_stat.st_dev as u64 != identity.0
         || path_stat.st_ino as u64 != identity.1
     {
@@ -3646,10 +3646,10 @@ fn reserve_restage_attempt_in_protected_history_at(
             "restage-history-reservation-temporary-object-cannot-be-validated",
         ));
     }
-    if u32::from(temp_stat.st_mode) & (libc::S_IFMT as u32) != libc::S_IFREG as u32
+    if temp_stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || temp_stat.st_nlink != 1
         || temp_stat.st_uid != expected_uid
-        || u32::from(temp_stat.st_mode) & 0o7777 != 0o600
+        || temp_stat.st_mode & 0o7777 != 0o600
     {
         return Err(denied(
             "restage-history-reservation-temporary-object-cannot-be-validated",
@@ -4907,7 +4907,7 @@ fn directory_identity_of(
             reason: "storage-directory-identity-is-unavailable",
         });
     }
-    if u32::from(stat.st_mode) & (libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(ApprovalError::LockUnavailable {
             reason: "storage-directory-is-no-longer-a-directory",
         });
