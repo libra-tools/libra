@@ -6,14 +6,18 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+import time
 import unittest
 from unittest.mock import patch
 
 import audit_ci_coverage_parity as parity
+import plan_ci_matrix as planner
 
 SCRIPTS = Path(__file__).resolve().parent
 THREAD_KEYS = ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RUST_TEST_THREADS")
@@ -78,9 +82,9 @@ class CargoTargetTest(RunnerTest):
                                  r"cache_hit=\w+ lane_mib=\d+ cache_root_mib=\d+ disk_free_gib=\S+")
         return exported, output
 
-    def test_protected_push_and_dispatch(self):
-        for event in ("push", "workflow_dispatch"):
-            for branch in ("main", "release/0.31"):
+    def test_protected_push_and_schedule(self):
+        for event in ("push", "schedule"):
+            for branch in ("main", "release/0.31/rc1"):
                 with self.subTest(event=event, branch=branch):
                     exported, output = self.cache_helper(GITHUB_EVENT_NAME=event,
                                                          GITHUB_REF=f"refs/heads/{branch}")
@@ -88,7 +92,7 @@ class CargoTargetTest(RunnerTest):
                     self.assertIn("trust=p ", output)
 
     def test_internal_pr_and_feature_dispatch(self):
-        for event, ref in (("pull_request", "refs/pull/23/merge"), ("pull_request", ""),
+        for event, ref in (("pull_request", "refs/pull/23/merge"),
                            ("workflow_dispatch", "refs/heads/feat/x")):
             with self.subTest(event=event, ref=ref):
                 exported, output = self.cache_helper(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
@@ -101,9 +105,16 @@ class CargoTargetTest(RunnerTest):
             ("pull_request", "refs/pull/23/merge", "true", False),
             ("pull_request_target", "refs/heads/main", "false", True),
             ("push", "refs/heads/feature", "false", True),
+            ("schedule", "refs/heads/feature", "false", True),
+            ("schedule", "refs/heads/release/../main", "false", True),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-23-deadbeef", "false", True),
+            ("merge_group", "refs/heads/main", "false", True),
+            ("workflow_dispatch", "refs/heads/main", "false", True),
+            ("workflow_dispatch", "refs/heads/release/0.31/rc1", "false", True),
             ("workflow_dispatch", "refs/tags/v1", "false", True),
             ("workflow_dispatch", "", "false", True),
             ("pull_request", "refs/pull/23/merge", "", True),
+            ("pull_request", "", "false", True),
             ("", "refs/heads/main", "false", True),
         )
         for event, ref, fork, warn in cases:
@@ -116,6 +127,318 @@ class CargoTargetTest(RunnerTest):
                 (self.ephemeral / "artifact").touch()
                 self.cache_helper("post", **env, LIBRA_CI_EPHEMERAL_LANE=exported["LIBRA_CI_EPHEMERAL_LANE"])
                 self.assertFalse(self.ephemeral.exists())
+
+    def test_feature_gate_lanes_are_persistent(self):
+        for lane in ("sg", "rg"):
+            with self.subTest(lane=lane):
+                expected = self.cache / "p" / lane
+                exported, _ = self.cache_helper(lane=lane)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(expected))
+                self.cache_helper("post", lane=lane)
+                self.assertTrue(expected.is_dir())
+
+    def test_disk_sampler_reports_low_water_mark_and_preserves_test_failure(self):
+        self.cache_helper(lane="sg")
+        gate_target = self.cache / "p" / "sg" / "base"
+        run_script = self.runner_temp / "step script.sh"
+        run_script.write_text('touch "$CARGO_TARGET_DIR/low"\nexit 42\n', encoding="utf-8")
+        df = self.stub("sample-df", '''
+            [[ $1 == -Pk && $2 == -- ]]
+            free=30000000
+            if [[ -f $3/low ]]; then free=10485760; fi
+            echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+            echo "mock 50000000 10000 $free 1% /"
+        ''')
+        env = dict(self.env, CARGO_TARGET_DIR=str(gate_target), LIBRA_CI_DF_CMD=df)
+        command = shlex.split(parity.SAMPLER_SHELL.format(run_script))
+        result = subprocess.run(command, cwd=parity.ROOT, env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.assertIn("min_disk_free_gib=10.00 crossed_20_gib=true", result.stdout)
+        self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+
+    def test_disk_sampler_forwards_wrapper_only_cancellation_and_reaps_processes(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        self.stub("sleep", '''
+            if [[ ${1:-} == 15 ]]; then
+              printf '%s %s\n' "$PPID" "$$" > "$SAMPLER_PIDS"
+            fi
+            exec "$REAL_SLEEP" "$@"
+        ''')
+        run_script = self.runner_temp / "cancel step.sh"
+        run_script.write_text(dedent('''
+            trap 'wait "$slow" || true; exit 130' INT
+            trap 'wait "$slow" || true; exit 143' TERM
+            STEP_SHELL_PID=$$ env --default-signal=INT bash -c \
+              'printf "%s %s\n" "$STEP_SHELL_PID" "$$" > "$STEP_PIDS"; exec "$REAL_SLEEP" 30' &
+            slow=$!
+            wait "$slow"
+        '''), encoding="utf-8")
+
+        def read_pids():
+            return [int(pid) for path in pid_files if path.is_file() for pid in path.read_text().split()]
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig):
+                pid_files = [self.root / f"{name}-{sig.name}.pids" for name in ("step", "sampler")]
+                env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"), REAL_SLEEP=real_sleep,
+                           STEP_PIDS=str(pid_files[0]), SAMPLER_PIDS=str(pid_files[1]))
+                process = subprocess.Popen([str(SCRIPTS / "setup-cargo-target-dir.sh"), "sample", str(run_script)],
+                                           cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True)
+                try:
+                    deadline = time.monotonic() + 3
+                    while len(read_pids()) != 4 and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    pids = read_pids()
+                    self.assertEqual(len(pids), 4, "step and sampler did not start")
+                    self.assertEqual(os.getpgid(pids[0]), pids[0])
+                    self.assertEqual(os.getpgid(pids[1]), pids[0])
+                    started = time.monotonic()
+                    process.send_signal(sig)
+                    stdout, stderr = process.communicate(timeout=3)
+                    self.assertLess(time.monotonic() - started, 3)
+                    self.assertEqual(process.returncode, 128 + sig, stdout + stderr)
+                    self.assertIn("cargo_target_disk", stdout)
+                    self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+                    for pid in pids:
+                        with self.assertRaises(ProcessLookupError, msg=f"helper process {pid} still exists"):
+                            os.kill(pid, 0)
+                finally:
+                    if process.poll() is None:
+                        # Stop the sleeper first so the test shell can reap it.
+                        for path in reversed(pid_files):
+                            if path.is_file():
+                                for pid in reversed(path.read_text().split()):
+                                    try:
+                                        os.kill(int(pid), signal.SIGTERM)
+                                    except ProcessLookupError:
+                                        pass
+                        try:
+                            process.communicate(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.communicate(timeout=3)
+
+    def test_disk_sampler_kills_sigterm_ignoring_descendant_after_grace(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        run_script = self.runner_temp / "stubborn step.sh"
+        run_script.write_text(dedent('''
+            bash -c 'trap "" TERM; printf "%s\\n" "$$" > "$DESCENDANT_PID"; exec "$REAL_SLEEP" 30' &
+            wait "$!"
+        '''), encoding="utf-8")
+        pid_file = self.root / "descendant.pid"
+        env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"),
+                   REAL_SLEEP=real_sleep, DESCENDANT_PID=str(pid_file),
+                   LIBRA_CI_CANCEL_GRACE_DECISECONDS="3")
+        process = subprocess.Popen([str(SCRIPTS / "setup-cargo-target-dir.sh"), "sample", str(run_script)],
+                                   cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        descendant = None
+        try:
+            deadline = time.monotonic() + 3
+            while not pid_file.is_file() or not pid_file.read_text().strip():
+                self.assertIsNone(process.poll(), "wrapper exited before descendant started")
+                self.assertLess(time.monotonic(), deadline, "descendant did not start")
+                time.sleep(0.01)
+            descendant = int(pid_file.read_text().strip())
+            started = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=4)
+            self.assertLess(time.monotonic() - started, 4)
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+            with self.assertRaises(ProcessLookupError, msg=f"SIGTERM-ignoring descendant {descendant} still alive"):
+                os.kill(descendant, 0)
+        finally:
+            if descendant is not None:
+                try:
+                    os.kill(descendant, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=3)
+
+    def test_disk_sampler_stops_blocked_initial_df_and_cleans_up_on_sigterm(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        pid_file = self.root / "blocked-df.pid"
+        df = self.stub("blocked-df", f'''
+            printf '%s\\n' "$$" > "{pid_file}"
+            exec "{real_sleep}" 30
+        ''')
+        run_script = self.runner_temp / "never-reached.sh"
+        run_script.write_text("exit 0\n", encoding="utf-8")
+        env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"), LIBRA_CI_DF_CMD=df)
+        process = subprocess.Popen([str(SCRIPTS / "setup-cargo-target-dir.sh"), "sample", str(run_script)],
+                                   cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        df_pid = None
+        try:
+            deadline = time.monotonic() + 3
+            while not pid_file.is_file() or not pid_file.read_text().strip():
+                self.assertIsNone(process.poll(), "wrapper exited before blocked df started")
+                self.assertLess(time.monotonic(), deadline, "blocked df probe did not start")
+                time.sleep(0.01)
+            df_pid = int(pid_file.read_text().strip())
+            started = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=3)
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+            self.assertEqual(list(self.runner_temp.glob("libra-disk-probe.*")), [])
+            with self.assertRaises(ProcessLookupError, msg=f"blocked df probe {df_pid} still alive"):
+                os.kill(df_pid, 0)
+        finally:
+            if df_pid is not None:
+                try:
+                    os.kill(df_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=3)
+
+    def test_disk_sampler_stops_step_when_sigterm_arrives_before_child_pid_capture(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        script_copy = self.root / "setup-cargo-target-dir-race.sh"
+        original = (SCRIPTS / "setup-cargo-target-dir.sh").read_text(encoding="utf-8")
+        anchor = '  bash --noprofile --norc -eo pipefail "$1" &\n  child=$!'
+        self.assertIn(anchor, original)
+        injected = ('  bash --noprofile --norc -eo pipefail "$1" &\n'
+                    '  printf "%s\\n" "$!" > "$LAUNCHED_PID"\n'
+                    '  kill -TERM "$$"\n'
+                    '  child=$!')
+        script_copy.write_text(original.replace(anchor, injected, 1), encoding="utf-8")
+        script_copy.chmod(0o755)
+        launched_pid_file = self.root / "race-launched.pid"
+        run_script = self.runner_temp / "race step.sh"
+        run_script.write_text(f'exec "{real_sleep}" 30\n', encoding="utf-8")
+        env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"),
+                   LAUNCHED_PID=str(launched_pid_file), LIBRA_CI_CANCEL_GRACE_DECISECONDS="3")
+        result = subprocess.run([str(script_copy), "sample", str(run_script)],
+                                cwd=self.root, env=env, capture_output=True, text=True, timeout=4)
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+        self.assertEqual(list(self.runner_temp.glob("libra-disk-probe.*")), [])
+        self.assertTrue(launched_pid_file.is_file())
+        step_pid = int(launched_pid_file.read_text().strip())
+        try:
+            with self.assertRaises(ProcessLookupError, msg=f"launched step {step_pid} still alive after boundary SIGTERM"):
+                os.kill(step_pid, 0)
+        finally:
+            try:
+                os.kill(step_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_disk_sampler_stops_sigterm_ignoring_step_when_signaled_before_supervision_loop(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        script_copy = self.root / "setup-cargo-target-dir-preloop.sh"
+        original = (SCRIPTS / "setup-cargo-target-dir.sh").read_text(encoding="utf-8")
+        anchor = "  set +m\n\n  while :; do"
+        self.assertIn(anchor, original)
+        injected = ('  set +m\n'
+                    '  until [[ -s "$READY_PID" ]]; do sleep 0.01; done\n'
+                    '  kill -TERM "$$"\n\n'
+                    '  while :; do')
+        script_copy.write_text(original.replace(anchor, injected, 1), encoding="utf-8")
+        script_copy.chmod(0o755)
+        ready_pid_file = self.root / "preloop-step.pid"
+        run_script = self.runner_temp / "preloop stubborn.sh"
+        run_script.write_text(f'trap "" TERM\nprintf "%s\\n" "$$" > "{ready_pid_file}"\nexec "{real_sleep}" 30\n',
+                              encoding="utf-8")
+        env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"),
+                   READY_PID=str(ready_pid_file), LIBRA_CI_CANCEL_GRACE_DECISECONDS="3")
+        started = time.monotonic()
+        result = subprocess.run([str(script_copy), "sample", str(run_script)],
+                                cwd=self.root, env=env, capture_output=True, text=True, timeout=4)
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+        self.assertEqual(list(self.runner_temp.glob("libra-disk-probe.*")), [])
+        self.assertTrue(ready_pid_file.is_file())
+        step_pid = int(ready_pid_file.read_text().strip())
+        try:
+            with self.assertRaises(ProcessLookupError, msg=f"SIGTERM-ignoring step {step_pid} survived pre-loop SIGTERM"):
+                os.kill(step_pid, 0)
+        finally:
+            try:
+                os.kill(step_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_disk_sampler_returns_143_when_sigterm_arrives_during_final_probe_after_success(self):
+        self.cache_helper(lane="sg")
+        real_sleep = shutil.which("sleep")
+        self.assertIsNotNone(real_sleep)
+        count_file = self.root / "df-call-count"
+        pid_file = self.root / "final-df.pid"
+        desc_pid_file = self.root / "final-descendant.pid"
+        df = self.stub("final-blocking-df", f'''
+            count=0
+            if [[ -f "{count_file}" ]]; then count=$(< "{count_file}"); fi
+            ((count += 1))
+            printf '%s\\n' "$count" > "{count_file}"
+            if (( count == 1 )); then
+              echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+              echo 'mock 50000000 10000 30000000 1% /'
+              exit 0
+            fi
+            printf '%s\\n' "$$" > "{pid_file}"
+            exec "{real_sleep}" 30
+        ''')
+        run_script = self.runner_temp / "succeeding step.sh"
+        run_script.write_text(dedent(f'''
+            bash -c 'trap "" TERM; printf "%s\\n" "$$" > "{desc_pid_file}"; exec "{real_sleep}" 30' </dev/null >/dev/null 2>&1 &
+            until [[ -s "{desc_pid_file}" ]]; do "{real_sleep}" 0.01; done
+            exit 0
+        '''), encoding="utf-8")
+        env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"), LIBRA_CI_DF_CMD=df,
+                   LIBRA_CI_CANCEL_GRACE_DECISECONDS="3")
+        process = subprocess.Popen([str(SCRIPTS / "setup-cargo-target-dir.sh"), "sample", str(run_script)],
+                                   cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        df_pid = None
+        desc_pid = None
+        try:
+            deadline = time.monotonic() + 3
+            while not pid_file.is_file() or not pid_file.read_text().strip():
+                self.assertIsNone(process.poll(), "wrapper exited before final df probe started")
+                self.assertLess(time.monotonic(), deadline, "final df probe did not start")
+                time.sleep(0.01)
+            df_pid = int(pid_file.read_text().strip())
+            desc_pid = int(desc_pid_file.read_text().strip())
+            os.kill(desc_pid, 0)
+            started = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=4)
+            self.assertLess(time.monotonic() - started, 4)
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            self.assertIn("min_disk_free_gib=28.61 crossed_20_gib=false", stdout)
+            self.assertEqual(list(self.runner_temp.glob("libra-disk-samples.*")), [])
+            self.assertEqual(list(self.runner_temp.glob("libra-disk-probe.*")), [])
+            with self.assertRaises(ProcessLookupError, msg=f"final df probe {df_pid} still alive"):
+                os.kill(df_pid, 0)
+            with self.assertRaises(ProcessLookupError, msg=f"step descendant {desc_pid} still alive after final-probe SIGTERM"):
+                os.kill(desc_pid, 0)
+        finally:
+            for pid in (df_pid, desc_pid):
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=3)
 
     def test_ephemeral_prepare_discards_leftovers_from_an_interrupted_job(self):
         self.ephemeral.mkdir()
@@ -155,8 +478,8 @@ class CargoTargetTest(RunnerTest):
 
     def test_lru_prepare_and_post_check(self):
         self.cache_helper()
-        oldest = self.cache / "p" / "redb"
-        newest = self.cache / "i" / "clippy"
+        oldest = self.cache / "p" / "rg"
+        newest = self.cache / "i" / "sg"
         for path, mtime in ((oldest, 100), (newest, 200)):
             path.mkdir(parents=True)
             marker = path / ".last-used"
@@ -166,8 +489,8 @@ class CargoTargetTest(RunnerTest):
             [[ $1 == -sk && $2 == -- ]]
             size=0
             if [[ $3 == */.lct ]]; then
-                [[ ! -d $3/p/redb ]] || ((size += 700000))
-                [[ ! -d $3/i/clippy ]] || ((size += 700000))
+                [[ ! -d $3/p/rg ]] || ((size += 700000))
+                [[ ! -d $3/i/sg ]] || ((size += 700000))
                 [[ ! -f $3/p/sqlite/artifact ]] || ((size += 2000000))
             elif [[ -f $3/artifact ]]; then
                 size=2000000
@@ -176,13 +499,13 @@ class CargoTargetTest(RunnerTest):
         ''')
         args = dict(LIBRA_CI_DU_CMD=du, LIBRA_CI_CACHE_MAX_GIB="1")
         _, output = self.cache_helper(**args)
-        self.assertIn("Evicting Cargo target lane p/redb", output)
+        self.assertIn("Evicting Cargo target lane p/rg", output)
         self.assertFalse(oldest.exists())
         self.assertTrue(newest.exists())
         artifact = self.target / "artifact"
         artifact.touch()
         _, output = self.cache_helper("post", **args)
-        self.assertIn("Evicting Cargo target lane i/clippy", output)
+        self.assertIn("Evicting Cargo target lane i/sg", output)
         self.assertIn("cache_root_mib=0", output)
         self.assertFalse(newest.exists())
         self.assertFalse(artifact.exists())
@@ -322,6 +645,27 @@ class ConcurrencyTest(RunnerTest):
         quota = "max" if cpus is None else str(cpus * 100000)
         (directory / "cpu.max").write_text(f"{quota} 100000\n")
 
+    @staticmethod
+    def cpu_mask(first, count):
+        bits = ((1 << count) - 1) << first
+        return ",".join(f"{(bits >> offset) & 0xffffffff:08x}"
+                        for offset in reversed(range(0, bits.bit_length(), 32)))
+
+    def write_status(self, worker, mask):
+        process = self.proc / str(worker)
+        process.mkdir(exist_ok=True)
+        (process / "status").write_text(f"Name:\trunner\nCpus_allowed:\t{mask}\n", encoding="utf-8")
+
+    def configure_a315_masks(self, *, uncapped_first=False):
+        self.workers(4)
+        masks = [self.cpu_mask(index * 26, 26) for index in range(4)]
+        if uncapped_first:
+            masks[0] = self.cpu_mask(0, 104)
+        for pid, mask in enumerate(masks, start=700001):
+            self.write_status(pid, mask)
+        self.env.update(zip(THREAD_KEYS, ("16", "12", "8")))
+        return masks
+
     def assert_limits(self, expected, **env):
         exported, output = self.run_helper("tune-runner-concurrency.sh", **env)
         # Exporting only these keys leaves the workflow's Tokio and Rayon env intact.
@@ -363,7 +707,7 @@ class ConcurrencyTest(RunnerTest):
 
     def test_one_worker_keeps_configured_values(self):
         self.workers(1)
-        output = self.assert_limits((12, 10, 9), MOCK_CPUS="6")
+        output = self.assert_limits((12, 10, 9), MOCK_CPUS="12")
         self.assertIn("active_workers=1 source=proc", output)
 
     def test_four_workers_throttle_compilation_and_tests(self):
@@ -447,7 +791,7 @@ class ConcurrencyTest(RunnerTest):
         self.v2_quota(groups[0], 26)
         output = self.assert_limits((4, 4, 4), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="16")
         self.assertIn("effective_cpus=16 active_workers=4 source=proc", output)
-        self.assertIn("host_cpus=104 cgroup_workers=4", output)
+        self.assertIn("affinity_cpus=unknown affinity_workers=4 binding_constraint=nproc:16:unknown", output)
 
     def test_uncapped_host_divides_host_cpus_among_all_workers(self):
         groups = ["/runner-one", "/runner-two", "/runner-three", "/runner-four"]
@@ -471,7 +815,10 @@ class ConcurrencyTest(RunnerTest):
                 with self.subTest(unreadable=directory):
                     output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", MOCK_AVAILABLE_CPUS="16")
                     self.assertIn("active_workers=4 source=proc", output)
-                    self.assertIn("host_cpus=64 cgroup_workers=4", output)
+                    if directory != "self":
+                        self.assertIn("host_cpus=64 cgroup_workers=4", output)
+                    else:
+                        self.assertIn("binding_constraint=nproc:16:unknown", output)
             finally:
                 if cgroup.exists():
                     cgroup.chmod(0o644)
@@ -489,9 +836,77 @@ class ConcurrencyTest(RunnerTest):
     def test_static_slots_are_used_when_other_workers_are_hidden(self):
         self.v2_workers(["/container"], "/container")
         self.v2_quota("/container", 16)
+        self.write_status("self", self.cpu_mask(0, 16))
+        self.write_status(700001, self.cpu_mask(0, 16))
         output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", LIBRA_RUNNER_SLOTS="4")
         self.assertIn("active_workers=4 source=static", output)
         self.assertIn("host_cpus=64 cgroup_workers=4", output)
+        self.assertIn("affinity_cpus=16 affinity_workers=4", output)
+
+    def test_disjoint_a315_masks_keep_per_runner_capacity(self):
+        masks = self.configure_a315_masks()
+        for mask in masks:
+            with self.subTest(mask=mask):
+                self.write_status("self", mask)
+                output = self.assert_limits((16, 12, 8), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="26")
+                self.assertIn("affinity_cpus=26 affinity_workers=1 binding_constraint=affinity:26:mask", output)
+
+    def test_uncapped_worker_overlaps_each_of_three_disjoint_masks(self):
+        masks = self.configure_a315_masks(uncapped_first=True)
+        self.write_status("self", masks[0])
+        output = self.assert_limits((16, 12, 8), MOCK_CPUS="104")
+        self.assertIn("affinity_cpus=104 affinity_workers=4 binding_constraint=host", output)
+        self.write_status("self", masks[3])
+        output = self.assert_limits((13, 12, 8), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="26")
+        self.assertIn("affinity_cpus=26 affinity_workers=2 binding_constraint=affinity:26:mask", output)
+
+    def test_shared_cpuset_aligns_shorter_masks_on_the_right(self):
+        self.workers(4)
+        self.write_status("self", "00000000,00000000,0000ffff")
+        for pid in range(700001, 700005):
+            self.write_status(pid, "FFFF")
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="16")
+        self.assertIn("affinity_cpus=16 affinity_workers=4 binding_constraint=affinity:16:mask", output)
+
+    def test_shared_parent_quota_beats_disjoint_affinity_masks(self):
+        groups = [f"/parent/r{index}" for index in range(4)]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota("/parent", 16)
+        self.write_status("self", self.cpu_mask(0, 8))
+        for index in range(4):
+            self.write_status(700001 + index, self.cpu_mask(index * 8, 8))
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", MOCK_AVAILABLE_CPUS="8")
+        self.assertIn("cgroup_workers=4 affinity_cpus=8 affinity_workers=1 binding_constraint=v2:16:/parent", output)
+
+    def test_missing_worker_affinity_falls_back_to_all_workers(self):
+        masks = self.configure_a315_masks()
+        self.write_status("self", masks[0])
+        (self.proc / "700004" / "status").unlink()
+        output = self.assert_limits((6, 6, 6), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="26")
+        self.assertIn("affinity_cpus=26 affinity_workers=4 binding_constraint=affinity:26:mask", output)
+        static = self.assert_limits((6, 6, 6), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="26", LIBRA_RUNNER_SLOTS="2")
+        self.assertIn("active_workers=2 source=static", static)
+        self.assertIn("affinity_cpus=26 affinity_workers=4 binding_constraint=affinity:26:mask", static)
+
+    def test_single_worker_build_jobs_are_capped_on_eight_core_host(self):
+        self.workers(1)
+        self.write_status("self", self.cpu_mask(0, 8))
+        self.write_status(700001, self.cpu_mask(0, 8))
+        output = self.assert_limits((8, 10, 9), MOCK_CPUS="8", CARGO_BUILD_JOBS="16")
+        self.assertIn("affinity_cpus=8 affinity_workers=1 binding_constraint=host", output)
+
+    def test_stricter_nproc_survives_missing_malformed_and_zero_self_masks(self):
+        groups = [f"/runner-{index}" for index in range(4)]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota(groups[0], 26)
+        for index in range(4):
+            self.write_status(700001 + index, self.cpu_mask(index * 26, 26))
+        for mask in (None, "00000001,", "000000001", "1,xyz", "00000000,0"):
+            with self.subTest(mask=mask):
+                if mask is not None:
+                    self.write_status("self", mask)
+                output = self.assert_limits((4, 4, 4), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="16")
+                self.assertIn("cgroup_workers=1 affinity_cpus=unknown affinity_workers=4 binding_constraint=nproc:16:unknown", output)
 
     def test_no_effective_cpu_count_caps_configured_values_without_raising_them(self):
         for detector in ("false", self.stub("invalid-cpu-count", "echo -1\n")):
@@ -526,6 +941,109 @@ class ConcurrencyTest(RunnerTest):
                 self.assertIn("::warning::Cannot determine active Runner.Worker processes", output)
 
 
+class MatrixPlannerTest(RunnerTest):
+    base, head = "a" * 40, "b" * 40
+
+    def pr_event(self, *, labels=(), head=None):
+        path = self.root / "event.json"
+        path.write_text(json.dumps({"pull_request": {
+            "base": {"sha": self.base}, "head": {"sha": self.head if head is None else head},
+            "labels": list(labels),
+        }}), encoding="utf-8")
+        return str(path)
+
+    def plan_pr(self, paths, *, labels=(), head=None):
+        with patch.object(planner.subprocess, "check_output", return_value=paths) as git:
+            result = planner.plan("pull_request", "refs/pull/23/merge", "", self.pr_event(labels=labels, head=head))
+        return result, git
+
+    def test_exact_prose_allowlist_and_safe_diff_command(self):
+        files = (b"CONTRIBUTING.md", b"SECURITY.md", b"CODE_OF_CONDUCT.md")
+        self.assertEqual(planner.ALLOWLIST, frozenset(files))
+        for paths in (*(path + b"\0" for path in files), b"\0".join(files) + b"\0"):
+            with self.subTest(paths=paths):
+                result, git = self.plan_pr(paths)
+                self.assertEqual(result, ("pr-fast", "pr_fast_allowlist", "ci-gate"))
+                self.assertEqual(git.call_args.args[0], ["git", "diff", "--no-renames", "--name-only", "-z",
+                                                          f"{self.base}...{self.head}", "--"])
+
+    def test_allowlisted_filenames_are_absent_from_compiled_and_test_inputs(self):
+        root = parity.ROOT
+        files = [root / "build.rs", root / "Cargo.toml"]
+        for directory in ("src", "crates", "tests"):
+            files.extend(path for path in (root / directory).rglob("*") if not path.is_symlink() and path.is_file())
+        mentions = []
+        for path in files:
+            data = path.read_bytes()
+            relative = path.relative_to(root).as_posix()
+            for name in planner.ALLOWLIST:
+                if name not in data:
+                    continue
+                # This tracked DIRC fixture stores a historical index entry. The
+                # tree-building test reads that index, never the checkout's prose file.
+                if relative == "tests/data/index/index-760" and data.startswith(b"DIRC") and name == b"CODE_OF_CONDUCT.md":
+                    continue
+                mentions.append((relative, name))
+        self.assertEqual(mentions, [])
+
+    def test_pr_escalates_all_other_paths_including_rename_sources(self):
+        for path in (b"README.md", b"CHANGELOG.md", b"docs/commands/agent.md", b"docs/development/tracing/agent.md",
+                     b"docs/error-codes.md", b"benchmark/worktree_fuse/fuse_holder.rs", b"src/command/merge.rs",
+                     b"src/command/status/cache.rs", b"tests/command/branch_test.rs", b"docs/SECURITY.md",
+                     b"security.md", b"SECURITY.md\nother"):
+            with self.subTest(path=path):
+                result, _ = self.plan_pr(path + b"\0SECURITY.md\0")
+                self.assertEqual(result, ("full", "path_outside_allowlist", "ci-gate"))
+
+    def test_missing_diff_and_full_matrix_label_fail_closed(self):
+        self.assertEqual(self.plan_pr(b"")[0], ("full", "diff_unavailable", "ci-gate"))
+        result, git = self.plan_pr(b"SECURITY.md\0", head="")
+        self.assertEqual(result, ("full", "diff_unavailable", "ci-gate"))
+        git.assert_not_called()
+        with patch.object(planner.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):
+            result = planner.plan("pull_request", "refs/pull/23/merge", "", self.pr_event())
+        self.assertEqual(result, ("full", "diff_unavailable", "ci-gate"))
+        result, git = self.plan_pr(b"SECURITY.md\0", labels=({"name": "ci:full-matrix"},))
+        self.assertEqual(result, ("full", "pr_label_full", "ci-gate"))
+        git.assert_not_called()
+
+    def test_malformed_label_entries_fail_closed_before_diff_or_label_escalation(self):
+        for label in ({"name": None}, {"name": 123}, {}, "ci:full-matrix"):
+            with self.subTest(label=label):
+                for labels in ((label,), ({"name": "ci:full-matrix"}, label)):
+                    result, git = self.plan_pr(b"SECURITY.md\0", labels=labels)
+                    self.assertEqual(result, ("full", "diff_unavailable", "ci-gate"))
+                    git.assert_not_called()
+
+    def test_event_and_case_sensitive_dispatch_policy(self):
+        for event, ref, mode in (
+            ("push", planner.DIAGNOSTIC_REF, "pr-fast"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-23", "pr-fast"),
+            ("schedule", planner.DIAGNOSTIC_REF, "pr-fast"),
+            ("workflow_dispatch", "refs/heads/main", "pr-fast"),
+            ("workflow_dispatch", "refs/heads/release/0.31/rc1", "pr-fast"),
+            ("workflow_dispatch", "refs/heads/ci/Backend-Agnostic-Optimization", "pr-fast"),
+            ("workflow_dispatch", "refs/heads/feature", "pr-fast"),
+            ("workflow_dispatch", planner.DIAGNOSTIC_REF, "PR-FAST"),
+            ("workflow_dispatch", planner.DIAGNOSTIC_REF, ""),
+            ("pull_request", "refs/heads/release/0.31/rc1", ""),
+        ):
+            with self.subTest(event=event, ref=ref, mode=mode):
+                result = planner.plan(event, ref, mode, "")
+                self.assertEqual((result[0], result[2]), ("full", "ci-gate"))
+        self.assertEqual(planner.plan("workflow_dispatch", planner.DIAGNOSTIC_REF, "pr-fast", ""),
+                         ("pr-fast", "dispatch_pr_fast", "ci-diag-gate"))
+
+    def test_cli_writes_matrix_outputs(self):
+        output = self.root / "github.output"
+        env = dict(self.env, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME="workflow_dispatch",
+                   GITHUB_REF=planner.DIAGNOSTIC_REF, DISPATCH_MODE="pr-fast")
+        result = subprocess.run([str(SCRIPTS / "plan_ci_matrix.py")], cwd=self.root, env=env,
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertIn("ci_matrix matrix_mode=pr-fast", result.stdout)
+        self.assertEqual(output.read_text(), "matrix_mode=pr-fast\nmatrix_reason=dispatch_pr_fast\ngate_name=ci-diag-gate\n")
+
+
 class CoverageAuditTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -534,6 +1052,66 @@ class CoverageAuditTest(unittest.TestCase):
     def test_accepts_current_workflow(self):
         self.assertEqual(parity.audit(self.text), [])
 
+    def test_baseline_ref_head_accepts_identical_v4_workflows(self):
+        # Simulate HEAD after the workflow is committed. The actual branch HEAD may still be v3.
+        with patch.object(sys, "argv", [parity.__file__, "--baseline-ref", "HEAD"]), \
+             patch.object(parity.subprocess, "check_output", side_effect=["a" * 40 + "\n", self.text]) as git, \
+             redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
+            result = parity.main()
+        self.assertEqual(result, 0, stderr.getvalue())
+        self.assertIn("HEAD^{commit}", git.call_args_list[0].args[0])
+
+    def run_gate(self, event, ref, mode, name, dispatch="", format_result="success", overrides=None):
+        rules = parity.workflow.jobs(self.text)["ci-gate"]
+        step = parity.workflow.required_step(parity.workflow.steps(rules), parity.GATE_STEP)
+        results = {job: {"result": "success"} for job in parity.RUNNERS}
+        for job, required_mode in parity.MODES.items():
+            if required_mode != mode:
+                results[job]["result"] = "skipped"
+        for job, result in (overrides or {}).items():
+            results[job]["result"] = result
+        env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, MATRIX_MODE=mode, GATE_NAME=name,
+                   DISPATCH_MODE=dispatch, FORMAT_RESULT=format_result, CI_JOB_RESULTS=json.dumps(results))
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", dedent(step.run)], env=env, cwd=parity.ROOT,
+                                capture_output=True, text=True, timeout=5)
+        return result.returncode
+
+    @unittest.skipUnless(shutil.which("jq"), "the hosted ci-gate runner supplies jq")
+    def test_gate_independently_enforces_case_sensitive_event_ref_and_planner(self):
+        for event, ref, mode, name, dispatch, expected in (
+            ("pull_request", "refs/pull/23/merge", "pr-fast", "ci-gate", "", 0),
+            ("push", "refs/heads/main", "full", "ci-gate", "", 0),
+            ("schedule", "refs/heads/main", "full", "ci-gate", "", 0),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-23", "full", "ci-gate", "", 1),
+            ("workflow_dispatch", planner.DIAGNOSTIC_REF, "pr-fast", "ci-diag-gate", "pr-fast", 0),
+            ("workflow_dispatch", "refs/heads/ci/Backend-Agnostic-Optimization", "full", "ci-gate", "pr-fast", 0),
+            ("workflow_dispatch", "refs/heads/unrelated", "full", "ci-gate", "pr-fast", 0),
+            ("workflow_dispatch", "refs/heads/main", "pr-fast", "ci-gate", "pr-fast", 1),
+            ("workflow_dispatch", "refs/heads/release/0.31/rc1", "pr-fast", "ci-gate", "pr-fast", 1),
+            ("workflow_dispatch", "refs/heads/unrelated", "pr-fast", "ci-diag-gate", "pr-fast", 1),
+            ("workflow_dispatch", "refs/heads/ci/Backend-Agnostic-Optimization", "pr-fast", "ci-diag-gate", "pr-fast", 1),
+            ("workflow_dispatch", planner.DIAGNOSTIC_REF, "full", "ci-gate", "pr-fast", 1),
+            ("workflow_dispatch", planner.DIAGNOSTIC_REF, "pr-fast", "ci-diag-gate", "PR-FAST", 1),
+            ("merge_group", "refs/heads/queue", "pr-fast", "ci-gate", "", 1),
+            ("schedule", "refs/heads/main", "pr-fast", "ci-gate", "", 1),
+            ("pull_request", "refs/pull/23/merge", "FULL", "ci-gate", "", 1),
+            ("pull_request", "refs/pull/23/merge", "", "", "", 1),
+        ):
+            with self.subTest(event=event, ref=ref, mode=mode, name=name):
+                self.assertEqual(self.run_gate(event, ref, mode, name, dispatch), expected)
+        self.assertNotEqual(self.run_gate("pull_request", "refs/pull/23/merge", "full", "ci-gate",
+                                         format_result="failure"), 0)
+
+    @unittest.skipUnless(shutil.which("jq"), "the hosted ci-gate runner supplies jq")
+    def test_gate_rejects_unexpected_skips_and_results_in_both_modes(self):
+        for mode in ("full", "pr-fast"):
+            self.assertEqual(self.run_gate("pull_request", "refs/pull/23/merge", mode, "ci-gate"), 0)
+            for job in parity.RUNNERS:
+                unexpected = "success" if job in parity.MODES and parity.MODES[job] != mode else "skipped"
+                with self.subTest(mode=mode, job=job, unexpected=unexpected):
+                    self.assertNotEqual(self.run_gate("pull_request", "refs/pull/23/merge", mode, "ci-gate",
+                                                      overrides={job: unexpected}), 0)
+
     def assert_default_audit_rejects_step_mutation(self, step_name, original, replacement, diagnostic):
         marker = f"      - name: {step_name}\n"
         before, found, after = self.text.partition(marker)
@@ -541,27 +1119,111 @@ class CoverageAuditTest(unittest.TestCase):
         step, next_step, rest = after.partition("\n      - name: ")
         self.assertIn(original, step)
         mutated = before + marker + step.replace(original, replacement, 1) + next_step + rest
+        self.assert_audit_rejects(mutated, diagnostic)
 
+    def assert_audit_rejects(self, mutated, diagnostic, *, baseline=False):
         with tempfile.TemporaryDirectory(prefix="ci-helper-test-", dir=parity.ROOT) as scratch:
             root = Path(scratch)
             workflow = root / parity.WORKFLOW
             workflow.parent.mkdir(parents=True)
             workflow.write_text(mutated, encoding="utf-8")
             stderr = StringIO()
-            with patch.object(parity, "ROOT", root), patch.object(sys, "argv", [parity.__file__]), \
+            argv = [parity.__file__, "--baseline-ref", "HEAD"] if baseline else [parity.__file__]
+            with patch.object(parity, "ROOT", root), patch.object(sys, "argv", argv), \
+                 patch.object(parity.subprocess, "check_output", side_effect=["a" * 40 + "\n", self.text]) as git, \
                  redirect_stderr(stderr), redirect_stdout(StringIO()):
                 exit_code = parity.main()
+        self.assertEqual(git.call_count, 2 if baseline else 0)
         self.assertEqual(exit_code, 1, stderr.getvalue())
         self.assertIn(diagnostic, stderr.getvalue())
 
+    def test_audit_rejects_trigger_and_concurrency_drift_with_or_without_baseline(self):
+        for original, replacement, diagnostic in (
+            ("  schedule:\n    - cron: '0 19 * * *'\n", "", "base.yml triggers"),
+            (", labeled, unlabeled", "", "base.yml triggers"),
+            ("    types: [opened, synchronize, reopened, labeled, unlabeled]\n", "", "base.yml triggers"),
+            ("  push:\n", "  merge_group:\n  push:\n", "base.yml triggers"),
+            ("  push:\n", "  'merge_group': {}\n  push:\n", "base.yml triggers"),
+            ("    branches: [main, 'release/**']", "    branches: [main]", "base.yml triggers"),
+            ("'0 19 * * *'", "'0 22 * * *'", "base.yml triggers"),
+            ("        options: [full, pr-fast]", "        options: [full]", "base.yml triggers"),
+            ("        default: full", "        default: pr-fast", "base.yml triggers"),
+            ("ci-nightly-{0}", "ci-push-{0}", "base.yml concurrency"),
+            ("inputs.matrix_mode || 'full', github.ref", "'full', github.ref", "base.yml concurrency"),
+            ("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+             "  cancel-in-progress: true", "base.yml concurrency"),
+        ):
+            self.assertIn(original, self.text)
+            mutated = self.text.replace(original, replacement, 1)
+            for baseline in (False, True):
+                with self.subTest(mutation=original, baseline=baseline):
+                    self.assert_audit_rejects(mutated, diagnostic, baseline=baseline)
+
+    def test_audit_rejects_each_noop_quality_step_with_or_without_baseline(self):
+        cases = (
+            ("format", "Plan test matrix", "python3 .github/scripts/plan_ci_matrix.py"),
+            ("format", "Run rustfmt", "rustup run nightly cargo fmt --all --check"),
+            ("format", "Run redundancy check", 'echo "✅ No third-party/rust/crates directory to check"'),
+            ("format", "Test CI helpers", "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py'"),
+            ("format", "Audit CI coverage parity", "PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/audit_ci_coverage_parity.py"),
+            ("format", "Check backend test accountability", "PYTHONDONTWRITEBYTECODE=1 python3 tests/check_backend_test_accountability.py --strict --summary"),
+            ("clippy", "Run cargo clippy", "cargo clippy --all-targets --all-features -- -D warnings"),
+            ("clippy", "Check the SQLite and Redb build configurations", "cargo check --lib --bins"),
+            ("clippy", "Check the SQLite and Redb build configurations",
+             "cargo check --no-default-features --features storage-redb,storage-queue --lib --bins"),
+            ("clippy", "Check Rustdoc intra-doc links",
+             'RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features'),
+            ("windows-clippy", "Run cargo clippy", "cargo clippy --all-targets --all-features -- -D warnings"),
+            ("windows-clippy", "Check Rustdoc intra-doc links",
+             'RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features'),
+        )
+        for job, step, command in cases:
+            job_start = self.text.index(f"\n  {job}:\n")
+            step_start = self.text.index(f"      - name: {step}\n", job_start)
+            start = self.text.index(command + "\n", step_start)
+            mutated = self.text[:start] + "true" + self.text[start + len(command):]
+            for baseline in (False, True):
+                with self.subTest(job=job, step=step, command=command, baseline=baseline):
+                    self.assert_audit_rejects(mutated, f"{job}: {step}", baseline=baseline)
+
+    def test_audit_rejects_pr_ancestry_checkout_and_fetch_drift_with_or_without_baseline(self):
+        for original, replacement, diagnostic in (
+            ("          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}",
+             "          fetch-depth: 1", "format: Checkout repository"),
+            ("        if: github.event_name == 'pull_request'\n",
+             "        if: false\n", "format: Ensure exact pull request commits are available"),
+            ('git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA"',
+             "true", "format: Ensure exact pull request commits are available"),
+            ("          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+             "", "format: Ensure exact pull request commits are available"),
+        ):
+            self.assertIn(original, self.text)
+            mutated = self.text.replace(original, replacement, 1)
+            for baseline in (False, True):
+                with self.subTest(mutation=original, baseline=baseline):
+                    self.assert_audit_rejects(mutated, diagnostic, baseline=baseline)
+
+        fetch_marker = "      - name: Ensure exact pull request commits are available\n"
+        plan_marker = "      - name: Plan test matrix\n"
+        rust_marker = "      - name: Ensure Rust toolchain is available\n"
+        fetch_start = self.text.index(fetch_marker)
+        plan_start = self.text.index(plan_marker)
+        rust_start = self.text.index(rust_marker)
+        reordered = (self.text[:fetch_start] + self.text[plan_start:rust_start]
+                     + self.text[fetch_start:plan_start] + self.text[rust_start:])
+        for baseline in (False, True):
+            with self.subTest(mutation="plan-before-fetch", baseline=baseline):
+                self.assert_audit_rejects(reordered, "format: Checkout repository must precede PR commit fetch and Plan test matrix",
+                                          baseline=baseline)
+
     def test_default_audit_rejects_missing_umask(self):
-        for step in ("Run tests (L1 + L2 + L3, partition 1/6)", "Run default-feature storage backend tests",
+        for step in ("Run tests (L1 + L2 + L3)", "Run default-feature storage backend tests",
                      "Run dual-feature storage and migration gates"):
             with self.subTest(step=step):
                 self.assert_default_audit_rejects_step_mutation(step, "          umask 0022\n", "", "umask 0022")
 
     def test_default_audit_rejects_missing_isolated_home_and_secrets(self):
-        for step in ("Run tests (L1 + L2 + L3, partition 1/6)", "Run default-feature storage backend tests"):
+        for step in ("Run tests (L1 + L2 + L3)", "Run default-feature storage backend tests"):
             for variable in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "LIBRA_TEST_GITHUB_TOKEN",
                              "LIBRA_TEST_GITHUB_NAMESPACE", "LIBRA_D1_ACCOUNT_ID", "LIBRA_D1_API_TOKEN",
                              "LIBRA_D1_DATABASE_ID", "LIBRA_STORAGE_ENDPOINT", "LIBRA_STORAGE_BUCKET",
@@ -576,8 +1238,7 @@ class CoverageAuditTest(unittest.TestCase):
         for step, anchor, replacement in (
             ("Run OTLP telemetry wire test (--features storage-sqlite,otlp)", "        env:\n",
              '        env:\n          LIBRA_TEST: "1"\n'),
-            ("Prepare temporary gate targets", "        run: |\n",
-             '        env:\n          LIBRA_TEST: "1"\n        run: |\n'),
+            ("Prepare Cargo target", "        run: ", '        env:\n          LIBRA_TEST: "1"\n        run: '),
         ):
             with self.subTest(step=step):
                 self.assert_default_audit_rejects_step_mutation(step, anchor, replacement, "LIBRA_TEST=1")
@@ -585,23 +1246,71 @@ class CoverageAuditTest(unittest.TestCase):
     def test_rejects_removed_or_weakened_coverage(self):
         recipes = parity.list_recipes(parity.workflow.jobs(self.text))
         for recipe in recipes:
-            if "--partition" in recipe.argv or recipe.argv[1:3] == ("nextest", "run") and recipe.job == "compat-redb-gates":
+            if recipe.argv[1:3] == ("nextest", "run") and recipe.job in ("compat-redb-gates", "compat-redb-smoke"):
                 with self.subTest(recipe=recipe.argv):
                     command = shlex.join(recipe.argv)
                     self.assertIn(command, self.text)
-                    replacement = command.replace("--no-tests=fail ", "") if "--no-tests=fail" in recipe.argv else "true"
+                    replacement = command.replace("--no-tests=fail ", "")
                     self.assertTrue(parity.audit(self.text.replace(command, replacement, 1)))
         for old, new in (
+            ("count:${{ matrix.shard }}/12", "count:1/12"),
+            ("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"),
+            ("      fail-fast: false", "      fail-fast: true"),
+            ("        if: matrix.shard == 1", "        if: matrix.shard == 2"),
+            ("        if: matrix.shard == 1\n", ""),
+            ("        if: matrix.shard == 1", "        if: matrix.shard == 1\n        continue-on-error: true"),
+            ("    if: needs.format.outputs.matrix_mode == 'full'", "    if: needs.format.outputs.matrix_mode != 'pr-fast'"),
+            ("    if: needs.format.outputs.matrix_mode == 'pr-fast'", "    if: needs.format.outputs.matrix_mode == 'pr-fast'\n    continue-on-error: true"),
+            ("    branches: [main, 'release/**']", "    branches: [main]"),
+            ("prepare sg", "prepare sqlite"),
+            ("post rg", "post redb"),
+            ("${{ env.CARGO_TARGET_DIR }}/upgrade", "${{ env.CARGO_TARGET_DIR }}/base"),
+            (parity.SAMPLER_SHELL, "bash"),
             ("storage-sqlite,otlp --test", "storage-sqlite --test"),
             ('LIBRA_TEST: "1"', 'LIBRA_TEST: "0"'),
-            ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
-            ("      - windows-clippy\n", ""),
-            ("    if: always()\n    needs:", "    needs:"),
-            ("        env:\n          CI_JOB_RESULTS:", "        continue-on-error: true\n        env:\n          CI_JOB_RESULTS:"),
+            ('$jobs[.].result == "success"', '$jobs[.].result != "failure"'),
+            ('.["compat-redb-queue"].result == "success"', '.["compat-redb-queue"].result != "failure"'),
+            ("needs: [format, clippy, windows-clippy,", "needs: [format, clippy,"),
+            ("    if: always()\n    needs: [format, clippy", "    needs: [format, clippy"),
+            ("    name: " + parity.GATE_NAME, "    name: ci-gate"),
+            ("          FORMAT_RESULT:", "          IGNORED_FORMAT_RESULT:"),
+            ("          if [[ $GITHUB_REF == refs/heads/main || $GITHUB_REF == refs/heads/release/* ]]; then",
+             "          if [[ $GITHUB_REF == refs/heads/main ]]; then"),
+            ("$GITHUB_REF == refs/heads/ci/backend-agnostic-optimization", "$GITHUB_REF == refs/heads/ci/*"),
+            ("        env:\n          FORMAT_RESULT:", "        continue-on-error: true\n        env:\n          FORMAT_RESULT:"),
         ):
             with self.subTest(mutation=old):
                 self.assertIn(old, self.text)
                 self.assertTrue(parity.audit(self.text.replace(old, new, 1)))
+
+    def test_dynamic_partition_unions_reconcile_six_vs_twelve_and_reject_overlap(self):
+        def partitions(legs):
+            return [parity.Recipe("test", ("cargo", "nextest", "run", "--features", parity.SQLITE,
+                                           "--partition", f"count:{index}/{legs}"), {}, False)
+                    for index in range(1, legs + 1)]
+
+        def ids(recipe, *_):
+            if "--partition" not in recipe.argv:
+                return {("libra", str(index)) for index in range(12)}
+            part, count = map(int, recipe.argv[-1].split(":")[1].split("/"))
+            return {("libra", str(index)) for index in range(part - 1, 12, count)}
+
+        tree, target = Path("fixture"), Path("target")
+        with patch.object(parity, "test_ids", side_effect=ids), redirect_stdout(StringIO()):
+            original = parity.partition_ids(partitions(6), parity.SQLITE, tree, target, candidate=False)
+            current = parity.partition_ids(partitions(12), parity.SQLITE, tree, target, candidate=True)
+            self.assertEqual(original, current)
+        with patch.object(parity, "test_ids", return_value={("libra", "duplicate")}), redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                parity.partition_ids(partitions(12), parity.SQLITE, tree, target, candidate=True)
+
+    def test_backend_union_reports_new_ids_and_rejects_missing_baseline_ids(self):
+        before = {("libra", "existing")}
+        with redirect_stdout(StringIO()) as output:
+            parity.compare_ids("SQLite", before, before | {("libra", "new_fixture_test")}, allow_additions=True)
+        self.assertIn("new_fixture_test", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "missing"):
+            parity.compare_ids("SQLite", before, {("libra", "new_fixture_test")}, allow_additions=True)
 
     def test_dynamic_nextest_listing_keeps_partition_and_filter_matches(self):
         argv = tuple(shlex.split("cargo nextest run --no-tests=fail --lib -E 'test(/^storage::/)' "

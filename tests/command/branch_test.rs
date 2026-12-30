@@ -34,7 +34,7 @@ use super::*;
 /// usage error envelope.
 #[test]
 fn test_branch_cli_invalid_start_point_returns_cli_exit_code() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["branch", "new", "badref"], repo.path());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -46,7 +46,7 @@ fn test_branch_cli_invalid_start_point_returns_cli_exit_code() {
 
 #[test]
 fn column_verbose_conflict() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "topic"], repo.path()),
         "branch topic fixture",
@@ -139,7 +139,7 @@ fn column_verbose_conflict() {
 /// `data.commit`. Schema pin for branch-create JSON output.
 #[test]
 fn test_branch_json_create_output_reports_branch() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["--json", "branch", "feature"], repo.path());
     assert!(
@@ -159,7 +159,7 @@ fn test_branch_json_create_output_reports_branch() {
 /// 'feature' at <hash>" on stdout. Pins the confirmation message format.
 #[test]
 fn test_branch_create_outputs_confirmation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&output, "branch feature");
@@ -220,7 +220,7 @@ async fn test_branch_all_shows_unborn_head_even_with_remote_refs() {
 /// names. Pins the typo-suggestion contract (`LBR-CLI-003`, exit 1).
 #[test]
 fn test_branch_not_found_suggests_similar_name() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let create = run_libra_command(&["branch", "featur"], repo.path());
     assert_cli_success(&create, "branch featur");
@@ -243,7 +243,7 @@ fn test_branch_not_found_suggests_similar_name() {
 /// tag and the user-facing remediation.
 #[test]
 fn test_branch_set_upstream_detached_head_returns_repo_state_error() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let detach = run_libra_command(&["switch", "--detach", "HEAD"], repo.path());
     assert!(
@@ -268,7 +268,7 @@ fn test_branch_set_upstream_detached_head_returns_repo_state_error() {
 /// flows.
 #[test]
 fn test_branch_set_upstream_rejects_unknown_remote() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["branch", "--set-upstream-to", "origin/main"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -283,7 +283,7 @@ fn test_branch_set_upstream_rejects_unknown_remote() {
 
 #[test]
 fn test_branch_unset_upstream_clears_current_branch_tracking() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let remote_add = run_libra_command(
         &[
             "remote",
@@ -316,7 +316,7 @@ fn test_branch_unset_upstream_clears_current_branch_tracking() {
 
 #[test]
 fn test_branch_points_at_filters_exact_tip() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&head, "rev-parse HEAD");
     let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
@@ -336,7 +336,7 @@ fn test_branch_points_at_filters_exact_tip() {
 
 #[test]
 fn test_branch_ignore_case_sorts_case_insensitively() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let alpha = run_libra_command(&["branch", "alpha"], repo.path());
     assert_cli_success(&alpha, "branch alpha");
     let beta = run_libra_command(&["branch", "Beta"], repo.path());
@@ -366,7 +366,7 @@ fn test_branch_set_upstream_surfaces_config_write_failure() {
         return;
     }
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let remote_add = run_libra_command(
         &[
             "remote",
@@ -407,7 +407,7 @@ fn test_branch_set_upstream_idempotent_path_skips_redundant_write() {
         return;
     }
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let remote_add = run_libra_command(
         &[
             "remote",
@@ -436,7 +436,7 @@ fn test_branch_set_upstream_idempotent_path_skips_redundant_write() {
 /// <hash>)" on stdout. Pins the force-delete confirmation message.
 #[test]
 fn test_branch_force_delete_outputs_confirmation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let create = run_libra_command(&["branch", "topic"], repo.path());
     assert_cli_success(&create, "branch topic");
@@ -458,7 +458,7 @@ fn test_branch_force_delete_outputs_confirmation() {
 /// wording and prevents the bad pattern from re-appearing.
 #[test]
 fn test_branch_set_upstream_help_is_readable() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["branch", "--help"], repo.path());
     assert_cli_success(&output, "branch --help");
 
@@ -816,7 +816,7 @@ async fn test_create_branch_from_remote_tracking_ref() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_branch_create_without_base_surfaces_corrupt_head_storage() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     {
         let _guard = ChangeDirGuard::new(repo.path());
         Branch::update_branch("main", "not-a-valid-hash", None)
@@ -846,7 +846,7 @@ async fn test_branch_create_without_base_surfaces_corrupt_head_storage() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_branch_delete_safe_surfaces_corrupt_head_storage() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let create = run_libra_command(&["branch", "topic"], repo.path());
     assert_cli_success(&create, "branch topic");
 
@@ -878,7 +878,7 @@ async fn test_branch_delete_safe_surfaces_corrupt_head_storage() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_branch_show_current_surfaces_corrupt_head_storage() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     {
         let _guard = ChangeDirGuard::new(repo.path());
         Branch::update_branch("main", "not-a-valid-hash", None)
@@ -908,7 +908,7 @@ async fn test_branch_show_current_surfaces_corrupt_head_storage() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_branch_list_surfaces_corrupt_reference_name() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     {
         let _guard = ChangeDirGuard::new(repo.path());
         Branch::update_branch("broken-topic", "not-a-valid-hash", None)
@@ -2098,9 +2098,9 @@ fn test_filter_branches_propagates_error_for_corrupt_commit() {
 
 #[test]
 fn branch_merged_and_no_merged_filters() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // `old` stays at the base commit; once `main` advances, `old` is merged into it.
@@ -2146,9 +2146,9 @@ fn branch_merged_and_no_merged_filters() {
 
 #[test]
 fn branch_sort_orders_list_by_key() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for b in ["zeta", "alpha", "v1.9", "v1.10"] {
         assert_cli_success(&run_libra_command(&["branch", b], p), b);
@@ -2200,9 +2200,9 @@ fn branch_sort_orders_list_by_key() {
 
 #[test]
 fn branch_copy_duplicates_branch_with_config() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "feat"], p), "branch feat");
     // Give `feat` an upstream config so the copy can carry it over.
@@ -2256,9 +2256,9 @@ fn branch_copy_duplicates_branch_with_config() {
 
 #[test]
 fn branch_column_lays_out_in_columns() {
-    use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+    use super::{assert_cli_success, run_libra_command};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for b in ["aa", "bb", "cc", "dd", "ee"] {
         assert_cli_success(&run_libra_command(&["branch", b], p), "branch");
@@ -2294,7 +2294,7 @@ fn branch_column_lays_out_in_columns() {
 
 #[test]
 fn branch_verbose_shows_sha_and_subject() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -2336,7 +2336,7 @@ fn branch_verbose_shows_sha_and_subject() {
 
 #[test]
 fn branch_vv_shows_upstream_segment() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -2378,7 +2378,7 @@ fn branch_vv_shows_upstream_segment() {
 
 #[test]
 fn branch_no_column_countermands_column() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     run_libra_command(&["branch", "aaaaa"], p);
     run_libra_command(&["branch", "bbbbb"], p);
@@ -2411,7 +2411,7 @@ fn branch_no_column_countermands_column() {
 #[cfg(unix)]
 #[test]
 fn branch_edit_description_sets_then_unsets_via_editor() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // Resolve the current branch name to query its description config key.
@@ -2475,7 +2475,7 @@ fn test_branch_sort_by_committer_date() {
     // so the date order is the OPPOSITE of the alphabetical order, proving the date
     // key (not the name) drives the sort. A short sleep gives the two commits
     // distinct one-second-granularity timestamps.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // First (older) commit -> branch "zzz" (alphabetically last).
@@ -2631,7 +2631,7 @@ fn test_branch_sort_by_committer_date() {
 /// `authordate`.
 #[test]
 fn test_branch_sort_authordate_uses_author_date_and_keeps_tiebreak() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     let tree = {
@@ -2716,7 +2716,7 @@ fn test_branch_sort_authordate_uses_author_date_and_keeps_tiebreak() {
 /// `%(HEAD)`, and `%(if)` blocks all resolve.
 #[test]
 fn branch_format_renders_for_each_ref_atoms() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -2844,7 +2844,7 @@ fn refs_snapshot(repo: &std::path::Path) -> String {
 async fn test_branch_set_upstream_to_with_branch_arg_and_local_upstream_matrix() {
     use super::status_test::{rev_parse, write_upstream_ref};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _cwd = ChangeDirGuard::new(p);
 
@@ -2975,7 +2975,7 @@ async fn test_branch_set_upstream_to_with_branch_arg_and_local_upstream_matrix()
 async fn test_branch_create_track_modes_matrix() {
     use super::status_test::{rev_parse, write_upstream_ref};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _cwd = ChangeDirGuard::new(p);
 
@@ -3092,7 +3092,7 @@ async fn test_branch_create_track_modes_matrix() {
 async fn test_branch_list_refname_order_and_verbose_alignment_matrix() {
     use super::status_test::{rev_parse, write_upstream_ref};
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let _guard = ChangeDirGuard::new(p);
 
@@ -3355,7 +3355,7 @@ async fn test_branch_list_refname_order_and_verbose_alignment_matrix() {
 /// merged `-d` stay successful; `LIBRA_FINE_EXIT_CODES=1` does not win.
 #[test]
 fn test_branch_delete_refusal_exit_codes_matrix() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     let current = {
         let out = run_libra_command(&["branch", "--show-current"], p);
@@ -3842,7 +3842,7 @@ fn branch_no_sort_cancels_sort_keys() {
 }
 
 fn column_branch_repo(names: &[&str]) -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     for name in names {
         assert_cli_success(
             &run_libra_command(&["branch", name], repo.path()),
@@ -3979,7 +3979,7 @@ fn column_disabled_modes_keep_single_column() {
 /// I698-01 AC1: the exact t3200 `git branch --column` golden at `COLUMNS=81`.
 #[test]
 fn column_golden_16_branch_columns_81() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     for name in [
         "a/b/c", "abc", "bam", "bar", "foo", "j/k", "l", "m/m", "mb", "n", "o/o", "o/p", "q", "r",
         "topic",
@@ -4588,7 +4588,7 @@ fn br04_repo_snap(
 fn set_upstream_refs_heads() {
     // AC1 & AC2: `libra branch --set-upstream-to=refs/heads/other` writes
     // `branch.main.remote=.` and `branch.main.merge=refs/heads/other`.
-    let repo_pos = create_committed_repo_via_cli();
+    let repo_pos = fixture_cache::committed_repo();
     let p_pos = repo_pos.path();
     assert_cli_success(
         &run_libra_command(&["branch", "other"], p_pos),
@@ -4619,7 +4619,7 @@ fn set_upstream_refs_heads() {
     // AC3–AC6: self-tracking via `refs/heads/main` and short `main` both emit
     // `warning: not setting branch 'main' as its own upstream`, exit 0, and
     // leave SNAP (including pre-configured upstream values) unchanged.
-    let repo_self = create_committed_repo_via_cli();
+    let repo_self = fixture_cache::committed_repo();
     let p_self = repo_self.path();
     assert_cli_success(
         &run_libra_command(&["branch", "other"], p_self),
@@ -4698,7 +4698,7 @@ fn br05_config_entries(repo_root: &std::path::Path) -> Vec<(String, String)> {
 
 #[test]
 fn unset_upstream_without_config() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "other"], root),
@@ -4744,7 +4744,7 @@ fn unset_upstream_without_config() {
 
 #[test]
 fn unset_upstream_with_config_succeeds() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "branch.main.remote", "origin"], root),
@@ -5624,7 +5624,7 @@ fn assert_branch_operation_refuses_unborn_destination_in_other_worktree(
 #[test]
 fn branch_rename_refuses_unborn_destination_in_other_worktree_1257() {
     assert_branch_operation_refuses_unborn_destination_in_other_worktree(
-        create_committed_repo_via_cli(),
+        fixture_cache::committed_repo(),
         &["branch", "-m", "src", "topic"],
     );
 }
@@ -5641,7 +5641,7 @@ fn branch_rename_refuses_unborn_destination_in_other_worktree_sqlite_1257() {
 #[test]
 fn branch_copy_refuses_unborn_destination_in_other_worktree_1257() {
     assert_branch_operation_refuses_unborn_destination_in_other_worktree(
-        create_committed_repo_via_cli(),
+        fixture_cache::committed_repo(),
         &["branch", "-c", "src", "topic"],
     );
 }
@@ -5947,7 +5947,7 @@ fn test_branch_force_rename_unblocks_t3201_24_675() {
 // ---------------------------------------------------------------------------
 
 fn i677_repo() -> (tempfile::TempDir, String) {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "t"], root),
@@ -6130,7 +6130,7 @@ fn i677_ac12_obj36_is_prefix_of_objfull() {
 
 #[test]
 fn i677_ac13_positional_without_list_creates() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let out = run_libra_command(&["branch", "t"], repo.path());
     assert_cli_success(&out, "branch t creates");
     assert!(
@@ -6454,7 +6454,7 @@ fn branch_upstream_detached_explicit() {
 
 #[test]
 fn branch_previous_branch_upstream() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
@@ -6541,7 +6541,7 @@ fn branch_previous_branch_upstream() {
 
 #[test]
 fn rename_missing_arg_exit_128() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -6560,7 +6560,7 @@ fn rename_missing_arg_exit_128() {
 
 #[test]
 fn rename_one_and_two_arg_behaviour() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // Create `topic` (current) and `other` at a different commit.
@@ -7084,7 +7084,7 @@ fn rename_partial_failure_rollback() {
 #[test]
 fn ref_namespace_df_conflict_create() {
     // Repo A: branch `o/p` exists -> `libra branch o` fails with exit 128 naming `'refs/heads/o/p' exists`.
-    let repo_a = create_committed_repo_via_cli();
+    let repo_a = fixture_cache::committed_repo();
     let root_a = repo_a.path();
     assert_cli_success(
         &run_libra_command(&["branch", "o/p"], root_a),
@@ -7099,7 +7099,7 @@ fn ref_namespace_df_conflict_create() {
     );
 
     // Repo B: branch `o` exists -> `libra branch o/p` fails with exit 128 naming `'refs/heads/o' exists`.
-    let repo_b = create_committed_repo_via_cli();
+    let repo_b = fixture_cache::committed_repo();
     let root_b = repo_b.path();
     assert_cli_success(
         &run_libra_command(&["branch", "o"], root_b),
@@ -7116,7 +7116,7 @@ fn ref_namespace_df_conflict_create() {
 
 #[test]
 fn rename_df_conflict_rejected_and_source_excluded() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "topic"], root),
@@ -7160,7 +7160,7 @@ fn rename_df_conflict_rejected_and_source_excluded() {
 #[test]
 fn ref_namespace_df_conflict_rename() {
     // Repo A: `o/o` and `o/p` exist -> `libra branch -m o/o o` exits 128 naming `'refs/heads/o/p' exists`.
-    let repo_a = create_committed_repo_via_cli();
+    let repo_a = fixture_cache::committed_repo();
     let root_a = repo_a.path();
     assert_cli_success(
         &run_libra_command(&["branch", "o/o"], root_a),
@@ -7179,7 +7179,7 @@ fn ref_namespace_df_conflict_rename() {
     );
 
     // Repo B: `o` and `x` exist -> `libra branch -m x o/p` exits 128 naming `'refs/heads/o' exists`.
-    let repo_b = create_committed_repo_via_cli();
+    let repo_b = fixture_cache::committed_repo();
     let root_b = repo_b.path();
     assert_cli_success(
         &run_libra_command(&["branch", "o"], root_b),
@@ -7199,7 +7199,7 @@ fn ref_namespace_df_conflict_rename() {
 
     // Repo C: `m` exists -> `libra branch -m m m/m` excludes source `m`, succeeds (exit 0),
     // moves commit ID to `m/m`, and removes `refs/heads/m`.
-    let repo_c = create_committed_repo_via_cli();
+    let repo_c = fixture_cache::committed_repo();
     let root_c = repo_c.path();
     assert_cli_success(
         &run_libra_command(&["branch", "m"], root_c),
@@ -7231,7 +7231,7 @@ fn ref_namespace_df_conflict_rename() {
 #[test]
 fn ref_namespace_df_conflict_copy() {
     // Repo A: `src` and `o/p` exist -> both `-c src o` and `-C src o` exit 128 naming `'refs/heads/o/p' exists`.
-    let repo_a = create_committed_repo_via_cli();
+    let repo_a = fixture_cache::committed_repo();
     let root_a = repo_a.path();
     assert_cli_success(
         &run_libra_command(&["branch", "src"], root_a),
@@ -7263,7 +7263,7 @@ fn ref_namespace_df_conflict_copy() {
     );
 
     // Repo B: `src` and `o` exist -> both `-c src o/p` and `-C src o/p` exit 128 naming `'refs/heads/o' exists`.
-    let repo_b = create_committed_repo_via_cli();
+    let repo_b = fixture_cache::committed_repo();
     let root_b = repo_b.path();
     assert_cli_success(
         &run_libra_command(&["branch", "src"], root_b),
@@ -7300,7 +7300,7 @@ fn ref_namespace_df_conflict_copy() {
 // ---------------------------------------------------------------------------
 
 fn setup_issue1040_main_repo() -> tempfile::TempDir {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(
@@ -7811,7 +7811,7 @@ fn branch_issue1040_compat_dest_race() {
 
 #[test]
 fn issue_553_contents_lines_shared() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(
@@ -7894,7 +7894,7 @@ fn issue_553_contents_lines_empty_branch_invalid() {
     );
 
     // Case B: committed repo with a non-matching `--list` pattern (zero listed branches).
-    let committed_repo = create_committed_repo_via_cli();
+    let committed_repo = fixture_cache::committed_repo();
 
     let invalid_cases = ["", "-1", "abc", "4294967296"];
     for raw in invalid_cases {
@@ -7935,7 +7935,7 @@ fn issue_553_contents_lines_empty_branch_invalid() {
 
 #[test]
 fn issue_553_contents_lines_whitespace_shared() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(
@@ -8033,7 +8033,7 @@ fn issue_553_contents_lines_whitespace_shared() {
 
 #[test]
 fn issue_553_contents_edges_shared() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
     assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
@@ -8087,7 +8087,7 @@ fn issue_553_contents_edges_shared() {
 
 #[test]
 fn issue_553_if_validation_shared() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "other"], root),
@@ -8456,7 +8456,7 @@ fn copy_partial_failure_rollback() {
 
 #[test]
 fn copy_same_name_succeeds() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -10096,7 +10096,7 @@ fn branch_push_name_interpretation() {
 /// `--ignore-case` in both `--list <pattern>` and default branch listing.
 #[test]
 fn short_ignore_case_flag() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     for name in ["a", "Alpha", "beta"] {
@@ -10132,7 +10132,7 @@ fn short_ignore_case_flag() {
 #[test]
 fn show_current_detached_silent() {
     // Repo A: committed repo on `main`, then detached HEAD.
-    let repo_a = create_committed_repo_via_cli();
+    let repo_a = fixture_cache::committed_repo();
     let root_a = repo_a.path();
 
     // AC3: attached branch `main` outputs `"main\n"`.
@@ -10195,7 +10195,7 @@ fn show_current_detached_silent() {
 /// `--no-merged` (exclude reachable from any target).
 #[test]
 fn repeated_merged_filters() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     let commit_file = |file: &str, content: &str, msg: &str| {
@@ -10289,13 +10289,13 @@ fn repeated_merged_filters() {
 #[test]
 fn forked_branch_listing() {
     // Build remote `forked-upstream` with `main`, `one`, `two` all at `base`.
-    let upstream_remote = create_committed_repo_via_cli();
+    let upstream_remote = fixture_cache::committed_repo();
     let up = upstream_remote.path();
     assert_cli_success(&run_libra_command(&["branch", "one"], up), "remote one");
     assert_cli_success(&run_libra_command(&["branch", "two"], up), "remote two");
 
     // Build remote `forked-other` with branch `foreign`.
-    let other_remote = create_committed_repo_via_cli();
+    let other_remote = fixture_cache::committed_repo();
     let op = other_remote.path();
     std::fs::write(op.join("other.txt"), "foreign\n").expect("write other.txt");
     assert_cli_success(&run_libra_command(&["add", "other.txt"], op), "add other");
@@ -10476,7 +10476,7 @@ fn forked_branch_listing() {
 /// `--no-sort --sort=objecttype` clears configured `branch.sort=-refname`.
 #[test]
 fn sort_objecttype() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     for name in ["b", "a", "c"] {
@@ -11545,7 +11545,7 @@ fn urm01_remote_head_select_failure() {
 
 #[test]
 fn sy04_delete_dangling_symref_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11569,7 +11569,7 @@ fn sy04_delete_dangling_symref_output() {
 
 #[test]
 fn sy04_delete_self_symref_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11600,7 +11600,7 @@ fn sy04_delete_self_symref_output() {
 
 #[test]
 fn sy04_delete_does_not_touch_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11643,7 +11643,7 @@ fn sy04_delete_does_not_touch_target() {
 
 #[test]
 fn sy04_force_delete_same_symbolic_path() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11700,7 +11700,7 @@ fn sy04_force_delete_same_symbolic_path() {
 
 #[test]
 fn sy04_delete_fault_is_atomic_and_silent() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11851,7 +11851,7 @@ fn sy04_delete_fault_is_atomic_and_silent() {
 
 #[test]
 fn sy04_upstream_fixture_map() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // TC-0228 chain: symbolic-ref -> branch -d -> exact output -> missing read.
@@ -11910,7 +11910,7 @@ fn sy04_upstream_fixture_map() {
 
 #[test]
 fn sy05_rename_source_symref_rejected() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -11938,7 +11938,7 @@ fn sy05_rename_source_symref_rejected() {
 
 #[test]
 fn sy05_rename_source_rejection_zero_write() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
     let main_oid =
         String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout)
@@ -11983,7 +11983,7 @@ fn sy05_rename_source_rejection_zero_write() {
 
 #[test]
 fn sy05_rename_self_source_rejected() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12020,7 +12020,7 @@ fn sy05_rename_self_source_rejected() {
 
 #[test]
 fn sy05_rename_direct_to_symref_destination() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12067,7 +12067,7 @@ fn sy05_rename_direct_to_symref_destination() {
 
 #[test]
 fn sy05_rename_moves_destination_reflog() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12118,7 +12118,7 @@ fn sy05_rename_moves_destination_reflog() {
 
 #[test]
 fn sy05_rename_does_not_move_to_dangling_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12158,7 +12158,7 @@ fn sy05_rename_does_not_move_to_dangling_target() {
 
 #[test]
 fn sy05_rename_fault_rolls_back_all_state() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -12319,7 +12319,7 @@ fn sy05_rename_fault_rolls_back_all_state() {
 
 #[test]
 fn sy05_upstream_fixture_map() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // TC-0251: symbolic ref source `topic -> refs/heads/main` refused.
@@ -12451,7 +12451,7 @@ fn sy05_git_reference_diagnostics() {
     );
 
     // 2. Compare Libra's exact diagnostic lines & reflog behavior in its own isolated repo.
-    let libra_repo = create_committed_repo_via_cli();
+    let libra_repo = fixture_cache::committed_repo();
     let root = libra_repo.path();
     assert_cli_success(
         &run_libra_command(
@@ -12510,7 +12510,7 @@ fn sy05_git_reference_diagnostics() {
 
 #[test]
 fn rbt05_worktree_marker_and_color_branch_worktree() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
@@ -12770,7 +12770,7 @@ fn rbt05_detached_head_from_tag_and_sort_cascades() {
 
 #[test]
 fn rbt07_delete_shorthand_local_upstream_push_and_prior() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // AC1: `branch -D @{upstream}` deletes local upstream (`TC-0185` / `t3204#8`).
@@ -13100,7 +13100,7 @@ fn rbt07_delete_shorthand_remote_upstream_and_ambiguity_guards() {
 
 #[test]
 fn rbt09_zero_arg_copy_rename_and_too_many_args_exit_128() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     assert_cli_success(
@@ -13207,7 +13207,7 @@ fn rbt09_zero_arg_copy_rename_and_too_many_args_exit_128() {
 
 #[test]
 fn sort_type() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     for name in ["b", "a", "c"] {
@@ -13806,7 +13806,7 @@ fn rbt06_color_cascade_env_slots_and_column_alignment() {
 
 #[test]
 fn rbt08_edit_description_and_branch_ops_expand_prior_tc0284() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // Create desc-branch and switch away to second so @{-1} == desc-branch.
@@ -13962,7 +13962,7 @@ fn rbt08_edit_description_and_branch_ops_expand_prior_tc0284() {
 
 #[test]
 fn rbt11_branch_lists_heads_symrefs_and_t3203_ahead_behind_tc0301_tc0305() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let root = repo.path();
 
     // Build pinned t3203 fixture:

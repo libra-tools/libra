@@ -21,6 +21,46 @@ quota_constraints=()
 worker_v2_groups=()
 worker_v1_groups=()
 membership_known=true
+affinity_known=true
+overlapping_workers=0
+
+# Set mask_words in the caller. Linux prints the most significant word first.
+read_affinity_words() {
+  local line mask=''
+  mask_words=()
+  [[ -f $1 && -r $1 ]] || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ ^Cpus_allowed:[[:space:]]+(.+)$ ]]; then
+      mask=${BASH_REMATCH[1]}
+      break
+    fi
+  done 2>/dev/null < "$1" || return 1
+  [[ $mask =~ ^[0-9a-fA-F]{1,8}(,[0-9a-fA-F]{1,8})*$ && $mask =~ [1-9a-fA-F] ]] || return 1
+  IFS=, read -r -a mask_words <<< "$mask"
+}
+
+count_affinity_cpus() {
+  local word bits count=0
+  for word in "${self_mask[@]}"; do
+    bits=$((0x$word))
+    while (( bits )); do
+      bits=$((bits & (bits - 1)))
+      ((count += 1))
+    done
+  done
+  printf '%s\n' "$count"
+}
+
+affinity_overlaps() {
+  local offset wa wb
+  local self_width=${#self_mask[@]} worker_width=${#mask_words[@]}
+  # Unpaired high words overlap only zero padding.
+  for ((offset=1; offset<=self_width && offset<=worker_width; offset++)); do
+    wa=${self_mask[self_width-offset]} wb=${mask_words[worker_width-offset]}
+    if (( (0x$wa & 0x$wb) != 0 )); then return 0; fi
+  done
+  return 1
+}
 
 # Set v2_group and v1_group in the caller. Other controllers do not share CPU quotas.
 parse_cgroup_file() {
@@ -93,7 +133,8 @@ clamp_group() {
 }
 
 scan_workers() {
-  local entry pid argv0 count=0 v2_group v1_group
+  local entry pid argv0 v2_group v1_group
+  local -a mask_words
   [[ -d $proc_root && -r $proc_root && -x $proc_root ]] || return 1
   shopt -s nullglob
   for entry in "$proc_root"/[0-9]*/cmdline; do
@@ -113,13 +154,19 @@ scan_workers() {
       continue
     fi
     [[ ${argv0##*/} == Runner.Worker ]] || continue
-    ((count += 1))
+    ((scanned_workers += 1))
     parse_cgroup_file "${entry%/*}/cgroup" || membership_known=false
     worker_v2_groups+=("$v2_group")
     worker_v1_groups+=("$v1_group")
+    if [[ $affinity_known == true ]]; then
+      if ! read_affinity_words "${entry%/*}/status"; then
+        affinity_known=false
+      elif affinity_overlaps; then
+        ((overlapping_workers += 1))
+      fi
+    fi
   done
-  (( count > 0 )) || return 1
-  scanned_workers=$count
+  (( scanned_workers > 0 ))
 }
 
 count_workers_under() {
@@ -146,23 +193,39 @@ workers=unknown
 nproc_cmd=${LIBRA_CI_NPROC_CMD:-nproc}
 scanned_workers=0
 cgroup_workers=unknown
+affinity_cpus=unknown
+affinity_workers=unknown
+binding_constraint=unknown
 if { detected=$("$nproc_cmd" --all 2>/dev/null) && positive "$detected"; } ||
    { detected=$("${LIBRA_CI_GETCONF_CMD:-getconf}" _NPROCESSORS_ONLN 2>/dev/null) && positive "$detected"; }; then
   host_cpus=${BASH_REMATCH[1]}
   cpus=$host_cpus
   clamp_to_cgroups
-  # Plain nproc may reflect a stricter limit whose CPU quota owner is unknown.
+  if read_affinity_words "$proc_root/self/status"; then
+    self_mask=("${mask_words[@]}")
+    affinity_cpus=$(count_affinity_cpus)
+    if (( affinity_cpus < host_cpus )); then
+      cpus=$(min "$cpus" "$affinity_cpus")
+      quota_constraints+=("affinity:$affinity_cpus:mask")
+    fi
+  else
+    affinity_known=false
+  fi
+  # Any limit below all known constraints has unknown sharing, even if the mask is unavailable.
   if available=$("$nproc_cmd" 2>/dev/null) && positive "$available" && (( BASH_REMATCH[1] < cpus )); then
     cpus=${BASH_REMATCH[1]}
-    quota_constraints+=("affinity:$cpus:unknown")
+    quota_constraints+=("nproc:$cpus:unknown")
   fi
-  if (( ${#quota_constraints[@]} == 0 )); then cgroup_workers=none; fi
+  cgroup_workers=none
   if positive "${LIBRA_RUNNER_SLOTS:-}"; then
     workers=${BASH_REMATCH[1]}
     source=static
-    if (( ${#quota_constraints[@]} > 0 )); then
+    if (( ${#quota_constraints[@]} > 0 )) || [[ $affinity_known == true ]]; then
       # Invisible runner slots may still compete for the same quota.
-      if ! scan_workers || (( scanned_workers < workers )); then membership_known=false; fi
+      if ! scan_workers || (( scanned_workers < workers )); then
+        membership_known=false
+        affinity_known=false
+      fi
     fi
   elif scan_workers; then
     workers=$scanned_workers
@@ -175,21 +238,38 @@ if { detected=$("$nproc_cmd" --all 2>/dev/null) && positive "$detected"; } ||
   if [[ $workers != unknown ]]; then
     host_share=$((host_cpus / workers))
     share=$host_share
-    tightest_quota_share=unknown
+    binding_constraint=host
+    tightest_cgroup_share=unknown
+    total_workers=$(max "$workers" "$scanned_workers")
+    if [[ $affinity_known == true ]]; then
+      affinity_workers=$(max 1 "$overlapping_workers")
+    else
+      affinity_workers=$total_workers
+    fi
     for constraint in "${quota_constraints[@]}"; do
       IFS=: read -r kind limit_cpus owner <<< "$constraint"
-      under=$(count_workers_under "$kind" "$owner")
-      quota_share=$((limit_cpus / under))
-      if [[ $tightest_quota_share == unknown ]] || (( quota_share < tightest_quota_share )); then
-        tightest_quota_share=$quota_share
-        cgroup_workers=$under
-        share=$(min "$host_share" "$quota_share")
+      case $kind in
+        affinity) quota_share=$((limit_cpus / affinity_workers)) ;;
+        nproc) quota_share=$((limit_cpus / total_workers)) ;;
+        *)
+          under=$(count_workers_under "$kind" "$owner")
+          quota_share=$((limit_cpus / under))
+          if [[ $tightest_cgroup_share == unknown ]] || (( quota_share < tightest_cgroup_share )); then
+            tightest_cgroup_share=$quota_share
+            cgroup_workers=$under
+          fi ;;
+      esac
+      if (( quota_share <= share )); then
+        share=$quota_share
+        binding_constraint=$constraint
       fi
     done
     if (( workers >= 2 || share < host_share )); then
       CARGO_BUILD_JOBS=$(min "$CARGO_BUILD_JOBS" "$(max 2 "$share")")
       NEXTEST_TEST_THREADS=$(min "$NEXTEST_TEST_THREADS" "$(max 4 "$share")")
       RUST_TEST_THREADS=$(min "$RUST_TEST_THREADS" "$(max 4 "$share")")
+    elif (( cpus < CARGO_BUILD_JOBS )); then
+      CARGO_BUILD_JOBS=$(min "$CARGO_BUILD_JOBS" "$(max 2 "$cpus")")
     fi
   fi
 else
@@ -204,5 +284,6 @@ if [[ -n ${GITHUB_ENV:-} ]]; then
   printf 'CARGO_BUILD_JOBS=%s\nNEXTEST_TEST_THREADS=%s\nRUST_TEST_THREADS=%s\n' \
     "$CARGO_BUILD_JOBS" "$NEXTEST_TEST_THREADS" "$RUST_TEST_THREADS" >> "$GITHUB_ENV"
 fi
-printf 'runner_concurrency effective_cpus=%s active_workers=%s source=%s host_cpus=%s cgroup_workers=%s build_jobs=%s nextest_threads=%s rust_test_threads=%s\n' \
-  "$cpus" "$workers" "$source" "$host_cpus" "$cgroup_workers" "$CARGO_BUILD_JOBS" "$NEXTEST_TEST_THREADS" "$RUST_TEST_THREADS"
+printf 'runner_concurrency effective_cpus=%s active_workers=%s source=%s host_cpus=%s cgroup_workers=%s affinity_cpus=%s affinity_workers=%s binding_constraint=%q build_jobs=%s nextest_threads=%s rust_test_threads=%s\n' \
+  "$cpus" "$workers" "$source" "$host_cpus" "$cgroup_workers" "$affinity_cpus" "$affinity_workers" "$binding_constraint" \
+  "$CARGO_BUILD_JOBS" "$NEXTEST_TEST_THREADS" "$RUST_TEST_THREADS"

@@ -3,8 +3,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-if [[ $# != 2 || ! $1 =~ ^(prepare|post)$ || ! $2 =~ ^(clippy|wc|sqlite|redb)$ ]]; then
-  echo "Usage: $0 {prepare|post} {clippy|wc|sqlite|redb}" >&2
+if [[ $# != 2 ]] || [[ $1 != sample && ( ! $1 =~ ^(prepare|post)$ || ! $2 =~ ^(clippy|wc|sqlite|redb|sg|rg)$ ) ]]; then
+  echo "Usage: $0 {prepare|post} {clippy|wc|sqlite|redb|sg|rg} | sample <script>" >&2
   exit 2
 fi
 phase=$1
@@ -19,6 +19,274 @@ cygpath_cmd=${LIBRA_CI_CYGPATH_CMD:-cygpath}
 warn() { printf '::warning::%s\n' "$*"; }
 physical_dir() { (cd -P -- "$1" && pwd -P); }
 env_line() { printf '%s\n' "$1" >> "${GITHUB_ENV:-/dev/stdout}"; }
+
+read_free_kib() {
+  local output available
+  output=$("${LIBRA_CI_DF_CMD:-df}" -Pk -- "$1") || return 1
+  available=$(awk 'NR == 2 {print $4}' <<< "$output")
+  [[ $available =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+  printf '%s\n' "$available"
+}
+
+record_free_kib() {
+  read_free_kib "$CARGO_TARGET_DIR" >> "$samples" || echo unknown >> "$samples"
+}
+
+finalize_sampling() {
+  local run_final_probe=${1:-false} volume
+  if [[ ${finalized:-false} == true ]]; then return 0; fi
+  finalized=true
+  if [[ -n ${probe_pid:-} ]]; then
+    terminate_step_group "$probe_pid" 0
+    probe_pid=''
+  fi
+  if [[ -n ${sampler:-} ]]; then
+    kill -TERM -- "-$sampler" 2>/dev/null || kill -TERM "$sampler" 2>/dev/null || true
+    terminate_step_group "$sampler" 5
+    sampler=''
+  fi
+  if [[ -n ${samples:-} && -f $samples ]]; then
+    if [[ $run_final_probe == true ]] && (( ${signal_status:-0} == 0 )); then
+      probe_free_kib_bounded || true
+    fi
+    volume=$(stat -c %d -- "$CARGO_TARGET_DIR" 2>/dev/null) || volume=unknown
+    printf 'cargo_target_disk runner=%q volume=%q target=%q ' "${RUNNER_NAME:-unknown}" "$volume" "$CARGO_TARGET_DIR"
+    awk '$0 == "unknown" {missing = 1; next}
+         !count++ || $1 < min {min = $1}
+         END {
+           printf "min_disk_free_gib=%s crossed_20_gib=%s\n",
+             count ? sprintf("%.2f", min / 1048576) : "unknown",
+             count && min < 20 * 1048576 ? "true" : (missing ? "unknown" : "false")
+         }' "$samples" || true
+  fi
+  if [[ -n ${probe_out:-} ]]; then rm -f -- "$probe_out"; probe_out=''; fi
+  if [[ -n ${samples:-} ]]; then rm -f -- "$samples"; samples=''; fi
+}
+
+finish_sampling() {
+  finalize_sampling false
+  if (( ${signal_status:-0} != 0 )); then
+    if [[ -n ${child:-} ]] && kill -0 -- "-$child" 2>/dev/null; then
+      if [[ ${signal_sent_to_child:-false} == false ]]; then
+        forward_step_signal "$step_signal" "$signal_status"
+      fi
+      terminate_step_group "$child" "${grace_ds:-15}"
+      wait "$child" 2>/dev/null || true
+    fi
+    exit "$signal_status"
+  fi
+}
+
+is_zombie_or_gone() {
+  local pid=$1 stat_line rest state
+  if [[ ! -r /proc/$pid/stat ]]; then
+    ! kill -0 "$pid" 2>/dev/null
+    return
+  fi
+  IFS= read -r stat_line < "/proc/$pid/stat" 2>/dev/null || return 0
+  rest=${stat_line##*) }
+  state=${rest%% *}
+  [[ $state == Z ]]
+}
+
+reap_if_zombie() {
+  if is_zombie_or_gone "$1"; then
+    wait "$1" 2>/dev/null || true
+  fi
+}
+
+terminate_step_group() {
+  local pgid=$1 grace_ds=$2 elapsed=0
+  while (( elapsed < grace_ds )); do
+    reap_if_zombie "$pgid"
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    sleep 0.1
+    ((elapsed += 1))
+  done
+  reap_if_zombie "$pgid"
+  if kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+  fi
+  wait "$pgid" 2>/dev/null || true
+  elapsed=0
+  while (( elapsed < 50 )); do
+    reap_if_zombie "$pgid"
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    sleep 0.05
+    ((elapsed += 1))
+  done
+}
+
+probe_free_kib_bounded() {
+  local timeout_ds=${LIBRA_CI_DF_TIMEOUT_DECISECONDS:-50} elapsed=0 probe_status=0 value=''
+  if [[ ! $timeout_ds =~ ^([1-9][0-9]{0,5})$ ]]; then timeout_ds=50; fi
+  probe_out=$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP must be set}/libra-disk-probe.XXXXXXXX")
+  if (( signal_status != 0 )); then
+    rm -f -- "$probe_out"
+    probe_out=''
+    return 1
+  fi
+  set -m
+  (
+    read_free_kib "$CARGO_TARGET_DIR" > "$probe_out"
+  ) &
+  probe_pid=$!
+  set +m
+  if (( signal_status != 0 )); then
+    terminate_step_group "$probe_pid" 0
+    probe_pid=''
+    rm -f -- "$probe_out"
+    probe_out=''
+    return 1
+  fi
+  while (( elapsed < timeout_ds * 2 )); do
+    if is_zombie_or_gone "$probe_pid"; then
+      wait "$probe_pid" || probe_status=$?
+      if kill -0 -- "-$probe_pid" 2>/dev/null; then terminate_step_group "$probe_pid" 0; fi
+      probe_pid=''
+      if (( probe_status == 0 )) && [[ -s $probe_out ]] && IFS= read -r value < "$probe_out" &&
+         [[ $value =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
+        printf '%s\n' "$value" >> "$samples"
+      else
+        echo unknown >> "$samples"
+      fi
+      rm -f -- "$probe_out"
+      probe_out=''
+      return 0
+    fi
+    if (( signal_status != 0 )); then
+      terminate_step_group "$probe_pid" 0
+      probe_pid=''
+      rm -f -- "$probe_out"
+      probe_out=''
+      return 1
+    fi
+    sleep 0.05
+    ((elapsed += 1))
+  done
+  terminate_step_group "$probe_pid" 0
+  probe_pid=''
+  rm -f -- "$probe_out"
+  probe_out=''
+  echo unknown >> "$samples"
+  return 0
+}
+
+forward_step_signal() {
+  local sig=$1
+  if (( signal_status == 0 )); then
+    step_signal=$sig
+    signal_status=$2
+  fi
+  if [[ -n ${probe_pid:-} ]]; then
+    kill -"$sig" -- "-$probe_pid" 2>/dev/null || kill -"$sig" "$probe_pid" 2>/dev/null || true
+  fi
+  if [[ -n ${child:-} ]]; then
+    signal_sent_to_child=true
+    kill -"$sig" -- "-$child" 2>/dev/null || kill -"$sig" "$child" 2>/dev/null || true
+  fi
+}
+
+# GitHub Actions supplies the generated run script as the custom shell argument.
+sample_disk() {
+  local target=${CARGO_TARGET_DIR:?CARGO_TARGET_DIR must be set} parent
+  # Stay below the GitHub Actions runner's 2.5s SIGTERM->SIGKILL grace window.
+  local grace_ds=${LIBRA_CI_CANCEL_GRACE_DECISECONDS:-15}
+  local status=0
+  samples=''
+  probe_out=''
+  probe_pid=''
+  sampler=''
+  child=''
+  step_signal=''
+  signal_status=0
+  signal_sent_to_child=false
+  finalized=false
+  if [[ ! $grace_ds =~ ^(0|[1-9][0-9]{0,5})$ ]]; then grace_ds=15; fi
+  parent=${target%/*}
+  if [[ $target != /* || -L $target || $(physical_dir "$parent") != "$parent" ]] ||
+     ! mkdir -p -- "$target" || [[ $(physical_dir "$target") != "$target" ]]; then
+    warn 'Unsafe feature-specific Cargo target path'
+    return 1
+  fi
+  trap finish_sampling EXIT
+  trap 'forward_step_signal INT 130' INT
+  trap 'forward_step_signal TERM 143' TERM
+  samples=$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP must be set}/libra-disk-samples.XXXXXXXX")
+  if (( signal_status != 0 )); then
+    finalize_sampling false
+    exit "$signal_status"
+  fi
+  probe_free_kib_bounded || true
+  if (( signal_status != 0 )); then
+    finalize_sampling false
+    exit "$signal_status"
+  fi
+  set -m
+  (
+    timer=''
+    trap 'if [[ -n $timer ]]; then
+      kill "$timer" 2>/dev/null || true
+      wait "$timer" 2>/dev/null || true
+    fi
+    exit 0' TERM
+    while :; do
+      sleep 15 &
+      timer=$!
+      wait "$timer"
+      timer=''
+      record_free_kib
+    done
+  ) &
+  sampler=$!
+  set +m
+  if (( signal_status != 0 )); then
+    finalize_sampling false
+    exit "$signal_status"
+  fi
+
+  # Job control gives the step and its descendants a separate process group.
+  # Periodic supervision ensures no pre-wait signal can leave a step blocked.
+  set -m
+  bash --noprofile --norc -eo pipefail "$1" &
+  child=$!
+  set +m
+
+  while :; do
+    if (( signal_status != 0 )); then
+      if [[ $signal_sent_to_child == false ]]; then
+        forward_step_signal "$step_signal" "$signal_status"
+      fi
+      terminate_step_group "$child" "$grace_ds"
+      wait "$child" 2>/dev/null || true
+      finalize_sampling false
+      exit "$signal_status"
+    fi
+    if is_zombie_or_gone "$child"; then
+      status=0
+      wait "$child" || status=$?
+      break
+    fi
+    sleep 0.05
+  done
+  finalize_sampling true
+  if (( signal_status != 0 )); then
+    if [[ -n ${child:-} ]] && kill -0 -- "-$child" 2>/dev/null; then
+      if [[ $signal_sent_to_child == false ]]; then
+        forward_step_signal "$step_signal" "$signal_status"
+      fi
+      terminate_step_group "$child" "$grace_ds"
+      wait "$child" 2>/dev/null || true
+    fi
+    status=$signal_status
+  fi
+  exit "$status"
+}
+
+if [[ $phase == sample ]]; then
+  sample_disk "$lane"
+  exit
+fi
 
 posix_path() {
   if command -v "$cygpath_cmd" >/dev/null 2>&1; then
@@ -100,10 +368,8 @@ size_kib() {
 }
 
 measure() {
-  local output next_free next_root next_lane
-  output=$("${LIBRA_CI_DF_CMD:-df}" -Pk -- "$cache_root") || return 1
-  next_free=$(awk 'NR == 2 {print $4}' <<< "$output")
-  [[ $next_free =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+  local next_free next_root next_lane
+  next_free=$(read_free_kib "$cache_root") || return 1
   next_root=$(size_kib "$cache_root") && next_lane=$(size_kib "$target") || return 1
   free_kib=$next_free root_kib=$next_root lane_kib=$next_lane
 }
@@ -125,13 +391,17 @@ main() {
     ephemeral
     return
   fi
-  case "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" in
-    push:refs/heads/main|push:refs/heads/release/?*|workflow_dispatch:refs/heads/main|workflow_dispatch:refs/heads/release/?*)
-      trust=p ;;
-    pull_request:*)
-      if [[ ${LIBRA_IS_FORK_PR:-} == false ]]; then trust=i; fi ;;
-    workflow_dispatch:refs/heads/?*) trust=i ;;
-  esac
+  local ref=${GITHUB_REF:-}
+  if [[ $ref == refs/* ]] && git check-ref-format "$ref"; then
+    case ${GITHUB_EVENT_NAME:-} in
+      push|schedule)
+        if [[ $ref == refs/heads/main || $ref == refs/heads/release/* ]]; then trust=p; fi ;;
+      pull_request)
+        if [[ ${LIBRA_IS_FORK_PR:-} == false && $ref =~ ^refs/pull/[1-9][0-9]*/merge$ ]]; then trust=i; fi ;;
+      workflow_dispatch)
+        if [[ $ref == refs/heads/* && $ref != refs/heads/main && $ref != refs/heads/release/* ]]; then trust=i; fi ;;
+    esac
+  fi
   if [[ $trust == ephemeral ]]; then
     warn 'Unrecognized or incomplete workflow context; using an ephemeral Cargo target'
     ephemeral
@@ -197,7 +467,7 @@ main() {
 
   while over_budget; do
     oldest='' oldest_used=0
-    for candidate in "$cache_root"/[pi]/{clippy,wc,sqlite,redb}; do
+    for candidate in "$cache_root"/[pi]/{clippy,wc,sqlite,redb,sg,rg}; do
       [[ $candidate != "$target" ]] && safe_lane "$candidate" || continue
       used=0
       if [[ ! -L $candidate/.last-used && -f $candidate/.last-used ]]; then

@@ -53,7 +53,7 @@ fn assert_invalid_target_error(output: &std::process::Output, expected_message: 
 #[test]
 /// Verifies that JSON `op log` output is ordered newest-first and reports totals.
 fn test_op_log_json_lists_latest_operations_newest_first() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -93,7 +93,7 @@ fn test_op_log_json_lists_latest_operations_newest_first() {
 #[test]
 /// Verifies that verbose log rendering includes the core metadata fields.
 fn test_op_log_verbose_includes_core_fields() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -123,7 +123,7 @@ fn test_op_log_verbose_includes_core_fields() {
 #[test]
 /// Verifies that page-two JSON log output returns the next older operation.
 fn test_op_log_json_page_two_returns_older_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     for branch_name in ["feature", "topic", "release"] {
         let output = run_libra_command(&["branch", branch_name], repo.path());
@@ -168,7 +168,7 @@ fn test_op_log_json_page_two_returns_older_operation() {
 /// created after the target operation is pruned on restore, while the branch
 /// present in the target view (the default branch) survives.
 fn test_op_restore_prunes_branches_absent_from_target_view() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // The default branch present at the snapshot point must survive the restore.
@@ -219,7 +219,7 @@ fn test_op_restore_prunes_branches_absent_from_target_view() {
 /// checked out in ANOTHER worktree — it would leave that worktree's HEAD
 /// dangling. The guard fires before any write.
 fn test_op_restore_refuses_branch_checked_out_in_another_worktree() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     // Base operation whose view contains the default branch but not `ephemeral`.
@@ -270,7 +270,7 @@ fn test_op_restore_refuses_branch_checked_out_in_another_worktree() {
 /// `op restore --dry-run` previews the branches it would prune but performs no
 /// writes — the branch absent from the target view must still exist afterward.
 fn test_op_restore_dry_run_previews_prune_without_deleting() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
 
     assert_cli_success(&run_libra_command(&["branch", "keep"], p), "branch keep");
@@ -300,7 +300,7 @@ fn test_op_restore_dry_run_previews_prune_without_deleting() {
 #[test]
 /// Verifies that command filtering happens before pagination and preserves totals.
 fn test_op_log_json_command_filter_preserves_filtered_total_across_pages() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     for branch_name in ["feature", "topic", "release"] {
         let output = run_libra_command(&["branch", branch_name], repo.path());
@@ -377,7 +377,7 @@ fn test_op_log_json_command_filter_preserves_filtered_total_across_pages() {
 #[test]
 /// Verifies that human log output keeps the global `@{n}` index across filtered pages.
 fn test_op_log_human_page_two_uses_filtered_global_index() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     for branch_name in ["feature", "topic", "release"] {
         let output = run_libra_command(&["branch", branch_name], repo.path());
@@ -406,7 +406,7 @@ fn test_op_log_human_page_two_uses_filtered_global_index() {
 /// Verifies mixed legacy/v2 log indices resolve identically through show,
 /// restore, undo, and redo, including the v2 external snapshot entry.
 async fn test_op_indices_share_mixed_legacy_v2_history_through_transitions() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let branch = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch, "branch feature");
@@ -547,7 +547,7 @@ async fn test_op_indices_share_mixed_legacy_v2_history_through_transitions() {
 #[test]
 /// V2 transitions resolve canonical indices after the v1 runtime is retired.
 fn test_op_transitions_resolve_v2_indices_after_v1_retirement() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let branch = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch, "branch feature");
 
@@ -605,7 +605,7 @@ fn test_op_transitions_resolve_v2_indices_after_v1_retirement() {
 #[test]
 /// Filtered pages keep the row's rank in the complete mixed-version history.
 fn test_op_log_filtered_page_index_resolves_after_v2_entries() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     for branch_name in ["feature", "topic", "release"] {
         let branch = run_libra_command(&["branch", branch_name], repo.path());
         assert_cli_success(&branch, branch_name);
@@ -637,7 +637,7 @@ fn test_op_log_filtered_page_index_resolves_after_v2_entries() {
 #[test]
 /// Verifies `switch -c` does not record a branch-only intermediate snapshot.
 fn test_switch_create_branch_does_not_record_branch_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let output = run_libra_command(&["switch", "-c", "feature"], repo.path());
     assert_cli_success(&output, "switch -c feature");
@@ -656,7 +656,7 @@ fn test_switch_create_branch_does_not_record_branch_operation() {
 #[test]
 /// Verifies that a command filter with no matches returns an empty JSON page.
 fn test_op_log_json_no_match_filter_returns_empty_page() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -677,7 +677,7 @@ fn test_op_log_json_no_match_filter_returns_empty_page() {
 #[test]
 /// Verifies that page `0` and page-size `0` are normalized to safe defaults.
 fn test_op_log_normalizes_zero_page_and_page_size() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -701,7 +701,7 @@ fn test_op_log_normalizes_zero_page_and_page_size() {
 #[test]
 /// Verifies that `op show @{0}` resolves to the newest recorded operation.
 fn test_op_show_json_latest_index_resolves_to_branch_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -727,7 +727,7 @@ fn test_op_show_json_latest_index_resolves_to_branch_operation() {
 #[test]
 /// Verifies that `op show --view` prints the captured snapshot refs and HEAD.
 fn test_op_show_view_human_includes_snapshot_refs() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -751,7 +751,7 @@ fn test_op_show_view_human_includes_snapshot_refs() {
 #[test]
 /// Verifies that out-of-range indexed references map to the invalid-target error contract.
 fn test_op_show_out_of_range_index_reports_invalid_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -769,7 +769,7 @@ fn test_op_show_out_of_range_index_reports_invalid_target() {
 #[test]
 /// Verifies that malformed indexed references return the invalid-arguments contract.
 fn test_op_show_invalid_index_format_reports_invalid_arguments() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -791,7 +791,7 @@ fn test_op_show_invalid_index_format_reports_invalid_arguments() {
 #[test]
 /// Verifies that a missing direct operation id returns the invalid-target contract.
 fn test_op_show_unknown_operation_id_reports_invalid_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -813,7 +813,7 @@ fn test_op_show_unknown_operation_id_reports_invalid_target() {
 #[test]
 /// Verifies that `op restore --dry-run` previews work without recording a new operation.
 fn test_op_restore_dry_run_does_not_record_new_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -837,7 +837,7 @@ fn test_op_restore_dry_run_does_not_record_new_operation() {
 #[test]
 /// Verifies that an out-of-range restore target fails without appending history.
 fn test_op_restore_out_of_range_index_reports_invalid_target() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -857,7 +857,7 @@ fn test_op_restore_out_of_range_index_reports_invalid_target() {
 #[test]
 /// Verifies that restore rejects a dirty worktree unless `--force` is supplied.
 fn test_op_restore_dirty_worktree_is_rejected_without_recording_new_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let feature = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&feature, "branch feature");
@@ -893,7 +893,7 @@ fn test_op_restore_dirty_worktree_is_rejected_without_recording_new_operation() 
 #[serial(cwd)]
 /// Verifies that `op restore --force` proceeds on a dirty worktree and records history.
 async fn test_op_restore_force_allows_dirty_worktree_and_emits_confirmation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let branch_output = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch_output, "branch feature");
@@ -954,7 +954,7 @@ async fn test_op_restore_force_allows_dirty_worktree_and_emits_confirmation() {
 #[tokio::test]
 #[serial(cwd)]
 async fn undo_restores_current_symbolic_branch_tip_and_preserves_other_refs() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let _guard = ChangeDirGuard::new(repo.path());
     let base_commit = Head::current_commit()
         .await
@@ -1030,7 +1030,7 @@ async fn undo_restores_current_symbolic_branch_tip_and_preserves_other_refs() {
 #[test]
 /// Verifies the first-batch happy path across `op log`, `op show`, and `op restore --dry-run`.
 fn test_op_command_smoke_flow_covers_first_batch_chain() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let branch_output = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch_output, "branch feature");
@@ -1066,7 +1066,7 @@ fn test_op_command_smoke_flow_covers_first_batch_chain() {
 #[serial(cwd)]
 /// Verifies that JSON restore updates HEAD and refs while recording a new restore operation.
 async fn test_op_restore_json_records_new_operation_and_restores_head_and_branch_ref() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
 
     let branch_output = run_libra_command(&["branch", "feature"], repo.path());
     assert_cli_success(&branch_output, "branch feature");
@@ -1177,97 +1177,97 @@ fn assert_branch_mutating_records_one_operation(repo: &Path, args: &[&str]) {
 
 #[test]
 fn branch_query_bare_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch"]);
 }
 
 #[test]
 fn branch_query_l_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "-l"]);
 }
 
 #[test]
 fn branch_query_r_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "-r"]);
 }
 
 #[test]
 fn branch_query_a_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "-a"]);
 }
 
 #[test]
 fn branch_query_show_current_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--show-current"]);
 }
 
 #[test]
 fn branch_query_verbose_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "-v"]);
 }
 
 #[test]
 fn branch_query_contains_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--contains", "HEAD"]);
 }
 
 #[test]
 fn branch_query_no_contains_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--no-contains", "HEAD"]);
 }
 
 #[test]
 fn branch_query_merged_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--merged", "HEAD"]);
 }
 
 #[test]
 fn branch_query_no_merged_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--no-merged", "HEAD"]);
 }
 
 #[test]
 fn branch_query_points_at_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--points-at", "HEAD"]);
 }
 
 #[test]
 fn branch_query_sort_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--sort=-committerdate"]);
 }
 
 #[test]
 fn branch_query_format_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--format=%(refname)"]);
 }
 
 #[test]
 fn branch_query_column_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--column=always"]);
 }
 
 #[test]
 fn branch_query_no_column_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--no-column"]);
 }
 
 #[test]
 fn branch_query_ignore_case_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_query_records_no_operation(repo.path(), &["branch", "--ignore-case"]);
 }
 
@@ -1371,7 +1371,7 @@ fn branch_query_output_matches_inline_expected() {
 
 #[test]
 fn branch_guard_diff_reserved_word_rejected_unchanged() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["branch", "-v", "diff"], repo.path());
     assert_ne!(output.status.code(), Some(0));
     let (human, report) = parse_cli_error_stderr(&output.stderr);
@@ -1384,7 +1384,7 @@ fn branch_guard_diff_reserved_word_rejected_unchanged() {
 
 #[test]
 fn branch_guard_reset_reserved_word_rejected_unchanged() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["branch", "-v", "reset"], repo.path());
     assert_ne!(output.status.code(), Some(0));
     let (human, report) = parse_cli_error_stderr(&output.stderr);
@@ -1397,7 +1397,7 @@ fn branch_guard_reset_reserved_word_rejected_unchanged() {
 
 #[test]
 fn branch_guard_invalid_column_error_unchanged() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let output = run_libra_command(&["branch", "--column=bogus"], repo.path());
     assert_ne!(output.status.code(), Some(0));
     let (_human, report) = parse_cli_error_stderr(&output.stderr);
@@ -1406,13 +1406,13 @@ fn branch_guard_invalid_column_error_unchanged() {
 
 #[test]
 fn branch_mutating_create_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_branch_mutating_records_one_operation(repo.path(), &["branch", "feature"]);
 }
 
 #[test]
 fn branch_mutating_delete_safe_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1422,7 +1422,7 @@ fn branch_mutating_delete_safe_records_operation() {
 
 #[test]
 fn branch_mutating_delete_force_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1432,7 +1432,7 @@ fn branch_mutating_delete_force_records_operation() {
 
 #[test]
 fn branch_mutating_rename_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1445,7 +1445,7 @@ fn branch_mutating_rename_records_operation() {
 
 #[test]
 fn branch_mutating_copy_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1458,7 +1458,7 @@ fn branch_mutating_copy_records_operation() {
 
 #[test]
 fn branch_mutating_copy_force_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1475,7 +1475,7 @@ fn branch_mutating_copy_force_records_operation() {
 
 #[test]
 fn branch_mutating_set_upstream_non_idempotent_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(
             &[
@@ -1496,7 +1496,7 @@ fn branch_mutating_set_upstream_non_idempotent_records_operation() {
 fn branch_mutating_set_upstream_other_branch_records_operation() {
     // G28 / pre-BRL-01 drift regression: when HEAD already tracks origin/main,
     // `-u origin/main other` must still record — target is `other`, not HEAD.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(
             &[
@@ -1525,7 +1525,7 @@ fn branch_mutating_set_upstream_other_branch_records_operation() {
 
 #[test]
 fn branch_mutating_unset_upstream_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "upstream-tip"], repo.path()),
         "create upstream-tip",
@@ -1539,7 +1539,7 @@ fn branch_mutating_unset_upstream_records_operation() {
 
 #[test]
 fn branch_mutating_edit_description_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let editor = repo.path().join("fake-editor.sh");
     std::fs::write(&editor, "#!/bin/sh\nprintf 'desc from test\\n' > \"$1\"\n")
         .expect("write editor");
@@ -1566,7 +1566,7 @@ fn branch_mutating_edit_description_records_operation() {
 
 #[test]
 fn branch_mutating_reset_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], repo.path()),
         "create feature",
@@ -1625,26 +1625,26 @@ fn add_self_as_origin(repo: &Path) {
 
 #[test]
 fn repository_query_tag_bare_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag"]);
 }
 
 #[test]
 fn repository_query_tag_l_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag", "-l"]);
 }
 
 #[test]
 fn repository_query_tag_n_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     // clap requires the line count; bare `tag -n` is a usage error.
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag", "-n", "1"]);
 }
 
 #[test]
 fn repository_query_tag_contains_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "tag",
@@ -1654,7 +1654,7 @@ fn repository_query_tag_contains_records_no_operation() {
 
 #[test]
 fn repository_query_tag_no_contains_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "tag",
@@ -1664,7 +1664,7 @@ fn repository_query_tag_no_contains_records_no_operation() {
 
 #[test]
 fn repository_query_tag_points_at_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "tag",
@@ -1674,13 +1674,13 @@ fn repository_query_tag_points_at_records_no_operation() {
 
 #[test]
 fn repository_query_tag_merged_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag", "--merged", "HEAD"]);
 }
 
 #[test]
 fn repository_query_tag_no_merged_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "tag",
@@ -1690,7 +1690,7 @@ fn repository_query_tag_no_merged_records_no_operation() {
 
 #[test]
 fn repository_query_tag_sort_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "tag",
@@ -1700,13 +1700,13 @@ fn repository_query_tag_sort_records_no_operation() {
 
 #[test]
 fn repository_query_tag_column_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag", "--column=always"]);
 }
 
 #[test]
 fn repository_query_tag_no_column_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "tag", &["tag", "--no-column"]);
 }
 
@@ -1715,7 +1715,7 @@ fn repository_query_tag_no_column_with_pattern_records_no_operation() {
     // Under TG-05 (Git `builtin/tag.c` parity), `--no-column` alone does not
     // imply list mode when a positional argument is present; `-l --no-column <pattern>`
     // is the read-only list form and must not record an operation.
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(&run_libra_command(&["tag", "v1"], repo.path()), "create v1");
     let before = repository_op_total(repo.path(), "tag");
     let output = run_libra_command(&["tag", "-l", "--no-column", "v1"], repo.path());
@@ -1740,7 +1740,7 @@ fn repository_query_tag_no_column_with_pattern_records_no_operation() {
 
 #[test]
 fn repository_query_tag_verify_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["tag", "-s", "-m", "signed", "v1.0"], repo.path()),
         "create signed tag",
@@ -1750,13 +1750,13 @@ fn repository_query_tag_verify_records_no_operation() {
 
 #[test]
 fn repository_query_remote_v_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "remote", &["remote", "-v"]);
 }
 
 #[test]
 fn repository_query_remote_get_url_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_query_records_no_operation(
         repo.path(),
@@ -1767,7 +1767,7 @@ fn repository_query_remote_get_url_records_no_operation() {
 
 #[test]
 fn repository_query_remote_show_no_query_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_query_records_no_operation(
         repo.path(),
@@ -1778,7 +1778,7 @@ fn repository_query_remote_show_no_query_records_no_operation() {
 
 #[test]
 fn repository_query_remote_prune_dry_run_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_query_records_no_operation(
         repo.path(),
@@ -1791,7 +1791,7 @@ fn repository_query_remote_prune_dry_run_records_no_operation() {
 /// 2026-10-01 audit. A self-remote keeps the query on this machine.
 #[test]
 fn repository_show_query_classification_matches_audit() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_query_records_no_operation(
         repo.path(),
@@ -1802,13 +1802,13 @@ fn repository_show_query_classification_matches_audit() {
 
 #[test]
 fn repository_query_reflog_show_bare_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "reflog", &["reflog"]);
 }
 
 #[test]
 fn repository_query_reflog_show_explicit_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "reflog",
@@ -1818,7 +1818,7 @@ fn repository_query_reflog_show_explicit_records_no_operation() {
 
 #[test]
 fn repository_query_reflog_exists_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "reflog",
@@ -1828,7 +1828,7 @@ fn repository_query_reflog_exists_records_no_operation() {
 
 #[test]
 fn repository_query_reflog_expire_dry_run_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     // Bare `expire --dry-run` exits 128 ("no reflog specified"). `--all` is the
     // successful dry-run of the same read-only mode.
     assert_repository_query_records_no_operation(
@@ -1840,13 +1840,13 @@ fn repository_query_reflog_expire_dry_run_records_no_operation() {
 
 #[test]
 fn repository_query_notes_list_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "notes", &["notes", "list"]);
 }
 
 #[test]
 fn repository_query_notes_show_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "hello"], repo.path()),
         "notes add",
@@ -1856,13 +1856,13 @@ fn repository_query_notes_show_records_no_operation() {
 
 #[test]
 fn repository_query_notes_get_ref_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(repo.path(), "notes", &["notes", "get-ref"]);
 }
 
 #[test]
 fn repository_query_notes_prune_dry_run_records_no_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_query_records_no_operation(
         repo.path(),
         "notes",
@@ -1872,13 +1872,13 @@ fn repository_query_notes_prune_dry_run_records_no_operation() {
 
 #[test]
 fn repository_mutating_tag_create_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(repo.path(), "tag", &["tag", "v1.0"]);
 }
 
 #[test]
 fn repository_mutating_tag_delete_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["tag", "v1.0"], repo.path()),
         "create tag",
@@ -1888,7 +1888,7 @@ fn repository_mutating_tag_delete_records_operation() {
 
 #[test]
 fn repository_mutating_remote_add_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let url = repo.path().to_str().expect("utf-8 path");
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1899,7 +1899,7 @@ fn repository_mutating_remote_add_records_operation() {
 
 #[test]
 fn repository_mutating_remote_remove_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1910,7 +1910,7 @@ fn repository_mutating_remote_remove_records_operation() {
 
 #[test]
 fn repository_mutating_remote_rename_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1921,7 +1921,7 @@ fn repository_mutating_remote_rename_records_operation() {
 
 #[test]
 fn repository_mutating_remote_set_url_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1937,7 +1937,7 @@ fn repository_mutating_remote_set_url_records_operation() {
 
 #[test]
 fn repository_mutating_remote_prune_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1948,7 +1948,7 @@ fn repository_mutating_remote_prune_records_operation() {
 
 #[test]
 fn repository_mutating_remote_set_head_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     // Deleting an absent remote HEAD is a successful no-op write path.
     assert_repository_mutating_records_one_operation(
@@ -1960,7 +1960,7 @@ fn repository_mutating_remote_set_head_records_operation() {
 
 #[test]
 fn repository_mutating_remote_set_branches_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     add_self_as_origin(repo.path());
     assert_repository_mutating_records_one_operation(
         repo.path(),
@@ -1971,14 +1971,14 @@ fn repository_mutating_remote_set_branches_records_operation() {
 
 #[test]
 fn repository_mutating_remote_update_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     // No configured remotes: update resolves an empty set and still records.
     assert_repository_mutating_records_one_operation(repo.path(), "remote", &["remote", "update"]);
 }
 
 #[test]
 fn repository_mutating_reflog_delete_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(
         repo.path(),
         "reflog",
@@ -1988,7 +1988,7 @@ fn repository_mutating_reflog_delete_records_operation() {
 
 #[test]
 fn repository_mutating_reflog_expire_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(
         repo.path(),
         "reflog",
@@ -1998,7 +1998,7 @@ fn repository_mutating_reflog_expire_records_operation() {
 
 #[test]
 fn repository_mutating_notes_add_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(
         repo.path(),
         "notes",
@@ -2008,7 +2008,7 @@ fn repository_mutating_notes_add_records_operation() {
 
 #[test]
 fn repository_mutating_notes_append_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(
         repo.path(),
         "notes",
@@ -2018,7 +2018,7 @@ fn repository_mutating_notes_append_records_operation() {
 
 #[test]
 fn repository_mutating_notes_edit_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(
         repo.path(),
         "notes",
@@ -2028,7 +2028,7 @@ fn repository_mutating_notes_edit_records_operation() {
 
 #[test]
 fn repository_mutating_notes_copy_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let path = repo.path();
     std::fs::write(path.join("f.txt"), "x\n").expect("write f.txt");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], path), "add f.txt");
@@ -2049,7 +2049,7 @@ fn repository_mutating_notes_copy_records_operation() {
 
 #[test]
 fn repository_mutating_notes_remove_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "hello"], repo.path()),
         "notes add",
@@ -2063,7 +2063,7 @@ fn repository_mutating_notes_remove_records_operation() {
 
 #[test]
 fn repository_mutating_notes_merge_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let path = repo.path();
     std::fs::write(path.join("f.txt"), "x\n").expect("write f.txt");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], path), "add f.txt");
@@ -2095,7 +2095,7 @@ fn repository_mutating_notes_merge_records_operation() {
 
 #[test]
 fn repository_mutating_notes_prune_records_operation() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_repository_mutating_records_one_operation(repo.path(), "notes", &["notes", "prune"]);
 }
 
@@ -2266,7 +2266,7 @@ origin\thttps://example.com/repo.git (push)
     const EXPECTED_MACHINE: &str = "{\"command\":\"remote\",\"data\":{\"action\":\"list\",\"remotes\":[{\"fetch_urls\":[\"https://example.com/repo.git\"],\"name\":\"origin\",\"push_urls\":[\"https://example.com/repo.git\"]}],\"verbose\":true},\"exit_code\":0,\"ok\":true}\n";
     const EXPECTED_GET_URL: &str = "https://example.com/repo.git\n";
 
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     assert_cli_success(
         &run_libra_command(&["remote", "add", "origin", SECRET_URL], repo.path()),
         "remote add with credentials",
@@ -2459,7 +2459,7 @@ fn test_worktree_mutations_still_record_operations() {
 #[cfg(unix)]
 #[test]
 fn snapshot_scan_does_not_traverse_leading_symlinks() {
-    let repo = create_committed_repo_via_cli();
+    let repo = fixture_cache::committed_repo();
     let p = repo.path();
     for (path, content) in [("a/b/c/d", "d\n"), ("a/b-2/c/d", "d\n"), ("a/x", "x\n")] {
         std::fs::create_dir_all(p.join(path).parent().unwrap()).unwrap();
