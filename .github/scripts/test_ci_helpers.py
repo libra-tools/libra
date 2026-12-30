@@ -287,17 +287,40 @@ class ConcurrencyTest(RunnerTest):
             TOKIO_WORKER_THREADS="3", RAYON_NUM_THREADS="5",
             LIBRA_CI_PROC_ROOT=str(self.proc), LIBRA_CI_CGROUP_CPU_MAX="",
             LIBRA_CI_CGROUP_V1_DIR="", LIBRA_CI_GETCONF_CMD="false",
-            LIBRA_CI_NPROC_CMD=self.stub("nproc", 'echo "${MOCK_CPUS:-24}"\n'),
+            LIBRA_CI_NPROC_CMD=self.stub("nproc", '''
+                if [[ ${1:-} == --all ]]; then
+                    echo "${MOCK_CPUS:-24}"
+                else
+                    echo "${MOCK_AVAILABLE_CPUS:-${MOCK_CPUS:-24}}"
+                fi
+            '''),
         )
 
-    def workers(self, count):
+    def workers(self, count, cgroups=None, self_cgroup=None):
+        if self_cgroup is not None:
+            own = self.proc / "self"
+            own.mkdir()
+            (own / "cgroup").write_text(self_cgroup)
         for pid in range(700001, 700001 + count):
             entry = self.proc / str(pid)
             entry.mkdir()
             (entry / "cmdline").write_bytes(b"/opt/runner/bin/Runner.Worker\0spawnclient\0")
+            if cgroups is not None:
+                (entry / "cgroup").write_text(cgroups[pid - 700001])
         unrelated = self.proc / "700100"
         unrelated.mkdir()
         (unrelated / "cmdline").write_bytes(b"/bin/bash\0echo Runner.Worker\0")
+
+    def v2_workers(self, groups, own_group):
+        self.workers(len(groups), [f"0::{group}\n" for group in groups], self_cgroup=f"0::{own_group}\n")
+
+    def v2_quota(self, group, cpus):
+        root = self.root / "cgroup-v2"
+        self.env["LIBRA_CI_CGROUP_V2_ROOT"] = str(root)
+        directory = root / group.lstrip("/")
+        directory.mkdir(parents=True, exist_ok=True)
+        quota = "max" if cpus is None else str(cpus * 100000)
+        (directory / "cpu.max").write_text(f"{quota} 100000\n")
 
     def assert_limits(self, expected, **env):
         exported, output = self.run_helper("tune-runner-concurrency.sh", **env)
@@ -310,11 +333,14 @@ class ConcurrencyTest(RunnerTest):
         output = self.assert_limits((6, 6, 6), LIBRA_RUNNER_SLOTS="4")
         self.assertIn("active_workers=4 source=static", output)
 
-    def test_cgroup_v2_caps_cpu_count(self):
+    def test_flat_v2_quota_is_shared_even_when_worker_paths_differ(self):
+        groups = [f"/runner-{index}" for index in range(4)]
+        self.v2_workers(groups, groups[0])
         cpu_max = self.root / "cpu.max"
-        cpu_max.write_text("800000 100000\n")
-        output = self.assert_limits((2, 4, 4), LIBRA_RUNNER_SLOTS="4", LIBRA_CI_CGROUP_CPU_MAX=str(cpu_max))
-        self.assertIn("effective_cpus=8", output)
+        cpu_max.write_text("1600000 100000\n")
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", LIBRA_CI_CGROUP_CPU_MAX=str(cpu_max))
+        self.assertIn("effective_cpus=16", output)
+        self.assertIn("host_cpus=64 cgroup_workers=4", output)
 
     def test_cgroup_v1_caps_cpu_count_and_getconf_is_used(self):
         (self.root / "cpu.cfs_quota_us").write_text("1200000\n")
@@ -344,6 +370,128 @@ class ConcurrencyTest(RunnerTest):
         self.workers(4)
         output = self.assert_limits((4, 4, 4), MOCK_CPUS="19")
         self.assertIn("active_workers=4 source=proc", output)
+
+    def test_per_service_quota_is_shared_only_with_workers_in_that_service(self):
+        groups = [f"/system.slice/runner-{index}.service" for index in range(4)]
+        self.v2_workers(groups, groups[1])
+        self.env.update(zip(THREAD_KEYS, ("16", "12", "8")))
+        self.v2_quota("/system.slice", None)
+        for group in groups:
+            self.v2_quota(group, 26)
+        for slots, source in (("", "proc"), ("4", "static")):
+            with self.subTest(source=source):
+                output = self.assert_limits((16, 12, 8), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="26",
+                                            LIBRA_RUNNER_SLOTS=slots)
+                self.assertIn(f"effective_cpus=26 active_workers=4 source={source}", output)
+                self.assertIn("host_cpus=104 cgroup_workers=1", output)
+
+    def test_shared_container_quota_is_divided_among_all_workers(self):
+        group = "/shared-container"
+        self.v2_workers([group] * 4, group)
+        self.v2_quota(group, 16)
+        for slots, source in (("", "proc"), ("4", "static")):
+            with self.subTest(source=source):
+                output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", LIBRA_RUNNER_SLOTS=slots)
+                self.assertIn(f"effective_cpus=16 active_workers=4 source={source}", output)
+                self.assertIn("host_cpus=64 cgroup_workers=4", output)
+
+    def test_v1_workers_share_cpu_quota_despite_different_pids_paths(self):
+        groups = [f"2:cpu,cpuacct:/shared\n1:pids:/runner-{name}\n" for name in ("a", "b")]
+        self.workers(2, groups, self_cgroup=groups[0])
+        root = self.root / "cgroup-v1"
+        owner = root / "shared"
+        owner.mkdir(parents=True)
+        (owner / "cpu.cfs_quota_us").write_text("1600000\n")
+        (owner / "cpu.cfs_period_us").write_text("100000\n")
+        output = self.assert_limits((8, 8, 8), MOCK_CPUS="64", LIBRA_CI_CGROUP_V1_ROOT=str(root))
+        self.assertIn("effective_cpus=16 active_workers=2 source=proc", output)
+        self.assertIn("host_cpus=64 cgroup_workers=2", output)
+
+    def test_v2_sibling_cgroups_share_parent_quota(self):
+        parent = "/kubepods/pod-shared"
+        siblings = [f"{parent}/runner-{name}" for name in ("a", "b")]
+        self.v2_workers(siblings, siblings[0])
+        self.v2_quota(parent, 16)
+        for group in siblings:
+            self.v2_quota(group, None)
+        output = self.assert_limits((8, 8, 8), MOCK_CPUS="64")
+        self.assertIn("effective_cpus=16 active_workers=2 source=proc", output)
+        self.assertIn("host_cpus=64 cgroup_workers=2", output)
+
+    def test_v2_nested_quotas_use_the_tightest_per_worker_share(self):
+        groups = [f"/pool/r{index}" for index in range(1, 5)]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota("/pool", 16)
+        self.v2_quota(groups[0], 12)
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", MOCK_AVAILABLE_CPUS="12")
+        self.assertIn("effective_cpus=12 active_workers=4 source=proc", output)
+        self.assertIn("host_cpus=64 cgroup_workers=4", output)
+
+    def test_v2_counts_only_equal_groups_and_descendants(self):
+        groups = ["/pool/runner-a", "/pool", "/pool/runner-b", "/pool-other/runner-c"]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota("/pool", 24)
+        output = self.assert_limits((8, 8, 8), MOCK_CPUS="64")
+        self.assertIn("host_cpus=64 cgroup_workers=3", output)
+
+    def test_missing_cpu_path_for_a_worker_falls_back_to_total_workers(self):
+        own_group = "0::/runner-a\n"
+        self.workers(2, [own_group, "1:pids:/runner-b\n"], self_cgroup=own_group)
+        self.v2_quota("/runner-a", 16)
+        output = self.assert_limits((8, 8, 8), MOCK_CPUS="64")
+        self.assertIn("host_cpus=64 cgroup_workers=2", output)
+
+    def test_affinity_below_all_quotas_is_shared_conservatively(self):
+        groups = [f"/runner-{index}" for index in range(4)]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota(groups[0], 26)
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="104", MOCK_AVAILABLE_CPUS="16")
+        self.assertIn("effective_cpus=16 active_workers=4 source=proc", output)
+        self.assertIn("host_cpus=104 cgroup_workers=4", output)
+
+    def test_uncapped_host_divides_host_cpus_among_all_workers(self):
+        groups = ["/runner-one", "/runner-two", "/runner-three", "/runner-four"]
+        self.v2_workers(groups, groups[0])
+        output = self.assert_limits((8, 8, 8), MOCK_CPUS="32")
+        self.assertIn("effective_cpus=32 active_workers=4 source=proc", output)
+        self.assertIn("host_cpus=32 cgroup_workers=none", output)
+
+    def test_unreadable_cgroup_membership_uses_total_worker_count(self):
+        groups = [f"/runner-{index}" for index in range(4)]
+        self.v2_workers(groups, groups[0])
+        self.v2_quota(groups[0], 16)
+        for directory in ("700004", "self"):
+            cgroup = self.proc / directory / "cgroup"
+            original = cgroup.read_text()
+            if os.geteuid() == 0:
+                cgroup.unlink()
+            else:
+                cgroup.chmod(0o000)
+            try:
+                with self.subTest(unreadable=directory):
+                    output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", MOCK_AVAILABLE_CPUS="16")
+                    self.assertIn("active_workers=4 source=proc", output)
+                    self.assertIn("host_cpus=64 cgroup_workers=4", output)
+            finally:
+                if cgroup.exists():
+                    cgroup.chmod(0o644)
+                else:
+                    cgroup.write_text(original)
+
+    def test_single_worker_caps_threads_to_its_container_quota(self):
+        self.v2_workers(["/small-container"], "/small-container")
+        self.v2_quota("/small-container", 4)
+        self.env.update(zip(THREAD_KEYS, ("16", "12", "8")))
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="32")
+        self.assertIn("effective_cpus=4 active_workers=1 source=proc", output)
+        self.assertIn("host_cpus=32 cgroup_workers=1", output)
+
+    def test_static_slots_are_used_when_other_workers_are_hidden(self):
+        self.v2_workers(["/container"], "/container")
+        self.v2_quota("/container", 16)
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="64", LIBRA_RUNNER_SLOTS="4")
+        self.assertIn("active_workers=4 source=static", output)
+        self.assertIn("host_cpus=64 cgroup_workers=4", output)
 
     def test_no_effective_cpu_count_caps_configured_values_without_raising_them(self):
         for detector in ("false", self.stub("invalid-cpu-count", "echo -1\n")):
