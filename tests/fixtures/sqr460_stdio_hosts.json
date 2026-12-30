@@ -1,0 +1,332 @@
+{
+  "schema": "libra-sqr460-stdio-hosts/1",
+  "card": "SQR-460",
+  "synthetic": true,
+  "note": "Frozen per-entry applicability table and restart-recovery bounds for the stdio processes started by their original host before the swap: MCP stdio and Agent Bridge stdio (SQR-460). Synthetic and offline: no real IDE, external agent, harness, session body, credential or receipt is represented. Real hosts and isolated execution environments stay deferred to DEP-SQR-08/DEP-SQR-10.",
+  "receipt_key_prefix": "sqr460",
+  "phases": [
+    "round-1",
+    "round-2"
+  ],
+  "receipt_policy": {
+    "max_validity_seconds": 2592000,
+    "require_expiry": true
+  },
+  "host_classes": [
+    "mcp-stdio",
+    "agent-bridge-stdio"
+  ],
+  "swap_phases": [
+    "pre-swap",
+    "post-swap"
+  ],
+  "entries": [
+    {
+      "id": "host-ide-main",
+      "class": "mcp-stdio",
+      "host": "ide",
+      "tree": "main",
+      "repo": "repo-main",
+      "directory": "/w/repo-main",
+      "program_before": "libra-old",
+      "program_after": "libra-new",
+      "applies": [
+        "launch",
+        "drain",
+        "negotiate",
+        "read",
+        "write",
+        "restart"
+      ]
+    },
+    {
+      "id": "host-ide-linked",
+      "class": "mcp-stdio",
+      "host": "ide",
+      "tree": "linked",
+      "repo": "repo-linked",
+      "directory": "/w/repo-linked",
+      "program_before": "libra-old",
+      "program_after": "libra-new",
+      "applies": [
+        "launch",
+        "drain",
+        "negotiate",
+        "read",
+        "restart"
+      ]
+    },
+    {
+      "id": "host-ext-agent",
+      "class": "agent-bridge-stdio",
+      "host": "external-agent",
+      "tree": "main",
+      "repo": "repo-main",
+      "directory": "/w/repo-main",
+      "program_before": "libra-old",
+      "program_after": "libra-new",
+      "applies": [
+        "launch",
+        "drain",
+        "negotiate",
+        "read",
+        "write",
+        "restart"
+      ]
+    },
+    {
+      "id": "host-harness",
+      "class": "agent-bridge-stdio",
+      "host": "harness",
+      "tree": "linked",
+      "repo": "repo-linked",
+      "directory": "/w/repo-linked",
+      "program_before": "libra-old",
+      "program_after": "libra-new",
+      "applies": [
+        "launch",
+        "drain",
+        "negotiate",
+        "read",
+        "restart"
+      ]
+    }
+  ],
+  "negotiation": {
+    "host-ide-main": {
+      "tools": true,
+      "resources": true,
+      "write_session": false
+    },
+    "host-ide-linked": {
+      "tools": true,
+      "resources": false,
+      "write_session": false
+    },
+    "host-ext-agent": {
+      "tools": true,
+      "resources": true,
+      "write_session": true
+    },
+    "host-harness": {
+      "tools": false,
+      "resources": true,
+      "write_session": false
+    }
+  },
+  "read_projections": {
+    "host-ide-main": "projection-main-tree",
+    "host-ide-linked": "projection-linked-tree",
+    "host-ext-agent": "projection-main-tree",
+    "host-harness": "projection-linked-tree"
+  },
+  "write_groups": {
+    "authorized": {
+      "host-ide-main": [
+        {
+          "key": "delta-1",
+          "op": "insert"
+        },
+        {
+          "key": "delta-2",
+          "op": "update"
+        }
+      ],
+      "host-ext-agent": [
+        {
+          "key": "delta-3",
+          "op": "insert"
+        }
+      ]
+    },
+    "required_groups": [
+      "authorized",
+      "retry",
+      "rejected"
+    ]
+  },
+  "restart_recovery": {
+    "should_recover": [
+      "host-ide-main",
+      "host-ext-agent"
+    ],
+    "min_restart_attempts": 1,
+    "max_restart_attempts": 3,
+    "expected_restart_evidence": {
+      "host-ide-main": "controlled://sqr460/restart/host-ide-main",
+      "host-ext-agent": "controlled://sqr460/restart/host-ext-agent"
+    }
+  },
+  "required_credentials": [
+    "host-handoff-ledger",
+    "synthetic-repo-approval"
+  ],
+  "receipt_subjects": {
+    "launch": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ide-linked",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-harness",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "drain": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ide-linked",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-harness",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "negotiate": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ide-linked",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-harness",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "read": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ide-linked",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-harness",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "restart": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ide-linked",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-harness",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "write": [
+      {
+        "id": "host-ide-main",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "host-ext-agent",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ]
+  }
+}

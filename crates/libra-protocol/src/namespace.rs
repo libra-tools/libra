@@ -253,9 +253,10 @@ pub fn validate_namespaced_refname(refname: &str) -> Result<(), NamespaceError> 
     Ok(())
 }
 
-/// Reversibly split a full namespaced refname (such as
-/// `refs/namespaces/foo/refs/namespaces/bar/refs/heads/main`) into its
-/// normalized [`GitNamespace`] and inner refname (`refs/heads/main`).
+/// Greedily split a display name. Never use this to recover storage ownership:
+/// a shorter scope with a nested inner name may have the same display name.
+/// For example, `refs/namespaces/foo/refs/namespaces/bar/refs/heads/main`
+/// yields scope `foo/bar` and inner name `refs/heads/main`.
 ///
 /// Returns `Ok(None)` when `full_refname` does not start with
 /// `refs/namespaces/`. Returns `Err` if the prefix is present but malformed.
@@ -551,6 +552,11 @@ pub async fn cas_update_namespace_ref_in_txn(
         }),
         (None, Some(_), _) => Ok(NamespaceRefCasOutcome::Conflict { current_oid: None }),
         (None, None, Some(new_val)) => {
+            #[cfg(all(test, feature = "storage-sqlite"))]
+            if candidate_enabled() {
+                candidate_insert(txn, namespace, refname, new_val, false).await?;
+                return Ok(NamespaceRefCasOutcome::Applied);
+            }
             match txn
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
@@ -582,10 +588,53 @@ pub async fn cas_update_namespace_ref_with_conn(
     expected_old_oid: Option<&str>,
     new_oid: Option<&str>,
 ) -> Result<NamespaceRefCasOutcome, NamespaceError> {
-    let txn = conn
-        .begin()
-        .await
-        .map_err(|e| NamespaceError::Database(e.to_string()))?;
+    #[cfg(all(test, feature = "storage-sqlite"))]
+    if candidate_enabled() {
+        for attempt in 0..3 {
+            let result = cas_once(conn, namespace, refname, expected_old_oid, new_oid, true).await;
+            if attempt < 2
+                && matches!(&result,Err(NamespaceError::Database(msg)) if retryable_cas_error(msg))
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            return result;
+        }
+    }
+    cas_once(conn, namespace, refname, expected_old_oid, new_oid, false).await
+}
+
+const ROLLBACK_FAILED: &str = "Failed to roll back namespace CAS conflict";
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+fn retryable_cas_error(message: &str) -> bool {
+    !message.starts_with(ROLLBACK_FAILED)
+        && (message.contains("database is locked") || message.contains("SQLITE_BUSY"))
+}
+
+fn check_conflict_rollback(
+    refname: &str,
+    result: Result<(), sea_orm::DbErr>,
+) -> Result<(), NamespaceError> {
+    result.map_err(|e| NamespaceError::Database(format!(
+        "{ROLLBACK_FAILED} for '{refname}'. Reopen the database and verify the reference before retrying: {e}"
+    )))
+}
+
+async fn cas_once(
+    conn: &DatabaseConnection,
+    namespace: &GitNamespace,
+    refname: &str,
+    expected_old_oid: Option<&str>,
+    new_oid: Option<&str>,
+    locked: bool,
+) -> Result<NamespaceRefCasOutcome, NamespaceError> {
+    let txn = if locked {
+        libra_core::internal::db::begin_write_transaction(conn).await
+    } else {
+        conn.begin().await
+    }
+    .map_err(|e| NamespaceError::Database(e.to_string()))?;
     let outcome =
         cas_update_namespace_ref_in_txn(&txn, namespace, refname, expected_old_oid, new_oid)
             .await?;
@@ -597,7 +646,8 @@ pub async fn cas_update_namespace_ref_with_conn(
             Ok(NamespaceRefCasOutcome::Applied)
         }
         conflict @ NamespaceRefCasOutcome::Conflict { .. } => {
-            let _ = txn.rollback().await;
+            // A conflict is safe to retry only after the write transaction has ended.
+            check_conflict_rollback(refname, txn.rollback().await)?;
             Ok(conflict)
         }
     }
@@ -613,6 +663,10 @@ pub async fn upsert_namespace_ref_with_conn<C: ConnectionTrait>(
     validate_namespaced_refname(refname)?;
     let hash_kind = repository_hash_kind_with_conn(conn).await?;
     validate_target_oid_for_kind(target_oid, hash_kind)?;
+    #[cfg(all(test, feature = "storage-sqlite"))]
+    if candidate_enabled() {
+        return candidate_insert(conn, namespace, refname, target_oid, true).await;
+    }
     conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO namespace_reference (namespace, refname, target_oid) \
@@ -627,6 +681,442 @@ pub async fn upsert_namespace_ref_with_conn<C: ConnectionTrait>(
     .await
     .map_err(|e| NamespaceError::Database(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+tokio::task_local! {static ISOLATED: ();}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+fn candidate_enabled() -> bool {
+    libra_core::storage::git_store::sqlite::NAMESPACE_TEST_HOOKS
+        && ISOLATED.try_with(|_| ()).is_ok()
+        && std::env::var("LIBRA_TEST").as_deref() == Ok("1")
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+async fn candidate_insert<C: ConnectionTrait>(
+    conn: &C,
+    namespace: &GitNamespace,
+    refname: &str,
+    oid: &str,
+    upsert: bool,
+) -> Result<(), NamespaceError> {
+    use libra_core::storage::git_store::{
+        NAME_OCCUPIED, NamespaceKey, sqlite::namespace_insert_statement,
+    };
+    let key = NamespaceKey::new(namespace.canonical_key(), refname)
+        .map_err(|e| NamespaceError::Database(e.to_string()))?;
+    match conn
+        .execute_raw(namespace_insert_statement(&key, oid, upsert))
+        .await
+    {
+        Ok(result) if result.rows_affected() == 1 => Ok(()),
+        Ok(_) => Err(NamespaceError::Database(
+            "Namespace write did not affect exactly one row. Roll back and retry.".into(),
+        )),
+        Err(e)
+            if e.to_string()
+                .ends_with("NOT NULL constraint failed: namespace_reference.target_oid") =>
+        {
+            Err(NamespaceError::Database(NAME_OCCUPIED.into()))
+        }
+        Err(e) => Err(NamespaceError::Database(format!(
+            "Namespace write failed. Roll back and retry the transaction: {e}"
+        ))),
+    }
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+mod storage_tests {
+    use libra_core::{
+        internal::db::{create_database, establish_connection},
+        storage::git_store::{NAME_OCCUPIED, QualifiedSource, sqlite::qualified_inventory},
+    };
+
+    use super::*;
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const MAIN: &str = "refs/heads/main";
+    fn ns(s: &str) -> GitNamespace {
+        parse_namespace(s).unwrap().unwrap()
+    }
+    async fn open(dir: &tempfile::TempDir) -> DatabaseConnection {
+        let path = dir.path().join("libra.db");
+        if path.exists() {
+            establish_connection(path.to_str().unwrap()).await.unwrap()
+        } else {
+            create_database(path.to_str().unwrap()).await.unwrap()
+        }
+    }
+    async fn seq(conn: &DatabaseConnection) -> Option<i64> {
+        conn.query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT seq FROM main.sqlite_sequence WHERE name='namespace_reference'",
+        ))
+        .await
+        .unwrap()
+        .map(|r| r.try_get_by_index(0).unwrap())
+    }
+    async fn sql(conn: &DatabaseConnection, s: &str) {
+        conn.execute_raw(Statement::from_string(DbBackend::Sqlite, s))
+            .await
+            .unwrap();
+    }
+    async fn cas(
+        conn: &DatabaseConnection,
+        k: &GitNamespace,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        assert_eq!(
+            cas_update_namespace_ref_with_conn(conn, k, name, old, new)
+                .await
+                .unwrap(),
+            NamespaceRefCasOutcome::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr07_original_keys_and_default() {
+        assert_eq!(parse_namespace("").unwrap(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir).await;
+        let nested = "refs/namespaces/b/refs/heads/main";
+        for (scope, name) in [("a", nested), ("a/b", MAIN)] {
+            cas(&c, &ns(scope), name, None, Some(A)).await;
+        }
+        drop(c);
+        let c = open(&dir).await;
+        let all = list_all_namespace_refs_with_conn(&c).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].full_refname(), all[1].full_refname());
+        assert_eq!(all[0].refname, nested);
+        assert_eq!(all[1].namespace, ns("a/b"));
+        assert_eq!(
+            list_namespace_refs_for_with_conn(&c, &ns("a"))
+                .await
+                .unwrap(),
+            all[..1]
+        );
+        assert_eq!(
+            list_namespace_refs_page_with_conn(&c, Some(1), 1)
+                .await
+                .unwrap(),
+            all[1..]
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr07_real_cas_all_deleted_then_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir).await;
+        let scope = ns("a");
+        for n in 1..=22 {
+            let name = format!("refs/heads/r{n}");
+            cas(&c, &scope, &name, None, Some(A)).await;
+            cas(&c, &scope, &name, Some(A), None).await;
+        }
+        drop(c);
+        let c = open(&dir).await;
+        assert_eq!(seq(&c).await, Some(22));
+        assert!(
+            list_all_namespace_refs_with_conn(&c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        cas(&c, &scope, MAIN, None, Some(A)).await;
+        assert_eq!(
+            list_namespace_refs_page_with_conn(&c, Some(22), 1)
+                .await
+                .unwrap()[0]
+                .id,
+            23
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr325_protocol_ownership_and_legacy_inventory() {
+        ISOLATED.scope((), ownership_and_legacy_inventory()).await;
+    }
+
+    async fn ownership_and_legacy_inventory() {
+        let scope = ns("a");
+        for kind in ["generic", "symbolic", "nested"] {
+            let d = tempfile::tempdir().unwrap();
+            let c = open(&d).await;
+            let name = "refs/namespaces/b/refs/heads/main";
+            let full = scope.qualify_ref(name);
+            match kind {
+                "generic" => {
+                    let insert = format!(
+                        "INSERT INTO generic_reference(name,target_oid) VALUES('{full}','{A}')"
+                    );
+                    sql(&c, &insert).await;
+                }
+                "symbolic" => {
+                    let insert = format!(
+                        "INSERT INTO symbolic_reference(name,target) VALUES('{full}','refs/heads/topic')"
+                    );
+                    sql(&c, &insert).await;
+                }
+                _ => cas(&c, &ns("a/b"), MAIN, None, Some(A)).await,
+            }
+            let before = qualified_inventory(&c).await.unwrap();
+            let high = seq(&c).await;
+            let r = upsert_namespace_ref_with_conn(&c, &scope, name, A).await;
+            if candidate_enabled() {
+                assert_eq!(r, Err(NamespaceError::Database(NAME_OCCUPIED.into())));
+                assert_eq!(
+                    cas_update_namespace_ref_with_conn(&c, &scope, name, None, Some(B)).await,
+                    Err(NamespaceError::Database(NAME_OCCUPIED.into()))
+                );
+                let t = c.begin().await.unwrap();
+                assert!(
+                    cas_update_namespace_ref_in_txn(&t, &scope, name, None, Some(A))
+                        .await
+                        .is_err()
+                );
+                t.rollback().await.unwrap();
+                drop(c);
+                let c = open(&d).await;
+                assert_eq!(qualified_inventory(&c).await.unwrap(), before);
+                assert_eq!(seq(&c).await, high);
+            } else {
+                r.unwrap();
+                let after = qualified_inventory(&c).await.unwrap();
+                assert_eq!(after.len(), 2);
+                assert!(after.contains(&before[0]));
+                assert!(after.iter().any(
+                    |v| matches!(v,QualifiedSource::Namespace(k,_,_) if k.components()==("a",name))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn sqr325_protocol_rollback_error_is_terminal() {
+        check_conflict_rollback(MAIN, Ok(())).unwrap();
+        let cause = sea_orm::DbErr::Custom("SQLITE_BUSY".into());
+        let error = check_conflict_rollback(MAIN, Err(cause)).unwrap_err();
+        assert!(
+            matches!(error, NamespaceError::Database(message) if message.contains(MAIN) && message.contains("SQLITE_BUSY") && !retryable_cas_error(&message))
+        );
+        assert!(retryable_cas_error("SQLITE_BUSY"));
+    }
+
+    #[tokio::test]
+    async fn sqr325_protocol_sequence_and_rollback() {
+        ISOLATED.scope((), sequence_and_rollback()).await;
+    }
+
+    async fn sequence_and_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(&d).await;
+        let scope = ns("a");
+        sql(&c,&format!("INSERT INTO namespace_reference(id,namespace,refname,target_oid) VALUES(7,'a','{MAIN}','{A}')")).await;
+        sql(
+            &c,
+            "UPDATE sqlite_sequence SET seq=20 WHERE name='namespace_reference'",
+        )
+        .await;
+        let mut prefixes = vec![];
+        for n in 0..5 {
+            match n {
+                1 | 2 => {
+                    upsert_namespace_ref_with_conn(&c, &scope, MAIN, if n == 1 { A } else { B })
+                        .await
+                        .unwrap()
+                }
+                3 => cas(&c, &scope, MAIN, Some(B), Some(A)).await,
+                4 => assert!(matches!(
+                    cas_update_namespace_ref_with_conn(&c, &scope, MAIN, Some(B), Some(B))
+                        .await
+                        .unwrap(),
+                    NamespaceRefCasOutcome::Conflict { .. }
+                )),
+                _ => {}
+            }
+            prefixes.push([
+                list_all_namespace_refs_with_conn(&c).await.unwrap()[0].id,
+                seq(&c).await.unwrap(),
+            ]);
+        }
+        let t = c.begin().await.unwrap();
+        upsert_namespace_ref_with_conn(&t, &scope, MAIN, B)
+            .await
+            .unwrap();
+        t.rollback().await.unwrap();
+        cas(&c, &scope, MAIN, Some(A), None).await;
+        drop(c);
+        let c = open(&d).await;
+        assert_eq!(seq(&c).await, Some(22));
+        assert!(
+            list_all_namespace_refs_with_conn(&c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        cas(&c, &scope, MAIN, None, Some(A)).await;
+        prefixes.push([
+            list_namespace_refs_page_with_conn(&c, Some(22), 1)
+                .await
+                .unwrap()[0]
+                .id,
+            seq(&c).await.unwrap(),
+        ]);
+        let f: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sqr325_namespace.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::json!(prefixes), f["prefixes"]);
+        sql(
+            &c,
+            "UPDATE sqlite_sequence SET seq=9223372036854775807 WHERE name='namespace_reference'",
+        )
+        .await;
+        assert!(
+            upsert_namespace_ref_with_conn(&c, &scope, MAIN, B)
+                .await
+                .is_err()
+        );
+        cas(&c, &scope, MAIN, Some(A), Some(B)).await;
+        assert_eq!(seq(&c).await, Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn sqr325_protocol_raw_three_way_and_exact_update() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(&d).await;
+        let inner = "refs/namespaces/b/refs/heads/main";
+        let scope = ns("a");
+        let full = scope.qualify_ref(inner);
+        cas(&c, &scope, inner, None, Some(A)).await;
+        cas(&c, &ns("a/b"), MAIN, None, Some(A)).await;
+        let insert =
+            format!("INSERT INTO generic_reference(name,target_oid) VALUES('{full}','{A}')");
+        sql(&c, &insert).await;
+        let before = qualified_inventory(&c).await.unwrap();
+        use libra_core::storage::git_store::NamespaceKey;
+        let keys = NamespaceKey::owners(&full);
+        assert_eq!(before.len(), 3);
+        for (i, k) in keys.into_iter().enumerate() {
+            assert!(before.contains(&QualifiedSource::Namespace(k, i as i64 + 1, A.into())));
+        }
+        assert!(before.contains(&QualifiedSource::Generic(full, A.into())));
+        ISOLATED
+            .scope((), async {
+                upsert_namespace_ref_with_conn(&c, &scope, inner, B)
+                    .await
+                    .unwrap();
+                cas(&c, &scope, inner, Some(B), None).await;
+            })
+            .await;
+        assert_eq!(seq(&c).await, Some(3));
+        assert_eq!(
+            get_namespace_ref_with_conn(&c, &ns("a/b"), MAIN)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(A)
+        );
+        c.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr325_protocol_concurrent_splits() {
+        ISOLATED
+            .scope((), async {
+                for use_cas in [true, false] {
+                    if use_cas && !candidate_enabled() {
+                        continue;
+                    }
+                    let d = tempfile::tempdir().unwrap();
+                    let c = open(&d).await;
+                    let c2 = open(&d).await;
+                    let gate = tokio::sync::Barrier::new(2);
+                    let write = |db: DatabaseConnection, k: GitNamespace, name: &'static str| {
+                        let barrier = &gate;
+                        async move {
+                            barrier.wait().await;
+                            if use_cas {
+                                cas_update_namespace_ref_with_conn(&db, &k, name, None, Some(A))
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                upsert_namespace_ref_with_conn(&db, &k, name, A).await
+                            }
+                        }
+                    };
+                    let (a, b) = tokio::join!(
+                        write(c, ns("a"), "refs/namespaces/b/refs/heads/main"),
+                        write(c2, ns("a/b"), MAIN)
+                    );
+                    if !candidate_enabled() {
+                        a.unwrap();
+                        b.unwrap();
+                        let c = open(&d).await;
+                        assert_eq!(seq(&c).await, Some(2));
+                        assert_eq!(qualified_inventory(&c).await.unwrap().len(), 2);
+                        continue;
+                    }
+                    assert_ne!(a.is_ok(), b.is_ok());
+                    let winner = if a.is_ok() { "a" } else { "a/b" };
+                    assert_eq!(
+                        a.and(b),
+                        Err(NamespaceError::Database(NAME_OCCUPIED.into()))
+                    );
+                    let c = open(&d).await;
+                    let rows = list_all_namespace_refs_with_conn(&c).await.unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].namespace, ns(winner));
+                    assert_eq!(seq(&c).await, Some(1));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sqr325_protocol_stop_at_commit() {
+        ISOLATED
+            .scope((), async {
+                const MODE: &str = "LIBRA_SQR325_STOP";
+                if let Ok(side) = std::env::var(MODE) {
+                    let path = std::env::current_dir().unwrap().join("libra.db");
+                    assert!(!path.exists());
+                    let c = create_database(path.to_str().unwrap()).await.unwrap();
+                    let t = c.begin().await.unwrap();
+                    upsert_namespace_ref_with_conn(&t, &ns("a"), MAIN, A)
+                        .await
+                        .unwrap();
+                    if side == "after" {
+                        t.commit().await.unwrap();
+                    }
+                    std::process::exit(73);
+                }
+                for side in ["before", "after"] {
+                    let d = tempfile::tempdir().unwrap();
+                    let status = std::process::Command::new(std::env::current_exe().unwrap())
+                        .current_dir(d.path())
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .env(MODE, side)
+                        .status()
+                        .unwrap();
+                    assert_eq!(status.code(), Some(73));
+                    assert!(d.path().join("libra.db").exists());
+                    let c = open(&d).await;
+                    assert_eq!(seq(&c).await, (side == "after").then_some(1));
+                    assert_eq!(
+                        get_namespace_ref_with_conn(&c, &ns("a"), MAIN)
+                            .await
+                            .unwrap(),
+                        (side == "after").then(|| A.to_string())
+                    );
+                }
+            })
+            .await;
+    }
 }
 
 #[cfg(test)]

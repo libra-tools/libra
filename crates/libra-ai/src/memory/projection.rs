@@ -16,8 +16,9 @@ pub async fn project_episodes(
     episodes: &[Episode],
 ) -> Result<(), MemoryError> {
     let transaction = conn.begin().await?;
+    let indexed = super::fts::write_index_present(&transaction).await?;
     for episode in episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
     transaction.commit().await?;
     Ok(())
@@ -25,13 +26,34 @@ pub async fn project_episodes(
 
 async fn project_episode<C: ConnectionTrait>(
     conn: &C,
+    indexed: bool,
     episode: &Episode,
 ) -> Result<(), MemoryError> {
     let backend = conn.get_database_backend();
-    // Backfill-delete any prior FTS5 posting BEFORE `INSERT OR REPLACE INTO memory_episode`,
-    // because ON DELETE CASCADE on `memory_episode_search_doc` would otherwise delete the
-    // old content row before FTS5 can record its `('delete', ...)` entry (DM-08 AC2).
-    super::fts::fts_delete_search_doc_for_episode(conn, &episode.episode_id).await?;
+    // REPLACE can displace two distinct parents. OR returns a shared
+    // victim once, before either cascade can destroy its original columns.
+    let victims = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT episode_id,repo_id FROM memory_episode WHERE episode_id COLLATE BINARY=? \
+         OR (repo_id COLLATE BINARY=? AND source_kind COLLATE BINARY=? AND source_key COLLATE BINARY=?)",
+            [
+                episode.episode_id.clone().into(),
+                episode.repo_id.clone().into(),
+                episode.source_kind.as_str().into(),
+                episode.source_key.clone().into(),
+            ],
+        ))
+        .await?;
+    for victim in victims {
+        if victim.try_get::<String>("", "repo_id")? != episode.repo_id {
+            return Err(MemoryError::Projection(
+                "cannot replace another repository's Memory episode".into(),
+            ));
+        }
+        let id: String = victim.try_get("", "episode_id")?;
+        super::fts::fts_delete_search_doc_for_episode(conn, indexed, &id).await?;
+    }
 
     conn.execute_raw(Statement::from_sql_and_values(
         backend,
@@ -101,8 +123,9 @@ async fn project_episode<C: ConnectionTrait>(
         .map(|path| super::paths::quote_code_path(&path.code_path))
         .collect::<Vec<_>>()
         .join(" ");
-    super::fts::fts_upsert_search_doc(
+    super::fts::fts_insert_search_doc(
         conn,
+        indexed,
         &episode.episode_id,
         &episode.title,
         &episode.body,
@@ -168,6 +191,7 @@ pub async fn rebuild(
     let episodes = derive_commit_episodes(conn, repo_id, horizon).await?;
     let operations = commit_operations(conn, repo_id).await?;
     let transaction = conn.begin().await?;
+    let indexed = super::fts::write_index_present(&transaction).await?;
 
     // Clear only this repo's `commit` projected rows so commit-only rebuild
     // converges on the commit horizon window without erasing `agent_session`
@@ -178,9 +202,9 @@ pub async fn rebuild(
             .execute_raw(Statement::from_sql_and_values(
                 transaction.get_database_backend(),
                 format!(
-                    "DELETE FROM `{table}` WHERE `{table}`.episode_id IN \
+                    "DELETE FROM `{table}` WHERE `{table}`.episode_id COLLATE BINARY IN \
                      (SELECT episode_id FROM `memory_episode` \
-                      WHERE repo_id = ? AND source_kind = 'commit')"
+                      WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = 'commit')"
                 ),
                 [repo_id.to_string().into()],
             ))
@@ -196,7 +220,7 @@ pub async fn rebuild(
 
     let projected = episodes.len();
     for episode in &episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
 
     let fingerprint = commit_fingerprint(&operations);
@@ -285,10 +309,11 @@ async fn read_meta_for_source<C: ConnectionTrait>(
 
 async fn delete_episode_sqlite<C: ConnectionTrait>(
     conn: &C,
+    indexed: bool,
     episode_id: &str,
 ) -> Result<(), MemoryError> {
     let backend = conn.get_database_backend();
-    super::fts::fts_delete_search_doc_for_episode(conn, episode_id).await?;
+    super::fts::fts_delete_search_doc_for_episode(conn, indexed, episode_id).await?;
     for table in [
         "memory_episode_path",
         "memory_episode_evidence",
@@ -296,7 +321,7 @@ async fn delete_episode_sqlite<C: ConnectionTrait>(
     ] {
         conn.execute_raw(Statement::from_sql_and_values(
             backend,
-            format!("DELETE FROM `{table}` WHERE `episode_id` = ?"),
+            format!("DELETE FROM `{table}` WHERE `episode_id` COLLATE BINARY = ?"),
             [episode_id.to_string().into()],
         ))
         .await?;
@@ -332,13 +357,14 @@ pub async fn sync_agent_sessions<C: ConnectionTrait>(
         .collect();
 
     let transaction = proj_conn.begin().await?;
+    let indexed = super::fts::write_index_present(&transaction).await?;
     let backend = transaction.get_database_backend();
 
     let existing_rows = transaction
         .query_all_raw(Statement::from_sql_and_values(
             backend,
             "SELECT episode_id, source_key FROM `memory_episode` \
-             WHERE repo_id = ? AND source_kind = 'agent_session'",
+             WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = 'agent_session'",
             [repo_id.to_string().into()],
         ))
         .await?;
@@ -354,12 +380,12 @@ pub async fn sync_agent_sessions<C: ConnectionTrait>(
             } else {
                 revoked_count += 1;
             }
-            delete_episode_sqlite(&transaction, &ep_id).await?;
+            delete_episode_sqlite(&transaction, indexed, &ep_id).await?;
         }
     }
 
     for episode in &derivation.episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
 
     transaction
@@ -438,13 +464,14 @@ pub(crate) async fn sync_agent_runs_with_dir_cap(
         .collect();
 
     let transaction = proj_conn.begin().await?;
+    let indexed = super::fts::write_index_present(&transaction).await?;
     let backend = transaction.get_database_backend();
 
     let existing_rows = transaction
         .query_all_raw(Statement::from_sql_and_values(
             backend,
             "SELECT episode_id, source_key FROM `memory_episode` \
-             WHERE repo_id = ? AND source_kind = 'agent_run'",
+             WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = 'agent_run'",
             [repo_id.to_string().into()],
         ))
         .await?;
@@ -464,12 +491,12 @@ pub(crate) async fn sync_agent_runs_with_dir_cap(
                 super::derive_agent_run::DisplacedRunDisposition::Revoked => revoked_count += 1,
                 super::derive_agent_run::DisplacedRunDisposition::AgedOut => aged_out_count += 1,
             }
-            delete_episode_sqlite(&transaction, &ep_id).await?;
+            delete_episode_sqlite(&transaction, indexed, &ep_id).await?;
         }
     }
 
     for episode in &derivation.episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
 
     transaction
@@ -552,13 +579,14 @@ pub async fn rebuild_all_with_runs<C: ConnectionTrait>(
         .collect();
 
     let transaction = proj_conn.begin().await?;
+    let indexed = super::fts::write_index_present(&transaction).await?;
     let backend = transaction.get_database_backend();
 
     let existing_sessions = transaction
         .query_all_raw(Statement::from_sql_and_values(
             backend,
             "SELECT source_key FROM `memory_episode` \
-             WHERE repo_id = ? AND source_kind = 'agent_session'",
+             WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = 'agent_session'",
             [repo_id.to_string().into()],
         ))
         .await?;
@@ -582,7 +610,7 @@ pub async fn rebuild_all_with_runs<C: ConnectionTrait>(
         .query_all_raw(Statement::from_sql_and_values(
             backend,
             "SELECT source_key FROM `memory_episode` \
-             WHERE repo_id = ? AND source_kind = 'agent_run'",
+             WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = 'agent_run'",
             [repo_id.to_string().into()],
         ))
         .await?;
@@ -615,8 +643,8 @@ pub async fn rebuild_all_with_runs<C: ConnectionTrait>(
             .execute_raw(Statement::from_sql_and_values(
                 backend,
                 format!(
-                    "DELETE FROM `{table}` WHERE `{table}`.episode_id IN \
-                     (SELECT episode_id FROM `memory_episode` WHERE repo_id = ?)"
+                    "DELETE FROM `{table}` WHERE `{table}`.episode_id COLLATE BINARY IN \
+                     (SELECT episode_id FROM `memory_episode` WHERE repo_id COLLATE BINARY = ?)"
                 ),
                 [repo_id.to_string().into()],
             ))
@@ -631,13 +659,13 @@ pub async fn rebuild_all_with_runs<C: ConnectionTrait>(
         .await?;
 
     for episode in &commit_episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
     for episode in &session_derivation.episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
     for episode in &run_derivation.episodes {
-        project_episode(&transaction, episode).await?;
+        project_episode(&transaction, indexed, episode).await?;
     }
 
     let commit_fp = commit_fingerprint(&operations);
@@ -1466,6 +1494,407 @@ mod atomicity_tests {
         db.execute_unprepared("INSERT INTO memory_projection_state VALUES ('repo', 'commit', '{}', 'previous-generation', 1, 1, 0, 0, 0, 123)").await.unwrap();
     }
 
+    const PATH_SCHEMA: &str = include_str!(concat!(
+        env!("LIBRA_WORKSPACE_ROOT"),
+        "/sql/migrations/2026092902_memory_path_search.sql"
+    ));
+
+    #[tokio::test]
+    async fn sqr450_content_metadata_and_line_endings() {
+        for (from, to, valid) in [
+            ("\n", "\n", true),
+            ("\n", "\r\n", true),
+            ("INTEGER PRIMARY KEY", "INTEGER PRIMARYKEY", false),
+            ("INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY DESC", false),
+            ("TEXT NOT NULL UNIQUE", "TEXTNOTNULL UNIQUE", false),
+            (
+                "TEXT NOT NULL UNIQUE",
+                "TEXT COLLATE NOCASE NOT NULL UNIQUE",
+                false,
+            ),
+            ("ON DELETE CASCADE", "ON DELETE RESTRICT", false),
+            ("`paths_text`  TEXT NOT NULL", "`paths_text`  TEXT", false),
+        ] {
+            let db = database().await;
+            db.execute_unprepared("DROP TABLE memory_episode_search_doc")
+                .await
+                .unwrap();
+            let ddl = PATH_SCHEMA.replace("\r\n", "\n").replace(from, to);
+            db.execute_unprepared(&ddl).await.unwrap();
+            let result = project_episodes(&db, &[episode("saved")]).await;
+            assert_eq!(result.is_ok(), valid, "{to}: {result:?}");
+            if valid {
+                super::super::fts::ensure_fts_table(&db).await.unwrap();
+                project_episodes(&db, &[episode("next")]).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr450_rejects_extra_replace_victims() {
+        for ddl in [
+            "CREATE UNIQUE INDEX extra ON memory_episode(title)",
+            "CREATE UNIQUE INDEX extra ON memory_episode(title COLLATE NOCASE)",
+            "CREATE UNIQUE INDEX extra ON memory_episode(title) WHERE title IS NOT NULL",
+        ] {
+            let db = database().await;
+            seed(&db).await;
+            super::super::fts::ensure_fts_table(&db).await.unwrap();
+            db.execute_unprepared(ddl).await.unwrap();
+            let before = snapshot(&db).await;
+            let mut other = episode("other");
+            other.repo_id = "foreign".into();
+            other.title = episode("saved").title;
+            let err = project_episodes(&db, &[other]).await.unwrap_err();
+            assert!(err.to_string().contains("unexpected Memory index layout"));
+            assert_eq!(before, snapshot(&db).await);
+            db.execute_unprepared("INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)").await.unwrap();
+        }
+    }
+
+    const CORE_SCHEMA: &str = include_str!(concat!(
+        env!("LIBRA_WORKSPACE_ROOT"),
+        "/sql/migrations/2026092901_memory_core.sql"
+    ));
+
+    async fn assert_masked_collation_rejected(core: &str, paths: &str, other_repo: &str) {
+        let db = single_connection("sqlite::memory:").await;
+        db.execute_unprepared(core).await.unwrap();
+        db.execute_unprepared(paths).await.unwrap();
+        // Seed both sides directly because the writer must reject this layout.
+        db.execute_unprepared(&format!(
+            "INSERT INTO memory_episode
+             (episode_id,repo_id,source_kind,source_key,outcome,started_at,ended_at,title,body,content_digest,rules_version)
+             VALUES ('ABC','{other_repo}','commit','Key','succeeded',1,2,'upperterm','','a',1),
+                    ('abc','repo','commit','key','succeeded',1,2,'lowerterm','','b',1);
+             INSERT INTO memory_episode_search_doc
+             SELECT rowid,episode_id,title,body,'' FROM memory_episode;"
+        )).await.unwrap();
+        db.execute_unprepared(super::super::fts::CREATE_FTS_TABLE_SQL)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild')",
+        )
+        .await
+        .unwrap();
+        let before = snapshot(&db).await;
+        let mut replacement = episode("key");
+        replacement.episode_id = "abc".into();
+        let err = project_episodes(&db, &[replacement]).await.unwrap_err();
+        assert!(
+            matches!(err, MemoryError::Database(_))
+                && err.to_string().contains("unexpected Memory index layout")
+        );
+        assert_eq!(snapshot(&db).await, before);
+        for (term, id) in [("upperterm", "ABC"), ("lowerterm", "abc")] {
+            let hits = db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT d.episode_id FROM memory_episode_fts
+                 JOIN memory_episode_search_doc d ON d.rowid=memory_episode_fts.rowid
+                 WHERE memory_episode_fts MATCH ?",
+                    [term.into()],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].try_get_by_index::<String>(0).unwrap(), id);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr450_content_collation_masked_by_binary_index() {
+        let paths = PATH_SCHEMA
+            .replace("TEXT NOT NULL UNIQUE", "TEXT COLLATE NOCASE NOT NULL")
+            .replace(
+                "`paths_text`  TEXT NOT NULL,",
+                "`paths_text`  TEXT NOT NULL, UNIQUE(episode_id COLLATE BINARY),",
+            );
+        assert_masked_collation_rejected(CORE_SCHEMA, &paths, "foreign").await;
+    }
+
+    #[tokio::test]
+    async fn sqr450_source_collation_masked_by_binary_index() {
+        let core = CORE_SCHEMA
+            .replace(
+                "`source_key`     TEXT NOT NULL",
+                "`source_key`     TEXT COLLATE NOCASE NOT NULL",
+            )
+            .replace(
+                "`source_kind`, `source_key`)",
+                "`source_kind`, `source_key` COLLATE BINARY)",
+            );
+        assert_masked_collation_rejected(&core, PATH_SCHEMA, "repo").await;
+    }
+
+    #[tokio::test]
+    async fn sqr450_missing_content_with_initialized_index() {
+        use super::super::fts::{ensure_fts_table, search_episodes_fts};
+        let db = single_connection("sqlite::memory:").await;
+        assert!(matches!(
+            ensure_fts_table(&db).await,
+            Err(MemoryError::FtsUnavailable(_))
+        ));
+        db.execute_unprepared(CORE_SCHEMA).await.unwrap();
+        db.execute_unprepared(PATH_SCHEMA).await.unwrap();
+        ensure_fts_table(&db).await.unwrap();
+        db.execute_unprepared("DROP TABLE memory_episode_search_doc")
+            .await
+            .unwrap();
+        let objects = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM main.sqlite_schema WHERE name GLOB 'memory_episode_fts*'",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(objects.len(), 5);
+        assert!(matches!(
+            search_episodes_fts(&db, "repo", "saved", 10, false).await,
+            Err(MemoryError::Database(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqr450_rejects_changed_parent_keys() {
+        let core = CORE_SCHEMA;
+        for ddl in [
+            core.replace("TEXT PRIMARY KEY", "TEXT COLLATE NOCASE PRIMARY KEY"),
+            core.replace(
+                "`source_kind`, `source_key`)",
+                "`source_key`, `source_kind`)",
+            ),
+            core.replace(
+                "`source_kind`, `source_key`)",
+                "`source_kind`, `source_key` COLLATE RTRIM)",
+            ),
+        ] {
+            assert_ne!(ddl, core);
+            let db = single_connection("sqlite::memory:").await;
+            db.execute_unprepared(&ddl).await.unwrap();
+            db.execute_unprepared(PATH_SCHEMA).await.unwrap();
+            let err = project_episodes(&db, &[episode("saved")])
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unexpected Memory index layout"));
+        }
+    }
+
+    async fn single_connection(url: &str) -> DatabaseConnection {
+        let mut options = sea_orm::ConnectOptions::new(url);
+        options.max_connections(1);
+        Database::connect(options).await.unwrap()
+    }
+
+    async fn seeded_file(url: &str) -> DatabaseConnection {
+        let db = single_connection(url).await;
+        db.execute_unprepared(include_str!(concat!(
+            env!("LIBRA_WORKSPACE_ROOT"),
+            "/sql/migrations/2026092901_memory_core.sql"
+        )))
+        .await
+        .unwrap();
+        db.execute_unprepared(PATH_SCHEMA).await.unwrap();
+        seed(&db).await;
+        db.execute_unprepared("CREATE TABLE change_identity (change_id TEXT, repo_id TEXT);
+             CREATE TABLE change_revision (change_id TEXT, commit_oid TEXT, created_op_id TEXT, visibility TEXT, revision_ordinal INTEGER);
+             CREATE TABLE ai_operation_link (operation_id TEXT PRIMARY KEY, change_id TEXT, session_id TEXT, run_id TEXT, tool_invocation_id TEXT, intent_id TEXT, repo_id TEXT, worktree_id TEXT, workspace_id TEXT, lease_generation INTEGER, config_provenance_digest TEXT, redaction_version TEXT)").await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn sqr450_first_backfill_rollback() {
+        use super::super::fts::{FAIL_REBUILD, search_episodes_fts};
+        for explicit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite://{}/db?mode=rwc", dir.path().display());
+            let db = seeded_file(&url).await;
+            let mut retained = episode("retained");
+            retained.repo_id = "other".into();
+            project_episodes(&db, &[retained]).await.unwrap();
+            let before = snapshot(&db).await;
+            let run = |db: DatabaseConnection| async move {
+                if explicit {
+                    rebuild(&db, "repo", 100).await.map(|_| ())
+                } else {
+                    search_episodes_fts(&db, "repo", "saved", 10, false)
+                        .await
+                        .map(|_| ())
+                }
+            };
+            let err = FAIL_REBUILD.scope((), run(db.clone())).await.unwrap_err();
+            assert!(
+                matches!(err, MemoryError::Database(_))
+                    && err.to_string().contains("injected_fts_rebuild_failure"),
+                "{err}"
+            );
+            db.close().await.unwrap();
+            let db = single_connection(&url).await;
+            assert_eq!(snapshot(&db).await, before);
+            assert!(
+                db.query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM main.sqlite_schema WHERE name GLOB 'memory_episode_fts*'"
+                ))
+                .await
+                .unwrap()
+                .is_empty()
+            );
+            run(db.clone()).await.unwrap();
+            assert!(super::super::fts::write_index_present(&db).await.unwrap());
+            db.execute_unprepared("INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)").await.unwrap();
+            assert_eq!(
+                search_episodes_fts(&db, "other", "retained", 10, false)
+                    .await
+                    .unwrap()
+                    .hits
+                    .len(),
+                1
+            );
+            db.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr450_initialized_without_fts5() {
+        use std::ffi::{c_char, c_int, c_void};
+
+        use super::super::fts::{ensure_fts_table, search_episodes_fts};
+        unsafe extern "C" {
+            fn sqlite3_create_module(
+                db: *mut c_void,
+                name: *const c_char,
+                module: *const c_void,
+                data: *mut c_void,
+            ) -> c_int;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}/db?mode=rwc", dir.path().display());
+        let db = seeded_file(&url).await;
+        ensure_fts_table(&db).await.unwrap();
+        let before = snapshot(&db).await;
+        db.close().await.unwrap();
+        let db = single_connection(&url).await;
+        {
+            let mut conn = db.get_sqlite_connection_pool().acquire().await.unwrap();
+            let mut handle = conn.lock_handle().await.unwrap();
+            // SAFETY: the SQLx worker is locked for the call. SQLite removes
+            // the named module on this connection when passed a null module.
+            let rc = unsafe {
+                sqlite3_create_module(
+                    handle.as_raw_handle().as_ptr().cast(),
+                    c"fts5".as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0);
+        }
+        let err = search_episodes_fts(&db, "repo", "saved", 10, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MemoryError::FtsUnavailable(_))
+                && err.to_string().contains("no such module: fts5"),
+            "{err}"
+        );
+        assert!(matches!(
+            project_episodes(&db, &[episode("new")]).await,
+            Err(MemoryError::Database(_))
+        ));
+        assert!(matches!(
+            rebuild(&db, "repo", 100).await,
+            Err(MemoryError::Database(_))
+        ));
+        assert_eq!(snapshot(&db).await, before);
+        db.execute_unprepared("DROP TABLE memory_episode_fts_docsize")
+            .await
+            .unwrap();
+        assert!(matches!(
+            search_episodes_fts(&db, "repo", "saved", 10, false).await,
+            Err(MemoryError::Database(_))
+        ));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr450_direct_replace_with_two_victims() {
+        let db = database().await;
+        let first = episode("originalone");
+        let second = episode("originaltwo");
+        project_episodes(&db, &[first.clone(), second.clone()])
+            .await
+            .unwrap();
+        super::super::fts::ensure_fts_table(&db).await.unwrap();
+        let mut merged = episode("combined");
+        merged.episode_id = first.episode_id;
+        merged.source_key = second.source_key;
+        project_episodes(&db, std::slice::from_ref(&merged))
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)",
+        )
+        .await
+        .unwrap();
+        let before = snapshot(&db).await;
+        merged.repo_id = "foreign".into();
+        assert!(project_episodes(&db, &[merged]).await.is_err());
+        assert_eq!(snapshot(&db).await, before);
+    }
+
+    #[tokio::test]
+    async fn sqr450_missing_module_rolls_back_each_posting_boundary() {
+        use super::super::fts::{FAIL_POSTING, ensure_fts_table, fts_delete_search_docs_for_scope};
+        let db = database().await;
+        seed(&db).await;
+        let rows: Vec<_> = (0..70).map(|i| episode(&format!("doc{i}"))).collect();
+        project_episodes(&db, &rows).await.unwrap();
+        ensure_fts_table(&db).await.unwrap();
+        let before = snapshot(&db).await;
+        for step in [1, 2, 65] {
+            let error = FAIL_POSTING
+                .scope(std::cell::Cell::new(step), async {
+                    if step == 65 {
+                        let txn = db.begin().await?;
+                        fts_delete_search_docs_for_scope(&txn, "repo", None).await?;
+                        txn.commit().await?;
+                        Ok(())
+                    } else {
+                        let mut replacement = episode("saved");
+                        replacement.title = "replacement".into();
+                        project_episodes(&db, &[replacement]).await
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, MemoryError::Database(_))
+                    && error.to_string().contains("no such module")
+            );
+            assert_eq!(snapshot(&db).await, before);
+            db.execute_unprepared("INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)").await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr450_rejects_impostors_and_orphan_shadows() {
+        for ddl in [
+            "CREATE TABLE memory_episode_fts(title,body,paths_text)",
+            "CREATE TABLE memory_episode_fts_data(id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE VIRTUAL TABLE memory_episode_fts USING fts5(body,title,paths_text)",
+            "CREATE TEMP TABLE memory_episode_fts(title,body,paths_text)",
+        ] {
+            let db = database().await;
+            seed(&db).await;
+            let before = snapshot(&db).await;
+            db.execute_unprepared(ddl).await.unwrap();
+            assert!(project_episodes(&db, &[episode("new")]).await.is_err());
+            assert_eq!(snapshot(&db).await, before);
+        }
+    }
+
     #[tokio::test]
     async fn failed_batch_restores_replaced_episode_and_children() {
         let db = database().await;
@@ -1532,13 +1961,11 @@ mod atomicity_tests {
         seed(&db).await;
         // A valid empty source window needs no Git object reads.
         db.execute_unprepared("CREATE TABLE change_identity (change_id TEXT, repo_id TEXT); CREATE TABLE change_revision (change_id TEXT, commit_oid TEXT, created_op_id TEXT, visibility TEXT, revision_ordinal INTEGER); CREATE TABLE ai_operation_link (operation_id TEXT PRIMARY KEY, change_id TEXT, session_id TEXT, run_id TEXT, tool_invocation_id TEXT, intent_id TEXT, repo_id TEXT, worktree_id TEXT, workspace_id TEXT, lease_generation INTEGER, config_provenance_digest TEXT, redaction_version TEXT)").await.unwrap();
-        db.execute_unprepared("CREATE TRIGGER reject_state BEFORE INSERT ON memory_projection_state BEGIN SELECT RAISE(ABORT, 'injected state publication failure'); END").await.unwrap();
+        db.execute_unprepared("ALTER TABLE memory_projection_state ADD COLUMN guard INTEGER CONSTRAINT reject_state CHECK (fingerprint='previous-generation')").await.unwrap();
         let before = snapshot(&db).await;
         let error = rebuild(&db, "repo", 100).await.unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("injected state publication failure"),
+            error.to_string().contains("reject_state"),
             "must reach the publication failure, got {error}"
         );
         assert_eq!(snapshot(&db).await, before);
@@ -1558,21 +1985,14 @@ mod atomicity_tests {
         )
         .await
         .unwrap();
-        db.execute_unprepared(
-            "CREATE TRIGGER reject_fts_rebuild BEFORE DELETE ON memory_episode_fts_data \
-             BEGIN SELECT RAISE(ABORT, 'injected fts rebuild failure'); END",
-        )
-        .await
-        .unwrap();
-
         let before = snapshot(&db).await;
-        let error = rebuild(&db, "repo", 100).await.unwrap_err();
+        let error = super::super::fts::FAIL_REBUILD
+            .scope((), rebuild(&db, "repo", 100))
+            .await
+            .unwrap_err();
         assert!(
-            matches!(&error, MemoryError::Database(_))
-                && (error.to_string().contains("1811")
-                    || error.to_string().contains("constraint failed")
-                    || error.to_string().contains("injected fts rebuild failure")),
-            "rebuild must propagate FTS rebuild errors, got {error}"
+            matches!(error, MemoryError::Database(_))
+                && error.to_string().contains("injected_fts_rebuild_failure")
         );
         assert_eq!(
             snapshot(&db).await,

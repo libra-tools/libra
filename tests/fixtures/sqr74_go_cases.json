@@ -1,0 +1,2144 @@
+{
+  "cases": [
+    {
+      "category": "control",
+      "expect_approved": true,
+      "expect_codes": [],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "approved",
+        "installer-upload": "approved"
+      },
+      "expect_public_uploads": 2,
+      "id": "sqr74-control",
+      "mutations": []
+    },
+    {
+      "category": "missing-record",
+      "expect_approved": false,
+      "expect_codes": [
+        "missing-platform-record"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-missing-platform-record",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "linux-arm64"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category": "substituted-digest",
+      "expect_approved": false,
+      "expect_codes": [
+        "approval-manifest-digest-mismatch",
+        "digest-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-substituted-digest",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "beta",
+                "platform": "darwin-arm64"
+              }
+            },
+            "approved_sha256"
+          ],
+          "value": "1a3a216bcfea3c3f32389179e29f11a76a335949000993cfd54364b75590123c"
+        }
+      ]
+    },
+    {
+      "category": "expired-evidence",
+      "expect_approved": false,
+      "expect_codes": [
+        "expired-evidence"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-expired-evidence",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "evidence_valid_until"
+          ],
+          "value": "2026-12-30T06:00:00Z"
+        }
+      ]
+    },
+    {
+      "category": "wrong-permit-kind",
+      "expect_approved": false,
+      "expect_codes": [
+        "permit-kind-not-public-upload",
+        "permit-scope-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-wrong-permit-kind",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "permits",
+            {
+              "select": {
+                "exit": "binary-upload-beta"
+              }
+            },
+            "action_kind"
+          ],
+          "value": "tag-create"
+        }
+      ]
+    },
+    {
+      "category": "historical-as-current",
+      "expect_approved": false,
+      "expect_codes": [
+        "stale-evidence"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-historical-as-current",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "linux-amd64"
+              }
+            },
+            "observed_at"
+          ],
+          "value": "2026-12-29T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "missing-required-evidence"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-missing-mcp-evidence",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "windows-amd64"
+              }
+            },
+            "evidence",
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "recipe-feature-missing"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-recipe-drift",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "beta",
+                "platform": "linux-amd64"
+              }
+            },
+            "build",
+            "features"
+          ],
+          "value": [
+            "storage-sqlite",
+            "storage-redb",
+            "storage-queue"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-digest-mismatch",
+        "installer-manifest-digest-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-digest-mismatch",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_sh",
+            "approved_sha256"
+          ],
+          "value": "676d8fa247fa46e60a0e41420986c1fa42f0486bc354c067e87b4c90e6ac5b59"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-receipt-duplicate"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-receipt-duplicate",
+      "mutations": [
+        {
+          "index": 1,
+          "op": "duplicate",
+          "path": [
+            "handover",
+            "receipts"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-receipt-malformed"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-receipt-synthetic-missing",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": [
+            "handover",
+            "receipts",
+            0,
+            "synthetic"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-attempt-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-attempt-mismatch",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "attempt"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "approval-manifest-digest-mismatch",
+        "artifact-digest-not-approved"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-bundle-and-approval-substituted",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "linux-amd64"
+              }
+            },
+            "approved_sha256"
+          ],
+          "value": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "linux-amd64"
+              }
+            },
+            "object",
+            "sha256"
+          ],
+          "value": "9999999999999999999999999999999999999999999999999999999999999999"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "object-name-invalid"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-null-object-name",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "beta",
+                "platform": "linux-arm64"
+              }
+            },
+            "object",
+            "name"
+          ],
+          "value": null
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "object-name-invalid"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-foreign-object-name",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "platforms",
+            {
+              "select": {
+                "channel": "stable",
+                "platform": "linux-amd64"
+              }
+            },
+            "object",
+            "name"
+          ],
+          "value": "../libra-darwin-arm64"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-receipt-malformed"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-command-missing",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": [
+            "handover",
+            "receipts",
+            0,
+            "command"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-observation-outside-window",
+        "handover-observation-predates-manifest"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-historical-observation",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "receipts",
+            0,
+            "observed_at"
+          ],
+          "value": "2020-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-command-not-approved",
+        "handover-receipt-set-classification-contradictory"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-unapproved-handover-command",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "receipts",
+            0,
+            "synthetic"
+          ],
+          "value": false
+        },
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "receipts",
+            0,
+            "command"
+          ],
+          "value": [
+            "cargo",
+            "nextest",
+            "run",
+            "--test",
+            "upgrade_publish_contract_test",
+            "--exact",
+            "some_test"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-comparison-skipped"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-comparison-skipped",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "receipts",
+            1,
+            "evidence",
+            "skipped"
+          ],
+          "value": 1
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "handover-evidence-not-exactly-once"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-handover-comparison-not-exactly-once",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "handover",
+            "receipts",
+            1,
+            "evidence",
+            "comparisons_run"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-piece-not-requested",
+        "no-requested-exit"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-no-requested-exit",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_exits"
+          ],
+          "value": []
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "exit-already-public"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-exit-already-public",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_exits"
+          ],
+          "value": [
+            "binary-upload-stable",
+            "installer-upload",
+            "homebrew-tap"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "piece-receipt-category-missing"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-receipt-category-missing",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_sh",
+            "approval",
+            "receipt_categories"
+          ],
+          "value": [
+            "baseline-lock",
+            "channel-layout",
+            "version-pin"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "go-expired"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-go-not-masked-across-pieces",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_sh",
+            "approval",
+            "go",
+            "expires_at"
+          ],
+          "value": "2026-12-30T06:00:00Z"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": true,
+      "expect_codes": [],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "approved",
+        "installer-upload": "approved"
+      },
+      "expect_public_uploads": 2,
+      "id": "sqr74-installer-other-piece-go-expired-is-not-masked",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_ps1",
+            "approval",
+            "go",
+            "expires_at"
+          ],
+          "value": "2026-12-30T06:00:00Z"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-piece-not-requested"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-piece-not-requested",
+      "mutations": [
+        {
+          "op": "remove",
+          "path": [
+            "requested_installer"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-piece-not-requested"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-aggregate-request",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "piece"
+          ],
+          "value": "install.sh+install.ps1"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-piece-request-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-request-digest-not-approved",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "artifact_digest"
+          ],
+          "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "installer-published-pieces-inconsistent"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-published-pieces-contradict-controller",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "published_pieces"
+          ],
+          "value": [
+            "install.ps1"
+          ]
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "append",
+          "path": [
+            "completed_publications"
+          ],
+          "value": {
+            "artifact_digest": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+            "attempt": 1,
+            "completed_at": "2026-12-30T06:00:00Z",
+            "exit": "installer-upload",
+            "piece": "install.sh",
+            "release_tag": "v0.30.813",
+            "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+          }
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "piece-withdrawn"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-installer-withdrawn-after-first-piece",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "published_pieces"
+          ],
+          "value": [
+            "install.sh"
+          ]
+        },
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "piece"
+          ],
+          "value": "install.ps1"
+        },
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "artifact_digest"
+          ],
+          "value": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e"
+        },
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_ps1",
+            "approval",
+            "withdrawn"
+          ],
+          "value": true
+        },
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_ps1",
+            "approval",
+            "withdrawn_reason"
+          ],
+          "value": "controller withdrew after the first piece"
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "append",
+          "path": [
+            "completed_publications"
+          ],
+          "value": {
+            "artifact_digest": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+            "attempt": 1,
+            "completed_at": "2026-12-30T06:00:00Z",
+            "exit": "installer-upload",
+            "piece": "install.sh",
+            "release_tag": "v0.30.813",
+            "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+          }
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "go-expired"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-expired-go-after-partial-publication",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "published_pieces"
+          ],
+          "value": [
+            "install.sh"
+          ]
+        },
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "piece"
+          ],
+          "value": "install.ps1"
+        },
+        {
+          "op": "set",
+          "path": [
+            "requested_installer",
+            "artifact_digest"
+          ],
+          "value": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e"
+        },
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "install_ps1",
+            "approval",
+            "go",
+            "expires_at"
+          ],
+          "value": "2026-12-30T06:00:00Z"
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "append",
+          "path": [
+            "completed_publications"
+          ],
+          "value": {
+            "artifact_digest": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+            "attempt": 1,
+            "completed_at": "2026-12-30T06:00:00Z",
+            "exit": "installer-upload",
+            "piece": "install.sh",
+            "release_tag": "v0.30.813",
+            "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+          }
+        },
+        {
+          "op": "append",
+          "path": [
+            "completed_publications"
+          ],
+          "value": {
+            "artifact_digest": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e",
+            "attempt": 1,
+            "completed_at": "2026-12-30T06:00:00Z",
+            "exit": "installer-upload",
+            "piece": "install.ps1",
+            "release_tag": "v0.30.813",
+            "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+          }
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "exit-already-public",
+        "piece-already-published"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-both-installer-pieces-already-published",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "installer",
+            "published_pieces"
+          ],
+          "value": [
+            "install.sh",
+            "install.ps1"
+          ]
+        },
+        {
+          "op": "set",
+          "path": [
+            "publication_state",
+            "installer-upload"
+          ],
+          "value": {
+            "attempt": 1,
+            "completed_at": "2026-12-30T06:00:00Z",
+            "status": "completed"
+          }
+        },
+        {
+          "op": "set",
+          "path": [
+            "published_exits"
+          ],
+          "value": [
+            "binary-upload-beta",
+            "binary-upload-stable",
+            "installer-upload"
+          ]
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "permit-scope-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-permit-scope-mismatch",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "permits",
+            {
+              "select": {
+                "exit": "homebrew-tap"
+              }
+            },
+            "permit_id"
+          ],
+          "value": "sqr74-permit-forged"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "managed-roster-generation-mismatch"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-managed-inventory-unknown",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "managed_gap",
+            "roster_generation"
+          ],
+          "value": "sqr74-roster-9"
+        }
+      ]
+    },
+    {
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "attempt-start-not-authoritative"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-attempt-window-not-authoritative",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "attempt_started_at"
+          ],
+          "value": "2020-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications"
+          ],
+          "value": []
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-release-ordering",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_exits"
+          ],
+          "value": [
+            "installer-upload"
+          ]
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications"
+          ],
+          "value": []
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-homebrew-before-completed-publication",
+      "mutations": [
+        {
+          "op": "set",
+          "path": [
+            "requested_exits"
+          ],
+          "value": [
+            "homebrew-tap"
+          ]
+        },
+        {
+          "op": "remove",
+          "path": [
+            "requested_installer"
+          ]
+        }
+      ]
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications"
+          ],
+          "value": []
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-completed-publication-candidate-only",
+      "mutations": []
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications",
+            {
+              "select": {
+                "exit": "binary-upload-stable"
+              }
+            },
+            "attempt"
+          ],
+          "value": 7
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "controller-completed-publication-attempt-mismatch",
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-completed-publication-other-attempt",
+      "mutations": []
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications",
+            {
+              "select": {
+                "exit": "binary-upload-stable"
+              }
+            },
+            "completed_at"
+          ],
+          "value": "2026-12-29T00:00:00Z"
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "controller-completed-publication-stale",
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-completed-publication-outside-window",
+      "mutations": []
+    },
+    {
+      "approval_mutations": [
+        {
+          "op": "set",
+          "path": [
+            "completed_publications",
+            {
+              "select": {
+                "exit": "binary-upload-stable"
+              }
+            },
+            "artifact_digest"
+          ],
+          "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "category": "supplementary",
+      "expect_approved": false,
+      "expect_codes": [
+        "controller-completed-publication-artifact-unapproved",
+        "publication-state-inconsistent",
+        "publication-state-unverified",
+        "release-ordering"
+      ],
+      "expect_exits": {
+        "binary-upload-beta": "rejected",
+        "binary-upload-stable": "rejected",
+        "homebrew-tap": "rejected",
+        "installer-upload": "rejected"
+      },
+      "expect_public_uploads": 0,
+      "id": "sqr74-completed-publication-artifact-unapproved",
+      "mutations": []
+    }
+  ],
+  "categories": [
+    "missing-record",
+    "substituted-digest",
+    "expired-evidence",
+    "wrong-permit-kind",
+    "historical-as-current"
+  ],
+  "control_bundle": {
+    "attempt": 1,
+    "attempt_started_at": "2026-12-30T00:00:00Z",
+    "evidence_valid_until": "2026-12-31T00:00:00Z",
+    "handover": {
+      "attempt": 1,
+      "cf_sha": "9c0ffee0deadbeef0123456789abcdef01234567",
+      "receipts": [
+        {
+          "attempt": 1,
+          "backend_fixture": "tests/fixtures/up01-transition-vectors-v1.json",
+          "backend_fixture_sha256": "1103cec7b531a3009cc89cc4d05ad13626a666ee1b725006635c5147d36d9239",
+          "cf_sha": "9c0ffee0deadbeef0123456789abcdef01234567",
+          "client_fixture": "tests/data/up01-transition-vectors-v1.json",
+          "client_fixture_sha256": "1103cec7b531a3009cc89cc4d05ad13626a666ee1b725006635c5147d36d9239",
+          "command": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-tests=fail",
+            "--retries",
+            "0",
+            "--success-output",
+            "immediate",
+            "-p",
+            "libra",
+            "--no-default-features",
+            "--features",
+            "storage-sqlite,storage-redb,storage-queue,test-upgrade",
+            "--test",
+            "upgrade_publish_contract_test"
+          ],
+          "command_exit_code": 0,
+          "evidence": {
+            "comparisons_run": 1,
+            "exit_code": 0,
+            "filtered": 0,
+            "skipped": 0
+          },
+          "kind": "transition",
+          "observed_at": "2026-12-30T06:00:00Z",
+          "synthetic": true
+        },
+        {
+          "attempt": 1,
+          "backend_fixture": "tests/fixtures/up01-channel-vectors-v1.json",
+          "backend_fixture_sha256": "64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9",
+          "cf_sha": "9c0ffee0deadbeef0123456789abcdef01234567",
+          "client_fixture": "tests/data/up01-channel-vectors-v1.json",
+          "client_fixture_sha256": "64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9",
+          "command": [
+            "cargo",
+            "nextest",
+            "run",
+            "--no-tests=fail",
+            "--retries",
+            "0",
+            "--success-output",
+            "immediate",
+            "-p",
+            "libra",
+            "--no-default-features",
+            "--features",
+            "storage-sqlite,storage-redb,storage-queue,test-upgrade",
+            "--test",
+            "upgrade_publish_contract_test"
+          ],
+          "command_exit_code": 0,
+          "evidence": {
+            "comparisons_run": 1,
+            "exit_code": 0,
+            "filtered": 0,
+            "skipped": 0
+          },
+          "kind": "channel",
+          "observed_at": "2026-12-30T06:00:00Z",
+          "synthetic": true
+        }
+      ],
+      "synthetic": true
+    },
+    "installer": {
+      "install_ps1": {
+        "approval": {
+          "approval_id": "sqr74-approval-installer",
+          "expires_at": "2026-12-31T00:00:00Z",
+          "go": {
+            "expires_at": "2026-12-31T00:00:00Z",
+            "piece": "install.ps1",
+            "version": "v0.30.813"
+          },
+          "permit_id": "sqr74-permit-installer",
+          "receipt_categories": [
+            "baseline-lock",
+            "channel-layout",
+            "version-pin",
+            "signed-manifest"
+          ],
+          "sha256": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e",
+          "version": "v0.30.813",
+          "withdrawn": false
+        },
+        "approved_sha256": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e",
+        "default_version": "v0.30.813",
+        "sha256": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e"
+      },
+      "install_sh": {
+        "approval": {
+          "approval_id": "sqr74-approval-installer",
+          "expires_at": "2026-12-31T00:00:00Z",
+          "go": {
+            "expires_at": "2026-12-31T00:00:00Z",
+            "piece": "install.sh",
+            "version": "v0.30.813"
+          },
+          "permit_id": "sqr74-permit-installer",
+          "receipt_categories": [
+            "baseline-lock",
+            "channel-layout",
+            "version-pin",
+            "signed-manifest"
+          ],
+          "sha256": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+          "version": "v0.30.813",
+          "withdrawn": false
+        },
+        "approved_sha256": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+        "default_version": "v0.30.813",
+        "sha256": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635"
+      },
+      "published_pieces": []
+    },
+    "managed_gap": {
+      "policy_generation": "sqr74-policy-1",
+      "receipts": [
+        {
+          "commitment": {
+            "due_at": "2027-01-15T00:00:00Z",
+            "status": "open"
+          },
+          "host_id": "host-0001",
+          "lock_state": "locked",
+          "observed_at": "2026-12-30T05:00:00Z",
+          "pieces": {
+            "handover-receipt": "76f2b43dc2411af5df063a148d815f25d816ce9ced9902bddb456acb520b9ce6",
+            "lock-receipt": "81db747f3d9a16a5d8002359563f01963062581a8913707aa85933c01a96e6b5",
+            "preservation-receipt": "313a14a3e426b09af26314d3ea4ba755715f229e498011fc3117af1b2aa4d113",
+            "support-handover": "14120273b92230420cddb494563b2bddaa71708f197fefcb80bd96d93ffee05e"
+          },
+          "strategy_generation": "sqr74-lock-1"
+        },
+        {
+          "commitment": {
+            "due_at": "2027-01-15T00:00:00Z",
+            "status": "open"
+          },
+          "host_id": "host-0002",
+          "lock_state": "locked",
+          "observed_at": "2026-12-30T05:00:00Z",
+          "pieces": {
+            "handover-receipt": "4452356104328c5fd294a62b874ec1b08dc81d5024c267b073edf47d035249ca",
+            "lock-receipt": "801ad026e202fbd61b8632b017229e33ef7f749be610bdee8e4d4de152724988",
+            "preservation-receipt": "319fec7488edcc48db5ff2e118aa006d150ea19f4e438c0d5c139484611ecae3",
+            "support-handover": "9cef88ed8892f585bd1630f32e253a10ec54f991a0c35f20bd169f665b1437dd"
+          },
+          "strategy_generation": "sqr74-lock-1"
+        },
+        {
+          "commitment": {
+            "due_at": "2027-01-15T00:00:00Z",
+            "status": "open"
+          },
+          "host_id": "host-0003",
+          "lock_state": "locked",
+          "observed_at": "2026-12-30T05:00:00Z",
+          "pieces": {
+            "handover-receipt": "717cad5069bf9e4c4e5e37b88b2e67d38de219bb795ab11fb5c62e282d2b0405",
+            "lock-receipt": "a44ee26e4ef6944a2619c4145626d6a9751fd54a2bac06d02d797d4416783513",
+            "preservation-receipt": "2610c6eaa6240170a574d846c82ff4f4e0e3d586cc2b874482c1709ad4311b0a",
+            "support-handover": "87757dce0d91b5e86f55090944424d8ef4f045985a4132ded04a009b2c7b2460"
+          },
+          "strategy_generation": "sqr74-lock-1"
+        },
+        {
+          "commitment": {
+            "due_at": "2027-01-15T00:00:00Z",
+            "status": "open"
+          },
+          "host_id": "host-0004",
+          "lock_state": "retired",
+          "observed_at": "2026-12-30T05:00:00Z",
+          "pieces": {
+            "handover-receipt": "19b5fa1cae2f876bacf86da367deedc7376c38f7cbf3d175656b7bf4a538dffc",
+            "lock-receipt": "56992e2d2980c66289be21852792f18006654e5db7a0c2a23eeffb91f67b42de",
+            "preservation-receipt": "9c0d3115ef405da5ea914f1ce7d040e8e064d6185c7a2de862814718f8b72312",
+            "support-handover": "705d3f4942c4c2911397330d1aa7428db84c402ce85b35206b24395377ccc1ff"
+          },
+          "strategy_generation": "sqr74-lock-1"
+        }
+      ],
+      "roster_generation": "sqr74-roster-1"
+    },
+    "permits": [
+      {
+        "action_kind": "release-publish",
+        "channel": "stable",
+        "exit": "binary-upload-stable",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-binary-stable",
+        "target_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d",
+        "version": "v0.30.813"
+      },
+      {
+        "action_kind": "release-publish",
+        "channel": "beta",
+        "exit": "binary-upload-beta",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-binary-beta",
+        "target_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d",
+        "version": "v0.30.813"
+      },
+      {
+        "action_kind": "installer-publish",
+        "channel": null,
+        "exit": "installer-upload",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-installer",
+        "target_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d",
+        "version": "v0.30.813"
+      },
+      {
+        "action_kind": "homebrew-publish",
+        "channel": null,
+        "exit": "homebrew-tap",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-homebrew",
+        "target_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d",
+        "version": "v0.30.813"
+      }
+    ],
+    "phase": "bridge",
+    "platforms": [
+      {
+        "approved_sha256": "5f30bcd89143e4e6767ce7fab3c8132bbbec5bd50acc744f1bc3c6e009b37070",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "x86_64-unknown-linux-gnu",
+          "target_dir": "target-stable"
+        },
+        "channel": "stable",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-linux-amd64",
+          "sha256": "5f30bcd89143e4e6767ce7fab3c8132bbbec5bd50acc744f1bc3c6e009b37070",
+          "size": 41000017
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "linux-amd64",
+        "record_id": "sqr74-linux-amd64-stable"
+      },
+      {
+        "approved_sha256": "b92f60cec43a4c7e2308ec93ea6ac56dd4d6f903d58184274efc63a23e4c084c",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "storage-redb",
+            "storage-queue",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "x86_64-unknown-linux-gnu",
+          "target_dir": "target-beta"
+        },
+        "channel": "beta",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-linux-amd64",
+          "sha256": "b92f60cec43a4c7e2308ec93ea6ac56dd4d6f903d58184274efc63a23e4c084c",
+          "size": 41000015
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "linux-amd64",
+        "record_id": "sqr74-linux-amd64-beta"
+      },
+      {
+        "approved_sha256": "7587749b62bc82ee0c9408aecad36e16f6c76ac17febdc55619093d2a7151dc9",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "aarch64-unknown-linux-gnu",
+          "target_dir": "target-stable"
+        },
+        "channel": "stable",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-linux-arm64",
+          "sha256": "7587749b62bc82ee0c9408aecad36e16f6c76ac17febdc55619093d2a7151dc9",
+          "size": 41000017
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "linux-arm64",
+        "record_id": "sqr74-linux-arm64-stable"
+      },
+      {
+        "approved_sha256": "f9e5bde3bdb1c3026aa25339a0e6274e111afcd67e34f730268d875440874eca",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "storage-redb",
+            "storage-queue",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "aarch64-unknown-linux-gnu",
+          "target_dir": "target-beta"
+        },
+        "channel": "beta",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-linux-arm64",
+          "sha256": "f9e5bde3bdb1c3026aa25339a0e6274e111afcd67e34f730268d875440874eca",
+          "size": 41000015
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "linux-arm64",
+        "record_id": "sqr74-linux-arm64-beta"
+      },
+      {
+        "approved_sha256": "9caab5f139bd8391eb4225356d975d21cc57ca1636fcf9b1a601c4436c6fd3b0",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "aarch64-apple-darwin",
+          "target_dir": "target-stable"
+        },
+        "channel": "stable",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-darwin-arm64",
+          "sha256": "9caab5f139bd8391eb4225356d975d21cc57ca1636fcf9b1a601c4436c6fd3b0",
+          "size": 41000018
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "darwin-arm64",
+        "record_id": "sqr74-darwin-arm64-stable"
+      },
+      {
+        "approved_sha256": "1c070e96d0521b80585a07d532d97c5082e8ce3d442510e150bcda50c02d759d",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "storage-redb",
+            "storage-queue",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "aarch64-apple-darwin",
+          "target_dir": "target-beta"
+        },
+        "channel": "beta",
+        "evidence": [
+          "mcp-format-probe"
+        ],
+        "object": {
+          "name": "libra-darwin-arm64",
+          "sha256": "1c070e96d0521b80585a07d532d97c5082e8ce3d442510e150bcda50c02d759d",
+          "size": 41000016
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "darwin-arm64",
+        "record_id": "sqr74-darwin-arm64-beta"
+      },
+      {
+        "approved_sha256": "2ea3d5d1184a45c8d8047cadb79816a75c9aa4db98621b392778f7590e7e5c4b",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "x86_64-pc-windows-msvc",
+          "target_dir": "target-stable"
+        },
+        "channel": "stable",
+        "evidence": [
+          "mcp-format-probe",
+          "windows-dual-name-compare"
+        ],
+        "object": {
+          "name": "libra-windows-amd64",
+          "sha256": "2ea3d5d1184a45c8d8047cadb79816a75c9aa4db98621b392778f7590e7e5c4b",
+          "size": 41000019
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "windows-amd64",
+        "record_id": "sqr74-windows-amd64-stable"
+      },
+      {
+        "approved_sha256": "3d7c73f9cd6338feaeec6a3efd57082fb28e956e19f7293b8fbc0144c2407f3e",
+        "attempt": 1,
+        "build": {
+          "all_features": false,
+          "bin": "libra",
+          "features": [
+            "storage-sqlite",
+            "storage-redb",
+            "storage-queue",
+            "keyring"
+          ],
+          "locked": true,
+          "no_default_features": true,
+          "release": true,
+          "target": "x86_64-pc-windows-msvc",
+          "target_dir": "target-beta"
+        },
+        "channel": "beta",
+        "evidence": [
+          "mcp-format-probe",
+          "windows-dual-name-compare"
+        ],
+        "object": {
+          "name": "libra-windows-amd64",
+          "sha256": "3d7c73f9cd6338feaeec6a3efd57082fb28e956e19f7293b8fbc0144c2407f3e",
+          "size": 41000017
+        },
+        "observed_at": "2026-12-30T06:00:00Z",
+        "platform": "windows-amd64",
+        "record_id": "sqr74-windows-amd64-beta"
+      }
+    ],
+    "policy_generation": "sqr74-policy-1",
+    "publication_state": {
+      "binary-upload-beta": {
+        "attempt": 1,
+        "completed_at": "2026-12-30T06:00:00Z",
+        "status": "completed"
+      },
+      "binary-upload-stable": {
+        "attempt": 1,
+        "completed_at": "2026-12-30T06:00:00Z",
+        "status": "completed"
+      },
+      "homebrew-tap": {
+        "status": "not-started"
+      },
+      "installer-upload": {
+        "status": "not-started"
+      }
+    },
+    "published_exits": [
+      "binary-upload-beta",
+      "binary-upload-stable"
+    ],
+    "requested_exits": [
+      "installer-upload",
+      "homebrew-tap"
+    ],
+    "requested_installer": {
+      "artifact_digest": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+      "piece": "install.sh",
+      "version": "v0.30.813"
+    },
+    "schema": "sqr74-approval-bundle/2",
+    "tag": "v0.30.813",
+    "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+  },
+  "expected_result_set_digest": "ead375a8955f7fcb9cfd8f3df326a456d915fe3ed8c125b15f08b08ee71ceb9a",
+  "note": "Independent manifest for the SQR-74 public-GO replay. tests/test_check_storage_release.py applies each mutation to the frozen control bundle (and, when a case declares approval_mutations, to the frozen replay controller approval) and drives the real public guard in --mode replay. The replay manifest and the replay controller approval are marked replay_only / never production-authorizing. The control round publishes the two binary exits first -- as authoritative controller-recorded completed publications -- and only then requests one specific installer piece and the homebrew exit.",
+  "now": "2026-12-30T12:00:00Z",
+  "policy_generation": "sqr74-policy-1",
+  "public_exits": [
+    "binary-upload-stable",
+    "binary-upload-beta",
+    "installer-upload",
+    "homebrew-tap"
+  ],
+  "replay_controller_approval": {
+    "approval_id": "sqr74-replay-controller-approval",
+    "approved_profile_closures": {},
+    "attempt": 1,
+    "attempt_started_at": "2026-12-30T00:00:00Z",
+    "completed_publications": [
+      {
+        "artifact_digest": "5f30bcd89143e4e6767ce7fab3c8132bbbec5bd50acc744f1bc3c6e009b37070",
+        "attempt": 1,
+        "completed_at": "2026-12-30T06:00:00Z",
+        "exit": "binary-upload-stable",
+        "release_tag": "v0.30.813",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "artifact_digest": "b92f60cec43a4c7e2308ec93ea6ac56dd4d6f903d58184274efc63a23e4c084c",
+        "attempt": 1,
+        "completed_at": "2026-12-30T06:00:00Z",
+        "exit": "binary-upload-beta",
+        "release_tag": "v0.30.813",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      }
+    ],
+    "controller": "sqr74-release-controller",
+    "controller_key_id": "sqr74-controller-key-1",
+    "expected_host_count": 4,
+    "expires_at": "2026-12-31T00:00:00Z",
+    "issued_at": "2026-12-30T00:00:00Z",
+    "manifest_approval_digest": "b6bbcdaf1bdf2a239f4db508438152c027affac2fce514d479440c4269a02870",
+    "policy_generation": "sqr74-policy-1",
+    "profile_qualifications": [
+      {
+        "attempt": 1,
+        "evidence_digest": "0dee4d635f11f4b3781dabfbe1b3dfd08ba4c625dc61671b2224a4ac19a2ee77",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/stable/linux-amd64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "c18191129f168543d32c032aa7ae51568a36e89d1f3843e4d193efcc225a7f6a",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/stable/linux-arm64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "0b7db34d04d826ea709c3122475a6bd74fc6eed37ef05922d352cd30805365bf",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/stable/darwin-arm64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "b3848542a34dd9a5389e71258e54e21a0ec7ad496fd73ff72c22351b6bfd4e0f",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/stable/windows-amd64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "c9f6e82ded77ca2045c96a34324bf1181a7ead9fd57aed1bfdca9fc5ac340230",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/beta/linux-amd64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "783d0a415e3cf47a0b6bd425d15b56039faba6fdb0854b06e76540958b0ad5c9",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/beta/linux-arm64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "979fb70d176e1abc692012c70916a04069d54f4273b6bb85adcd74d3ac6c4537",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/beta/darwin-arm64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      },
+      {
+        "attempt": 1,
+        "evidence_digest": "9d6492e87b45cccd60c51e6fc8e354b949346302b3a3d5d2f7e83302dd0b8cc1",
+        "qualified_at": "2026-12-30T06:00:00Z",
+        "release_tag": "v0.30.813",
+        "scope": "bridge/beta/windows-amd64",
+        "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+      }
+    ],
+    "roster_digest": "b2cbae41f50ab1bd434a8121de4c410eaf1c46f60f11b25bf42ab01a2552a34c",
+    "schema": "sqr74-controller-approval/1",
+    "synthetic": false,
+    "verification": {
+      "attested_by": "sqr74-release-environment",
+      "method": "external-controller-signature",
+      "reference": "sqr74-protected-reference-1",
+      "verified_at": "2026-12-30T00:00:00Z"
+    }
+  },
+  "replay_manifest": {
+    "approval_digest": "b6bbcdaf1bdf2a239f4db508438152c027affac2fce514d479440c4269a02870",
+    "artifacts": [
+      {
+        "channel": "stable",
+        "platform": "linux-amd64",
+        "sha256": "5f30bcd89143e4e6767ce7fab3c8132bbbec5bd50acc744f1bc3c6e009b37070",
+        "size": 41000017
+      },
+      {
+        "channel": "beta",
+        "platform": "linux-amd64",
+        "sha256": "b92f60cec43a4c7e2308ec93ea6ac56dd4d6f903d58184274efc63a23e4c084c",
+        "size": 41000015
+      },
+      {
+        "channel": "stable",
+        "platform": "linux-arm64",
+        "sha256": "7587749b62bc82ee0c9408aecad36e16f6c76ac17febdc55619093d2a7151dc9",
+        "size": 41000017
+      },
+      {
+        "channel": "beta",
+        "platform": "linux-arm64",
+        "sha256": "f9e5bde3bdb1c3026aa25339a0e6274e111afcd67e34f730268d875440874eca",
+        "size": 41000015
+      },
+      {
+        "channel": "stable",
+        "platform": "darwin-arm64",
+        "sha256": "9caab5f139bd8391eb4225356d975d21cc57ca1636fcf9b1a601c4436c6fd3b0",
+        "size": 41000018
+      },
+      {
+        "channel": "beta",
+        "platform": "darwin-arm64",
+        "sha256": "1c070e96d0521b80585a07d532d97c5082e8ce3d442510e150bcda50c02d759d",
+        "size": 41000016
+      },
+      {
+        "channel": "stable",
+        "platform": "windows-amd64",
+        "sha256": "2ea3d5d1184a45c8d8047cadb79816a75c9aa4db98621b392778f7590e7e5c4b",
+        "size": 41000019
+      },
+      {
+        "channel": "beta",
+        "platform": "windows-amd64",
+        "sha256": "3d7c73f9cd6338feaeec6a3efd57082fb28e956e19f7293b8fbc0144c2407f3e",
+        "size": 41000017
+      }
+    ],
+    "backend": {
+      "cf_sha": "9c0ffee0deadbeef0123456789abcdef01234567"
+    },
+    "controller": "sqr74-release-controller",
+    "controller_key_id": "sqr74-controller-key-1",
+    "expires_at": "2026-12-31T00:00:00Z",
+    "handover_fixtures": {
+      "channel": {
+        "backend": "tests/fixtures/up01-channel-vectors-v1.json",
+        "client": "tests/data/up01-channel-vectors-v1.json",
+        "sha256": "64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9"
+      },
+      "transition": {
+        "backend": "tests/fixtures/up01-transition-vectors-v1.json",
+        "client": "tests/data/up01-transition-vectors-v1.json",
+        "sha256": "1103cec7b531a3009cc89cc4d05ad13626a666ee1b725006635c5147d36d9239"
+      }
+    },
+    "installers": {
+      "install.ps1": {
+        "sha256": "e262c0c22ef3b74bd185b6dbde4b904327b264b46b837491ff100d7e7f13894e",
+        "version": "v0.30.813"
+      },
+      "install.sh": {
+        "sha256": "0a4b5ff1df4828f52721b2ed602f65bcab53e0f1b7acbaadfa73dbd0108e8635",
+        "version": "v0.30.813"
+      }
+    },
+    "issued_at": "2026-12-30T00:00:00Z",
+    "managed_inventory": {
+      "expected_host_count": 4,
+      "inventory_id": "sqr74-inventory-1",
+      "policy_generation": "sqr74-policy-1",
+      "roster_digest": "b2cbae41f50ab1bd434a8121de4c410eaf1c46f60f11b25bf42ab01a2552a34c",
+      "roster_generation": "sqr74-roster-1"
+    },
+    "permit_scope": {
+      "binary-upload-beta": {
+        "action_kind": "release-publish",
+        "channel": "beta",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-binary-beta"
+      },
+      "binary-upload-stable": {
+        "action_kind": "release-publish",
+        "channel": "stable",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-binary-stable"
+      },
+      "homebrew-tap": {
+        "action_kind": "homebrew-publish",
+        "channel": null,
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-homebrew"
+      },
+      "installer-upload": {
+        "action_kind": "installer-publish",
+        "channel": null,
+        "expires_at": "2026-12-31T00:00:00Z",
+        "permit_id": "sqr74-permit-installer"
+      }
+    },
+    "policy_generation": "sqr74-policy-1",
+    "publication_waves": [
+      [
+        "binary-upload-stable",
+        "binary-upload-beta"
+      ],
+      [
+        "installer-upload",
+        "homebrew-tap"
+      ]
+    ],
+    "release": {
+      "attempt": 1,
+      "attempt_started_at": "2026-12-30T00:00:00Z",
+      "phase": "bridge",
+      "tag": "v0.30.813",
+      "tree_sha": "1f2e3d4c5b6a708192a3b4c5d6e7f8091a2b3c4d"
+    },
+    "replay_only": true,
+    "schema": "sqr74-approval-manifest/2",
+    "synthetic": true
+  },
+  "schema": "sqr74-go-cases/2"
+}

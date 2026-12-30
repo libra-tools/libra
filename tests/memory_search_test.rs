@@ -838,7 +838,7 @@ async fn rebuild_propagates_real_fts_rebuild_error_and_rolls_back() {
     use libra::internal::ai::memory::{list_episodes, meta, rebuild};
     use sea_orm::ConnectionTrait;
 
-    // 1. Trigger error specifically during `REBUILD_FTS_SQL`: seed only an
+    // 1. Restrict shadow deletion specifically during `REBUILD_FTS_SQL`: seed only an
     //    `agent_session` episode so commit-only `rebuild` performs zero FTS
     //    scope deletes/inserts and reaches `fts_sync_after_rebuild_in_txn`.
     let db = setup_sqlite_memory_db().await;
@@ -876,23 +876,13 @@ async fn rebuild_propagates_real_fts_rebuild_error_and_rolls_back() {
     // Inject a deterministic SQLite failure specifically when FTS5 `'rebuild'`
     // clears `memory_episode_fts_data`.
     db.execute_unprepared(
-        "CREATE TRIGGER fail_fts_rebuild_test BEFORE DELETE ON memory_episode_fts_data \
-         BEGIN SELECT RAISE(ABORT, 'injected fts rebuild sqlite failure'); END",
-    )
-    .await
-    .expect("create fts failure trigger");
-
-    let err = rebuild(&db, "repo-fts-err", 100)
-        .await
-        .expect_err("rebuild must fail when FTS5 rebuild raises a real SQLite error");
+        "CREATE TABLE restrict_rebuild(id INTEGER REFERENCES memory_episode_fts_data(id) ON DELETE RESTRICT);
+         INSERT INTO restrict_rebuild VALUES(1)",
+    ).await.unwrap();
+    let err = rebuild(&db, "repo-fts-err", 100).await.unwrap_err();
     assert!(
-        matches!(err, MemoryError::Database(_))
-            && (err.to_string().contains("1811")
-                || err.to_string().contains("constraint failed")
-                || err
-                    .to_string()
-                    .contains("injected fts rebuild sqlite failure")),
-        "expected MemoryError::Database carrying trigger failure, got: {err}"
+        matches!(err, MemoryError::Database(_)) && err.to_string().contains("constraint"),
+        "{err}"
     );
 
     // Prior committed projection and projection state must remain intact.
@@ -908,9 +898,9 @@ async fn rebuild_propagates_real_fts_rebuild_error_and_rolls_back() {
     assert_eq!(state_after.0, "fp-before-failure");
 
     // 2. Corrupt/missing FTS5 shadow table must also fail rebuild and roll back.
-    db.execute_unprepared("DROP TRIGGER fail_fts_rebuild_test")
+    db.execute_unprepared("DROP TABLE restrict_rebuild")
         .await
-        .expect("drop trigger");
+        .expect("drop restriction");
     db.execute_unprepared("DROP TABLE memory_episode_fts_data")
         .await
         .expect("drop shadow table");
@@ -926,4 +916,476 @@ async fn rebuild_propagates_real_fts_rebuild_error_and_rolls_back() {
         .expect("read meta after corrupt rollback")
         .expect("meta must still exist");
     assert_eq!(state_after_corrupt.0, "fp-before-failure");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[path = "helpers/sqr450_fts.rs"]
+mod sqr450_fts;
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqr450_alternating_writers_persist_exact_postings() {
+    use libra::internal::{
+        ai::memory::{project_episodes_with_store, rebuild},
+        db::{DatabaseRole, create_database_for_role},
+    };
+    use libra_core::storage::{
+        GitStateStore, MemoryProjectionReplaceScope as Scope, MemorySourceKind, SqliteGitStateStore,
+    };
+    use sqr450_fts::{Doc, fixture, open, verify};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repo.db");
+    let f = fixture();
+    let mut docs = f.initial;
+    let db = create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .unwrap();
+    project_episodes(&db, &docs.iter().map(Doc::episode).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    verify(&path, &docs, false).await;
+    for (name, build) in [("unbuilt.db", false), ("rebuilt.db", true)] {
+        let copy = dir.path().join(name);
+        fs::copy(&path, &copy).unwrap();
+        if build {
+            let db = open(&copy).await;
+            rebuild(&db, "two", 100).await.unwrap();
+            db.close().await.unwrap();
+        }
+        verify(&copy, &docs, build).await;
+    }
+    let db = open(&path).await;
+    assert_eq!(
+        search_episodes_fts(&db, "one", "oldtitle", 10, false)
+            .await
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    db.close().await.unwrap();
+    verify(&path, &docs, true).await;
+
+    // Replacing the current maximum permits SQLite to reuse the same key.
+    let db = open(&path).await;
+    docs[3].title = "retainedword".into();
+    project_episodes(&db, &[docs[3].episode()]).await.unwrap();
+    db.close().await.unwrap();
+    verify(&path, &docs, true).await;
+
+    for (step, term) in f.changes.into_iter().enumerate() {
+        let db = open(&path).await;
+        let d = &mut docs[0];
+        match step {
+            0 => d.title = term,
+            1 => d.body = term,
+            _ => d.paths = term,
+        }
+        let store = SqliteGitStateStore::from_connection(db.clone(), false);
+        let updated = store
+            .upsert_memory_episode_search_doc(&d.id, &d.title, &d.body, &d.paths)
+            .await
+            .unwrap();
+        assert_eq!(updated.rowid, 1);
+        drop(store);
+        db.close().await.unwrap();
+        verify(&path, &docs, true).await;
+    }
+    let db = open(&path).await;
+    let store = SqliteGitStateStore::from_connection(db.clone(), false);
+    project_episodes_with_store(
+        &store,
+        &f.reversed.iter().map(Doc::episode).collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    drop(store);
+    db.close().await.unwrap();
+    docs.drain(..2);
+    docs.extend(f.reversed);
+    verify(&path, &docs, true).await;
+
+    let db = open(&path).await;
+    let replacement = f.reuse.episode();
+    let store = SqliteGitStateStore::from_connection(db.clone(), false);
+    assert!(
+        project_episodes_with_store(&store, std::slice::from_ref(&replacement))
+            .await
+            .is_err()
+    );
+    drop(store);
+    db.close().await.unwrap();
+    verify(&path, &docs, true).await;
+    let db = open(&path).await;
+    project_episodes(&db, &[replacement]).await.unwrap();
+    db.close().await.unwrap();
+    docs.pop();
+    docs.push(f.reuse);
+    verify(&path, &docs, true).await;
+
+    // Lose the successful response. Inspect the committed image before
+    // issuing another operation, without retrying the same replacement.
+    let db = open(&path).await;
+    let store = SqliteGitStateStore::from_connection(db.clone(), false);
+    let mut fresh = docs[0].clone();
+    fresh.id = "fresh".into();
+    fresh.key = "fresh".into();
+    fresh.title = "insertword".into();
+    fresh.rowid = 7;
+    let _response = project_episodes_with_store(&store, &[fresh.episode()]).await;
+    drop(store);
+    db.close().await.unwrap();
+    docs.push(fresh);
+    verify(&path, &docs, true).await;
+
+    for (scope, id) in [
+        (Some(Scope::EpisodeIds(vec!["b".into(), "d".into()])), "b"),
+        (
+            Some(Scope::BySourceKind(MemorySourceKind::Commit)),
+            "alternate",
+        ),
+        (None, "fresh"),
+        (Some(Scope::AllForRepo), "c"),
+    ] {
+        let db = open(&path).await;
+        let store = SqliteGitStateStore::from_connection(db.clone(), false);
+        if let Some(scope) = scope {
+            store
+                .replace_memory_projection_atomic("one", scope, &[], &[])
+                .await
+                .unwrap();
+        } else {
+            assert!(store.delete_memory_episode(id).await.unwrap());
+        }
+        drop(store);
+        db.close().await.unwrap();
+        docs.retain(|d| d.id != id);
+        verify(&path, &docs, true).await;
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqr450_external_check_detects_missing_and_stale_postings() {
+    use sea_orm::ConnectionTrait;
+    for mutation in [
+        "INSERT INTO memory_episode_fts(memory_episode_fts,rowid,title,body,paths_text) SELECT 'delete',rowid,title,body,paths_text FROM memory_episode_search_doc",
+        "INSERT INTO memory_episode_fts(rowid,title,body,paths_text) SELECT rowid,'lostoldword',body,paths_text FROM memory_episode_search_doc",
+    ] {
+        let db = setup_sqlite_memory_db().await;
+        project_episodes(&db, &[sqr450_fts::fixture().initial[0].episode()])
+            .await
+            .unwrap();
+        ensure_fts_table(&db).await.unwrap();
+        db.execute_unprepared(sqr450_fts::CHECK).await.unwrap();
+        db.execute_unprepared(mutation).await.unwrap();
+        assert!(db.execute_unprepared(sqr450_fts::CHECK).await.is_err());
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqr450_cross_page_failure_restores_committed_generation() {
+    use libra::internal::db::{DatabaseRole, create_database_for_role};
+    use libra_core::storage::{GitStateStore, MemoryProjectionReplaceScope, SqliteGitStateStore};
+    use sea_orm::ConnectionTrait;
+    use sqr450_fts::{Doc, fixture, open, verify};
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repo.db");
+    let db = create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .unwrap();
+    let mut docs: Vec<_> = (1..=f.page_rows)
+        .map(|i| Doc {
+            rowid: i as i64,
+            repo: "one".into(),
+            source: "commit".into(),
+            id: format!("key{i}"),
+            key: format!("key{i}"),
+            title: format!("unique{i}"),
+            body: String::new(),
+            paths: "edge".into(),
+        })
+        .collect();
+    docs[64].body = "x".repeat(f.large_bytes);
+    project_episodes(&db, &docs.iter().map(Doc::episode).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    ensure_fts_table(&db).await.unwrap();
+    db.execute_unprepared("INSERT INTO memory_projection_state VALUES ('one','commit','{}','prior',1,1,0,0,0,123);
+        CREATE TABLE restrict_later_page(id INTEGER REFERENCES memory_episode_search_doc(rowid) ON DELETE RESTRICT); INSERT INTO restrict_later_page VALUES(66)").await.unwrap();
+    let store = SqliteGitStateStore::from_connection(db.clone(), false);
+    let error = store
+        .replace_memory_projection_atomic("one", MemoryProjectionReplaceScope::AllForRepo, &[], &[])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("maintain Memory index"),
+        "{error}"
+    );
+    drop(store);
+    db.close().await.unwrap();
+    verify(&path, &docs, true).await;
+    let db = open(&path).await;
+    for (table, n) in [
+        ("memory_episode_evidence", f.page_rows),
+        ("memory_episode_path", f.page_rows),
+        ("memory_projection_state WHERE fingerprint='prior'", 1),
+    ] {
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                format!("SELECT count(*) FROM {table}"),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), n as i64);
+    }
+    db.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqr450_search_disabled_still_maintains_initialized_index() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let sqlite = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert!(run_libra_isolated(cwd, &["init"], &sqlite).status.success());
+    assert!(
+        run_libra_isolated(cwd, &["memory", "rebuild"], &sqlite)
+            .status
+            .success()
+    );
+    let path = cwd.join(".libra/libra.db");
+    let db = sqr450_fts::open(&path).await;
+    assert!(fts_table_exists(&db).await.unwrap());
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT repo_id FROM memory_projection_state WHERE source_kind='commit'",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let repo: String = row.try_get_by_index(0).unwrap();
+    let old = make_episode(&repo, "aged", 100, "oldtitle", "", &[]);
+    project_episodes(&db, &[old]).await.unwrap();
+    db.close().await.unwrap();
+    let disabled = [sqlite[0], (FTS_UNAVAILABLE_INJECT_ENV, "1")];
+    let result = run_libra_isolated(cwd, &["memory", "rebuild"], &disabled);
+    assert!(result.status.success(), "disabled-search rebuild failed");
+    sqr450_fts::verify(&path, &[], true).await;
+}
+
+/// ER-05 P1-02: End-to-end CLI contract test proving an initialized SQLite FTS5
+/// maintenance failure during `libra memory rebuild` maps to `LBR-REPO-002`
+/// (with preservation guidance and rollback), search-only unavailability maps
+/// to `LBR-MEMORY-004`, and embedded `libra help error-codes` agrees.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqr450_cli_rebuild_fts_failure_maps_to_repo_corrupt_and_embedded_help_agrees() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    fn parse_cli_error_json(out: &std::process::Output) -> serde_json::Value {
+        let candidates = [&out.stderr, &out.stdout];
+        for bytes in candidates {
+            let text = String::from_utf8_lossy(bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                return val;
+            }
+            if let Some(last) = trimmed
+                .lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(last)
+            {
+                return val;
+            }
+        }
+        panic!(
+            "expected JSON error payload in CLI output\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let sqlite = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    // 1. Seed a healthy SQLite repo, initialize FTS via rebuild, then seed an
+    //    agent_session episode and corrupt `memory_episode_fts_data`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path();
+    init_committed_repo(cwd, &sqlite);
+    let reb_ok = run_libra_isolated(cwd, &["memory", "rebuild"], &sqlite);
+    assert!(
+        reb_ok.status.success(),
+        "initial rebuild must succeed: {}",
+        String::from_utf8_lossy(&reb_ok.stderr)
+    );
+    let db_path = cwd.join(".libra/libra.db");
+    let db = sqr450_fts::open(&db_path).await;
+    assert!(fts_table_exists(&db).await.expect("check fts table"));
+    let state_row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT repo_id, fingerprint FROM memory_projection_state WHERE source_kind='commit'",
+        ))
+        .await
+        .expect("query state row")
+        .expect("commit state row must exist");
+    let repo_id: String = state_row.try_get_by_index(0).expect("repo_id");
+    let prior_fingerprint: String = state_row.try_get_by_index(1).expect("fingerprint");
+
+    let mut seeded = make_episode(
+        &repo_id,
+        "sess-er05-rebuild",
+        1_700_040_000,
+        "preserved_before_rebuild_failure",
+        "must remain intact after rollback",
+        &[],
+    );
+    seeded.source_kind = SourceKind::AgentSession;
+    seeded.episode_id =
+        Episode::compute_episode_id(&repo_id, SourceKind::AgentSession, "sess-er05-rebuild");
+    seeded.content_digest = content_digest(&seeded);
+    project_episodes(&db, std::slice::from_ref(&seeded))
+        .await
+        .expect("seed agent_session episode");
+
+    db.execute_unprepared("DROP TABLE memory_episode_fts_data")
+        .await
+        .expect("drop FTS5 shadow table to force maintenance failure");
+    db.close().await.expect("close db");
+
+    // 2. `--json memory rebuild` must fail with `LBR-REPO-002` (not `LBR-MEMORY-004`).
+    let reb_json = run_libra_isolated(cwd, &["--json", "memory", "rebuild"], &sqlite);
+    assert!(
+        !reb_json.status.success(),
+        "corrupt FTS rebuild must fail under --json"
+    );
+    let payload = parse_cli_error_json(&reb_json);
+    assert_eq!(
+        payload["error_code"].as_str(),
+        Some("LBR-REPO-002"),
+        "expected LBR-REPO-002 for initialized FTS maintenance failure, got: {payload}"
+    );
+    assert_ne!(payload["error_code"].as_str(), Some("LBR-MEMORY-004"));
+
+    // 3. Human `memory rebuild` must surface preservation guidance and forbid deleting the index.
+    let reb_human = run_libra_isolated(cwd, &["memory", "rebuild"], &sqlite);
+    assert!(!reb_human.status.success(), "corrupt FTS rebuild must fail");
+    let stderr = String::from_utf8_lossy(&reb_human.stderr);
+    for needle in [
+        "LBR-REPO-002",
+        "Preserve the original database and logs",
+        "Verify a copy",
+        "Do not delete the index",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "human rebuild diagnostic missing {needle:?}: {stderr}"
+        );
+    }
+    let lowered = stderr.to_ascii_lowercase();
+    assert!(
+        !lowered
+            .replace("do not delete the index", "")
+            .contains("delete the index")
+            && !lowered.contains("drop the index"),
+        "rebuild diagnostic must never recommend deleting or dropping the index: {stderr}"
+    );
+
+    // 4. Verify the previously committed episode and projection fingerprint survived rollback.
+    let db = sqr450_fts::open(&db_path).await;
+    let kept_ep = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT count(*) FROM memory_episode WHERE episode_id = ?",
+            [seeded.episode_id.clone().into()],
+        ))
+        .await
+        .expect("query preserved episode")
+        .expect("count row");
+    assert_eq!(kept_ep.try_get_by_index::<i64>(0).expect("count"), 1);
+    let kept_fp = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT fingerprint FROM memory_projection_state WHERE source_kind='commit'",
+        ))
+        .await
+        .expect("query preserved fingerprint")
+        .expect("fingerprint row");
+    assert_eq!(
+        kept_fp.try_get_by_index::<String>(0).expect("fingerprint"),
+        prior_fingerprint
+    );
+    db.close().await.expect("close db after verification");
+
+    // 5. Search-only unavailability control on a separate healthy SQLite repo must emit LBR-MEMORY-004.
+    let healthy_dir = tempfile::tempdir().expect("healthy tempdir");
+    init_committed_repo(healthy_dir.path(), &sqlite);
+    let unavailable = [sqlite[0], (FTS_UNAVAILABLE_INJECT_ENV, "1")];
+    let srch_json = run_libra_isolated(
+        healthy_dir.path(),
+        &["--json", "memory", "search", "needle"],
+        &unavailable,
+    );
+    assert!(
+        !srch_json.status.success(),
+        "search with unavailable FTS must fail"
+    );
+    let srch_payload = parse_cli_error_json(&srch_json);
+    assert_eq!(
+        srch_payload["error_code"].as_str(),
+        Some("LBR-MEMORY-004"),
+        "search unavailability must emit LBR-MEMORY-004, got: {srch_payload}"
+    );
+
+    // 6. Embedded `libra help error-codes` must match both classifications and escape table pipes.
+    let help = run_libra_isolated(healthy_dir.path(), &["help", "error-codes"], &sqlite);
+    assert!(
+        help.status.success(),
+        "libra help error-codes failed: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    let repo_lines: Vec<&str> = help_out
+        .lines()
+        .filter(|l| {
+            l.starts_with("| `128` | `LBR-REPO-002` | `repo` |")
+                || l.starts_with(
+                    "| `LBR-REPO-002` | Repository metadata is corrupt or incompatible.",
+                )
+        })
+        .collect();
+    assert!(
+        repo_lines.len() == 2
+            && repo_lines
+                .iter()
+                .all(|l| l.contains("SQLite FTS5 memory index")),
+        "embedded help LBR-REPO-002 summary/category rows must document FTS5 maintenance failure: {repo_lines:#?}"
+    );
+    let mem_lines: Vec<&str> = help_out
+        .lines()
+        .filter(|l| l.contains("| `LBR-MEMORY-004` |"))
+        .collect();
+    assert!(
+        mem_lines.len() >= 2
+            && mem_lines
+                .iter()
+                .all(|l| l.contains("unavailable") && l.contains("LBR-REPO-002")),
+        "embedded help LBR-MEMORY-004 rows must stay search-unavailable and cross-reference LBR-REPO-002: {mem_lines:#?}"
+    );
+    assert!(
+        !help_out.contains("LIBRA_READ_POLICY=offline|local"),
+        "embedded help must not contain unescaped markdown table pipe in LIBRA_READ_POLICY"
+    );
 }

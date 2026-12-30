@@ -62,7 +62,7 @@ pub const FROZEN_BM25_WEIGHTS: (f64, f64, f64) = (8.0, 4.0, 2.0);
 /// with `LIBRA_TEST=1` (plan-20260926 R03).
 pub const FTS_UNAVAILABLE_INJECT_ENV: &str = "LIBRA_TEST_MEMORY_FTS_UNAVAILABLE";
 
-const CREATE_FTS_TABLE_SQL: &str = "\
+pub(super) const CREATE_FTS_TABLE_SQL: &str = "\
 CREATE VIRTUAL TABLE IF NOT EXISTS `memory_episode_fts` USING fts5( \
     title, \
     body, \
@@ -85,9 +85,9 @@ SELECT e.episode_id, \
        bm25(`memory_episode_fts`, 8.0, 4.0, 2.0) AS score \
 FROM `memory_episode_fts` \
 JOIN `memory_episode_search_doc` d ON d.rowid = `memory_episode_fts`.rowid \
-JOIN `memory_episode` e ON e.episode_id = d.episode_id \
+JOIN `memory_episode` e ON e.episode_id COLLATE BINARY = d.episode_id \
 WHERE `memory_episode_fts` MATCH ? \
-  AND e.repo_id = ? \
+  AND e.repo_id COLLATE BINARY = ? \
 ORDER BY score ASC, e.ended_at DESC, e.episode_id ASC \
 LIMIT ?";
 
@@ -221,12 +221,74 @@ pub async fn fts_table_exists<C: ConnectionTrait>(conn: &C) -> Result<bool, Memo
     sqlite_table_exists(conn, "memory_episode_fts").await
 }
 
+fn invalid_index() -> MemoryError {
+    MemoryError::Database(sea_orm::DbErr::Custom(
+        "unexpected Memory index layout or write count; preserve the database and verify a copy with a supported FTS5 build".into(),
+    ))
+}
+
+pub(super) async fn write_index_present<C: ConnectionTrait>(conn: &C) -> Result<bool, MemoryError> {
+    index_present(conn, false).await
+}
+
+async fn index_present<C: ConnectionTrait>(conn: &C, search: bool) -> Result<bool, MemoryError> {
+    use crate::storage::git_state_store::{MEMORY_FTS_CONFIG_SQL, MEMORY_FTS_LAYOUT_SQL};
+    for sql in [MEMORY_FTS_LAYOUT_SQL, MEMORY_FTS_CONFIG_SQL] {
+        let row = conn
+            .query_one_raw(Statement::from_string(conn.get_database_backend(), sql))
+            .await?
+            .ok_or_else(invalid_index)?;
+        match row.try_get_by_index::<i64>(0)? {
+            0 if sql == MEMORY_FTS_LAYOUT_SQL => return Ok(false),
+            // table_list cannot identify shadows without the virtual module.
+            // Probe only after validating the catalog and config version.
+            0 if search => {
+                if let Err(err) = conn
+                    .query_one_raw(Statement::from_string(
+                        conn.get_database_backend(),
+                        "SELECT rowid FROM main.memory_episode_fts LIMIT 0",
+                    ))
+                    .await
+                {
+                    if is_sqlite_fts5_capability_missing(&err) {
+                        return Err(MemoryError::FtsUnavailable(err.to_string()));
+                    }
+                    return Err(MemoryError::Database(err));
+                }
+                return Err(invalid_index());
+            }
+            1 => (),
+            _ => return Err(invalid_index()),
+        }
+    }
+    Ok(true)
+}
+
 /// Return `true` when `err` indicates that SQLite lacks FTS5 module or
 /// tokenizer support (as opposed to a real I/O, locking, trigger, constraint,
 /// or database corruption error).
 fn is_sqlite_fts5_capability_missing(err: &sea_orm::DbErr) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
     msg.contains("no such module: fts5") || msg.contains("no such tokenizer:")
+}
+
+// A non-repository has neither content nor index. Any surviving FTS object
+// without external content means the catalog is incomplete.
+async fn content_present<C: ConnectionTrait>(conn: &C) -> Result<bool, MemoryError> {
+    if sqlite_table_exists(conn, "memory_episode_search_doc").await? {
+        return Ok(true);
+    }
+    if conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT 1 FROM main.sqlite_schema WHERE lower(name) GLOB 'memory_episode_fts*' LIMIT 1",
+        ))
+        .await?
+        .is_some()
+    {
+        return Err(invalid_index());
+    }
+    Ok(false)
 }
 
 /// Top up the `memory_episode_fts` external-content virtual table inside an
@@ -249,14 +311,14 @@ pub async fn ensure_fts_table_in_txn<C: ConnectionTrait>(conn: &C) -> Result<boo
 
     // Repository-role guard (GC-13): only create the FTS virtual table on a
     // database that actually owns the DM-10 `memory_episode_search_doc` table.
-    if !sqlite_table_exists(conn, "memory_episode_search_doc").await? {
+    if !content_present(conn).await? {
         return Err(MemoryError::FtsUnavailable(
             "memory_episode_search_doc content table is absent (Repository role required)"
                 .to_string(),
         ));
     }
 
-    if fts_table_exists(conn).await? {
+    if index_present(conn, true).await? {
         return Ok(false);
     }
 
@@ -271,18 +333,29 @@ pub async fn ensure_fts_table_in_txn<C: ConnectionTrait>(conn: &C) -> Result<boo
             }
         })?;
 
-    // First-create backfill in the SAME transaction (plan-20260926 DM-08 AC1).
-    conn.execute_raw(Statement::from_string(backend, REBUILD_FTS_SQL))
-        .await
-        .map_err(|err| {
-            if is_sqlite_fts5_capability_missing(&err) {
-                MemoryError::FtsUnavailable(format!("failed to backfill memory_episode_fts: {err}"))
-            } else {
-                MemoryError::Database(err)
-            }
-        })?;
-
+    // After CREATE succeeds, even capability errors must roll back the DDL.
+    rebuild_index(conn).await?;
     Ok(true)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FAIL_REBUILD: ();
+}
+
+async fn rebuild_index<C: ConnectionTrait>(conn: &C) -> Result<(), MemoryError> {
+    conn.execute_raw(Statement::from_string(
+        conn.get_database_backend(),
+        REBUILD_FTS_SQL,
+    ))
+    .await?;
+    #[cfg(test)]
+    if FAIL_REBUILD.try_with(|_| ()).is_ok() {
+        // A real SQLite statement error after the backfill, before commit.
+        conn.execute_unprepared("SELECT * FROM injected_fts_rebuild_failure")
+            .await?;
+    }
+    Ok(())
 }
 
 /// Transactionally ensure `memory_episode_fts` exists (creating and backfilling
@@ -299,52 +372,67 @@ pub async fn ensure_fts_table(conn: &DatabaseConnection) -> Result<bool, MemoryE
     Ok(created)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FAIL_POSTING: std::cell::Cell<usize>;
+}
+
+// A successful FTS command must affect exactly one posting. Faults are
+// task-local, after the real statement, so tests also exercise rollback.
+async fn execute_posting<C: ConnectionTrait>(
+    conn: &C,
+    stmt: Statement,
+) -> Result<u64, MemoryError> {
+    let result = conn.execute_raw(stmt).await?;
+    #[cfg(test)]
+    if FAIL_POSTING
+        .try_with(|remaining| {
+            remaining.set(remaining.get().saturating_sub(1));
+            remaining.get() == 0
+        })
+        .unwrap_or(false)
+    {
+        return Err(sea_orm::DbErr::Exec(sea_orm::RuntimeErr::Internal(
+            "no such module: fts5".into(),
+        ))
+        .into());
+    }
+    Ok(result.rows_affected())
+}
+
 /// Delete a single episode's `memory_episode_search_doc` row and, when
 /// `memory_episode_fts` exists, backfill its old values with an FTS5 `'delete'`
 /// command inside the caller's transaction (`DM-08` AC2).
 pub(crate) async fn fts_delete_search_doc_for_episode<C: ConnectionTrait>(
     conn: &C,
+    indexed: bool,
     episode_id: &str,
 ) -> Result<(), MemoryError> {
     let backend = conn.get_database_backend();
-    let fts_present = fts_table_exists(conn).await?;
-
-    if fts_present
-        && let Some(old) = conn
-            .query_one_raw(Statement::from_sql_and_values(
+    let removed = if indexed {
+        Some(execute_posting(
+            conn,
+            Statement::from_sql_and_values(
                 backend,
-                "SELECT rowid, title, body, paths_text \
-                 FROM `memory_episode_search_doc` WHERE episode_id = ?",
-                [Value::from(episode_id.to_string())],
-            ))
-            .await?
-    {
-        let rowid: i64 = old.try_get("", "rowid")?;
-        let title: String = old.try_get("", "title")?;
-        let body: String = old.try_get("", "body")?;
-        let paths_text: String = old.try_get("", "paths_text")?;
-        match conn
-            .execute_raw(Statement::from_sql_and_values(
-                backend,
-                "INSERT INTO `memory_episode_fts` \
-                 (`memory_episode_fts`, rowid, title, body, paths_text) \
-                 VALUES('delete', ?, ?, ?, ?)",
-                [rowid.into(), title.into(), body.into(), paths_text.into()],
-            ))
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if is_sqlite_fts5_capability_missing(&err) => {}
-            Err(err) => return Err(MemoryError::Database(err)),
-        }
+            "INSERT INTO main.memory_episode_fts(memory_episode_fts,rowid,title,body,paths_text) \
+             SELECT 'delete',rowid,title,body,paths_text FROM main.memory_episode_search_doc WHERE episode_id COLLATE BINARY=?",
+                [episode_id.into()],
+            ),
+        ).await?)
+    } else {
+        None
+    };
+    let deleted = conn
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "DELETE FROM memory_episode_search_doc WHERE episode_id COLLATE BINARY=?",
+            [episode_id.into()],
+        ))
+        .await?
+        .rows_affected();
+    if removed.is_some_and(|n| n != deleted) {
+        return Err(invalid_index());
     }
-
-    conn.execute_raw(Statement::from_sql_and_values(
-        backend,
-        "DELETE FROM `memory_episode_search_doc` WHERE `episode_id` = ?",
-        [Value::from(episode_id.to_string())],
-    ))
-    .await?;
     Ok(())
 }
 
@@ -368,9 +456,9 @@ async fn delete_search_docs_sql_only<C: ConnectionTrait>(
         Some(kind) => {
             conn.execute_raw(Statement::from_sql_and_values(
                 backend,
-                "DELETE FROM `memory_episode_search_doc` WHERE episode_id IN \
+                "DELETE FROM `memory_episode_search_doc` WHERE episode_id COLLATE BINARY IN \
                  (SELECT episode_id FROM `memory_episode` \
-                  WHERE repo_id = ? AND source_kind = ?)",
+                  WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = ?)",
                 [
                     Value::from(repo_id.to_string()),
                     Value::from(kind.to_string()),
@@ -381,8 +469,8 @@ async fn delete_search_docs_sql_only<C: ConnectionTrait>(
         None => {
             conn.execute_raw(Statement::from_sql_and_values(
                 backend,
-                "DELETE FROM `memory_episode_search_doc` WHERE episode_id IN \
-                 (SELECT episode_id FROM `memory_episode` WHERE repo_id = ?)",
+                "DELETE FROM `memory_episode_search_doc` WHERE episode_id COLLATE BINARY IN \
+                 (SELECT episode_id FROM `memory_episode` WHERE repo_id COLLATE BINARY = ?)",
                 [Value::from(repo_id.to_string())],
             ))
             .await?;
@@ -407,8 +495,8 @@ async fn fetch_search_doc_rowid_page<C: ConnectionTrait>(
                     + length(CAST(d.body AS BLOB)) \
                     + length(CAST(d.paths_text AS BLOB)) AS doc_bytes \
              FROM `memory_episode_search_doc` d \
-             JOIN `memory_episode` e ON e.episode_id = d.episode_id \
-             WHERE e.repo_id = ? AND e.source_kind = ? AND d.rowid > ? \
+             JOIN `memory_episode` e ON e.episode_id COLLATE BINARY = d.episode_id \
+             WHERE e.repo_id COLLATE BINARY = ? AND e.source_kind COLLATE BINARY = ? AND d.rowid > ? \
              ORDER BY d.rowid ASC \
              LIMIT ?",
             vec![
@@ -424,8 +512,8 @@ async fn fetch_search_doc_rowid_page<C: ConnectionTrait>(
                     + length(CAST(d.body AS BLOB)) \
                     + length(CAST(d.paths_text AS BLOB)) AS doc_bytes \
              FROM `memory_episode_search_doc` d \
-             JOIN `memory_episode` e ON e.episode_id = d.episode_id \
-             WHERE e.repo_id = ? AND e.source_kind = ? \
+             JOIN `memory_episode` e ON e.episode_id COLLATE BINARY = d.episode_id \
+             WHERE e.repo_id COLLATE BINARY = ? AND e.source_kind COLLATE BINARY = ? \
              ORDER BY d.rowid ASC \
              LIMIT ?",
             vec![
@@ -440,8 +528,8 @@ async fn fetch_search_doc_rowid_page<C: ConnectionTrait>(
                     + length(CAST(d.body AS BLOB)) \
                     + length(CAST(d.paths_text AS BLOB)) AS doc_bytes \
              FROM `memory_episode_search_doc` d \
-             JOIN `memory_episode` e ON e.episode_id = d.episode_id \
-             WHERE e.repo_id = ? AND d.rowid > ? \
+             JOIN `memory_episode` e ON e.episode_id COLLATE BINARY = d.episode_id \
+             WHERE e.repo_id COLLATE BINARY = ? AND d.rowid > ? \
              ORDER BY d.rowid ASC \
              LIMIT ?",
             vec![
@@ -456,8 +544,8 @@ async fn fetch_search_doc_rowid_page<C: ConnectionTrait>(
                     + length(CAST(d.body AS BLOB)) \
                     + length(CAST(d.paths_text AS BLOB)) AS doc_bytes \
              FROM `memory_episode_search_doc` d \
-             JOIN `memory_episode` e ON e.episode_id = d.episode_id \
-             WHERE e.repo_id = ? \
+             JOIN `memory_episode` e ON e.episode_id COLLATE BINARY = d.episode_id \
+             WHERE e.repo_id COLLATE BINARY = ? \
              ORDER BY d.rowid ASC \
              LIMIT ?",
             vec![Value::from(repo_id.to_string()), Value::from(limit)],
@@ -504,17 +592,12 @@ fn partition_rowid_batches(page: &[(i64, usize)], batch_max_bytes: usize) -> Vec
     batches
 }
 
-enum FtsBatchDeleteOutcome {
-    Deleted(usize),
-    FtsCapabilityMissing,
-}
-
 async fn delete_fts_and_search_doc_batch<C: ConnectionTrait>(
     conn: &C,
     rowids: &[i64],
-) -> Result<FtsBatchDeleteOutcome, MemoryError> {
+) -> Result<usize, MemoryError> {
     if rowids.is_empty() {
-        return Ok(FtsBatchDeleteOutcome::Deleted(0));
+        return Ok(0);
     }
     let backend = conn.get_database_backend();
     let placeholders = rowids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
@@ -539,32 +622,33 @@ async fn delete_fts_and_search_doc_batch<C: ConnectionTrait>(
         let title: String = old.try_get("", "title")?;
         let body: String = old.try_get("", "body")?;
         let paths_text: String = old.try_get("", "paths_text")?;
-        match conn
-            .execute_raw(Statement::from_sql_and_values(
+        let result = execute_posting(
+            conn,
+            Statement::from_sql_and_values(
                 backend,
                 "INSERT INTO `memory_episode_fts` \
                  (`memory_episode_fts`, rowid, title, body, paths_text) \
                  VALUES('delete', ?, ?, ?, ?)",
                 [rowid.into(), title.into(), body.into(), paths_text.into()],
-            ))
-            .await
-        {
-            Ok(_) => deleted += 1,
-            Err(err) if is_sqlite_fts5_capability_missing(&err) => {
-                return Ok(FtsBatchDeleteOutcome::FtsCapabilityMissing);
-            }
-            Err(err) => return Err(MemoryError::Database(err)),
+            ),
+        )
+        .await?;
+        if result != 1 {
+            return Err(invalid_index());
         }
+        deleted += 1;
     }
-
-    conn.execute_raw(Statement::from_sql_and_values(
-        backend,
-        format!("DELETE FROM `memory_episode_search_doc` WHERE rowid IN ({placeholders})"),
-        values,
-    ))
-    .await?;
-
-    Ok(FtsBatchDeleteOutcome::Deleted(deleted))
+    let result = conn
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            format!("DELETE FROM `memory_episode_search_doc` WHERE rowid IN ({placeholders})"),
+            values,
+        ))
+        .await?;
+    if deleted != rowids.len() || result.rows_affected() != deleted as u64 {
+        return Err(invalid_index());
+    }
+    Ok(deleted)
 }
 
 /// Delete all `memory_episode_search_doc` rows for `repo_id` (optionally scoped
@@ -577,7 +661,7 @@ pub(crate) async fn fts_delete_search_docs_for_scope_with_budget<C: ConnectionTr
     page_size: usize,
     batch_max_bytes: usize,
 ) -> Result<FtsDeleteScopeStats, MemoryError> {
-    let fts_present = fts_table_exists(conn).await?;
+    let fts_present = write_index_present(conn).await?;
     if !fts_present {
         delete_search_docs_sql_only(conn, repo_id, source_kind).await?;
         return Ok(FtsDeleteScopeStats {
@@ -614,16 +698,7 @@ pub(crate) async fn fts_delete_search_docs_for_scope_with_budget<C: ConnectionTr
 
         for batch in partition_rowid_batches(&page, batch_max_bytes) {
             stats.fetch_batches += 1;
-            match delete_fts_and_search_doc_batch(conn, &batch).await? {
-                FtsBatchDeleteOutcome::Deleted(count) => stats.docs_deleted += count,
-                FtsBatchDeleteOutcome::FtsCapabilityMissing => {
-                    // Existing FTS5 virtual table opened on a SQLite build
-                    // compiled without FTS5: clear remaining content rows
-                    // directly without failing rebuild.
-                    delete_search_docs_sql_only(conn, repo_id, source_kind).await?;
-                    return Ok(stats);
-                }
-            }
+            stats.docs_deleted += delete_fts_and_search_doc_batch(conn, &batch).await?;
         }
 
         if page.len() < effective_page_size || last_rowid == i64::MAX {
@@ -654,104 +729,68 @@ pub(crate) async fn fts_delete_search_docs_for_scope<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Upsert one `memory_episode_search_doc` row and, when `memory_episode_fts`
-/// exists, transactionally backfill-delete any prior posting and insert the new
-/// posting using the assigned SQLite `rowid` (`DM-08` AC2).
-pub(crate) async fn fts_upsert_search_doc<C: ConnectionTrait>(
+/// Publish after the caller has withdrawn every displaced document.
+pub(crate) async fn fts_insert_search_doc<C: ConnectionTrait>(
     conn: &C,
+    indexed: bool,
     episode_id: &str,
     title: &str,
     body: &str,
     paths_text: &str,
 ) -> Result<(), MemoryError> {
     let backend = conn.get_database_backend();
-    // Always backfill-delete an existing row before inserting its replacement
-    // so the external-content FTS5 index never holds stale rowid/token postings.
-    fts_delete_search_doc_for_episode(conn, episode_id).await?;
-
-    conn.execute_raw(Statement::from_sql_and_values(
-        backend,
-        "INSERT INTO `memory_episode_search_doc` \
+    let inserted = conn
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO `memory_episode_search_doc` \
          (`episode_id`, `title`, `body`, `paths_text`) \
          VALUES (?, ?, ?, ?)",
-        [
-            Value::from(episode_id.to_string()),
-            Value::from(title.to_string()),
-            Value::from(body.to_string()),
-            Value::from(paths_text.to_string()),
-        ],
-    ))
-    .await?;
+            [
+                Value::from(episode_id.to_string()),
+                Value::from(title.to_string()),
+                Value::from(body.to_string()),
+                Value::from(paths_text.to_string()),
+            ],
+        ))
+        .await?;
 
-    if fts_table_exists(conn).await?
-        && let Some(row) = conn
-            .query_one_raw(Statement::from_sql_and_values(
+    if inserted.rows_affected() != 1 {
+        return Err(invalid_index());
+    }
+    if indexed {
+        let published = execute_posting(
+            conn,
+            Statement::from_sql_and_values(
                 backend,
-                "SELECT rowid FROM `memory_episode_search_doc` WHERE episode_id = ?",
-                [Value::from(episode_id.to_string())],
-            ))
-            .await?
-    {
-        let rowid: i64 = row.try_get("", "rowid")?;
-        match conn
-            .execute_raw(Statement::from_sql_and_values(
-                backend,
-                "INSERT INTO `memory_episode_fts`(rowid, title, body, paths_text) \
-                 VALUES(?, ?, ?, ?)",
-                [
-                    rowid.into(),
-                    Value::from(title.to_string()),
-                    Value::from(body.to_string()),
-                    Value::from(paths_text.to_string()),
-                ],
-            ))
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if is_sqlite_fts5_capability_missing(&err) => {}
-            Err(err) => return Err(MemoryError::Database(err)),
+            "INSERT INTO main.memory_episode_fts(rowid,title,body,paths_text) \
+             SELECT rowid,title,body,paths_text FROM main.memory_episode_search_doc WHERE episode_id COLLATE BINARY=?",
+                [episode_id.into()],
+            ),
+        ).await?;
+        if published != 1 {
+            return Err(invalid_index());
         }
     }
-
     Ok(())
 }
 
-/// Transactional FTS5 top-up/sync inside a `rebuild` transaction: ensures
-/// `memory_episode_fts` exists and matches `memory_episode_search_doc` when FTS
-/// capability is available.
-///
-/// Suppresses ONLY genuine FTS5 capability absence (injected unavailable hook,
-/// non-Repository DB lacking `memory_episode_search_doc`, or SQLite compiled
-/// without the `fts5` module). All real database, I/O, trigger, or corruption
-/// errors are propagated so the caller's rebuild transaction rolls back cleanly.
+/// Only an absent index may stay absent on an engine without FTS5.
+/// Search disablement does not change the obligations of an existing writer.
 pub(crate) async fn fts_sync_after_rebuild_in_txn<C: ConnectionTrait>(
     conn: &C,
 ) -> Result<(), MemoryError> {
-    if is_fts_unavailable_injected() {
+    if !content_present(conn).await? {
         return Ok(());
     }
-    if !sqlite_table_exists(conn, "memory_episode_search_doc").await? {
-        return Ok(());
-    }
-    match ensure_fts_table_in_txn(conn).await {
-        Ok(true) => Ok(()), // freshly created + rebuilt in this txn
-        Ok(false) => {
-            // Already existed; rows were maintained transactionally, and
-            // issuing `'rebuild'` guarantees full posting alignment after a
-            // full rebuild. Propagate every real DB/I/O/corruption error.
-            let backend = conn.get_database_backend();
-            match conn
-                .execute_raw(Statement::from_string(backend, REBUILD_FTS_SQL))
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(err) if is_sqlite_fts5_capability_missing(&err) => Ok(()),
-                Err(err) => Err(MemoryError::Database(err)),
-            }
+    if write_index_present(conn).await? {
+        rebuild_index(conn).await?;
+    } else {
+        match ensure_fts_table_in_txn(conn).await {
+            Ok(_) | Err(MemoryError::FtsUnavailable(_)) => (),
+            Err(other) => return Err(other),
         }
-        Err(MemoryError::FtsUnavailable(_)) => Ok(()),
-        Err(other) => Err(other),
     }
+    Ok(())
 }
 
 /// Run the SQLite FTS5 `'integrity-check'` command on `memory_episode_fts`
@@ -1168,26 +1207,16 @@ mod tests {
 
     #[tokio::test]
     async fn fts_sync_after_rebuild_propagates_real_db_errors() {
-        // 1. Trigger failure during REBUILD_FTS_SQL must propagate as MemoryError::Database.
         let db = setup_unit_memory_db().await;
         ensure_fts_table(&db).await.unwrap();
-        db.execute_unprepared(
-            "CREATE TRIGGER fail_fts_rebuild BEFORE DELETE ON memory_episode_fts_data \
-             BEGIN SELECT RAISE(ABORT, 'injected fts rebuild failure'); END",
-        )
-        .await
-        .unwrap();
-
         let txn = db.begin().await.unwrap();
-        let err = fts_sync_after_rebuild_in_txn(&txn)
+        let err = FAIL_REBUILD
+            .scope((), fts_sync_after_rebuild_in_txn(&txn))
             .await
-            .expect_err("real SQLite error during FTS rebuild must propagate");
+            .unwrap_err();
         assert!(
             matches!(err, MemoryError::Database(_))
-                && (err.to_string().contains("1811")
-                    || err.to_string().contains("constraint failed")
-                    || err.to_string().contains("injected fts rebuild failure")),
-            "unexpected error: {err}"
+                && err.to_string().contains("injected_fts_rebuild_failure")
         );
         txn.rollback().await.unwrap();
 

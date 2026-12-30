@@ -18,6 +18,7 @@ const _: () = assert!(
 compile_error!("redb-default requires storage-redb");
 
 pub mod backend;
+pub mod capture_origin;
 pub mod capture_store;
 #[cfg(any(feature = "storage-redb", feature = "storage-queue"))]
 pub mod codec;

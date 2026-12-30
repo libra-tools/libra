@@ -29,7 +29,17 @@ case "$V" in
   *) echo "FAIL: tag must look like vX.Y.Z, got '$V'" >&2; exit 2 ;;
 esac
 
+# This harness fetches the *stable* manifest and the *stable* artifact paths
+# (steps 1-4). Comparing those bytes against beta approval records would be a
+# category error, so a beta selection is refused up front — before any network
+# access — instead of silently producing a misleading verdict.
+case "${SQR74_CHANNEL:-stable}" in
+  stable) ;;
+  *) echo "usage: SQR74_CHANNEL must be unset or 'stable'; this harness only cold-fetches stable objects" >&2; exit 2 ;;
+esac
+
 BASE="${LIBRA_CDN_BASE:-https://download.libra.tools}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"   # tests/harness/<script> -> repo root
 MANIFEST_URL="$BASE/libra/releases/stable/manifest-v1.json"
 VERSION="${V#v}"
 RELEASES="$BASE/libra/releases/$V"
@@ -105,9 +115,11 @@ for platform in $PLATFORMS; do
 done
 
 echo "== 3. windows amd64: suffixless object == .exe twin =="
-curl -fsSL --connect-timeout 10 --max-time 300 "$RELEASES/libra-windows-amd64.exe" -o "$WORK/win.exe" \
+# The twin keeps its canonical object name so that step 5 can cross-check both
+# Windows names against the approved SQR-74 bundle.
+curl -fsSL --connect-timeout 10 --max-time 300 "$RELEASES/libra-windows-amd64.exe" -o "$WORK/libra-windows-amd64.exe" \
   || fail "the windows .exe twin is unreachable: $RELEASES/libra-windows-amd64.exe"
-cmp -s "$WORK/libra-windows-amd64" "$WORK/win.exe" \
+cmp -s "$WORK/libra-windows-amd64" "$WORK/libra-windows-amd64.exe" \
   || fail "the windows .exe twin differs from the suffixless manifest object"
 echo "OK: windows amd64 objects are byte-identical"
 
@@ -121,5 +133,49 @@ curl -fsSL --connect-timeout 10 --max-time 60 "$BASE/install.ps1" -o "$WORK/inst
 grep -Fq "\$DefaultVersion = \"$V\"" "$WORK/install.ps1" \
   || fail "install.ps1 does not default to $V"
 echo "OK: installers default to $V"
+
+echo "== 5. SQR-74 cold-fetch cross-check =="
+# Fail-closed when requested: the bytes actually fetched from the public CDN
+# must equal the digests approved for this round, and the round itself must
+# still evaluate cleanly. The CDN's own dual-name comparison in step 3 is
+# preserved unchanged; this step only adds the approval cross-check.
+#
+# Every input is explicit and authenticated. There is deliberately no fallback
+# to the checked-in replay fixtures: production admission refuses them, and it
+# additionally requires the external protected controller approval reference
+# plus that reference's out-of-band attestation.
+if [ -n "${SQR74_APPROVAL_BUNDLE:-}" ]; then
+  command -v python3 >/dev/null 2>&1 \
+    || fail "python3 is required for the SQR-74 cold-fetch cross-check"
+  for var in SQR74_APPROVAL_BUNDLE SQR74_APPROVAL_MANIFEST SQR74_MANAGED_GAP SQR74_CONTROLLER_APPROVAL; do
+    eval "value=\${$var:-}"
+    [ -n "$value" ] || fail "$var must be set; the SQR-74 cross-check has no fixture fallback"
+    [ -f "$value" ] || fail "$var=$value is not a readable file"
+  done
+  # The protected environment must publish BOTH the controller approval
+  # reference and its canonical SHA-256 digest; the reference alone never
+  # authenticates the approval's contents.
+  [ -n "${SQR74_CONTROLLER_APPROVAL_REF:-}" ] \
+    || fail "SQR74_CONTROLLER_APPROVAL_REF must be set; the guard refuses an unattested controller approval"
+  [ -n "${SQR74_CONTROLLER_APPROVAL_DIGEST:-}" ] \
+    || fail "SQR74_CONTROLLER_APPROVAL_DIGEST must be set; the guard refuses an approval whose contents are not digest-pinned"
+  # Production admission evaluates every expiry against the trusted system UTC
+  # clock; a caller-selected instant is refused instead of being forwarded.
+  [ -z "${SQR74_NOW:-}" ] \
+    || fail "SQR74_NOW must be unset: production admission refuses a caller-selected observation instant"
+  python3 -B "$REPO/tests/check_storage_release.py" --verify-objects \
+    --mode production \
+    --bundle "$SQR74_APPROVAL_BUNDLE" \
+    --approval-manifest "$SQR74_APPROVAL_MANIFEST" \
+    --managed-gap "$SQR74_MANAGED_GAP" \
+    --controller-approval "$SQR74_CONTROLLER_APPROVAL" \
+    --object-dir "$WORK" \
+    --channel "${SQR74_CHANNEL:-stable}" \
+    --expect-tag "$V" \
+    || fail "SQR-74 cold-fetch cross-check rejected $V"
+  echo "OK: cold-fetched objects match the approved SQR-74 bundle"
+else
+  echo "SKIP: SQR74_APPROVAL_BUNDLE is unset; the SQR-74 cold-fetch cross-check did not run"
+fi
 
 echo "PASS: CDN gate for $V"

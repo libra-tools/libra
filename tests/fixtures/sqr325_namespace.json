@@ -1,0 +1,7 @@
+{
+  "full": "refs/namespaces/a/refs/namespaces/b/refs/heads/main",
+  "keys": [["a", "refs/namespaces/b/refs/heads/main"], ["a/b", "refs/heads/main"]],
+  "generic": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "symbolic": "refs/heads/topic",
+  "prefixes": [[7,20],[7,21],[7,22],[7,22],[7,22],[23,23]]
+}

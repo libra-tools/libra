@@ -302,10 +302,60 @@ use crate::{
     utils::{error::StableErrorCode, output::OutputConfig},
 };
 
-/// Install-script one-liner surfaced whenever this binary cannot upgrade
-/// itself (dev build / unofficial install).
-const INSTALL_SCRIPT_HINT: &str =
-    "install the official build: curl -fsSL https://download.libra.tools/install.sh | sh";
+/// SQR-317 read-only guidance surfaced whenever this binary cannot upgrade
+/// itself because no official signed install can be confirmed (missing trust
+/// root, absent marker, or a marker that fails validation).
+///
+/// This phase publishes NO executable reinstall step: no download pipe, no
+/// source rebuild command, no reinstall from a self-reported version, and no
+/// PATH lookup of a same-named tool. The signed reinstall procedure is owned
+/// by SQR-235 and is not enabled here.
+///
+/// Exactly two hints: [`CliError::with_hint`] silently drops a third, so the
+/// source-handling statement and the read-only checklist are folded together.
+const NOT_OFFICIAL_INSTALL_GUIDANCE: &[&str; 2] = &[
+    "libra cannot confirm an official signed install marker for this binary, so it will not \
+     download, replace, or migrate anything; a source checkout must be changed manually through \
+     the same source that produced this binary (a Cargo command without an explicit target can \
+     overwrite an existing program and is not offered here), and a same-named `libra` found on \
+     PATH is not a delivered migration capability",
+    "read-only next steps: keep this binary, its install directory, and every existing state file \
+     exactly as they are; confirm the original install source of this binary before changing \
+     anything; then ask a trusted Libra support channel for a separately approved version change \
+     or recovery",
+];
+
+/// SQR-317 read-only guidance surfaced when this platform is outside the
+/// signed release matrix. The statement names only the support paths that
+/// actually exist for such a platform: there is no published signed release
+/// for it, so there is nothing to check and nothing to install.
+///
+/// Exactly two hints, for the same `with_hint` budget reason as above.
+const UNSUPPORTED_PLATFORM_GUIDANCE: &[&str; 2] = &[
+    "signed releases are published only for: linux-amd64, linux-arm64, darwin-arm64, \
+     windows-amd64; this platform has no published signed release, so libra cannot check or \
+     install one here, and no self-upgrade, download, or rebuild step is published for it",
+    "read-only next steps: keep this binary, its install directory, and every existing state file \
+     exactly as they are; confirm the original install source of this binary before changing \
+     anything; then ask a trusted Libra support channel for a separately approved version change \
+     or recovery; a same-named tool found on PATH is not a delivered migration capability",
+];
+
+/// The rendered unsupported-platform guidance, exactly as it is published to
+/// the operator (both hints, in order).
+///
+/// This is the single access point the publish-contract guards use to read the
+/// advertised platform list, so they inspect the *rendered* guidance instead
+/// of grepping this file's source representation. The text is unchanged.
+pub fn unsupported_platform_guidance() -> &'static [&'static str; 2] {
+    UNSUPPORTED_PLATFORM_GUIDANCE
+}
+
+/// The published read-only checklist rendered as one sentence (shared with the
+/// configuration-schema diagnostic so both surfaces cannot drift apart).
+fn read_only_next_steps() -> String {
+    crate::utils::client_storage::read_only_next_steps()
+}
 
 /// Explicit migration guidance surfaced whenever switching from the `beta`
 /// (Redb) channel back to the `stable` (SQLite-only) channel (ADR-CH-04).
@@ -327,9 +377,19 @@ EXAMPLES:
 When --channel is omitted, libra uses upgrade.channel from settings.json (default: stable).
 Both stable and beta run the fully verified pipeline: Ed25519-signed channel-bound manifest,
 anti-rollback floors, sha256/size-enforced download, and a locked install transaction with a
-self-check probe and automatic rollback. Switching from beta to stable requires migrating
-existing Redb repositories via `libra-migrate --to sqlite`. Machine modes (--json/--machine)
+self-check probe and automatic rollback. Switching the binary does NOT convert repositories: a
+target version may be unable to read repositories written by this one, so check the target's
+actual capability before switching. If anything is unresolved or unknown, stop writing
+immediately, keep the original binary, its state and any backup unchanged, isolate any older
+migration tool, and contact a verified reachable Libra support channel; do not force a re-run
+and do not invoke a migration tool that has not been delivered. Machine modes (--json/--machine)
 never prompt: combine them with --check or --yes.
+
+When this binary cannot upgrade itself, libra refuses without contacting the network and prints
+read-only next steps: keep this binary, its install directory, and every existing state file
+exactly as they are; confirm the original install source of this binary before changing
+anything; then ask a trusted Libra support channel for a separately approved version change or
+recovery.
 ";
 
 #[derive(Parser, Debug)]
@@ -572,17 +632,21 @@ where
                     target_channel,
                     &format!(
                         "this libra binary is not an official signed install ({channel_label}), \
-                         so it cannot report or install signed releases for itself"
+                         so it cannot report or install signed releases for itself; nothing was \
+                         requested and nothing was changed — {}",
+                        read_only_next_steps()
                     ),
                 )?;
                 return Ok(());
             }
-            Err(CliError::failure(
+            let mut error = CliError::failure(
                 "this libra binary is not an official signed install, so it cannot upgrade itself",
             )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint(INSTALL_SCRIPT_HINT)
-            .with_hint("for a source checkout, pull and rebuild instead (cargo build --release)"))
+            .with_stable_code(StableErrorCode::Unsupported);
+            for hint in NOT_OFFICIAL_INSTALL_GUIDANCE {
+                error = error.with_hint(*hint);
+            }
+            Err(error)
         }
         ManualCheckOutcome::UnsupportedPlatform => {
             if args.check {
@@ -596,19 +660,22 @@ where
                     target_channel,
                     &format!(
                         "this platform is outside the signed release matrix ({channel_label}); \
-                         upgrades are not published for it"
+                         no signed release is published for it, so libra offers no upgrade path \
+                         here; nothing was requested and nothing was changed — {}",
+                        read_only_next_steps()
                     ),
                 )?;
                 return Ok(());
             }
-            Err(CliError::failure(
+            let mut error = CliError::failure(
                 "this platform is outside the signed release matrix, so there is nothing to \
                  install",
             )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint(
-                "supported platforms: linux-amd64, linux-arm64, darwin-arm64, windows-amd64",
-            ))
+            .with_stable_code(StableErrorCode::Unsupported);
+            for hint in UNSUPPORTED_PLATFORM_GUIDANCE {
+                error = error.with_hint(*hint);
+            }
+            Err(error)
         }
         ManualCheckOutcome::UpToDate { installed, latest } => {
             report_status_to(
@@ -1014,7 +1081,10 @@ pub fn manual_error_to_cli(prefix: &str, error: ManualUpgradeError) -> CliError 
             "the install directory next to the libra binary must be writable by this user",
         ),
         ManualUpgradeError::SettingsPersist { channel, .. } => cli.with_hint(format!(
-            "run `libra config set --global upgrade.channel {channel}` once LIBRA_HOME is writable"
+            "the channel '{channel}' was not recorded; this message changes nothing: keep the \
+             installed binary and the current upgrade settings file exactly as they are, confirm \
+             the original install and settings source, then ask a trusted Libra support channel \
+             for a separately approved recovery"
         )),
         _ => cli,
     };

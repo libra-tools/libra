@@ -4821,6 +4821,7 @@ impl GitStateStore for SqliteGitStateStore {
         let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
             map_sqlite_db_err(DatabaseRole::Repository, "begin upsert_memory_episode", err)
         })?;
+        memory_index_present(&txn).await?;
         let backend = txn.get_database_backend();
         txn.execute_raw(Statement::from_sql_and_values(
             backend,
@@ -4878,7 +4879,7 @@ impl GitStateStore for SqliteGitStateStore {
                 "SELECT episode_id, repo_id, source_kind, source_key, outcome, actor, \
                         started_at, ended_at, anchor_commit, change_id, title, body, \
                         content_digest, producer, rules_version \
-                 FROM memory_episode WHERE episode_id = ?",
+                 FROM memory_episode WHERE episode_id COLLATE BINARY = ?",
                 [episode_id.into()],
             ))
             .await
@@ -4898,7 +4899,7 @@ impl GitStateStore for SqliteGitStateStore {
                 "SELECT episode_id, repo_id, source_kind, source_key, outcome, actor, \
                         started_at, ended_at, anchor_commit, change_id, title, body, \
                         content_digest, producer, rules_version \
-                 FROM memory_episode WHERE repo_id = ? \
+                 FROM memory_episode WHERE repo_id COLLATE BINARY = ? \
                  ORDER BY ended_at DESC, episode_id ASC",
                 [repo_id.into()],
             ))
@@ -4916,10 +4917,10 @@ impl GitStateStore for SqliteGitStateStore {
             map_sqlite_db_err(DatabaseRole::Repository, "begin delete_memory_episode", err)
         })?;
         let backend = txn.get_database_backend();
+        remove_memory_doc(&txn, episode_id, memory_index_present(&txn).await?).await?;
         for sql in [
-            "DELETE FROM memory_episode_evidence WHERE episode_id = ?",
-            "DELETE FROM memory_episode_path WHERE episode_id = ?",
-            "DELETE FROM memory_episode_search_doc WHERE episode_id = ?",
+            "DELETE FROM memory_episode_evidence WHERE episode_id COLLATE BINARY = ?",
+            "DELETE FROM memory_episode_path WHERE episode_id COLLATE BINARY = ?",
         ] {
             txn.execute_raw(Statement::from_sql_and_values(
                 backend,
@@ -4938,7 +4939,7 @@ impl GitStateStore for SqliteGitStateStore {
         let res = txn
             .execute_raw(Statement::from_sql_and_values(
                 backend,
-                "DELETE FROM memory_episode WHERE episode_id = ?",
+                "DELETE FROM memory_episode WHERE episode_id COLLATE BINARY = ?",
                 [episode_id.into()],
             ))
             .await
@@ -4984,6 +4985,7 @@ impl GitStateStore for SqliteGitStateStore {
             )
         })?;
         ensure_memory_episode_exists_in_txn(&txn, episode_id).await?;
+        memory_index_present(&txn).await?;
         let backend = txn.get_database_backend();
         txn.execute_raw(Statement::from_sql_and_values(
             backend,
@@ -5069,6 +5071,7 @@ impl GitStateStore for SqliteGitStateStore {
                 err,
             )
         })?;
+        memory_index_present(&txn).await?;
         let backend = txn.get_database_backend();
         txn.execute_raw(Statement::from_sql_and_values(
             backend,
@@ -5171,6 +5174,7 @@ impl GitStateStore for SqliteGitStateStore {
             )
         })?;
         ensure_memory_episode_exists_in_txn(&txn, &record.episode_id).await?;
+        memory_index_present(&txn).await?;
         let backend = txn.get_database_backend();
         txn.execute_raw(Statement::from_sql_and_values(
             backend,
@@ -5294,78 +5298,62 @@ impl GitStateStore for SqliteGitStateStore {
         })?;
         ensure_memory_episode_exists_in_txn(&txn, episode_id).await?;
         let backend = txn.get_database_backend();
-        let existing = txn
-            .query_one_raw(Statement::from_sql_and_values(
+        let indexed = memory_index_present(&txn).await?;
+        let lookup = || {
+            Statement::from_sql_and_values(
                 backend,
-                "SELECT rowid FROM memory_episode_search_doc WHERE episode_id = ?",
+                "SELECT rowid FROM memory_episode_search_doc WHERE episode_id COLLATE BINARY = ?",
                 [episode_id.into()],
-            ))
+            )
+        };
+        let existing = txn
+            .query_one_raw(lookup())
             .await
-            .map_err(|err| {
-                map_sqlite_db_err(
-                    DatabaseRole::Repository,
-                    "lookup memory_episode_search_doc rowid",
-                    err,
-                )
-            })?;
-
-        let rowid: i64 = if let Some(row) = existing {
-            let rid: i64 = col(&row, 0, "memory_episode_search_doc.rowid")?;
-            txn.execute_raw(Statement::from_sql_and_values(
+            .map_err(memory_sql_error)?
+            .map(|row| col::<i64>(&row, 0, "read Memory document key"))
+            .transpose()?;
+        let change = if let Some(key) = existing {
+            if indexed && memory_posting(&txn, episode_id, true).await? != 1 {
+                return Err(memory_index_error());
+            }
+            Statement::from_sql_and_values(
                 backend,
-                "UPDATE memory_episode_search_doc SET title = ?, body = ?, paths_text = ? \
-                 WHERE rowid = ?",
-                [title.into(), body.into(), paths_text.into(), rid.into()],
-            ))
-            .await
-            .map_err(|err| {
-                map_sqlite_db_err(
-                    DatabaseRole::Repository,
-                    "update memory_episode_search_doc",
-                    err,
-                )
-            })?;
-            rid
+                "UPDATE memory_episode_search_doc SET title=?, body=?, paths_text=? WHERE rowid=?",
+                [title.into(), body.into(), paths_text.into(), key.into()],
+            )
         } else {
-            txn.execute_raw(Statement::from_sql_and_values(
+            Statement::from_sql_and_values(
                 backend,
-                "INSERT INTO memory_episode_search_doc (episode_id, title, body, paths_text) \
-                 VALUES (?, ?, ?, ?)",
+                "INSERT INTO memory_episode_search_doc (episode_id,title,body,paths_text) VALUES (?,?,?,?)",
                 [
                     episode_id.into(),
                     title.into(),
                     body.into(),
                     paths_text.into(),
                 ],
-            ))
-            .await
-            .map_err(|err| {
-                map_sqlite_db_err(
-                    DatabaseRole::Repository,
-                    "insert memory_episode_search_doc",
-                    err,
-                )
-            })?;
-            let row = txn
-                .query_one_raw(Statement::from_sql_and_values(
-                    backend,
-                    "SELECT rowid FROM memory_episode_search_doc WHERE episode_id = ?",
-                    [episode_id.into()],
-                ))
-                .await
-                .map_err(|err| {
-                    map_sqlite_db_err(
-                        DatabaseRole::Repository,
-                        "read inserted memory_episode_search_doc rowid",
-                        err,
-                    )
-                })?
-                .ok_or_else(|| StorageBackendError::BackendInternal {
-                    detail: "inserted memory_episode_search_doc row missing".to_string(),
-                })?;
-            col(&row, 0, "memory_episode_search_doc.rowid")?
+            )
         };
-
+        if txn
+            .execute_raw(change)
+            .await
+            .map_err(memory_sql_error)?
+            .rows_affected()
+            != 1
+        {
+            return Err(memory_index_error());
+        }
+        let row = txn
+            .query_one_raw(lookup())
+            .await
+            .map_err(memory_sql_error)?
+            .ok_or_else(memory_index_error)?;
+        let rowid: i64 = col(&row, 0, "verify Memory document key")?;
+        if existing.is_some_and(|old| old != rowid) {
+            return Err(memory_index_error());
+        }
+        if indexed {
+            memory_posting(&txn, episode_id, false).await?;
+        }
         txn.commit().await.map_err(|err| {
             map_sqlite_db_err(
                 DatabaseRole::Repository,
@@ -5393,7 +5381,7 @@ impl GitStateStore for SqliteGitStateStore {
             .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 "SELECT rowid, episode_id, title, body, paths_text \
-                 FROM memory_episode_search_doc WHERE episode_id = ?",
+                 FROM memory_episode_search_doc WHERE episode_id COLLATE BINARY = ?",
                 [episode_id.into()],
             ))
             .await
@@ -5816,7 +5804,7 @@ impl GitStateStore for SqliteGitStateStore {
                         "SELECT episode_id, repo_id, source_kind, source_key, outcome, actor, \
                                 started_at, ended_at, anchor_commit, change_id, title, body, \
                                 content_digest, producer, rules_version \
-                         FROM memory_episode WHERE episode_id IN ({placeholders})"
+                         FROM memory_episode WHERE episode_id COLLATE BINARY IN ({placeholders})"
                     ),
                     vals.clone(),
                 ))
@@ -6666,7 +6654,7 @@ async fn ensure_memory_episode_exists_in_txn<C: ConnectionTrait>(
     let exists = txn
         .query_one_raw(Statement::from_sql_and_values(
             backend,
-            "SELECT 1 FROM memory_episode WHERE episode_id = ? LIMIT 1",
+            "SELECT 1 FROM memory_episode WHERE episode_id COLLATE BINARY = ? LIMIT 1",
             [episode_id.into()],
         ))
         .await
@@ -6929,7 +6917,7 @@ const SQLITE_MEMORY_RECALL_EXACT_SQL: &str = "\
 SELECT p.episode_id, p.code_path, p.change_kind, p.blob_oid_at_end, p.ended_at AS path_ended_at, \
        e.repo_id, e.ended_at AS ep_ended_at, e.outcome \
 FROM memory_episode_path p \
-LEFT JOIN memory_episode e ON e.episode_id = p.episode_id \
+LEFT JOIN memory_episode e ON e.episode_id COLLATE BINARY = p.episode_id \
 WHERE p.code_path = ? \
 ORDER BY p.ended_at DESC \
 LIMIT ?";
@@ -6938,10 +6926,165 @@ const SQLITE_MEMORY_RECALL_RANGE_SQL: &str = "\
 SELECT p.episode_id, p.code_path, p.change_kind, p.blob_oid_at_end, p.ended_at AS path_ended_at, \
        e.repo_id, e.ended_at AS ep_ended_at, e.outcome \
 FROM memory_episode_path p \
-LEFT JOIN memory_episode e ON e.episode_id = p.episode_id \
+LEFT JOIN memory_episode e ON e.episode_id COLLATE BINARY = p.episode_id \
 WHERE p.code_path >= ? AND p.code_path < ? \
 ORDER BY p.code_path ASC, p.ended_at DESC \
 LIMIT ?";
+
+fn memory_index_error() -> StorageBackendError {
+    StorageBackendError::BackendInternal {
+        detail: "cannot maintain the Memory index; preserve the repository and verify a copy with a supported SQLite FTS5 build".into(),
+    }
+}
+
+fn memory_sql_error(err: sea_orm::DbErr) -> StorageBackendError {
+    map_sqlite_db_err(
+        DatabaseRole::Repository,
+        "maintain Memory index with a supported SQLite FTS5 build; preserve the original",
+        err,
+    )
+}
+
+async fn memory_index_present<C: ConnectionTrait>(txn: &C) -> StorageResult<bool> {
+    use crate::storage::git_state_store::{MEMORY_FTS_CONFIG_SQL, MEMORY_FTS_LAYOUT_SQL};
+    for sql in [MEMORY_FTS_LAYOUT_SQL, MEMORY_FTS_CONFIG_SQL] {
+        let row = txn
+            .query_one_raw(Statement::from_string(txn.get_database_backend(), sql))
+            .await
+            .map_err(memory_sql_error)?
+            .ok_or_else(memory_index_error)?;
+        match col::<i64>(&row, 0, "check Memory index layout")? {
+            0 if sql == MEMORY_FTS_LAYOUT_SQL => return Ok(false),
+            1 => (),
+            _ => return Err(memory_index_error()),
+        }
+    }
+    Ok(true)
+}
+
+// Keep even a single oversized payload inside SQLite. SELECT reads the actual
+// signed key and all three columns before removal or after publication.
+async fn memory_posting<C: ConnectionTrait>(txn: &C, id: &str, remove: bool) -> StorageResult<u64> {
+    let sql = if remove {
+        "INSERT INTO main.memory_episode_fts(memory_episode_fts,rowid,title,body,paths_text) \
+         SELECT 'delete',rowid,title,body,paths_text FROM main.memory_episode_search_doc WHERE episode_id COLLATE BINARY=?"
+    } else {
+        "INSERT INTO main.memory_episode_fts(rowid,title,body,paths_text) \
+         SELECT rowid,title,body,paths_text FROM main.memory_episode_search_doc WHERE episode_id COLLATE BINARY=?"
+    };
+    let count = txn
+        .execute_raw(Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            sql,
+            [id.into()],
+        ))
+        .await
+        .map_err(memory_sql_error)?
+        .rows_affected();
+    if count > 1 || (!remove && count != 1) {
+        return Err(memory_index_error());
+    }
+    #[cfg(test)]
+    sqr450_tests::after_posting()?;
+    Ok(count)
+}
+
+async fn remove_memory_doc<C: ConnectionTrait>(
+    txn: &C,
+    id: &str,
+    indexed: bool,
+) -> StorageResult<()> {
+    let expected = if indexed {
+        Some(memory_posting(txn, id, true).await?)
+    } else {
+        None
+    };
+    let deleted = txn
+        .execute_raw(Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            "DELETE FROM memory_episode_search_doc WHERE episode_id COLLATE BINARY=?",
+            [id.into()],
+        ))
+        .await
+        .map_err(memory_sql_error)?
+        .rows_affected();
+    if expected.is_some_and(|n| n != deleted) {
+        return Err(memory_index_error());
+    }
+    Ok(())
+}
+
+// Page only fixed-width keys. Each payload is consumed independently, so
+// neither unrelated repositories nor large bodies inflate the page budget.
+async fn retract_memory_scope<C: ConnectionTrait>(
+    txn: &C,
+    repo: &str,
+    scope: &MemoryProjectionReplaceScope,
+) -> StorageResult<()> {
+    let backend = txn.get_database_backend();
+    let kind = match scope {
+        MemoryProjectionReplaceScope::EpisodeIds(ids) => {
+            for id in ids {
+                let owned = txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        backend,
+                        "SELECT 1 FROM memory_episode WHERE repo_id COLLATE BINARY=? AND episode_id COLLATE BINARY=?",
+                        [repo.into(), id.clone().into()],
+                    ))
+                    .await
+                    .map_err(memory_sql_error)?;
+                if owned.is_some() {
+                    remove_memory_doc(txn, id, true).await?;
+                }
+            }
+            return Ok(());
+        }
+        MemoryProjectionReplaceScope::AllForRepo => None,
+        MemoryProjectionReplaceScope::BySourceKind(kind) => Some(kind.as_str()),
+    };
+    let mut first = i64::MIN;
+    loop {
+        let page = txn
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                "SELECT d.rowid FROM memory_episode_search_doc d CROSS JOIN memory_episode e \
+             ON e.episode_id COLLATE BINARY=d.episode_id WHERE d.rowid>=? AND e.repo_id COLLATE BINARY=? \
+             AND (? IS NULL OR e.source_kind COLLATE BINARY=?) ORDER BY d.rowid LIMIT 64",
+                [first.into(), repo.into(), kind.into(), kind.into()],
+            ))
+            .await
+            .map_err(memory_sql_error)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for row in page {
+            let key: i64 = col(&row, 0, "read Memory document key")?;
+            for sql in [
+                "INSERT INTO main.memory_episode_fts(memory_episode_fts,rowid,title,body,paths_text) \
+                 SELECT 'delete',rowid,title,body,paths_text FROM main.memory_episode_search_doc WHERE rowid=?",
+                "DELETE FROM memory_episode_search_doc WHERE rowid=?",
+            ] {
+                if txn
+                    .execute_raw(Statement::from_sql_and_values(backend, sql, [key.into()]))
+                    .await
+                    .map_err(memory_sql_error)?
+                    .rows_affected()
+                    != 1
+                {
+                    return Err(memory_index_error());
+                }
+                #[cfg(test)]
+                if sql.starts_with("INSERT") {
+                    sqr450_tests::after_posting()?;
+                }
+            }
+            let Some(next) = key.checked_add(1) else {
+                return Ok(());
+            };
+            first = next;
+        }
+    }
+}
 
 async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
     txn: &C,
@@ -6951,7 +7094,11 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
 ) -> StorageResult<()> {
     let backend = txn.get_database_backend();
 
+    let indexed = memory_index_present(txn).await?;
     if let Some((repo_id, scope)) = replace_scope {
+        if indexed {
+            retract_memory_scope(txn, repo_id, scope).await?;
+        }
         match scope {
             MemoryProjectionReplaceScope::AllForRepo => {
                 for table in [
@@ -6962,8 +7109,8 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                     txn.execute_raw(Statement::from_sql_and_values(
                         backend,
                         format!(
-                            "DELETE FROM `{table}` WHERE episode_id IN \
-                             (SELECT episode_id FROM memory_episode WHERE repo_id = ?)"
+                            "DELETE FROM `{table}` WHERE episode_id COLLATE BINARY IN \
+                             (SELECT episode_id FROM memory_episode WHERE repo_id COLLATE BINARY = ?)"
                         ),
                         [repo_id.into()],
                     ))
@@ -6978,7 +7125,7 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                 }
                 txn.execute_raw(Statement::from_sql_and_values(
                     backend,
-                    "DELETE FROM memory_episode WHERE repo_id = ?",
+                    "DELETE FROM memory_episode WHERE repo_id COLLATE BINARY = ?",
                     [repo_id.into()],
                 ))
                 .await
@@ -6999,8 +7146,8 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                     txn.execute_raw(Statement::from_sql_and_values(
                         backend,
                         format!(
-                            "DELETE FROM `{table}` WHERE episode_id IN \
-                             (SELECT episode_id FROM memory_episode WHERE repo_id = ? AND source_kind = ?)"
+                            "DELETE FROM `{table}` WHERE episode_id COLLATE BINARY IN \
+                             (SELECT episode_id FROM memory_episode WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = ?)"
                         ),
                         [repo_id.into(), kind.as_str().into()],
                     ))
@@ -7015,7 +7162,7 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                 }
                 txn.execute_raw(Statement::from_sql_and_values(
                     backend,
-                    "DELETE FROM memory_episode WHERE repo_id = ? AND source_kind = ?",
+                    "DELETE FROM memory_episode WHERE repo_id COLLATE BINARY = ? AND source_kind COLLATE BINARY = ?",
                     [repo_id.into(), kind.as_str().into()],
                 ))
                 .await
@@ -7037,8 +7184,8 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                         txn.execute_raw(Statement::from_sql_and_values(
                             backend,
                             format!(
-                                "DELETE FROM `{table}` WHERE episode_id = ? AND episode_id IN \
-                                 (SELECT episode_id FROM memory_episode WHERE repo_id = ?)"
+                                "DELETE FROM `{table}` WHERE episode_id COLLATE BINARY = ? AND episode_id COLLATE BINARY IN \
+                                 (SELECT episode_id FROM memory_episode WHERE repo_id COLLATE BINARY = ?)"
                             ),
                             [id.clone().into(), repo_id.into()],
                         ))
@@ -7053,7 +7200,7 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
                     }
                     txn.execute_raw(Statement::from_sql_and_values(
                         backend,
-                        "DELETE FROM memory_episode WHERE repo_id = ? AND episode_id = ?",
+                        "DELETE FROM memory_episode WHERE repo_id COLLATE BINARY = ? AND episode_id COLLATE BINARY = ?",
                         [repo_id.into(), id.clone().into()],
                     ))
                     .await
@@ -7071,11 +7218,24 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
 
     for bundle in bundles {
         let ep = &bundle.episode;
+        let owner = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                "SELECT 1 FROM memory_episode WHERE episode_id COLLATE BINARY=? AND repo_id COLLATE BINARY<>?",
+                [ep.episode_id.clone().into(), ep.repo_id.clone().into()],
+            ))
+            .await
+            .map_err(memory_sql_error)?;
+        if owner.is_some() {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "cannot replace another repository's Memory episode".into(),
+            });
+        }
+        remove_memory_doc(txn, &ep.episode_id, indexed).await?;
         for sql in [
-            "DELETE FROM memory_episode_evidence WHERE episode_id = ?",
-            "DELETE FROM memory_episode_path WHERE episode_id = ?",
-            "DELETE FROM memory_episode_search_doc WHERE episode_id = ?",
-            "DELETE FROM memory_episode WHERE episode_id = ?",
+            "DELETE FROM memory_episode_evidence WHERE episode_id COLLATE BINARY = ?",
+            "DELETE FROM memory_episode_path WHERE episode_id COLLATE BINARY = ?",
+            "DELETE FROM memory_episode WHERE episode_id COLLATE BINARY = ?",
         ] {
             txn.execute_raw(Statement::from_sql_and_values(
                 backend,
@@ -7174,25 +7334,32 @@ async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
             })?;
         }
 
-        txn.execute_raw(Statement::from_sql_and_values(
-            backend,
-            "INSERT INTO memory_episode_search_doc (episode_id, title, body, paths_text) \
+        let inserted = txn
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO memory_episode_search_doc (episode_id, title, body, paths_text) \
              VALUES (?, ?, ?, ?)",
-            [
-                ep.episode_id.clone().into(),
-                ep.title.clone().into(),
-                ep.body.clone().into(),
-                bundle.paths_text.clone().into(),
-            ],
-        ))
-        .await
-        .map_err(|err| {
-            map_sqlite_db_err(
-                DatabaseRole::Repository,
-                "insert memory_episode_search_doc atomic",
-                err,
-            )
-        })?;
+                [
+                    ep.episode_id.clone().into(),
+                    ep.title.clone().into(),
+                    ep.body.clone().into(),
+                    bundle.paths_text.clone().into(),
+                ],
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert memory_episode_search_doc atomic",
+                    err,
+                )
+            })?;
+        if inserted.rows_affected() != 1 {
+            return Err(memory_index_error());
+        }
+        if indexed {
+            memory_posting(txn, &ep.episode_id, false).await?;
+        }
     }
 
     for state in states {
@@ -7356,4 +7523,322 @@ fn decode_source_call_log(row: &QueryResult) -> StorageResult<SourceCallLogRecor
         created_at: col(row, 14, "source_call_log.created_at")?,
         agent_run_id: col(row, 15, "source_call_log.agent_run_id")?,
     })
+}
+
+#[cfg(test)]
+mod sqr450_tests {
+    use super::*;
+
+    fn bundle(id: &str) -> MemoryEpisodeBundle {
+        MemoryEpisodeBundle {
+            episode: MemoryEpisodeRecord {
+                episode_id: id.into(),
+                repo_id: "one".into(),
+                source_kind: MemorySourceKind::Commit,
+                source_key: id.into(),
+                outcome: MemoryOutcome::Succeeded,
+                actor: None,
+                started_at: 1,
+                ended_at: 2,
+                anchor_commit: None,
+                change_id: None,
+                title: format!("title{id}"),
+                body: String::new(),
+                content_digest: "digest".into(),
+                producer: "test".into(),
+                rules_version: 1,
+            },
+            evidence: vec![],
+            paths: vec![],
+            paths_text: "common".into(),
+        }
+    }
+
+    tokio::task_local! {
+        static FAIL_AT: std::cell::Cell<usize>;
+    }
+
+    pub(super) fn after_posting() -> StorageResult<()> {
+        if FAIL_AT
+            .try_with(|n| {
+                n.set(n.get() - 1);
+                n.get() == 0
+            })
+            .unwrap_or(false)
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "injected storage posting failure".into(),
+            });
+        }
+        Ok(())
+    }
+
+    const BUILD:&str="CREATE VIRTUAL TABLE `memory_episode_fts` USING fts5( title, body, paths_text, content='memory_episode_search_doc', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2' );
+            INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild')";
+    const CHECK: &str =
+        "INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)";
+
+    async fn hits(store: &SqliteGitStateStore, term: &str) -> Vec<i64> {
+        store.conn.query_all_raw(Statement::from_sql_and_values(store.conn.get_database_backend(),
+        "SELECT rowid FROM memory_episode_fts WHERE memory_episode_fts MATCH ? ORDER BY rowid",[term.into()])).await.unwrap().iter().map(|row|row.try_get_by_index(0).unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn sqr450_storage_posting_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libra.db");
+        let mut store = SqliteGitStateStore::create(&path).await.unwrap();
+        let rows: Vec<_> = (1..=66).map(|i| bundle(&format!("doc{i}"))).collect();
+        let state = MemoryProjectionStateRecord {
+            repo_id: "one".into(),
+            source_kind: MemorySourceKind::Commit,
+            cursor_json: "{}".into(),
+            fingerprint: "prior".into(),
+            rules_version: 1,
+            schema_version: 1,
+            horizon_truncated: false,
+            revoked_count: 0,
+            aged_out_count: 0,
+            rebuilt_at: 123,
+        };
+        store.project_memory_episodes_atomic(&rows).await.unwrap();
+        store.upsert_memory_projection_state(&state).await.unwrap();
+        store.conn.execute_unprepared(BUILD).await.unwrap();
+        for step in [1, 2, 65] {
+            let err = FAIL_AT
+                .scope(std::cell::Cell::new(step), async {
+                    if step == 65 {
+                        store
+                            .replace_memory_projection_atomic(
+                                "one",
+                                MemoryProjectionReplaceScope::AllForRepo,
+                                &[],
+                                &[],
+                            )
+                            .await
+                    } else {
+                        store
+                            .upsert_memory_episode_search_doc(
+                                "doc1", "changed", "updated", "newpath",
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("injected storage posting failure"),
+                "{err}"
+            );
+            store.conn.close().await.unwrap();
+            store = SqliteGitStateStore::open(&path).await.unwrap();
+            assert_eq!(
+                store.list_memory_projection_states("one").await.unwrap(),
+                std::slice::from_ref(&state)
+            );
+            assert_eq!(
+                store.list_memory_episodes("one").await.unwrap().len(),
+                rows.len()
+            );
+            assert_eq!(
+                store.list_memory_episode_search_docs().await.unwrap().len(),
+                rows.len()
+            );
+            for (i, row) in rows.iter().enumerate() {
+                let id = &row.episode.episode_id;
+                assert_eq!(
+                    store.get_memory_episode(id).await.unwrap().as_ref(),
+                    Some(&row.episode)
+                );
+                assert_eq!(
+                    store
+                        .get_memory_episode_search_doc(id)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    MemoryEpisodeSearchDocRecord {
+                        rowid: i as i64 + 1,
+                        episode_id: id.clone(),
+                        title: row.episode.title.clone(),
+                        body: String::new(),
+                        paths_text: "common".into()
+                    }
+                );
+            }
+            assert_eq!(hits(&store, "common").await, (1..=66).collect::<Vec<_>>());
+            assert_eq!(hits(&store, "titledoc1").await, [1]);
+            assert!(
+                hits(&store, "changed OR updated OR newpath")
+                    .await
+                    .is_empty()
+            );
+            store.conn.execute_unprepared(CHECK).await.unwrap();
+        }
+        store.conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr450_parent_only_writes() {
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("libra.db");
+            let store = SqliteGitStateStore::create(&path).await.unwrap();
+            store
+                .project_memory_episodes_atomic(&[bundle("existing")])
+                .await
+                .unwrap();
+            if indexed {
+                store.conn.execute_unprepared(BUILD).await.unwrap();
+            }
+            let added = bundle("added").episode;
+            let mut updated = bundle("existing").episode;
+            updated.title = "changed".into();
+            store.upsert_memory_episode(&added).await.unwrap();
+            store.upsert_memory_episode(&updated).await.unwrap();
+            store.conn.close().await.unwrap();
+            let store = SqliteGitStateStore::open(&path).await.unwrap();
+            assert_eq!(
+                store.get_memory_episode("added").await.unwrap(),
+                Some(added)
+            );
+            assert_eq!(
+                store.get_memory_episode("existing").await.unwrap(),
+                Some(updated)
+            );
+            assert_eq!(
+                store.list_memory_episode_search_docs().await.unwrap(),
+                [MemoryEpisodeSearchDocRecord {
+                    rowid: 1,
+                    episode_id: "existing".into(),
+                    title: "titleexisting".into(),
+                    body: String::new(),
+                    paths_text: "common".into()
+                }]
+            );
+            assert!(
+                store
+                    .list_memory_projection_states("one")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(memory_index_present(&store.conn).await.unwrap(), indexed);
+            if indexed {
+                assert_eq!(hits(&store, "titleexisting").await, [1]);
+                assert!(hits(&store, "changed OR titleadded").await.is_empty());
+                store.conn.execute_unprepared(CHECK).await.unwrap();
+            }
+            store.conn.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr450_rejects_projection_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libra.db");
+        let store = SqliteGitStateStore::create(&path).await.unwrap();
+        let mut foreign = bundle("foreign");
+        foreign.episode.repo_id = "two".into();
+        store
+            .project_memory_episodes_atomic(&[bundle("local"), foreign])
+            .await
+            .unwrap();
+        store.conn.execute_unprepared(BUILD).await.unwrap();
+        store.conn.close().await.unwrap();
+        let mut options = sea_orm::ConnectOptions::new(format!("sqlite://{}", path.display()));
+        options.max_connections(1);
+        let store = SqliteGitStateStore::from_connection(
+            sea_orm::Database::connect(options).await.unwrap(),
+            false,
+        );
+        for kind in ["", "TEMP"] {
+            for target in [
+                "memory_episode_search_doc",
+                "memory_episode_fts_data",
+                "memory_projection_state",
+                "memory_episode",
+                "memory_episode_path",
+                "memory_episode_evidence",
+            ] {
+                store.conn.execute_unprepared(&format!("CREATE {kind} TRIGGER mutate_other AFTER UPDATE ON main.{target} BEGIN UPDATE memory_episode_search_doc SET title='unexpected' WHERE episode_id='foreign' AND title!='unexpected'; END")).await.unwrap();
+                let err = store
+                    .upsert_memory_episode_search_doc("local", "changed", "", "")
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("cannot maintain"), "{err}");
+                store
+                    .conn
+                    .execute_unprepared("DROP TRIGGER mutate_other")
+                    .await
+                    .unwrap();
+            }
+        }
+        store.conn.close().await.unwrap();
+        let store = SqliteGitStateStore::open(&path).await.unwrap();
+        assert_eq!(hits(&store, "titlelocal").await, [1]);
+        assert_eq!(hits(&store, "titleforeign").await, [2]);
+        assert!(hits(&store, "changed OR unexpected").await.is_empty());
+        store.conn.execute_unprepared(CHECK).await.unwrap();
+        store.conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr450_store_scopes_and_signed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteGitStateStore::create(dir.path().join("libra.db"))
+            .await
+            .unwrap();
+        let db = &store.conn;
+        let mut rows: Vec<_> = (0..70).map(|i| bundle(&format!("doc{i}"))).collect();
+        rows[65].episode.body = "x ".repeat(2_100_000);
+        rows[68].episode.source_kind = MemorySourceKind::AgentRun;
+        rows[69].episode.repo_id = "two".into();
+        store.project_memory_episodes_atomic(&rows).await.unwrap();
+        assert!(!memory_index_present(db).await.unwrap());
+        db.execute_unprepared("UPDATE memory_episode_search_doc SET rowid=-42 WHERE rowid=1;
+            CREATE VIRTUAL TABLE `memory_episode_fts` USING fts5( title, body, paths_text, content='memory_episode_search_doc', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2' );
+            INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild')").await.unwrap();
+        let doc = store
+            .upsert_memory_episode_search_doc("doc0", "fresh", "newbody", "newpath")
+            .await
+            .unwrap();
+        assert_eq!(doc.rowid, -42);
+        let check =
+            "INSERT INTO memory_episode_fts(memory_episode_fts,rank) VALUES('integrity-check',1)";
+        db.execute_unprepared(check).await.unwrap();
+        for (scope, left) in [
+            (
+                MemoryProjectionReplaceScope::EpisodeIds(vec!["doc1".into(), "doc69".into()]),
+                69,
+            ),
+            (
+                MemoryProjectionReplaceScope::BySourceKind(MemorySourceKind::Commit),
+                2,
+            ),
+            (MemoryProjectionReplaceScope::AllForRepo, 1),
+        ] {
+            store
+                .replace_memory_projection_atomic("one", scope, &[], &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                store.list_memory_episode_search_docs().await.unwrap().len(),
+                left
+            );
+            db.execute_unprepared(check).await.unwrap();
+        }
+        assert_eq!(
+            store
+                .get_memory_episode_search_doc("doc69")
+                .await
+                .unwrap()
+                .unwrap()
+                .rowid,
+            70
+        );
+        assert!(store.delete_memory_episode("doc69").await.unwrap());
+        assert!(!store.delete_memory_episode("doc69").await.unwrap());
+        db.execute_unprepared(check).await.unwrap();
+    }
 }

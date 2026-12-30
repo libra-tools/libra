@@ -666,7 +666,7 @@ fn map_memory_error(context: &str, error: MemoryError) -> CliError {
         MemoryError::FtsUnavailable(detail) => CliError::failure(format!("{context}: {detail}"))
             .with_stable_code(StableErrorCode::MemoryFtsUnavailable)
             .with_hint(
-                "other memory subcommands (status, list, show, recall, rebuild) remain available",
+                "status, list, show and recall remain available. Rebuilding an existing index requires a supported FTS5 build",
             ),
         other => CliError::fatal(format!("{context}: {other}"))
             .with_stable_code(StableErrorCode::RepoCorrupt)
@@ -1078,7 +1078,12 @@ async fn rebuild(
         horizon_runs,
     )
     .await
-    .map_err(|e| map_memory_error("memory rebuild failed", e))?;
+    .map_err(|error| match error {
+        MemoryError::Database(_) => CliError::fatal("memory rebuild failed while accessing the repository database")
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint("pause projection writes and migration. Preserve the original database and logs. Verify a copy with a supported SQLite FTS5 build before retrying. Do not delete the index"),
+        other => map_memory_error("memory rebuild failed",other),
+    })?;
     if output.is_json() {
         return emit_json_data("memory", &report, output);
     }

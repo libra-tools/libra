@@ -1,6 +1,9 @@
-[
+{
+  "candidate": {"format":2,"min_reader":2,"base":0,"sequence":null},
+  "ordinary": [
   ["Repository", 1, 1, "V1", "Ok"],
   ["Repository", 2, 2, "V2", "SchemaTooNew"],
+  ["Repository", 2, 0, null, "BackendInternal"],
   ["Repository", 4, 4, null, "SchemaTooNew"],
   ["Repository", 2, 1, null, "BackendInternal"],
   ["Repository", 1, 2, null, "SchemaTooNew"],
@@ -32,3 +35,4 @@
   ["Derived", 1, 1, null, "BackendInternal"],
   ["Derived", 2, 2, null, "BackendInternal"]
 ]
+}

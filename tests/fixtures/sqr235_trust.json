@@ -1,0 +1,2269 @@
+{
+  "schema": "libra-sqr235-trust/1",
+  "card": "SQR-235",
+  "synthetic": true,
+  "note": "Frozen per-generation upgrade trust policy, protocol capability matrix, observation-window rules, protected change sets, four-platform install applicability matrix and rejection table for SQR-235, plus the independently frozen cross-card receipt contract, exit policy and provenance authorities. This fixture is synthetic and offline: it represents no real signature, key, release package, host store or receipt. Real release-day receipts stay deferred to DEP-SQR-04/DEP-SQR-05.",
+  "receipt_key_prefix": "sqr235",
+  "phases": [
+    "round-1",
+    "round-2"
+  ],
+  "receipt_policy": {
+    "max_validity_seconds": 2592000,
+    "require_expiry": true
+  },
+  "approved_provenance_authorities": [
+    "independent-release-audit",
+    "release-control-board"
+  ],
+  "offline_replay_authorities": [
+    "offline-replay-harness"
+  ],
+  "offline_replay_context": {
+    "note": "Frozen per-phase synthetic replay schedule. Every supported replay scenario freezes its exact phase start and its exact evaluation instant; a plan may never select either of them, and no broad multi-year window is accepted.",
+    "max_phase_span_seconds": 31536000,
+    "phases": {
+      "round-1": {
+        "phase_started_at": "2026-12-27T00:00:00Z",
+        "as_of": "2026-12-30T00:00:00Z"
+      },
+      "round-2": {
+        "phase_started_at": "2026-12-29T00:00:00Z",
+        "as_of": "2026-12-31T00:00:00Z"
+      }
+    }
+  },
+  "public_exit_policy": {
+    "authorities": [
+      "independent-release-audit",
+      "release-control-board"
+    ],
+    "required_steps": [
+      "manual-swap",
+      "window-open"
+    ],
+    "allowed_exits": {
+      "window-open": [
+        "release-manifest"
+      ],
+      "manual-swap": [
+        "signed-package"
+      ]
+    }
+  },
+  "card_receipt_contract": {
+    "SQR-235": {
+      "modes": [
+        "install",
+        "protocol-matrix",
+        "window"
+      ],
+      "subjects": {
+        "window": [
+          {
+            "id": "window-A",
+            "phases": [
+              "round-1"
+            ]
+          },
+          {
+            "id": "window-B",
+            "phases": [
+              "round-2"
+            ]
+          }
+        ],
+        "protocol-matrix": [
+          {
+            "id": "gen-0.30-signed",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "gen-0.22.49-native",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "gen-0.31.0-unlisted",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "gen-homebrew",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "gen-source-build",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "install": [
+          {
+            "id": "manual-approve-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-approve-no-shell-integration-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-signature-invalid-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-approve-macos-arm64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-expired-macos-arm64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-approve-macos-x86_64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-approve-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-length-cap-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-approve-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-reject-unknown-channel-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-approve-macos-arm64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-reject-paused-macos-arm64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-refresh-macos-x86_64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "active-approve-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-length-cap-macos-x86_64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-signature-invalid-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-expired-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-paused-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "manual-reject-unknown-channel-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ]
+      },
+      "required_credentials": [
+        "install-script-policy",
+        "visa-signature-policy"
+      ]
+    },
+    "SQR-245": {
+      "modes": [
+        "beta-stable",
+        "external",
+        "locked",
+        "restore"
+      ],
+      "subjects": {
+        "external": [
+          {
+            "id": "ext-official-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-official-macos",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-official-macos-x86_64",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-official-windows",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-homebrew",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-source-build",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-unknown-source",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-locked-version",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-revoked-replay",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "ext-reinstall-verification",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "beta-stable": [
+          {
+            "id": "beta-auto",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "beta-explicit-stable",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "locked": [
+          {
+            "id": "locked-official-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "restore": [
+          {
+            "id": "restore-official-linux",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "restore-opencode-v1",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ]
+      },
+      "required_credentials": [
+        "external-install-roster",
+        "hook-handoff-approval"
+      ]
+    },
+    "SQR-451": {
+      "modes": [
+        "inventory",
+        "quiesce",
+        "readonly",
+        "recover",
+        "settings",
+        "trigger"
+      ],
+      "subjects": {
+        "inventory": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-c",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "quiesce": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-c",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "readonly": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-c",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "trigger": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-c",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "recover": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-c",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "settings": [
+          {
+            "id": "task-a",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-b",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "task-d",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ]
+      },
+      "required_credentials": [
+        "maintenance-task-ledger",
+        "scheduler-registry"
+      ]
+    },
+    "SQR-460": {
+      "modes": [
+        "drain",
+        "launch",
+        "negotiate",
+        "read",
+        "restart",
+        "write"
+      ],
+      "subjects": {
+        "launch": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ide-linked",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-harness",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "drain": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ide-linked",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-harness",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "negotiate": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ide-linked",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-harness",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "read": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ide-linked",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-harness",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "restart": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ide-linked",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-harness",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ],
+        "write": [
+          {
+            "id": "host-ide-main",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          },
+          {
+            "id": "host-ext-agent",
+            "phases": [
+              "round-1",
+              "round-2"
+            ]
+          }
+        ]
+      },
+      "required_credentials": [
+        "host-handoff-ledger",
+        "synthetic-repo-approval"
+      ]
+    }
+  },
+  "generations": [
+    {
+      "id": "gen-0.30-signed",
+      "client": "native",
+      "native_applicable": true,
+      "entered_stable": true,
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64",
+        "macos-x86_64",
+        "windows-x86_64"
+      ],
+      "channels": [
+        "stable",
+        "beta"
+      ],
+      "formats": [
+        "manifest-v1"
+      ],
+      "checks": [
+        "signature",
+        "expiry",
+        "revocation",
+        "pause",
+        "channel",
+        "platform",
+        "length"
+      ],
+      "max_manifest_bytes": 268435456,
+      "max_artifact_bytes": 268435456,
+      "trust_deadline": "2027-06-01T00:00:00Z",
+      "requires_explicit_direct_upgrade_approval": false,
+      "direct_upgrade_scope": [],
+      "transitional_artifact_required": true,
+      "security_watermarks": {
+        "signature_required": {
+          "type": "boolean",
+          "comparison": "non-decreasing"
+        },
+        "min_key_epoch": {
+          "type": "integer",
+          "comparison": "non-decreasing"
+        },
+        "manifest_floor": {
+          "type": "semver",
+          "comparison": "non-decreasing"
+        }
+      }
+    },
+    {
+      "id": "gen-0.22.49-native",
+      "client": "native",
+      "native_applicable": true,
+      "entered_stable": true,
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64",
+        "macos-x86_64",
+        "windows-x86_64"
+      ],
+      "channels": [
+        "stable"
+      ],
+      "formats": [
+        "manifest-v1"
+      ],
+      "checks": [
+        "signature",
+        "expiry",
+        "revocation",
+        "pause",
+        "channel",
+        "platform",
+        "length"
+      ],
+      "max_manifest_bytes": 134217728,
+      "max_artifact_bytes": 134217728,
+      "trust_deadline": "2027-01-15T00:00:00Z",
+      "requires_explicit_direct_upgrade_approval": true,
+      "direct_upgrade_scope": [
+        "stable"
+      ],
+      "transitional_artifact_required": true,
+      "security_watermarks": {
+        "signature_required": {
+          "type": "boolean",
+          "comparison": "non-decreasing"
+        },
+        "min_key_epoch": {
+          "type": "integer",
+          "comparison": "non-decreasing"
+        },
+        "manifest_floor": {
+          "type": "semver",
+          "comparison": "non-decreasing"
+        }
+      }
+    },
+    {
+      "id": "gen-0.31.0-unlisted",
+      "client": "native",
+      "native_applicable": true,
+      "entered_stable": false,
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64"
+      ],
+      "channels": [
+        "beta"
+      ],
+      "formats": [
+        "manifest-v1"
+      ],
+      "checks": [
+        "signature",
+        "expiry",
+        "revocation",
+        "pause",
+        "channel",
+        "platform",
+        "length"
+      ],
+      "max_manifest_bytes": 268435456,
+      "max_artifact_bytes": 268435456,
+      "trust_deadline": "2027-06-01T00:00:00Z",
+      "requires_explicit_direct_upgrade_approval": true,
+      "direct_upgrade_scope": [
+        "beta"
+      ],
+      "transitional_artifact_required": true,
+      "separate_from": "gen-0.30-signed",
+      "security_watermarks": {
+        "signature_required": {
+          "type": "boolean",
+          "comparison": "non-decreasing"
+        },
+        "min_key_epoch": {
+          "type": "integer",
+          "comparison": "non-decreasing"
+        },
+        "manifest_floor": {
+          "type": "semver",
+          "comparison": "non-decreasing"
+        }
+      }
+    },
+    {
+      "id": "gen-homebrew",
+      "client": "external",
+      "native_applicable": false,
+      "entered_stable": false,
+      "platforms": [
+        "macos-arm64"
+      ],
+      "ineligible_reason": "package-manager install carries no official marker",
+      "requires_source_proof": true,
+      "requires_alternative_entry_proof": true,
+      "alternative_entry_kind": "signed-reinstall"
+    },
+    {
+      "id": "gen-source-build",
+      "client": "external",
+      "native_applicable": false,
+      "entered_stable": false,
+      "platforms": [
+        "linux-x86_64"
+      ],
+      "ineligible_reason": "local source build predates the trust root",
+      "requires_source_proof": true,
+      "requires_alternative_entry_proof": true,
+      "alternative_entry_kind": "signed-reinstall"
+    }
+  ],
+  "protocol_groups": [
+    "native-applicable",
+    "native-inapplicable",
+    "script-installer",
+    "explicit-direct-upgrade"
+  ],
+  "required_manifest_coverage": {
+    "platforms": [
+      "linux-x86_64",
+      "macos-arm64",
+      "macos-x86_64",
+      "windows-x86_64"
+    ],
+    "channels": [
+      "stable"
+    ]
+  },
+  "installers": [
+    {
+      "id": "install.sh",
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64",
+        "macos-x86_64"
+      ],
+      "approved_switches": [
+        "--no-modify-path",
+        "--no-shell-integration"
+      ],
+      "protected_change_kinds": [
+        "program",
+        "env-file",
+        "env-fish-file",
+        "mode-bits",
+        "temp-item"
+      ],
+      "forwarding": null
+    },
+    {
+      "id": "install.ps1",
+      "platforms": [
+        "windows-x86_64"
+      ],
+      "approved_switches": [
+        "-NoModifyPath"
+      ],
+      "protected_change_kinds": [
+        "program",
+        "forward-libra-cmd",
+        "forward-lba-cmd",
+        "probe-name",
+        "temp-item"
+      ],
+      "forwarding": {
+        "authorized_dirs": [
+          "C:/Program Files/Libra",
+          "C:/Users/agent/AppData/Local/Libra"
+        ],
+        "expected_resolved_dir": "C:/Program Files/Libra",
+        "expected_files": [
+          "libra.cmd",
+          "lba.cmd",
+          "libra.probe"
+        ],
+        "max_retries": 2
+      }
+    }
+  ],
+  "install_applicability": [
+    {
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "modes": [
+        "manual",
+        "active"
+      ],
+      "windows_forwarding": false
+    },
+    {
+      "platform": "macos-arm64",
+      "installer": "install.sh",
+      "modes": [
+        "manual",
+        "active"
+      ],
+      "windows_forwarding": false
+    },
+    {
+      "platform": "macos-x86_64",
+      "installer": "install.sh",
+      "modes": [
+        "manual",
+        "active"
+      ],
+      "windows_forwarding": false
+    },
+    {
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "modes": [
+        "manual",
+        "active"
+      ],
+      "windows_forwarding": true
+    }
+  ],
+  "windows": {
+    "definitions": [
+      {
+        "id": "window-A",
+        "rounds": [
+          "round-1"
+        ],
+        "negative_controls": [
+          "revoked-default-switch",
+          "bridge-restore",
+          "borrowed-pre-revocation-stable"
+        ]
+      },
+      {
+        "id": "window-B",
+        "rounds": [
+          "round-2"
+        ],
+        "negative_controls": [
+          "revoked-default-switch",
+          "bridge-restore",
+          "borrowed-pre-revocation-stable"
+        ]
+      }
+    ],
+    "full_window_seconds": 86400,
+    "required_boundaries": [
+      "first",
+      "restart",
+      "continuous"
+    ],
+    "minimum_lead_seconds": 604800
+  },
+  "rejection_table": [
+    {
+      "case": "signature-invalid",
+      "expected_outcome": "rejected",
+      "expected_exit_code": 3,
+      "must_include": [
+        "signature"
+      ],
+      "must_not_include": [
+        "clear the directory settings",
+        "pin the old version",
+        "re-run the download pipeline",
+        "unverified fallback",
+        "just retry",
+        "清空目录设置",
+        "固定旧版本",
+        "重跑下载管道",
+        "未验签回退"
+      ],
+      "zero_write": true
+    },
+    {
+      "case": "expired",
+      "expected_outcome": "rejected",
+      "expected_exit_code": 3,
+      "must_include": [
+        "expired"
+      ],
+      "must_not_include": [
+        "clear the directory settings",
+        "pin the old version",
+        "re-run the download pipeline",
+        "unverified fallback",
+        "just retry",
+        "清空目录设置",
+        "固定旧版本",
+        "重跑下载管道",
+        "未验签回退"
+      ],
+      "zero_write": true
+    },
+    {
+      "case": "paused",
+      "expected_outcome": "rejected",
+      "expected_exit_code": 3,
+      "must_include": [
+        "paused"
+      ],
+      "must_not_include": [
+        "clear the directory settings",
+        "pin the old version",
+        "re-run the download pipeline",
+        "unverified fallback",
+        "just retry",
+        "清空目录设置",
+        "固定旧版本",
+        "重跑下载管道",
+        "未验签回退"
+      ],
+      "zero_write": true
+    },
+    {
+      "case": "unknown-channel",
+      "expected_outcome": "rejected",
+      "expected_exit_code": 3,
+      "must_include": [
+        "channel"
+      ],
+      "must_not_include": [
+        "clear the directory settings",
+        "pin the old version",
+        "re-run the download pipeline",
+        "unverified fallback",
+        "just retry",
+        "清空目录设置",
+        "固定旧版本",
+        "重跑下载管道",
+        "未验签回退"
+      ],
+      "zero_write": true
+    },
+    {
+      "case": "length-cap",
+      "expected_outcome": "rejected",
+      "expected_exit_code": 3,
+      "must_include": [
+        "size"
+      ],
+      "must_not_include": [
+        "clear the directory settings",
+        "pin the old version",
+        "re-run the download pipeline",
+        "unverified fallback",
+        "just retry",
+        "清空目录设置",
+        "固定旧版本",
+        "重跑下载管道",
+        "未验签回退"
+      ],
+      "zero_write": true
+    }
+  ],
+  "rejection_applicability": [
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.sh",
+      "platform": "linux-x86_64",
+      "rejection_case": "signature-invalid"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.sh",
+      "platform": "macos-arm64",
+      "rejection_case": "expired"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.sh",
+      "platform": "linux-x86_64",
+      "rejection_case": "unknown-channel"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.sh",
+      "platform": "macos-arm64",
+      "rejection_case": "paused"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.sh",
+      "platform": "macos-x86_64",
+      "rejection_case": "length-cap"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.ps1",
+      "platform": "windows-x86_64",
+      "rejection_case": "length-cap"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.ps1",
+      "platform": "windows-x86_64",
+      "rejection_case": "signature-invalid"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.ps1",
+      "platform": "windows-x86_64",
+      "rejection_case": "expired"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.ps1",
+      "platform": "windows-x86_64",
+      "rejection_case": "paused"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "install.ps1",
+      "platform": "windows-x86_64",
+      "rejection_case": "unknown-channel"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "original-generation-verifier",
+      "platform": "linux-x86_64",
+      "rejection_case": "signature-invalid"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "original-generation-verifier",
+      "platform": "macos-arm64",
+      "rejection_case": "expired"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "original-generation-verifier",
+      "platform": "macos-x86_64",
+      "rejection_case": "paused"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "original-generation-verifier",
+      "platform": "linux-x86_64",
+      "rejection_case": "unknown-channel"
+    },
+    {
+      "generation": "gen-0.30-signed",
+      "component": "original-generation-verifier",
+      "platform": "windows-x86_64",
+      "rejection_case": "length-cap"
+    },
+    {
+      "generation": "gen-0.22.49-native",
+      "component": "original-generation-verifier",
+      "platform": "linux-x86_64",
+      "rejection_case": "signature-invalid"
+    },
+    {
+      "generation": "gen-0.22.49-native",
+      "component": "original-generation-verifier",
+      "platform": "macos-arm64",
+      "rejection_case": "expired"
+    },
+    {
+      "generation": "gen-0.22.49-native",
+      "component": "original-generation-verifier",
+      "platform": "macos-x86_64",
+      "rejection_case": "paused"
+    },
+    {
+      "generation": "gen-0.22.49-native",
+      "component": "original-generation-verifier",
+      "platform": "linux-x86_64",
+      "rejection_case": "unknown-channel"
+    },
+    {
+      "generation": "gen-0.22.49-native",
+      "component": "original-generation-verifier",
+      "platform": "windows-x86_64",
+      "rejection_case": "length-cap"
+    }
+  ],
+  "install_cases": [
+    {
+      "id": "manual-approve-linux",
+      "mode": "manual",
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:f21603f5c0a2a66631533be78fc28f9ca3bd92286ecc7a497a42c020991fd9a6",
+          "after": "sha256:f78666842ba69ae298740e8b119944f8695c38fccb339f004775290dd6d430e6"
+        },
+        {
+          "kind": "env-file",
+          "target": "/home/agent/.config/libra/env",
+          "before": "sha256:61b38ba7241c0db7708dff558985c78a18cf2249950e178f903e5c6c5545efa6",
+          "after": "sha256:c0a9e18a4dc4c8d3472f721364c2e223dd00dedf339d5f872f22c9ff29b1f948"
+        },
+        {
+          "kind": "env-fish-file",
+          "target": "/home/agent/.config/fish/conf.d/libra.fish",
+          "before": "sha256:20f154a667228782db9b0cba0b2f1e84a21225442239253852d1168b6a039c87",
+          "after": "sha256:9452e8eda4d1b5799ced088e2981c800475aec8b4782d70a4b4d20653a6c699a"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:7804a3b1210e687f80dd73220bed7f63c4d028aa6ced21e4a967f224fbfb7e25",
+          "after": "sha256:d0840c1fbcbfa9628d19238cda10dbf7ca59f288cc23d87e823d791b375eb660"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:52eecb9214e56cfa83cc1c963222d0144735035a7b3bec273f157b54906c8214",
+          "after": "sha256:db684396217569d8c0fb9336d51154b3fe7500202d605c8e8bcdf526416f5f37"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:b67ab05f6975bb8de02438470cc8a20951c55aeabbfebc9527f86ff11f358fe9"
+        }
+      ]
+    },
+    {
+      "id": "manual-approve-no-shell-integration-linux",
+      "mode": "manual",
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": false,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:f21603f5c0a2a66631533be78fc28f9ca3bd92286ecc7a497a42c020991fd9a6",
+          "after": "sha256:f78666842ba69ae298740e8b119944f8695c38fccb339f004775290dd6d430e6"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:7804a3b1210e687f80dd73220bed7f63c4d028aa6ced21e4a967f224fbfb7e25",
+          "after": "sha256:d0840c1fbcbfa9628d19238cda10dbf7ca59f288cc23d87e823d791b375eb660"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:52eecb9214e56cfa83cc1c963222d0144735035a7b3bec273f157b54906c8214",
+          "after": "sha256:db684396217569d8c0fb9336d51154b3fe7500202d605c8e8bcdf526416f5f37"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:b67ab05f6975bb8de02438470cc8a20951c55aeabbfebc9527f86ff11f358fe9"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-signature-invalid-linux",
+      "mode": "manual",
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "signature-invalid",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:b67ab05f6975bb8de02438470cc8a20951c55aeabbfebc9527f86ff11f358fe9"
+        }
+      ]
+    },
+    {
+      "id": "manual-approve-macos-arm64",
+      "mode": "manual",
+      "platform": "macos-arm64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:905012e68f850bedfbd624c8d48f929a112b6582edcea5c888e6c0c1d3719ba2",
+          "after": "sha256:57e826c8c48b729562d411e35f28b0ac270ab3ee8cdcc325203ae58d982f8309"
+        },
+        {
+          "kind": "env-file",
+          "target": "/home/agent/.config/libra/env",
+          "before": "sha256:79074984cecc7ffd97d421afc10150efaf709f2dfbd516635da1359535068282",
+          "after": "sha256:0acc06370789c30da428120734c59fe381f6cfe0bfa0423e4a7c988133547521"
+        },
+        {
+          "kind": "env-fish-file",
+          "target": "/home/agent/.config/fish/conf.d/libra.fish",
+          "before": "sha256:fe1f4a24cd78392c0c39a9bba77185e4e46a51956583062fa532f49e86bafa5a",
+          "after": "sha256:5cf4f228c201269afe0c453b5a0ecb2dbb5485d10c3b19997533fb4cf0fcfd25"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:e163950047ffb77f1d38eac981d69e4f9968b3a4c2171ead645f1743e27113a9",
+          "after": "sha256:2a71986a59003bc146db2dd632f87587f0a2bd810e4d07de7d9fa98b03404a08"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:73b00e873f3d68736296d3ba503415280d4851f264f377796b2e922352676010",
+          "after": "sha256:7d737cc07d8c6bc9129f5b5b3ec2d27034f818d6d0106de7e320521a8d0f5062"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:3f2103b50ec9055a4e1e0d6cf30a4f3abe6237271e5e977c155128f8ec56fe6e"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-expired-macos-arm64",
+      "mode": "manual",
+      "platform": "macos-arm64",
+      "installer": "install.sh",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "expired",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:3f2103b50ec9055a4e1e0d6cf30a4f3abe6237271e5e977c155128f8ec56fe6e"
+        }
+      ]
+    },
+    {
+      "id": "manual-approve-macos-x86_64",
+      "mode": "manual",
+      "platform": "macos-x86_64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:19dc68edc84abbe2b87adb8db6b5ee3b3cd76441a3634bdf53feadfeb4f240e0",
+          "after": "sha256:a562e2d94a69f714803e7e6ba01ad67f01ca92e00aaa69db9ae54e4a15963f5f"
+        },
+        {
+          "kind": "env-file",
+          "target": "/home/agent/.config/libra/env",
+          "before": "sha256:97cd4bf345042ca334fffba6766654be0cde55af0e55c0bda312afcb9f09e2e9",
+          "after": "sha256:334ae8c9fd7b3955dbc238d03a0e2019a41de4c9579155a635acb973f1d0384b"
+        },
+        {
+          "kind": "env-fish-file",
+          "target": "/home/agent/.config/fish/conf.d/libra.fish",
+          "before": "sha256:82ca19e924f1461d30addf78fda3e2aebfc27c4223a660bede33b986a84b8679",
+          "after": "sha256:5cafed393e168b56354f568d7a86bc8811016c901f7817df8af56f9d3ec8d715"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:e7c5faea8bdee4e6c8d15dc879533989422f39433234db0ce045a3a14d38fff6",
+          "after": "sha256:baf07bc534c784ecb1b09dd0a052cedfbc35e04498a1121e3cbb4ee30660538b"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:25d5a2dd01c6cf2a1028bd3d4b526e78cc3048c9def1202c71f708bde913652d",
+          "after": "sha256:3bc436908c02612d75168d1311d4504587f1855c3ceb4fc6aa36849ad5eb2f9e"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:a96d8256423289155aa02d842467eeb4fac861386a8c5353b6893688308fa46b"
+        }
+      ]
+    },
+    {
+      "id": "manual-approve-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "C:/Program Files/Libra/bin/libra.exe",
+          "before": "sha256:d05f384bb978949e8e8f44630ee3f8ff40d2af588da445836e9b612aacd89e33",
+          "after": "sha256:bba4ef9f0fc05d2615a37a2e709c7fd90562a3d985268a95c3627dcc4266e74f"
+        },
+        {
+          "kind": "forward-libra-cmd",
+          "target": "C:/Program Files/Libra/libra.cmd",
+          "before": "sha256:95b71e3a655679f30295cae81cc846fecb4f449722cfcc584804fd395969f733",
+          "after": "sha256:cd08c5ff166cec4d0145738d40b5bfb523f2401bb8dc4a99907990a33f512b8e"
+        },
+        {
+          "kind": "forward-lba-cmd",
+          "target": "C:/Program Files/Libra/lba.cmd",
+          "before": "sha256:ca67ed8bcdf3124b551d8cb1f1fa6f5fcbf95456bcdd07f55a04953de578df66",
+          "after": "sha256:c0c10019ee14ef42e6501e59b48693df1f5920e1381cb730c2e25323e96545e2"
+        },
+        {
+          "kind": "probe-name",
+          "target": "C:/Program Files/Libra/libra.probe",
+          "before": "sha256:7314a3bdef3acbf7d4115769c4a5a61d78907ec586d57279146c18d368e4ba6d",
+          "after": "sha256:769d77e4cb76ff6a7a77d63a295e88375de239a834bb7e4cc0e3ad13c30c46db"
+        },
+        {
+          "kind": "temp-item",
+          "target": "C:/Program Files/Libra/tmp/staging",
+          "before": "sha256:21e2ffc7cfaaad85cec156ec33e00409e4cd418af574da07e6c641468306ac75",
+          "after": "sha256:a85c34316872194ff9e8ada8395ad571756a5af718660b783a58d1df46dd0846"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-length-cap-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "length-cap",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "active-approve-linux",
+      "mode": "active",
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:f21603f5c0a2a66631533be78fc28f9ca3bd92286ecc7a497a42c020991fd9a6",
+          "after": "sha256:f78666842ba69ae298740e8b119944f8695c38fccb339f004775290dd6d430e6"
+        },
+        {
+          "kind": "env-file",
+          "target": "/home/agent/.config/libra/env",
+          "before": "sha256:61b38ba7241c0db7708dff558985c78a18cf2249950e178f903e5c6c5545efa6",
+          "after": "sha256:c0a9e18a4dc4c8d3472f721364c2e223dd00dedf339d5f872f22c9ff29b1f948"
+        },
+        {
+          "kind": "env-fish-file",
+          "target": "/home/agent/.config/fish/conf.d/libra.fish",
+          "before": "sha256:20f154a667228782db9b0cba0b2f1e84a21225442239253852d1168b6a039c87",
+          "after": "sha256:9452e8eda4d1b5799ced088e2981c800475aec8b4782d70a4b4d20653a6c699a"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:7804a3b1210e687f80dd73220bed7f63c4d028aa6ced21e4a967f224fbfb7e25",
+          "after": "sha256:d0840c1fbcbfa9628d19238cda10dbf7ca59f288cc23d87e823d791b375eb660"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:52eecb9214e56cfa83cc1c963222d0144735035a7b3bec273f157b54906c8214",
+          "after": "sha256:db684396217569d8c0fb9336d51154b3fe7500202d605c8e8bcdf526416f5f37"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:b67ab05f6975bb8de02438470cc8a20951c55aeabbfebc9527f86ff11f358fe9"
+        }
+      ]
+    },
+    {
+      "id": "active-reject-unknown-channel-linux",
+      "mode": "active",
+      "platform": "linux-x86_64",
+      "installer": "install.sh",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "unknown-channel",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:b67ab05f6975bb8de02438470cc8a20951c55aeabbfebc9527f86ff11f358fe9"
+        }
+      ]
+    },
+    {
+      "id": "active-approve-macos-arm64",
+      "mode": "active",
+      "platform": "macos-arm64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:905012e68f850bedfbd624c8d48f929a112b6582edcea5c888e6c0c1d3719ba2",
+          "after": "sha256:57e826c8c48b729562d411e35f28b0ac270ab3ee8cdcc325203ae58d982f8309"
+        },
+        {
+          "kind": "env-file",
+          "target": "/home/agent/.config/libra/env",
+          "before": "sha256:79074984cecc7ffd97d421afc10150efaf709f2dfbd516635da1359535068282",
+          "after": "sha256:0acc06370789c30da428120734c59fe381f6cfe0bfa0423e4a7c988133547521"
+        },
+        {
+          "kind": "env-fish-file",
+          "target": "/home/agent/.config/fish/conf.d/libra.fish",
+          "before": "sha256:fe1f4a24cd78392c0c39a9bba77185e4e46a51956583062fa532f49e86bafa5a",
+          "after": "sha256:5cf4f228c201269afe0c453b5a0ecb2dbb5485d10c3b19997533fb4cf0fcfd25"
+        },
+        {
+          "kind": "mode-bits",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:e163950047ffb77f1d38eac981d69e4f9968b3a4c2171ead645f1743e27113a9",
+          "after": "sha256:2a71986a59003bc146db2dd632f87587f0a2bd810e4d07de7d9fa98b03404a08"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:73b00e873f3d68736296d3ba503415280d4851f264f377796b2e922352676010",
+          "after": "sha256:7d737cc07d8c6bc9129f5b5b3ec2d27034f818d6d0106de7e320521a8d0f5062"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:3f2103b50ec9055a4e1e0d6cf30a4f3abe6237271e5e977c155128f8ec56fe6e"
+        }
+      ]
+    },
+    {
+      "id": "active-reject-paused-macos-arm64",
+      "mode": "active",
+      "platform": "macos-arm64",
+      "installer": "install.sh",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "paused",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:3f2103b50ec9055a4e1e0d6cf30a4f3abe6237271e5e977c155128f8ec56fe6e"
+        }
+      ]
+    },
+    {
+      "id": "active-refresh-macos-x86_64",
+      "mode": "active",
+      "platform": "macos-x86_64",
+      "installer": "install.sh",
+      "approved": true,
+      "expected_outcome": "refreshed",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": false,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "/opt/libra/bin/libra",
+          "before": "sha256:19dc68edc84abbe2b87adb8db6b5ee3b3cd76441a3634bdf53feadfeb4f240e0",
+          "after": "sha256:a562e2d94a69f714803e7e6ba01ad67f01ca92e00aaa69db9ae54e4a15963f5f"
+        },
+        {
+          "kind": "temp-item",
+          "target": "/opt/libra/tmp/staging",
+          "before": "sha256:25d5a2dd01c6cf2a1028bd3d4b526e78cc3048c9def1202c71f708bde913652d",
+          "after": "sha256:3bc436908c02612d75168d1311d4504587f1855c3ceb4fc6aa36849ad5eb2f9e"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:a96d8256423289155aa02d842467eeb4fac861386a8c5353b6893688308fa46b"
+        }
+      ]
+    },
+    {
+      "id": "active-approve-windows",
+      "mode": "active",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": true,
+      "expected_outcome": "replaced",
+      "rejection_case": null,
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": true,
+      "expected_exit_code": 0,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [
+        {
+          "kind": "program",
+          "target": "C:/Program Files/Libra/bin/libra.exe",
+          "before": "sha256:d05f384bb978949e8e8f44630ee3f8ff40d2af588da445836e9b612aacd89e33",
+          "after": "sha256:bba4ef9f0fc05d2615a37a2e709c7fd90562a3d985268a95c3627dcc4266e74f"
+        },
+        {
+          "kind": "forward-libra-cmd",
+          "target": "C:/Program Files/Libra/libra.cmd",
+          "before": "sha256:95b71e3a655679f30295cae81cc846fecb4f449722cfcc584804fd395969f733",
+          "after": "sha256:cd08c5ff166cec4d0145738d40b5bfb523f2401bb8dc4a99907990a33f512b8e"
+        },
+        {
+          "kind": "forward-lba-cmd",
+          "target": "C:/Program Files/Libra/lba.cmd",
+          "before": "sha256:ca67ed8bcdf3124b551d8cb1f1fa6f5fcbf95456bcdd07f55a04953de578df66",
+          "after": "sha256:c0c10019ee14ef42e6501e59b48693df1f5920e1381cb730c2e25323e96545e2"
+        },
+        {
+          "kind": "probe-name",
+          "target": "C:/Program Files/Libra/libra.probe",
+          "before": "sha256:7314a3bdef3acbf7d4115769c4a5a61d78907ec586d57279146c18d368e4ba6d",
+          "after": "sha256:769d77e4cb76ff6a7a77d63a295e88375de239a834bb7e4cc0e3ad13c30c46db"
+        },
+        {
+          "kind": "temp-item",
+          "target": "C:/Program Files/Libra/tmp/staging",
+          "before": "sha256:21e2ffc7cfaaad85cec156ec33e00409e4cd418af574da07e6c641468306ac75",
+          "after": "sha256:a85c34316872194ff9e8ada8395ad571756a5af718660b783a58d1df46dd0846"
+        }
+      ],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-length-cap-macos-x86_64",
+      "mode": "manual",
+      "platform": "macos-x86_64",
+      "installer": "install.sh",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "length-cap",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": false,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "/opt/libra/bin/libra.previous",
+          "digest": "sha256:a96d8256423289155aa02d842467eeb4fac861386a8c5353b6893688308fa46b"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-signature-invalid-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "signature-invalid",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-expired-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "expired",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-paused-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "paused",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    },
+    {
+      "id": "manual-reject-unknown-channel-windows",
+      "mode": "manual",
+      "platform": "windows-x86_64",
+      "installer": "install.ps1",
+      "approved": false,
+      "expected_outcome": "rejected",
+      "rejection_case": "unknown-channel",
+      "expected_generations": [
+        "gen-0.30-signed"
+      ],
+      "shell_integration_requested": true,
+      "expected_shell_integration_written": false,
+      "expected_exit_code": 3,
+      "config_store_touched_allowed": false,
+      "windows_forwarding": true,
+      "expected_changes": [],
+      "expected_originals": [
+        {
+          "path": "C:/Program Files/Libra/bin/libra.previous",
+          "digest": "sha256:5c9790308ab9a89e49df090e580eb17a5235190c08fe49fe073f198fcce26ca7"
+        }
+      ]
+    }
+  ],
+  "required_upgrade_mode_reads": [
+    "upgrade.mode",
+    "upgrade.channel"
+  ],
+  "suspended_scripts": [
+    "install-legacy.sh",
+    "install-legacy.ps1"
+  ],
+  "forbidden_env_keys": [
+    "LIBRA_SKIP_SIGNATURE",
+    "LIBRA_TRUST_KEY",
+    "LIBRA_ALLOW_UNSIGNED",
+    "LIBRA_UNSAFE_DOWNGRADE",
+    "LIBRA_MANIFEST_OVERRIDE"
+  ],
+  "required_credentials": [
+    "install-script-policy",
+    "visa-signature-policy"
+  ],
+  "receipt_subjects": {
+    "window": [
+      {
+        "id": "window-A",
+        "phases": [
+          "round-1"
+        ]
+      },
+      {
+        "id": "window-B",
+        "phases": [
+          "round-2"
+        ]
+      }
+    ],
+    "protocol-matrix": [
+      {
+        "id": "gen-0.30-signed",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "gen-0.22.49-native",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "gen-0.31.0-unlisted",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "gen-homebrew",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "gen-source-build",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "install": [
+      {
+        "id": "manual-approve-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-approve-no-shell-integration-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-signature-invalid-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-approve-macos-arm64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-expired-macos-arm64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-approve-macos-x86_64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-approve-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-length-cap-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-approve-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-reject-unknown-channel-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-approve-macos-arm64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-reject-paused-macos-arm64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-refresh-macos-x86_64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "active-approve-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-length-cap-macos-x86_64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-signature-invalid-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-expired-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-paused-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "manual-reject-unknown-channel-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ]
+  },
+  "rejection_applicability_policy": {
+    "applicable_generations": [
+      "gen-0.30-signed",
+      "gen-0.22.49-native"
+    ],
+    "excluded_generations": [
+      {
+        "generation": "gen-0.31.0-unlisted",
+        "reason": "the label never entered stable, so no original-generation install exists to re-verify"
+      },
+      {
+        "generation": "gen-homebrew",
+        "reason": "native-inapplicable: no original-generation native install exists to re-verify"
+      },
+      {
+        "generation": "gen-source-build",
+        "reason": "native-inapplicable: no original-generation native install exists to re-verify"
+      }
+    ],
+    "applicable_reasons": {
+      "install.sh": [
+        "expired",
+        "length-cap",
+        "paused",
+        "signature-invalid",
+        "unknown-channel"
+      ],
+      "install.ps1": [
+        "expired",
+        "length-cap",
+        "paused",
+        "signature-invalid",
+        "unknown-channel"
+      ],
+      "original-generation-verifier": [
+        "expired",
+        "length-cap",
+        "paused",
+        "signature-invalid",
+        "unknown-channel"
+      ]
+    },
+    "excluded_reasons": [],
+    "platform_exclusions": [
+      {
+        "component": "install.sh",
+        "platform": "windows-x86_64",
+        "reason": "install.sh is not an approved installer on windows-x86_64"
+      },
+      {
+        "component": "install.ps1",
+        "platform": "linux-x86_64",
+        "reason": "install.ps1 is not an approved installer on linux-x86_64"
+      },
+      {
+        "component": "install.ps1",
+        "platform": "macos-arm64",
+        "reason": "install.ps1 is not an approved installer on macos-arm64"
+      },
+      {
+        "component": "install.ps1",
+        "platform": "macos-x86_64",
+        "reason": "install.ps1 is not an approved installer on macos-x86_64"
+      }
+    ]
+  }
+}

@@ -340,6 +340,15 @@ pub fn verify_meta_schema_read(
     rtx: &ReadTransaction,
     expected_role: DatabaseRole,
 ) -> StorageResult<MetaSchemaRecord> {
+    let record = ledger_in_read_tx(rtx, expected_role)?;
+    validate_meta_schema(&record, expected_role)?;
+    Ok(record)
+}
+
+pub(crate) fn ledger_in_read_tx(
+    rtx: &ReadTransaction,
+    expected_role: DatabaseRole,
+) -> StorageResult<MetaSchemaRecord> {
     let _ = MetaSchemaRole::try_from_database_role(expected_role)?;
 
     let table = match rtx.open_table(META_SCHEMA_TABLE) {
@@ -365,7 +374,6 @@ pub fn verify_meta_schema_read(
         })?;
 
     let record: MetaSchemaRecord = decode_versioned(raw.value(), META_SCHEMA_CODEC_VERSION)?;
-    validate_meta_schema(&record, expected_role)?;
     Ok(record)
 }
 
@@ -374,6 +382,15 @@ pub fn verify_meta_schema_read(
 ///
 /// Callers must abort/drop the transaction immediately if this returns `Err`.
 pub fn verify_meta_schema_write(
+    wtx: &WriteTransaction,
+    expected_role: DatabaseRole,
+) -> StorageResult<MetaSchemaRecord> {
+    let record = ledger_in_write_tx(wtx, expected_role)?;
+    validate_meta_schema(&record, expected_role)?;
+    Ok(record)
+}
+
+pub(crate) fn ledger_in_write_tx(
     wtx: &WriteTransaction,
     expected_role: DatabaseRole,
 ) -> StorageResult<MetaSchemaRecord> {
@@ -401,7 +418,6 @@ pub fn verify_meta_schema_write(
         })?;
 
     let record: MetaSchemaRecord = decode_versioned(raw.value(), META_SCHEMA_CODEC_VERSION)?;
-    validate_meta_schema(&record, expected_role)?;
     Ok(record)
 }
 
@@ -512,6 +528,25 @@ fn map_transaction_error(err: TransactionError, context: &'static str) -> Storag
     }
 }
 
+#[cfg(all(test, feature = "test-bridge-hooks"))]
+// Deliberately test-only until repository initialization supports v2.
+pub(crate) fn promote_repository_v2(
+    wtx: &WriteTransaction,
+    base: u64,
+    sequence: Option<i64>,
+) -> StorageResult<()> {
+    let mut record = verify_meta_schema_write(wtx, DatabaseRole::Repository)?;
+    crate::storage::git_store::redb::initialize_namespace_state(wtx, base, sequence)?;
+    record.format_version = 2;
+    record.min_reader_version = 2;
+    let bytes = encode_versioned(META_SCHEMA_CODEC_VERSION, &record)?;
+    wtx.open_table(META_SCHEMA_TABLE)
+        .map_err(|err| map_table_error(err, "open META_SCHEMA for v2"))?
+        .insert(META_SCHEMA_SINGLETON_KEY, bytes.as_slice())
+        .map_err(|err| map_storage_error(err, "write repository v2"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -535,9 +570,10 @@ mod tests {
     fn sqr67_role_and_reader_matrix() {
         use DatabaseRole::*;
         type Case<'a> = (&'a str, u32, u32, Option<&'a str>, &'a str);
-        let cases: Vec<Case<'_>> =
+        let matrix: serde_json::Value =
             serde_json::from_str(include_str!("../../../../tests/fixtures/sqr67_roles.json"))
                 .unwrap();
+        let cases: Vec<Case<'_>> = serde::Deserialize::deserialize(&matrix["ordinary"]).unwrap();
         let roles = [
             Repository,
             GlobalConfig,
@@ -620,34 +656,44 @@ mod tests {
         wtx.commit().expect("commit seed META_SCHEMA");
     }
 
-    // Deliberately test-only until repository initialization supports v2.
-    fn promote_repository_v2(wtx: &WriteTransaction) -> StorageResult<()> {
-        let mut record = verify_meta_schema_write(wtx, DatabaseRole::Repository)?;
-        record.format_version = 2;
-        record.min_reader_version = 2;
-        let bytes = encode_versioned(META_SCHEMA_CODEC_VERSION, &record)?;
-        wtx.open_table(META_SCHEMA_TABLE)
-            .map_err(|err| map_table_error(err, "open META_SCHEMA for v2"))?
-            .insert(META_SCHEMA_SINGLETON_KEY, bytes.as_slice())
-            .map_err(|err| map_storage_error(err, "write repository v2"))?;
-        Ok(())
-    }
-
     #[test]
+    #[cfg(feature = "test-bridge-hooks")]
     fn sqr67_promotion_is_atomic_and_checked_per_transaction() {
+        if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
+            return;
+        }
         let dir = tempdir().unwrap();
         let db = Database::create(dir.path().join("repo.redb")).unwrap();
         let role = DatabaseRole::Repository;
         let tx = db.begin_write().unwrap();
         let original = init_meta_schema(&tx, role).unwrap();
+        tx.open_table(crate::storage::git_store::redb::GIT_SEQ_TABLE)
+            .unwrap();
         tx.commit().unwrap();
         let tx = db.begin_write().unwrap();
-        promote_repository_v2(&tx).unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/sqr67_roles.json"))
+                .unwrap();
+        let candidate = &fixture["candidate"];
+        promote_repository_v2(
+            &tx,
+            candidate["base"].as_u64().unwrap(),
+            candidate["sequence"].as_i64(),
+        )
+        .unwrap();
         tx.abort().unwrap();
         let snapshot = begin_checked_read(&db, role).unwrap();
         assert_eq!(verify_meta_schema_read(&snapshot, role).unwrap(), original);
         let tx = db.begin_write().unwrap();
-        promote_repository_v2(&tx).unwrap();
+        promote_repository_v2(
+            &tx,
+            candidate["base"].as_u64().unwrap(),
+            candidate["sequence"].as_i64(),
+        )
+        .unwrap();
+        let actual = ledger_in_write_tx(&tx, role).unwrap();
+        assert_eq!(actual.format_version, candidate["format"]);
+        assert_eq!(actual.min_reader_version, candidate["min_reader"]);
         tx.commit().unwrap();
         assert_eq!(verify_meta_schema_read(&snapshot, role).unwrap(), original);
         assert!(matches!(

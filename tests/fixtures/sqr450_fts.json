@@ -1,0 +1,16 @@
+{
+  "initial": [
+    [1,"one","commit","a","a","oldtitle","oldbody","oldpath"],
+    [2,"one","agent_session","b","b","sharedword","",""],
+    [3,"one","agent_run","c","c","runword","sharedword",""],
+    [4,"two","bridge_operation","d","d","foreignword","sharedword","otherpath"]
+  ],
+  "changes": ["newtitle","newbody","newpath"],
+  "reversed": [
+    [5,"one","agent_session","b","b","batchsession","",""],
+    [6,"one","commit","a","a","batchcommit","batchbody","batchpath"]
+  ],
+  "reuse": [6,"one","commit","alternate","a","reusedword","",""],
+  "page_rows": 70,
+  "large_bytes": 4194305
+}
