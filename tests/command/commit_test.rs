@@ -10500,8 +10500,10 @@ async fn commit_interactive_abort_without_staging() {
         stdin_bytes: &[u8],
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
-        let home = cwd.join(".libra-test-home");
+        let home = crate::command::test_home_dir(cwd);
         let config_home = home.join(".config");
+        let global_db = crate::command::test_global_config_db(cwd);
+        let system_db = crate::command::test_system_config_db(cwd);
         fs::create_dir_all(&config_home).unwrap();
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
         cmd.args(args)
@@ -10510,11 +10512,8 @@ async fn commit_interactive_abort_without_staging() {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
-            .env(
-                "LIBRA_CONFIG_SYSTEM_DB",
-                home.join(".libra/system-config.db"),
-            )
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("LIBRA_TEST", "1");

@@ -8,14 +8,13 @@ fn init_refuses_absent_default_home_storage() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
-    let envs = [
-        ("HOME", home.to_str().unwrap()),
-        ("USERPROFILE", home.to_str().unwrap()),
-    ];
-
     // When init uses its default '.' target, it must refuse before creating it.
-    let output =
-        run_libra_command_with_env(&["init", "--vault", "false", "-b", "main"], &home, &envs);
+    let output = run_libra_command_with_home_and_env(
+        &["init", "--vault", "false", "-b", "main"],
+        &home,
+        &home,
+        &[],
+    );
 
     // Then the user state directory is not converted into repository storage.
     assert!(
@@ -56,14 +55,11 @@ async fn explicit_upgrade_home_does_not_make_global_config_directory_a_repositor
     let state = temp.path().join("state");
 
     // When discovery runs from HOME with the upgrade home overridden.
-    let output = run_libra_command_with_env(
+    let output = run_libra_command_with_home_and_env(
         &["rev-parse", "--git-dir"],
         &home,
-        &[
-            ("HOME", home.to_str().unwrap()),
-            ("USERPROFILE", home.to_str().unwrap()),
-            ("LIBRA_HOME", state.to_str().unwrap()),
-        ],
+        &home,
+        &[("LIBRA_HOME", state.to_str().unwrap())],
     );
 
     // Then the actual global config directory remains reserved too.

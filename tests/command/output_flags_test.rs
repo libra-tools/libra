@@ -15,8 +15,10 @@ use super::{assert_cli_success, configure_identity_via_cli, init_repo_via_cli};
 
 /// Run libra with the given arguments in `cwd`, with an isolated HOME.
 fn run(args: &[&str], cwd: &Path) -> Output {
-    let home = cwd.join(".libra-test-home");
+    let home = crate::command::test_home_dir(cwd);
     let config_home = home.join(".config");
+    let global_db = crate::command::test_global_config_db(cwd);
+    let system_db = crate::command::test_system_config_db(cwd);
     fs::create_dir_all(&config_home).unwrap();
 
     Command::new(env!("CARGO_BIN_EXE_libra"))
@@ -27,6 +29,8 @@ fn run(args: &[&str], cwd: &Path) -> Output {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("LIBRA_TEST", "1")
@@ -41,8 +45,10 @@ fn run_with_env(args: &[&str], cwd: &Path, key: &str, value: &str) -> Output {
 
 /// Run libra with extra env vars.
 fn run_with_envs(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
-    let home = cwd.join(".libra-test-home");
+    let home = crate::command::test_home_dir(cwd);
     let config_home = home.join(".config");
+    let global_db = crate::command::test_global_config_db(cwd);
+    let system_db = crate::command::test_system_config_db(cwd);
     fs::create_dir_all(&config_home).unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
@@ -52,6 +58,8 @@ fn run_with_envs(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Outpu
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("LIBRA_TEST", "1");
@@ -1655,8 +1663,10 @@ fn text_status_unborn_stderr_unchanged() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn run_os_args(args: &[std::ffi::OsString], cwd: &Path) -> Output {
-    let home = cwd.join(".libra-test-home");
+    let home = crate::command::test_home_dir(cwd);
     let config_home = home.join(".config");
+    let global_db = crate::command::test_global_config_db(cwd);
+    let system_db = crate::command::test_system_config_db(cwd);
     fs::create_dir_all(&config_home).expect("create test home");
 
     Command::new(env!("CARGO_BIN_EXE_libra"))
@@ -1667,6 +1677,8 @@ fn run_os_args(args: &[std::ffi::OsString], cwd: &Path) -> Output {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("LIBRA_TEST", "1")
@@ -1952,8 +1964,10 @@ fn cfg15_warning_protected() {
     let temp = tempdir().expect("tempdir");
     init_repo_with_commit_via_cli(temp.path());
 
-    let home = temp.path().join(".libra-test-home");
+    let home = crate::command::test_home_dir(temp.path());
     let config_home = home.join(".config");
+    let global_db = crate::command::test_global_config_db(temp.path());
+    let system_db = crate::command::test_system_config_db(temp.path());
     std::fs::create_dir_all(&config_home).expect("mkdir config");
 
     let ov = format!("auth.token.github={SENTINEL}");
@@ -1974,11 +1988,8 @@ fn cfg15_warning_protected() {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
-            .env(
-                "LIBRA_CONFIG_SYSTEM_DB",
-                home.join(".libra/system-config.db"),
-            )
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LIBRA_TEST", "1")
             // Trigger warning-producing env vars to verify early protected rejection
             // happens before warnings and never leaks the protected value into warnings.
@@ -2007,8 +2018,10 @@ fn cfg15_tracing_protected() {
     let temp = tempdir().expect("tempdir");
     init_repo_with_commit_via_cli(temp.path());
 
-    let home = temp.path().join(".libra-test-home");
+    let home = crate::command::test_home_dir(temp.path());
     let config_home = home.join(".config");
+    let global_db = crate::command::test_global_config_db(temp.path());
+    let system_db = crate::command::test_system_config_db(temp.path());
     std::fs::create_dir_all(&config_home).expect("mkdir config");
     let log_file = temp.path().join("cfg15-trace.log");
 
@@ -2021,11 +2034,8 @@ fn cfg15_tracing_protected() {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
-        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
-        .env(
-            "LIBRA_CONFIG_SYSTEM_DB",
-            home.join(".libra/system-config.db"),
-        )
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LIBRA_TEST", "1")
         .env("LIBRA_LOG", "trace")
         .env("LIBRA_LOG_FILE", &log_file)
@@ -2048,11 +2058,8 @@ fn cfg15_tracing_protected() {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
-        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
-        .env(
-            "LIBRA_CONFIG_SYSTEM_DB",
-            home.join(".libra/system-config.db"),
-        )
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LIBRA_TEST", "1")
         .env("LIBRA_LOG", "trace")
         .output()
