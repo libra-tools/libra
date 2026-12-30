@@ -400,8 +400,8 @@ class CoverageAuditTest(unittest.TestCase):
             workflow.parent.mkdir(parents=True)
             workflow.write_text(mutated, encoding="utf-8")
             stderr = StringIO()
-            with (patch.object(parity, "ROOT", root), patch.object(sys, "argv", [parity.__file__]),
-                  redirect_stderr(stderr), redirect_stdout(StringIO())):
+            with patch.object(parity, "ROOT", root), patch.object(sys, "argv", [parity.__file__]), \
+                 redirect_stderr(stderr), redirect_stdout(StringIO()):
                 exit_code = parity.main()
         self.assertEqual(exit_code, 1, stderr.getvalue())
         self.assertIn(diagnostic, stderr.getvalue())
