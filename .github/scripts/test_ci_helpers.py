@@ -170,8 +170,13 @@ class CargoTargetTest(RunnerTest):
         run_script.write_text(dedent('''
             trap 'wait "$slow" || true; exit 130' INT
             trap 'wait "$slow" || true; exit 143' TERM
-            STEP_SHELL_PID=$$ env --default-signal=INT bash -c \
-              'printf "%s %s\n" "$STEP_SHELL_PID" "$$" > "$STEP_PIDS"; exec "$REAL_SLEEP" 30' &
+            STEP_SHELL_PID=$$ "$TEST_PYTHON" -c '
+import os, signal
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+with open(os.environ["STEP_PIDS"], "w", encoding="utf-8") as handle:
+    handle.write("{} {}\\n".format(os.environ["STEP_SHELL_PID"], os.getpid()))
+os.execv(os.environ["REAL_SLEEP"], [os.environ["REAL_SLEEP"], "30"])
+' &
             slow=$!
             wait "$slow"
         '''), encoding="utf-8")
@@ -183,7 +188,7 @@ class CargoTargetTest(RunnerTest):
             with self.subTest(signal=sig):
                 pid_files = [self.root / f"{name}-{sig.name}.pids" for name in ("step", "sampler")]
                 env = dict(self.env, CARGO_TARGET_DIR=str(self.cache / "p" / "sg" / "base"), REAL_SLEEP=real_sleep,
-                           STEP_PIDS=str(pid_files[0]), SAMPLER_PIDS=str(pid_files[1]))
+                           TEST_PYTHON=sys.executable, STEP_PIDS=str(pid_files[0]), SAMPLER_PIDS=str(pid_files[1]))
                 process = subprocess.Popen([str(SCRIPTS / "setup-cargo-target-dir.sh"), "sample", str(run_script)],
                                            cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                            text=True)
