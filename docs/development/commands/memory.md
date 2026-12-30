@@ -47,11 +47,15 @@
   development-history 投影，无 Git 类比（`COMPATIBILITY.md` 仅登记这一张表）。
   所有子命令归类 `ReadOnly`，绝不写 `operation` 行。
 - 退出码：0 成功；128 `LBR-MEMORY-001`（陈旧 fail-closed）、`LBR-MEMORY-002`
-  （Episode 不存在）、`LBR-MEMORY-004`（FTS5 不可用）；129 usage
+  （Episode 不存在）、`LBR-MEMORY-004`（FTS5 搜索不可用）、
+  `LBR-REPO-002`（已有 FTS5 索引维护失败）；129 usage
   （`LBR-CLI-002`、`LBR-MEMORY-003` 查询非法或超限）。非仓库报 `LBR-REPO-001`。
 - 稳定错误码契约（ADR-DM-10 / ADR-DM-06）：陈旧投影永不作答，除非显式
-  `--allow-stale`；FTS5 能力缺失只让 `search` 返回 `LBR-MEMORY-004`，其余子命
-  令照常运行。
+  `--allow-stale`；FTS5 不可用时，`search` 返回 `LBR-MEMORY-004`，`status`、`list`、`show` 和 `recall` 仍可用。
+  普通投影写入不会创建 FTS 索引。若索引原本不存在，`libra memory rebuild` 后也可能仍不存在。
+- 投影写入或 `libra memory rebuild` 期间，若维护已有的 SQLite FTS5 索引失败，
+  写入事务会回滚并返回 `LBR-REPO-002`。请暂停投影写入和迁移，保留原始数据库和日志，
+  使用支持 FTS5 的 SQLite 构建验证数据库副本后再重试。切勿删除索引。
 
 ## 设计方案
 
@@ -80,6 +84,7 @@
 | `LBR-MEMORY-002` | `repo` | `show` 传入不存在的 `episode_id` | GC-DM-01 / ADR-DM-01（exit 128） |
 | `LBR-MEMORY-003` | `cli` | `search` 查询为空、含 NUL、或超出 4 KiB / 每词 256 B / 32 词上限 | DM-08 查询边界（exit 129） |
 | `LBR-MEMORY-004` | `repo` | SQLite FTS5 虚表能力不可用（含注入失败或 Redb 后端） | ADR-DM-06 优雅降级（exit 128，仅影响 `search`） |
+| `LBR-REPO-002` | `repo` | 已有 SQLite FTS5 索引维护失败 | 写入事务回滚（exit 128），保留索引 |
 
 ### 核心模块（`crates/libra-ai/src/memory/`）
 

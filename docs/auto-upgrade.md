@@ -27,7 +27,7 @@ so it can never break or change the outcome of your normal commands.
 ## Enabling it
 
 ```bash
-# Only for official script installs (curl … | sh). One of: auto | manual | off.
+# Only for official script installs. One of: auto | manual | off.
 libra config set --global upgrade.mode auto
 libra config get --global upgrade.mode        # -> auto
 libra config unset --global upgrade.mode      # resets to off, keeps the file
@@ -171,10 +171,31 @@ When switching channels with `--channel <stable|beta>`:
   because SQLite-only `stable` binaries do not open Redb repositories directly.
 
 Since v0.22.10 the install script writes the official-install marker itself
-on every verified install, so a fresh `curl … | sh` install is immediately
-upgrade-manageable. Installs made with older script versions carry no
-marker yet: run the install script once more and `libra upgrade` works from
-then on.
+on every verified install, so a fresh signed install is immediately
+upgrade-manageable. Older installs may lack this marker.
+
+## Read-only recovery
+
+For manual `libra upgrade`, a missing or invalid official marker, a build without a release trust root,
+or an unsupported platform prevents self-upgrade before any network request.
+`--check` reports `not_official_install` or `unsupported_platform` (exit 0).
+An install request fails with `LBR-UNSUPPORTED-001` (exit 128).
+
+Keep the current binary, its installation directory, all configuration stores,
+state files and repositories unchanged. Confirm the original installation source,
+then ask a trusted Libra support channel for a separately approved version change
+or recovery. No install command is published for this state.
+
+If `{LIBRA_HOME}/upgrade/settings.json` is unreadable or corrupt
+(`LBR-UPGRADE-001`), keep the file and current installation unchanged. Confirm
+the original installation and settings sources, then ask a trusted Libra support
+channel for a separately approved recovery. No install command is published for
+this error. Do not rewrite, regenerate, or delete the file to clear it.
+
+If the binary was installed but the channel could not be recorded
+(`LBR-IO-002`), preserve the installed binary and current settings file.
+Confirm both sources and seek separately approved recovery through the same
+trusted support channel.
 
 ## Turning it off
 

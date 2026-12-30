@@ -20,12 +20,24 @@ release manifest，并在用户确认或传入 `--yes` 后，以可回滚的安�
   `command::upgrade::execute_safe`，无需仓库 preflight。
 - `command::upgrade::UpgradeArgs` 仅承载确认策略；签名 manifest 的获取、平台
   选择、反回滚状态、安装标记和安装事务由 `internal::upgrade/` 统一负责。
-- 每次手工检查先验证 manifest 并持久化其反回滚 floors。确认安装前会再次获取和
+- 通过安装来源和平台检查后，手工检查先验证 manifest 并持久化其反回滚 floors。确认安装前会再次获取和
   验证 manifest；控制面变化、暂停或撤销都会拒绝继续使用旧计划。
 - 安装事务受 `internal::upgrade::lock::UpgradeLock` 保护，下载内容同时验证 size
   和 sha256，并运行新二进制的 probe；事务或 probe 失败时恢复旧二进制。
 - 仅安装脚本写入了官方 install marker 的二进制可自升级。源代码构建、改名副本和
   不受支持的平台会给出可操作的拒绝结果。
+
+## 只读恢复指引
+
+官方安装标记缺失或无效、构建缺少发布信任根或平台不受支持时，命令在联网前停止。
+`--check` 报告 `not_official_install` 或 `unsupported_platform`（退出码 0），
+安装请求则返回 `LBR-UNSUPPORTED-001`（退出码 128）。
+
+请原样保留当前二进制文件、安装目录、所有配置库、状态文件和仓库。核实最初的安装来源后，联系可信的 Libra 支持渠道，单独申请批准版本变更或恢复操作。此状态下不提供安装命令。
+
+若 `{LIBRA_HOME}/upgrade/settings.json` 不可读或已损坏（`LBR-UPGRADE-001`），请保留原文件和当前安装，核实原始安装来源和设置来源，并联系可信的 Libra 支持渠道，单独申请批准恢复操作。此错误不提供安装命令。切勿为清除错误而改写、重新生成或删除该文件。
+
+若二进制文件已安装但通道未能写入（`LBR-IO-002`），请保留已安装的二进制文件和现有设置文件，核实两者来源，并通过可信的 Libra 支持渠道单独申请批准恢复操作。
 
 ## 当前状态
 

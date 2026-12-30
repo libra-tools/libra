@@ -5,6 +5,12 @@
 `libra config` 的目标是读取和修改 Libra 配置，覆盖 worktree/local/global/system 作用域、多值项、section、类型化输出和机器可读格式。实现需要尊重 SQLite/Vault 存储边界，避免把配置安全性降级为可任意文本编辑，并把 Git 文本配置中的编辑、includeIf 等差异列为兼容缺口（`-z`/`--null` 输出已实现）。
 
 
+## 配置错误的只读处理
+
+必需的 Global/System 配置库含未来版本的 schema 或不支持的迁移 receipt 时，返回 `LBR-CONFIG-001`。保留 `install_command` 字段，仅输出只读指引。请原样保留当前二进制文件、安装目录、所有配置库、状态文件和仓库。核实最初的安装来源后，联系可信的 Libra 支持渠道，单独申请批准版本变更或恢复操作。此状态下不提供安装命令。禁止手工修改 SQLite receipt。
+
+若 `{LIBRA_HOME}/upgrade/settings.json` 不可读或已损坏（`LBR-UPGRADE-001`），请保留原文件和当前安装，核实原始安装来源和设置来源，并联系可信的 Libra 支持渠道，单独申请批准恢复操作。此错误不提供安装命令。切勿为清除错误而改写、重新生成或删除该文件。
+
 ## `core.objectformat` 本地写禁门（B3-11）
 
 本地 scope 的 `config` 变更动词不得再改写 `core.objectformat`（ADR-B3-01）：`set`、裸 positional、`--add`、`--unset`、`--unset-all`、`--remove-section core`、涉及 `core` 的 `--rename-section`，以及导入内容含该键（变量名大小写不敏感）的 `import`，一律 `LBR-CLI-002` 拒绝；`import` 为原子拒绝。算法仅能在 `init`/`reinit` 时选定。global/system 上的同名键不被仓库命令消费，本门不改其行为。拦截层在 `src/command/config.rs`（`ScopedConfig` + section/import 路径），**不**在 `ConfigKv`（避免阻断 init）。
