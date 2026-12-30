@@ -1,0 +1,495 @@
+"""Exercise the base.yml helpers with isolated runner fixtures."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+from textwrap import dedent
+import unittest
+from unittest.mock import patch
+
+import audit_ci_coverage_parity as parity
+
+SCRIPTS = Path(__file__).resolve().parent
+THREAD_KEYS = ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RUST_TEST_THREADS")
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="ci-helper-test-", dir=parity.ROOT)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.github_env = self.root / "github.env"
+        self.env = {"PATH": os.environ["PATH"], "GITHUB_ENV": str(self.github_env)}
+
+    def stub(self, name, body):
+        path = self.root / name
+        path.write_text("#!/usr/bin/env bash\nset -eu\n" + dedent(body), encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def run_helper(self, script, *args, **overrides):
+        env = self.env | overrides
+        self.github_env.write_text("", encoding="utf-8")
+        result = subprocess.run([str(SCRIPTS / script), *args], cwd=self.root, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        exported = dict(line.split("=", 1) for line in self.github_env.read_text().splitlines())
+        return exported, result.stdout
+
+
+class CargoTargetTest(RunnerTest):
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.root / "libra" / "libra"
+        (self.workspace / "src").mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs", "src/cli.rs"):
+            (self.workspace / name).touch()
+        self.runner_temp = self.root / "runner temp"
+        self.runner_temp.mkdir()
+        self.cache = self.workspace.parent / ".lct"
+        self.target = self.cache / "p" / "sqlite"
+        self.ephemeral = self.runner_temp / "libra-ephemeral-target-sqlite"
+        self.env.update(
+            GITHUB_WORKSPACE=str(self.workspace), RUNNER_TEMP=str(self.runner_temp),
+            GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", LIBRA_IS_FORK_PR="false",
+            LIBRA_CI_CYGPATH_CMD="no-cygpath-for-tests",
+            LIBRA_CI_DF_CMD=self.stub("df", '''
+                [[ $1 == -Pk && $2 == -- ]]
+                echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+                echo "mock 50000000 10000 ${MOCK_FREE_KIB:-30000000} 1% /"
+            '''),
+            PATH=f"{self.root}{os.pathsep}{self.env['PATH']}",
+        )
+        self.stub("rustc", '''
+            [[ $# == 1 && $1 == -Vv ]]
+            printf 'rustc 1.99.0\ncommit-hash: %s\nhost: test-host\n' "${MOCK_RUSTC_HASH:-original}"
+        ''')
+
+    def cache_helper(self, phase="prepare", lane="sqlite", **env):
+        exported, output = self.run_helper("setup-cargo-target-dir.sh", phase, lane, **env)
+        self.assertEqual(exported["CARGO_INCREMENTAL"], "0")
+        self.assertRegex(output, rf"cargo_target_cache runner=\S+ trust=\S+ lane={lane} "
+                                 r"cache_hit=\w+ lane_mib=\d+ cache_root_mib=\d+ disk_free_gib=\S+")
+        return exported, output
+
+    def test_protected_push_and_dispatch(self):
+        for event in ("push", "workflow_dispatch"):
+            for branch in ("main", "release/0.31"):
+                with self.subTest(event=event, branch=branch):
+                    exported, output = self.cache_helper(GITHUB_EVENT_NAME=event,
+                                                         GITHUB_REF=f"refs/heads/{branch}")
+                    self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.target))
+                    self.assertIn("trust=p ", output)
+
+    def test_internal_pr_and_feature_dispatch(self):
+        for event, ref in (("pull_request", "refs/pull/23/merge"), ("pull_request", ""),
+                           ("workflow_dispatch", "refs/heads/feat/x")):
+            with self.subTest(event=event, ref=ref):
+                exported, output = self.cache_helper(GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.cache / "i" / "sqlite"))
+                self.assertIn("trust=i ", output)
+                self.assertFalse((self.cache / "p").exists())
+
+    def test_untrusted_or_missing_context_uses_ephemeral_and_cleans_up(self):
+        cases = (
+            ("pull_request", "refs/pull/23/merge", "true", False),
+            ("pull_request_target", "refs/heads/main", "false", True),
+            ("push", "refs/heads/feature", "false", True),
+            ("workflow_dispatch", "refs/tags/v1", "false", True),
+            ("workflow_dispatch", "", "false", True),
+            ("pull_request", "refs/pull/23/merge", "", True),
+            ("", "refs/heads/main", "false", True),
+        )
+        for event, ref, fork, warn in cases:
+            with self.subTest(event=event, ref=ref, fork=fork):
+                env = dict(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, LIBRA_IS_FORK_PR=fork)
+                exported, output = self.cache_helper(**env)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.ephemeral))
+                self.assertEqual("::warning::" in output, warn)
+                self.assertFalse(self.cache.exists())
+                (self.ephemeral / "artifact").touch()
+                self.cache_helper("post", **env, LIBRA_CI_EPHEMERAL_LANE=exported["LIBRA_CI_EPHEMERAL_LANE"])
+                self.assertFalse(self.ephemeral.exists())
+
+    def test_ephemeral_prepare_discards_leftovers_from_an_interrupted_job(self):
+        self.ephemeral.mkdir()
+        leftover = self.ephemeral / "leftover"
+        leftover.touch()
+        exported, _ = self.cache_helper(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/23/merge",
+                                        LIBRA_IS_FORK_PR="true")
+        self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.ephemeral))
+        self.assertFalse(leftover.exists())
+
+    def test_full_rustc_fingerprint_drift_wipes_lane(self):
+        self.cache_helper()
+        artifact = self.target / "artifact"
+        artifact.touch()
+        _, hit = self.cache_helper()
+        self.assertIn("cache_hit=true", hit)
+        self.assertTrue(artifact.exists())
+        _, miss = self.cache_helper(MOCK_RUSTC_HASH="new-toolchain")
+        self.assertIn("cache_hit=false", miss)
+        self.assertFalse(artifact.exists())
+        self.assertEqual((self.target / ".rustc-vv").read_text(),
+                         "rustc 1.99.0\ncommit-hash: new-toolchain\nhost: test-host\n")
+
+    def test_future_mtime_boundary_and_wipe(self):
+        now = int((self.workspace / "Cargo.toml").stat().st_mtime)
+        self.cache_helper(LIBRA_CI_NOW_EPOCH=str(now))
+        artifact = self.target / "artifact"
+        artifact.touch()
+        source = self.workspace / "src/cli.rs"
+        os.utime(source, (now + 60, now + 60))
+        self.cache_helper(LIBRA_CI_NOW_EPOCH=str(now))
+        self.assertTrue(artifact.exists())
+        os.utime(source, (now + 61, now + 61))
+        _, output = self.cache_helper(LIBRA_CI_NOW_EPOCH=str(now))
+        self.assertIn("::warning::src/cli.rs has a future mtime", output)
+        self.assertFalse(artifact.exists())
+
+    def test_lru_prepare_and_post_check(self):
+        self.cache_helper()
+        oldest = self.cache / "p" / "redb"
+        newest = self.cache / "i" / "clippy"
+        for path, mtime in ((oldest, 100), (newest, 200)):
+            path.mkdir(parents=True)
+            marker = path / ".last-used"
+            marker.touch()
+            os.utime(marker, (mtime, mtime))
+        du = self.stub("du", '''
+            [[ $1 == -sk && $2 == -- ]]
+            size=0
+            if [[ $3 == */.lct ]]; then
+                [[ ! -d $3/p/redb ]] || ((size += 700000))
+                [[ ! -d $3/i/clippy ]] || ((size += 700000))
+                [[ ! -f $3/p/sqlite/artifact ]] || ((size += 2000000))
+            elif [[ -f $3/artifact ]]; then
+                size=2000000
+            fi
+            printf '%s\t%s\n' "$size" "$3"
+        ''')
+        args = dict(LIBRA_CI_DU_CMD=du, LIBRA_CI_CACHE_MAX_GIB="1")
+        _, output = self.cache_helper(**args)
+        self.assertIn("Evicting Cargo target lane p/redb", output)
+        self.assertFalse(oldest.exists())
+        self.assertTrue(newest.exists())
+        artifact = self.target / "artifact"
+        artifact.touch()
+        _, output = self.cache_helper("post", **args)
+        self.assertIn("Evicting Cargo target lane i/clippy", output)
+        self.assertIn("cache_root_mib=0", output)
+        self.assertFalse(newest.exists())
+        self.assertFalse(artifact.exists())
+        self.assertTrue(self.target.is_dir())
+
+    def test_insufficient_free_space_after_eviction_uses_ephemeral(self):
+        self.cache_helper()
+        artifact = self.target / "artifact"
+        artifact.touch()
+        exported, output = self.cache_helper(MOCK_FREE_KIB="1000")
+        self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.ephemeral))
+        self.assertIn("remains over budget", output)
+        self.assertFalse(artifact.exists())
+        self.cache_helper("post", LIBRA_CI_EPHEMERAL_LANE=exported["LIBRA_CI_EPHEMERAL_LANE"])
+        self.assertFalse(self.ephemeral.exists())
+
+    def test_symlink_escape_at_cache_root_domain_or_lane_is_rejected(self):
+        outside = self.workspace / "outside"
+        outside.mkdir()
+        marker = outside / "keep"
+        marker.touch()
+        for path in (self.cache, self.cache / "p", self.target):
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(outside, target_is_directory=True)
+                exported, output = self.cache_helper()
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.ephemeral))
+                self.assertIn("Unsafe persistent Cargo target path", output)
+                self.assertEqual(list(outside.iterdir()), [marker])
+                path.unlink()
+                self.cache_helper("post", LIBRA_CI_EPHEMERAL_LANE=exported["LIBRA_CI_EPHEMERAL_LANE"])
+
+    def test_eviction_skips_symlink_candidates(self):
+        self.cache_helper()
+        outside = self.workspace / "outside"
+        outside.mkdir()
+        marker = outside / "keep"
+        marker.touch()
+        linked = self.target.parent / "redb"
+        linked.symlink_to(outside, target_is_directory=True)
+        remaining_lane = self.target.parent / "clippy"
+        remaining_lane.mkdir()
+        _, output = self.cache_helper("post", MOCK_FREE_KIB="1000")
+        self.assertIn("Evicting Cargo target lane p/clippy", output)
+        self.assertFalse(remaining_lane.exists())
+        self.assertTrue(linked.is_symlink())
+        self.assertTrue(marker.exists())
+
+    def test_df_and_du_fail_closed_without_eviction(self):
+        self.cache_helper()
+        current = self.target / "artifact"
+        current.touch()
+        sibling = self.cache / "p" / "redb"
+        sibling.mkdir()
+        for tool in ("DF", "DU"):
+            for phase in ("prepare", "post"):
+                with self.subTest(tool=tool, phase=phase):
+                    exported, output = self.cache_helper(phase, **{f"LIBRA_CI_{tool}_CMD": "false",
+                                                                  "LIBRA_CI_CACHE_MAX_GIB": "0"})
+                    self.assertEqual(exported["CARGO_TARGET_DIR"], str(self.ephemeral))
+                    self.assertIn("skipping eviction", output)
+                    self.assertTrue(current.exists())
+                    self.assertTrue(sibling.exists())
+                    if phase == "prepare":
+                        leftover = self.ephemeral / "keep"
+                        leftover.touch()
+                        fallback, _ = self.cache_helper(**{f"LIBRA_CI_{tool}_CMD": "false"})
+                        target = Path(fallback["CARGO_TARGET_DIR"])
+                        self.assertEqual(target.parent, self.ephemeral)
+                        self.assertEqual(list(target.iterdir()), [])
+                        self.assertTrue(leftover.exists())
+                        self.cache_helper("post", LIBRA_CI_EPHEMERAL_LANE=fallback["LIBRA_CI_EPHEMERAL_LANE"])
+
+    def test_cygpath_converts_workspace_before_deriving_short_target_path(self):
+        cygpath = self.stub("cygpath", r'''
+            [[ $# == 2 ]]
+            case "$1" in
+                -u) [[ $2 == "$GITHUB_WORKSPACE" ]]; printf '%s\n' "$MOCK_POSIX_WORKSPACE" ;;
+                -m) [[ $2 == "${MOCK_POSIX_WORKSPACE%/*}/.lct/p/wc" ]];
+                    printf '%s\n' "$MOCK_MIXED_TARGET" ;;
+                *) exit 2 ;;
+            esac
+        ''')
+        for native, mixed in ((r"D:\a\libra\libra", "D:/a/libra/.lct/p/wc"),
+                              (r"D:\agent work\libra\libra", "D:/agent work/libra/.lct/p/wc")):
+            with self.subTest(workspace=native):
+                exported, _ = self.cache_helper(lane="wc", GITHUB_WORKSPACE=native,
+                                                LIBRA_CI_CYGPATH_CMD=cygpath,
+                                                MOCK_POSIX_WORKSPACE=str(self.workspace),
+                                                MOCK_MIXED_TARGET=mixed)
+                self.assertEqual(exported["CARGO_TARGET_DIR"], mixed)
+                self.assertTrue((self.cache / "p" / "wc" / ".rustc-vv").is_file())
+
+
+class ConcurrencyTest(RunnerTest):
+    def setUp(self):
+        super().setUp()
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.env.update(zip(THREAD_KEYS, ("12", "10", "9")))
+        self.env.update(
+            TOKIO_WORKER_THREADS="3", RAYON_NUM_THREADS="5",
+            LIBRA_CI_PROC_ROOT=str(self.proc), LIBRA_CI_CGROUP_CPU_MAX="",
+            LIBRA_CI_CGROUP_V1_DIR="", LIBRA_CI_GETCONF_CMD="false",
+            LIBRA_CI_NPROC_CMD=self.stub("nproc", 'echo "${MOCK_CPUS:-24}"\n'),
+        )
+
+    def workers(self, count):
+        for pid in range(700001, 700001 + count):
+            entry = self.proc / str(pid)
+            entry.mkdir()
+            (entry / "cmdline").write_bytes(b"/opt/runner/bin/Runner.Worker\0spawnclient\0")
+        unrelated = self.proc / "700100"
+        unrelated.mkdir()
+        (unrelated / "cmdline").write_bytes(b"/bin/bash\0echo Runner.Worker\0")
+
+    def assert_limits(self, expected, **env):
+        exported, output = self.run_helper("tune-runner-concurrency.sh", **env)
+        # Exporting only these keys leaves the workflow's Tokio and Rayon env intact.
+        self.assertEqual(exported, dict(zip(THREAD_KEYS, map(str, expected))))
+        return output
+
+    def test_static_slots_override_proc(self):
+        self.workers(1)
+        output = self.assert_limits((6, 6, 6), LIBRA_RUNNER_SLOTS="4")
+        self.assertIn("active_workers=4 source=static", output)
+
+    def test_cgroup_v2_caps_cpu_count(self):
+        cpu_max = self.root / "cpu.max"
+        cpu_max.write_text("800000 100000\n")
+        output = self.assert_limits((2, 4, 4), LIBRA_RUNNER_SLOTS="4", LIBRA_CI_CGROUP_CPU_MAX=str(cpu_max))
+        self.assertIn("effective_cpus=8", output)
+
+    def test_cgroup_v1_caps_cpu_count_and_getconf_is_used(self):
+        (self.root / "cpu.cfs_quota_us").write_text("1200000\n")
+        (self.root / "cpu.cfs_period_us").write_text("100000\n")
+        getconf = self.stub("getconf", '[[ $1 == _NPROCESSORS_ONLN ]]; echo 32\n')
+        output = self.assert_limits((3, 4, 4), LIBRA_RUNNER_SLOTS="4", LIBRA_CI_CGROUP_V1_DIR=str(self.root),
+                                    LIBRA_CI_NPROC_CMD="false", LIBRA_CI_GETCONF_CMD=getconf)
+        self.assertIn("effective_cpus=12", output)
+
+    def test_unreadable_cgroup_does_not_override_cpu_count(self):
+        cpu_max = self.root / "cpu.max"
+        if os.geteuid() == 0:
+            cpu_max.symlink_to(self.root / "unavailable-quota")
+        else:
+            cpu_max.write_text("100000 100000\n")
+            cpu_max.chmod(0o000)
+        output = self.assert_limits((6, 6, 6), LIBRA_RUNNER_SLOTS="4", LIBRA_CI_CGROUP_CPU_MAX=str(cpu_max),
+                                    LIBRA_CI_CGROUP_V1_DIR=str(self.root / "unavailable-cgroup"))
+        self.assertIn("effective_cpus=24", output)
+
+    def test_one_worker_keeps_configured_values(self):
+        self.workers(1)
+        output = self.assert_limits((12, 10, 9), MOCK_CPUS="6")
+        self.assertIn("active_workers=1 source=proc", output)
+
+    def test_four_workers_throttle_compilation_and_tests(self):
+        self.workers(4)
+        output = self.assert_limits((4, 4, 4), MOCK_CPUS="19")
+        self.assertIn("active_workers=4 source=proc", output)
+
+    def test_no_effective_cpu_count_caps_configured_values_without_raising_them(self):
+        for detector in ("false", self.stub("invalid-cpu-count", "echo -1\n")):
+            with self.subTest(detector=detector):
+                env = dict(LIBRA_CI_NPROC_CMD=detector, LIBRA_CI_GETCONF_CMD=detector, LIBRA_RUNNER_SLOTS="1")
+                output = self.assert_limits((2, 4, 4), **env)
+                self.assertIn("::warning::Cannot determine effective CPUs", output)
+                self.assert_limits((1, 3, 2), **env, CARGO_BUILD_JOBS="1",
+                                   NEXTEST_TEST_THREADS="3", RUST_TEST_THREADS="2")
+
+    def test_missing_and_invalid_configuration_defaults_to_eight(self):
+        for key in THREAD_KEYS:
+            del self.env[key]
+        for value in (None, "", "invalid", "0", "-4"):
+            with self.subTest(value=value):
+                env = {} if value is None else dict.fromkeys(THREAD_KEYS, value)
+                output = self.assert_limits((8, 8, 8), LIBRA_RUNNER_SLOTS="1", **env)
+                for key in THREAD_KEYS:
+                    self.assertIn(f"::warning::{key} is missing or invalid; using 8", output)
+
+    def test_unavailable_proc_throttles_only_build_jobs(self):
+        if os.geteuid() == 0:
+            proc_root = self.root / "unavailable-proc"
+        else:
+            proc_root = self.proc
+            self.addCleanup(proc_root.chmod, 0o700)
+            proc_root.chmod(0o000)
+        for cpus, jobs in (("18", 9), ("1", 2)):
+            with self.subTest(cpus=cpus):
+                output = self.assert_limits((jobs, 10, 9), MOCK_CPUS=cpus,
+                                            LIBRA_CI_PROC_ROOT=str(proc_root))
+                self.assertIn("::warning::Cannot determine active Runner.Worker processes", output)
+
+
+class CoverageAuditTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (parity.ROOT / parity.WORKFLOW).read_text(encoding="utf-8")
+
+    def test_accepts_current_workflow(self):
+        self.assertEqual(parity.audit(self.text), [])
+
+    def assert_default_audit_rejects_step_mutation(self, step_name, original, replacement, diagnostic):
+        marker = f"      - name: {step_name}\n"
+        before, found, after = self.text.partition(marker)
+        self.assertEqual(found, marker)
+        step, next_step, rest = after.partition("\n      - name: ")
+        self.assertIn(original, step)
+        mutated = before + marker + step.replace(original, replacement, 1) + next_step + rest
+
+        with tempfile.TemporaryDirectory(prefix="ci-helper-test-", dir=parity.ROOT) as scratch:
+            root = Path(scratch)
+            workflow = root / parity.WORKFLOW
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text(mutated, encoding="utf-8")
+            stderr = StringIO()
+            with (patch.object(parity, "ROOT", root), patch.object(sys, "argv", [parity.__file__]),
+                  redirect_stderr(stderr), redirect_stdout(StringIO())):
+                exit_code = parity.main()
+        self.assertEqual(exit_code, 1, stderr.getvalue())
+        self.assertIn(diagnostic, stderr.getvalue())
+
+    def test_default_audit_rejects_missing_umask(self):
+        for step in ("Run tests (L1 + L2 + L3, partition 1/6)", "Run default-feature storage backend tests",
+                     "Run dual-feature storage and migration gates"):
+            with self.subTest(step=step):
+                self.assert_default_audit_rejects_step_mutation(step, "          umask 0022\n", "", "umask 0022")
+
+    def test_default_audit_rejects_missing_isolated_home_and_secrets(self):
+        for step in ("Run tests (L1 + L2 + L3, partition 1/6)", "Run default-feature storage backend tests"):
+            for variable in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "LIBRA_TEST_GITHUB_TOKEN",
+                             "LIBRA_TEST_GITHUB_NAMESPACE", "LIBRA_D1_ACCOUNT_ID", "LIBRA_D1_API_TOKEN",
+                             "LIBRA_D1_DATABASE_ID", "LIBRA_STORAGE_ENDPOINT", "LIBRA_STORAGE_BUCKET",
+                             "LIBRA_STORAGE_ACCESS_KEY", "LIBRA_STORAGE_SECRET_KEY"):
+                with self.subTest(step=step, variable=variable):
+                    prefix = f"          {variable}: "
+                    anchor = self.text.index(f"      - name: {step}\n")
+                    line = next(line for line in self.text[anchor:].splitlines() if line.startswith(prefix))
+                    self.assert_default_audit_rejects_step_mutation(step, line + "\n", "", variable)
+
+    def test_default_audit_rejects_libra_test_outside_upgrade(self):
+        for step, anchor, replacement in (
+            ("Run OTLP telemetry wire test (--features storage-sqlite,otlp)", "        env:\n",
+             '        env:\n          LIBRA_TEST: "1"\n'),
+            ("Prepare temporary gate targets", "        run: |\n",
+             '        env:\n          LIBRA_TEST: "1"\n        run: |\n'),
+        ):
+            with self.subTest(step=step):
+                self.assert_default_audit_rejects_step_mutation(step, anchor, replacement, "LIBRA_TEST=1")
+
+    def test_rejects_removed_or_weakened_coverage(self):
+        recipes = parity.list_recipes(parity.workflow.jobs(self.text))
+        for recipe in recipes:
+            if "--partition" in recipe.argv or recipe.argv[1:3] == ("nextest", "run") and recipe.job == "compat-redb-gates":
+                with self.subTest(recipe=recipe.argv):
+                    command = shlex.join(recipe.argv)
+                    self.assertIn(command, self.text)
+                    replacement = command.replace("--no-tests=fail ", "") if "--no-tests=fail" in recipe.argv else "true"
+                    self.assertTrue(parity.audit(self.text.replace(command, replacement, 1)))
+        for old, new in (
+            ("storage-sqlite,otlp --test", "storage-sqlite --test"),
+            ('LIBRA_TEST: "1"', 'LIBRA_TEST: "0"'),
+            ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
+            ("      - windows-clippy\n", ""),
+            ("    if: always()\n    needs:", "    needs:"),
+            ("        env:\n          CI_JOB_RESULTS:", "        continue-on-error: true\n        env:\n          CI_JOB_RESULTS:"),
+        ):
+            with self.subTest(mutation=old):
+                self.assertIn(old, self.text)
+                self.assertTrue(parity.audit(self.text.replace(old, new, 1)))
+
+    def test_dynamic_nextest_listing_keeps_partition_and_filter_matches(self):
+        argv = tuple(shlex.split("cargo nextest run --no-tests=fail --lib -E 'test(/^storage::/)' "
+                                 "--partition count:2/6 --no-fail-fast --retries 2"))
+        cases = {"storage::one": {"filter-match": {"status": "matches"}},
+                 "storage::two": {"filter-match": {"status": "mismatch", "reason": "partition"}}}
+        listing = json.dumps({"rust-suites": {"libra": {"testcases": cases}}})
+        with patch.object(parity, "run_list", return_value=listing) as run:
+            ids = parity.test_ids(parity.Recipe("test", argv, {}, False), Path("new"), Path("target"))
+        command, tree, env = run.call_args.args
+        self.assertEqual(command, ["cargo", "nextest", "list", "--no-pager", "--message-format", "json",
+                                   "--lib", "-E", "test(/^storage::/)", "--partition", "count:2/6"])
+        self.assertEqual(env["PAGER"], "cat")
+        self.assertEqual(tree, Path("new"))
+        self.assertEqual(ids, {("libra", "storage::one")})
+
+    def test_dynamic_cargo_listing_keeps_doctests_and_disambiguates_upgrade_targets(self):
+        for recipe_argv, expected in (
+            ("cargo test --no-default-features --features storage-sqlite --doc", {"doctest"}),
+            ("cargo test --no-default-features --features storage-sqlite,test-upgrade --test upgrade_auto_test "
+             "--test upgrade_publish_contract_test -- --test-threads=1", {"upgrade_auto_test", "upgrade_publish_contract_test"}),
+        ):
+            with self.subTest(recipe=recipe_argv):
+                argv = tuple(shlex.split(recipe_argv))
+                recipe_env = {"LIBRA_TEST": "1"} if "--test" in argv else {}
+                with patch.object(parity, "run_list", side_effect=lambda command, *_: (
+                    "ignored: test\n" if "--ignored" in command else "ignored: test\nshared: test\n"
+                )) as run:
+                    ids = parity.test_ids(parity.Recipe("test", argv, recipe_env, False), Path("new"), Path("target"))
+                for call in run.call_args_list:
+                    command, _, env = call.args
+                    self.assertIn("--list", command)
+                    self.assertIn(argv[argv.index("--features") + 1], command)
+                    self.assertEqual(env.get("LIBRA_TEST"), recipe_env.get("LIBRA_TEST"))
+                self.assertEqual(ids, {(target, "shared") for target in expected})
+
+
+if __name__ == "__main__":
+    unittest.main()

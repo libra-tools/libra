@@ -1011,7 +1011,7 @@ def classify_file(info: FileGateInfo) -> Tuple[str, str, str, str]:
             "cross-backend-equivalence",
             "dual-feature-ci-only",
             "Wave 1",
-            "Requires both storage-sqlite and storage-redb; exercised by dual-feature CI steps in .github/workflows/base.yml (lines 1135-1138).",
+            "Requires both storage-sqlite and storage-redb; exercised by dual-feature CI steps in .github/workflows/base.yml (job compat-redb-gates).",
         )
     if info.path in SQLITE_LEGACY_PATH_PATTERNS or Path(info.path).name in SQLITE_LEGACY_PATH_PATTERNS:
         return (
