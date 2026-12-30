@@ -315,7 +315,6 @@ D-empty-message 已由 HF-06 实现
 | `media` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `sparse-view` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `metadata` | 拒绝（`LBR-UNSUPPORTED-001`） |
-| `memory` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `dirty` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `auth` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `login` | 放行 |

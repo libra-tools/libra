@@ -15,7 +15,6 @@ Compares two `libra` executables (or, in current-smoke mode, a single dual-engin
   * ``worktree``      linked multi-worktree concurrent commit contention and DB
                       footprint before/after growth.
   * ``queue_reopen`` capture SessionStart events and verify durable session IDs.
-  * ``frozen_memory_query`` SQLite single-hit search vs Redb LBR-MEMORY-004.
   * ``capacity``      DB capacity growth across configurable cumulative ref tiers
                       built with fixed-size ``update-ref --stdin`` batches.
 
@@ -75,7 +74,6 @@ SCENARIO_NAMES: Tuple[str, ...] = (
     "worktree",
     "capacity",
     "queue_reopen",
-    "frozen_memory_query",
 )
 
 # SQR-04 P1/P3 budgets from plan-20261227-sqlite-retirement 容量取样规程:
@@ -1498,44 +1496,6 @@ def run_queue_reopen_scenario(ctx: ScenarioContext) -> Dict[str, Any]:
     }}
 
 
-def run_frozen_memory_query_scenario(ctx: ScenarioContext) -> Dict[str, Any]:
-    term = "sqrrareterm"
-    ctx.init_repo()
-    ctx.must_run(["config", "--local", "user.name", "SQR04"])
-    ctx.must_run(["config", "--local", "user.email", "sqr04@example.invalid"])
-    (ctx.repo_dir / "fixture.txt").write_text("frozen corpus\n", encoding="utf-8")
-    ctx.must_run(["add", "fixture.txt"])
-    ctx.must_run(["commit", "-m", term])
-    ctx.must_run(["memory", "rebuild"])
-    rounds = {}
-    smoke = ctx.cfg.mode == "current-smoke"
-    expected = {"hit"} if ctx.backend == "sqlite" else {"LBR-MEMORY-004"}
-    if smoke:
-        expected.add("hit")
-    for phase, count in (("cold", 1), ("warm", ctx.cfg.iterations)):
-        samples, outcomes = [], []
-        for _ in range(count):
-            args = ["memory", "search", term, "--limit", "1"]
-            if ctx.backend == "sqlite" or smoke:
-                args.insert(0, "--json")
-            res = ctx.run(args, retry=False, track=ctx.backend == "sqlite")
-            samples.append(res.total_ms)
-            outcome = "unexpected"
-            if res.ok and not res.panic_detected and (ctx.backend == "sqlite" or smoke):
-                hits = json.loads(res.stdout)["data"]["hits"]
-                if len(hits) == 1 and hits[0]["title"] == term:
-                    outcome = "hit"
-            elif (ctx.backend == "redb" and res.returncode > 0 and not res.timed_out
-                  and not res.panic_detected and "LBR-MEMORY-004" in (res.stderr + (res.stdout if smoke else ""))):
-                outcome = "LBR-MEMORY-004"
-            outcomes.append(outcome)
-        rounds[phase] = {"latency_ms": latency_stats(samples), "raw_latencies_ms": samples,
-                         "outcomes": outcomes}
-    return {"query": term, "limit": 1, "rounds": rounds, "checks": {
-        "expected_behavior": all(all(v in expected for v in r["outcomes"]) for r in rounds.values()),
-    }}
-
-
 SCENARIO_RUNNERS = {
     "init": run_init_scenario,
     "burst": run_burst_scenario,
@@ -1543,7 +1503,6 @@ SCENARIO_RUNNERS = {
     "worktree": run_worktree_scenario,
     "capacity": run_capacity_scenario,
     "queue_reopen": run_queue_reopen_scenario,
-    "frozen_memory_query": run_frozen_memory_query_scenario,
 }
 
 
@@ -1961,7 +1920,7 @@ def validate_report(report: Any) -> List[str]:
                             errors.append("%s.rounds.%s missing" % (prefix, r))
                         else:
                             _validate_latency_stats(rounds[r].get("latency_ms"), "%s.rounds.%s.latency_ms" % (prefix, r), errors)
-                elif sc in ("queue_reopen", "frozen_memory_query"):
+                elif sc == "queue_reopen":
                     for phase in ("cold", "warm"):
                         rn = _dig(snode, "rounds", phase)
                         path = "%s.rounds.%s" % (prefix, phase)
@@ -1969,27 +1928,16 @@ def validate_report(report: Any) -> List[str]:
                             errors.append(path + " missing")
                             continue
                         _validate_latency_stats(rn.get("latency_ms"), path + ".latency_ms", errors)
-                        if sc == "queue_reopen":
-                            rss = rn.get("foreground_peak_rss_bytes")
-                            if (rn.get("lane") != ("queue" if backend == "redb" else "spool")
-                                    or rn.get("requested") != inputs.get("iterations")
-                                    or not _is_number(rn.get("reopened"))
-                                    or (rss is not None and (not _is_number(rss) or rss <= 0))
-                                    or not isinstance(rn.get("exact_sessions"), bool)
-                                    or not _is_number(rn.get("throughput_ops_per_s"))
-                                    or "foreground_peak_rss_bytes" not in rn):
-                                errors.append(path + " invalid queue measurement")
-                            _validate_latency_stats(rn.get("enqueue_latency_ms"), path + ".enqueue_latency_ms", errors)
-                        else:
-                            outcomes = rn.get("outcomes")
-                            count = 1 if phase == "cold" else inputs.get("iterations")
-                            if not isinstance(outcomes, list) or len(outcomes) != count or any(
-                                v not in ("hit", "LBR-MEMORY-004", "unexpected") for v in outcomes
-                            ):
-                                errors.append(path + " invalid outcomes")
-                            elif frozen and any(v != ("hit" if backend == "sqlite" else "LBR-MEMORY-004")
-                                                for v in outcomes):
-                                errors.append(path + " unexpected frozen memory result")
+                        rss = rn.get("foreground_peak_rss_bytes")
+                        if (rn.get("lane") != ("queue" if backend == "redb" else "spool")
+                                or rn.get("requested") != inputs.get("iterations")
+                                or not _is_number(rn.get("reopened"))
+                                or (rss is not None and (not _is_number(rss) or rss <= 0))
+                                or not isinstance(rn.get("exact_sessions"), bool)
+                                or not _is_number(rn.get("throughput_ops_per_s"))
+                                or "foreground_peak_rss_bytes" not in rn):
+                            errors.append(path + " invalid queue measurement")
+                        _validate_latency_stats(rn.get("enqueue_latency_ms"), path + ".enqueue_latency_ms", errors)
                 elif sc == "burst":
                     rounds = snode.get("rounds", {})
                     for r in ("cold", "warm"):
@@ -2178,15 +2126,6 @@ try:
         rows = [{"session_id": "claude__" + sid} for sid in repo.get("sessions", [])]
         print(json.dumps({"data": {"sessions": rows, "next_cursor": None}}))
         sys.exit(0)
-    if args == ["memory", "rebuild"]:
-        sys.exit(0)
-    if "search" in args:
-        if backend == "redb":
-            print("Error-Code: LBR-MEMORY-004", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps({"data": {"hits": [{"title": "sqrrareterm"}]}}))
-        sys.exit(0)
-
     if cmd == "config":
         rest = args[1:]
         if "--get" in rest:

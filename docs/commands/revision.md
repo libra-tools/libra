@@ -68,8 +68,7 @@ direction) and `<tip>~<k>` suffix arithmetic (forward). Classified
 
 `revision import --manifest <file>` records immutable Git commits as durable
 change facts for the current repository and frozen HEAD. Ordinary clone and
-`revision index` do not perform this import. `memory rebuild` can then derive
-commit Episodes from the imported changes.
+`revision index` do not perform this import.
 
 The version 1 JSON manifest contains `schema_version`, `repo_id`,
 `object_format`, `base_commit`, `visibility_policy`, `cutoff_ms`, `commit_oids`,
@@ -97,23 +96,17 @@ Retain that evidence and the exact manifest with the import receipt.
 
 An existing visible change mapping is reused; a legacy commit receives the
 existing object-format-separated synthetic Change ID. No patch-similarity
-identity or external sidecar identity is inferred. All new facts and projection
-invalidation publish in one transaction through the change revision writer.
-Failure preserves prior facts and projection rows; a failed operation audit
-record may remain. Repeating the same manifest reuses identities/revisions and
-does not invalidate an unchanged projection. Facts already outside the new
+identity or external sidecar identity is inferred. The change revision writer persists new facts.
+A failed operation can leave an audit record. Repeating the same manifest
+reuses identities and revisions. Facts already outside the new
 base view are refused: use a fresh base-specific repository. With a cutoff,
 `sources` must list every already-stored revision admitted to that view; omitted
 facts are refused so a narrower cutoff cannot inherit a previous loose view.
 Use separate repositories for each base/cutoff/policy.
 
-The current operation records the manifest SHA-256 and the import time. An
-import operation succeeding does not establish a historical repair/test
-outcome: imported Episodes have `outcome: unknown`. Import never manufactures
-historical agent sessions or historical successful operations. A successful
-new batch invalidates an existing Memory generation; run `memory rebuild`
-before reading it. Current Memory path recall, large-window selection,
-revocation counters and consumer limitations remain separate.
+The operation records the manifest SHA-256 and import time. Each mapping
+reports `historical_outcome` as `unknown`. Import creates no historical agent
+sessions or successful operations.
 
 `--json` returns the manifest digest, base, imported/reused counts, the finite
 history flag, and explicit commit-to-change mappings. Rejection or transaction

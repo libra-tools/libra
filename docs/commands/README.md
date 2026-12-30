@@ -172,7 +172,6 @@ Every Libra command accepts the following global flags:
 | `libra usage` | | Removed. Usage stats only served the deleted developer agent | [usage.md](usage.md) |
 | `libra graph` | | Removed. Use `libra --json agent graph <session>` for the capture graph | [graph.md](graph.md) |
 | `libra sandbox` | | Inspect AI sandbox diagnostics, including OS backend availability and downgrade warnings | [sandbox.md](sandbox.md) |
-| `libra memory` | | Inspect / rebuild the deterministic Agent development-history projection (read-only) | [memory.md](memory.md) |
 | `libra agent` | | Manage external-agent capture, checkpoints, hooks, and RPC adapters | [agent.md](agent.md) |
 
 ### Low-Level & Inspection
@@ -242,6 +241,19 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |
 | `libra submodule` | public | Initialize, update, and inspect nested submodule repositories | [submodule.md](submodule.md) |
 | `libra upgrade` | public | Check the signed stable channel and upgrade the installation | [upgrade.md](upgrade.md) |
+
+## Upgrading after the removal of `libra memory`
+
+Remove calls to `libra memory` (`status`, `list`, `show`, `recall`, `search`, `rebuild`)
+and handlers for the retired error codes `LBR-MEMORY-001` through `LBR-MEMORY-004`
+from scripts. Git history and agent records remain available.
+
+Existing SQLite repositories retain their migration receipts
+(`2026092901_memory_core` and `2026092902_memory_path_search`) and any derived
+Memory tables. Redb export and migration skip the five projection tables
+(`memory_episode`, `memory_episode_evidence`, `memory_projection_state`,
+`memory_episode_path`, `memory_episode_search_doc`) and the optional
+`memory_episode_fts*` index and shadow tables.
 
 ## Structured Output Envelope
 

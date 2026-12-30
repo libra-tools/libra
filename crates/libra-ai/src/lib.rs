@@ -33,10 +33,6 @@ pub mod capture;
 pub mod subagent_content;
 // Canonical repo/worktree/workspace ownership for capture/import/export rows.
 pub mod capture_scope;
-// plan-20260926 MEM-01/02 deterministic Episode projection (doc-hidden; the
-// `memory` command surface is added in DM-03, so this is not user-visible yet).
-#[doc(hidden)]
-pub mod memory;
 // PD-02 checkpoint-scoped review/investigate input materialization.
 pub mod checkpoint_input;
 // Shared typed checkpoint role proof and explicit readonly catalog.
@@ -105,7 +101,7 @@ pub(crate) mod internal {
             agent_bridge, agent_import, agent_run, authorized_read, automation, capture,
             capture_scope, checkpoint_input, checkpoint_reader, command_safety, commit_journal,
             commit_recovery, completion, coverage_gate, event, export_job, hardening, history,
-            hooks, investigate, mcp_server, memory, observed_agents, operation_context, permission,
+            hooks, investigate, mcp_server, observed_agents, operation_context, permission,
             permission_spec, projection, provider_index_io, review, run_admission, sandbox,
             session, sources, subagent_content, tool_call_record, tool_definition, traces, util,
             workspace_isolation,

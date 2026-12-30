@@ -6296,15 +6296,31 @@ async fn memory_projection_down_leaves_no_fts_shadow_tables() {
         .await
         .expect("migrations through DM-10");
 
-    let created = libra::internal::ai::memory::ensure_fts_table(&conn)
+    conn.execute_unprepared(
+        "INSERT INTO memory_episode VALUES
+            ('ep', 'repo', 'commit', 'src', 'succeeded', NULL, 1, 2, NULL, NULL,
+             'legacy', 'body', 'digest', 'derived-v1', 1);
+         INSERT INTO memory_episode_search_doc VALUES (1, 'ep', 'legacy', 'body', 'a');
+         CREATE VIRTUAL TABLE memory_episode_fts USING fts5(
+             title, body, paths_text, content='memory_episode_search_doc', content_rowid='rowid',
+             tokenize='unicode61 remove_diacritics 2');
+         INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild');",
+    )
+    .await
+    .expect("populate the legacy external-content FTS5 index");
+    let hits = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT rowid FROM memory_episode_fts WHERE memory_episode_fts MATCH 'legacy'",
+        ))
         .await
-        .expect("top up memory_episode_fts");
-    assert!(created, "FTS5 virtual table must be created");
+        .expect("search the populated index");
+    assert_eq!(hits.len(), 1);
 
     let before_fts = conn
         .query_all_raw(Statement::from_string(
             conn.get_database_backend(),
-            "SELECT name FROM sqlite_master WHERE name LIKE 'memory_episode_fts%'",
+            "SELECT name FROM sqlite_master WHERE name GLOB 'memory_episode_fts*'",
         ))
         .await
         .expect("inspect sqlite_master before down");
@@ -6323,7 +6339,7 @@ async fn memory_projection_down_leaves_no_fts_shadow_tables() {
     let after_fts = conn
         .query_all_raw(Statement::from_string(
             conn.get_database_backend(),
-            "SELECT name FROM sqlite_master WHERE name LIKE 'memory_episode_fts%'",
+            "SELECT name FROM sqlite_master WHERE name GLOB 'memory_episode_fts*'",
         ))
         .await
         .expect("inspect sqlite_master after down");

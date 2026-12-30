@@ -135,7 +135,6 @@ const KNOWN_COMMANDS: &[&str] = &[
     "maintenance",
     "media",
     "mega2",
-    "memory",
     "merge",
     "merge-base",
     "merge-file",
@@ -203,7 +202,6 @@ const KNOWN_COMMANDS: &[&str] = &[
 fn known_subcommand(command: &str, candidate: &str) -> Option<&'static str> {
     let allowed: &[&str] = match command {
         "logfile" => &["info"],
-        "memory" => &["status", "list", "show", "rebuild", "recall", "search"],
         "stash" => &[
             "push", "pop", "apply", "list", "drop", "clear", "show", "branch",
         ],

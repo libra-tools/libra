@@ -17,19 +17,19 @@
   "waivers": [],
   "counts": {
     "targets": 45,
-    "tests": 13676,
-    "ignored": 293,
+    "tests": 13672,
+    "ignored": 295,
     "gating": {
-      "ungated": 12707,
-      "sqlite-only": 902,
-      "redb-only": 57,
+      "ungated": 12709,
+      "sqlite-only": 898,
+      "redb-only": 55,
       "dual-only": 10,
       "unreachable": 0
     },
     "runnable": {
-      "sqlite": 13319,
-      "redb": 12483,
-      "dual": 13382
+      "sqlite": 13315,
+      "redb": 12481,
+      "dual": 13376
     }
   },
   "targets": {
@@ -37,11 +37,11 @@
       "file": "tests/agent_ai_suite.rs",
       "required_features": [],
       "crate_level_backend_gate": "",
-      "tests_total": 1010,
-      "runnable_sqlite": 983,
-      "runnable_redb": 630,
-      "runnable_dual": 985,
-      "runnable_any": 985
+      "tests_total": 953,
+      "runnable_sqlite": 928,
+      "runnable_redb": 582,
+      "runnable_dual": 928,
+      "runnable_any": 928
     },
     "agent_bridge_span_test": {
       "file": "tests/agent_bridge_span_test.rs",
@@ -207,11 +207,11 @@
       "file": "tests/command_test.rs",
       "required_features": [],
       "crate_level_backend_gate": "",
-      "tests_total": 10452,
-      "runnable_sqlite": 10393,
-      "runnable_redb": 10184,
-      "runnable_dual": 10422,
-      "runnable_any": 10423
+      "tests_total": 10491,
+      "runnable_sqlite": 10430,
+      "runnable_redb": 10220,
+      "runnable_dual": 10459,
+      "runnable_any": 10460
     },
     "compat_ledger_schema": {
       "file": "tests/compat/compat_ledger_schema.rs",
@@ -237,11 +237,11 @@
       "file": "tests/compat_suite.rs",
       "required_features": [],
       "crate_level_backend_gate": "",
-      "tests_total": 882,
-      "runnable_sqlite": 880,
+      "tests_total": 886,
+      "runnable_sqlite": 884,
       "runnable_redb": 813,
-      "runnable_dual": 880,
-      "runnable_any": 880
+      "runnable_dual": 884,
+      "runnable_any": 884
     },
     "compat_version_surface_sync": {
       "file": "tests/compat/version_surface_sync.rs",
@@ -471,11 +471,11 @@
         "test-upgrade"
       ],
       "crate_level_backend_gate": "",
-      "tests_total": 24,
-      "runnable_sqlite": 24,
-      "runnable_redb": 24,
-      "runnable_dual": 24,
-      "runnable_any": 24
+      "tests_total": 30,
+      "runnable_sqlite": 30,
+      "runnable_redb": 30,
+      "runnable_dual": 30,
+      "runnable_any": 30
     },
     "upgrade_publish_contract_test": {
       "file": "tests/upgrade_publish_contract_test.rs",
@@ -483,11 +483,11 @@
         "test-upgrade"
       ],
       "crate_level_backend_gate": "",
-      "tests_total": 16,
-      "runnable_sqlite": 16,
-      "runnable_redb": 16,
-      "runnable_dual": 16,
-      "runnable_any": 16
+      "tests_total": 20,
+      "runnable_sqlite": 20,
+      "runnable_redb": 20,
+      "runnable_dual": 20,
+      "runnable_any": 20
     },
     "windows_file_primitives_test": {
       "file": "tests/windows_file_primitives_test.rs",
@@ -17070,1032 +17070,6 @@
       },
       "ignored": false,
       "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "ansi_osc_control_canary_is_normalized",
-      "test_path": "memory_agent_run_test::ansi_osc_control_canary_is_normalized",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "bounded_top_k_discovery_and_hard_dirent_cap_fail_closed",
-      "test_path": "memory_agent_run_test::bounded_top_k_discovery_and_hard_dirent_cap_fail_closed",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "enumeration_is_deterministic_and_parse_bounded",
-      "test_path": "memory_agent_run_test::enumeration_is_deterministic_and_parse_bounded",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "natural_language_scope_yields_no_paths",
-      "test_path": "memory_agent_run_test::natural_language_scope_yields_no_paths",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "paused_investigate_is_not_terminal",
-      "test_path": "memory_agent_run_test::paused_investigate_is_not_terminal",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "run_window_revoked_and_aged_out",
-      "test_path": "memory_agent_run_test::run_window_revoked_and_aged_out",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "terminal_state_mapping_is_total",
-      "test_path": "memory_agent_run_test::terminal_state_mapping_is_total",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_run_test.rs",
-      "name": "unresolvable_findings_oid_downgrades_then_recovers",
-      "test_path": "memory_agent_run_test::unresolvable_findings_oid_downgrades_then_recovers",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "aged_out_session_is_deleted",
-      "test_path": "memory_agent_session_test::aged_out_session_is_deleted",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "bulk_session_and_checkpoint_loading_parity_across_sqlite_and_redb",
-      "test_path": "memory_agent_session_test::bulk_session_and_checkpoint_loading_parity_across_sqlite_and_redb",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "checkpoint_appended_after_terminal_is_captured",
-      "test_path": "memory_agent_session_test::checkpoint_appended_after_terminal_is_captured",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "checkpoint_in_place_update_flips_fingerprint_and_freshness_across_backends",
-      "test_path": "memory_agent_session_test::checkpoint_in_place_update_flips_fingerprint_and_freshness_across_backends",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "incremental_session_matches_same_horizon_rebuild",
-      "test_path": "memory_agent_session_test::incremental_session_matches_same_horizon_rebuild",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "null_parent_commit_is_recorded_as_null",
-      "test_path": "memory_agent_session_test::null_parent_commit_is_recorded_as_null",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "session_outcome_maps_every_agent_session_state",
-      "test_path": "memory_agent_session_test::session_outcome_maps_every_agent_session_state",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "sqlite_corrupt_required_or_typed_session_columns_fail_closed",
-      "test_path": "memory_agent_session_test::sqlite_corrupt_required_or_typed_session_columns_fail_closed",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "stop_resume_reconciles_deletion",
-      "test_path": "memory_agent_session_test::stop_resume_reconciles_deletion",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "unknown_session_state_parity_across_sqlite_and_redb",
-      "test_path": "memory_agent_session_test::unknown_session_state_parity_across_sqlite_and_redb",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_agent_session_test.rs",
-      "name": "zero_commit_session_is_listable_and_emits_no_path_rows",
-      "test_path": "memory_agent_session_test::zero_commit_session_is_listable_and_emits_no_path_rows",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_evidence_edges_match_adr_dm_11",
-      "test_path": "memory_projection_test::commit_evidence_edges_match_adr_dm_11",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_golden_row_matches_mapping",
-      "test_path": "memory_projection_test::commit_golden_row_matches_mapping",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_only_rebuild_preserves_agent_session_episodes_and_evidence",
-      "test_path": "memory_projection_test::commit_only_rebuild_preserves_agent_session_episodes_and_evidence",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_outcome_maps_every_operation_status",
-      "test_path": "memory_projection_test::commit_outcome_maps_every_operation_status",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_text_control_char_canary",
-      "test_path": "memory_projection_test::commit_text_control_char_canary",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "commit_window_persists_revoked_and_aged_out_counts",
-      "test_path": "memory_projection_test::commit_window_persists_revoked_and_aged_out_counts",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "freshness_detects_same_ms_and_below_max_terminalization",
-      "test_path": "memory_projection_test::freshness_detects_same_ms_and_below_max_terminalization",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "horizon_follows_first_parent_not_revision_ordinal",
-      "test_path": "memory_projection_test::horizon_follows_first_parent_not_revision_ordinal",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "horizon_truncation_is_reported",
-      "test_path": "memory_projection_test::horizon_truncation_is_reported",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "incremental_matches_same_horizon_rebuild",
-      "test_path": "memory_projection_test::incremental_matches_same_horizon_rebuild",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "multi_revision_change_aggregation_is_frozen",
-      "test_path": "memory_projection_test::multi_revision_change_aggregation_is_frozen",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "rebuild_matches_gc_dm_01_comparison",
-      "test_path": "memory_projection_test::rebuild_matches_gc_dm_01_comparison",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_projection_test.rs",
-      "name": "redb_failed_rebuild_rolls_back_atomically_without_partial_fresh_state",
-      "test_path": "memory_projection_test::redb_failed_rebuild_rolls_back_atomically_without_partial_fresh_state",
-      "compiled_lanes": {
-        "sqlite": false,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "redb-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "drift_resolution_is_bounded_by_limit",
-      "test_path": "memory_recall_test::drift_resolution_is_bounded_by_limit",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "drift_states_are_exact",
-      "test_path": "memory_recall_test::drift_states_are_exact",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "path_bytes_roundtrip_canary",
-      "test_path": "memory_recall_test::path_bytes_roundtrip_canary",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "pruned_tree_diff_object_read_budget",
-      "test_path": "memory_recall_test::pruned_tree_diff_object_read_budget",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_by_path_frozen_order",
-      "test_path": "memory_recall_test::recall_by_path_frozen_order",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_enforces_candidate_scan_budget_on_sqlite_and_redb",
-      "test_path": "memory_recall_test::recall_enforces_candidate_scan_budget_on_sqlite_and_redb",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_exact_hit_early_stops_before_lower_rank_descendants_parity",
-      "test_path": "memory_recall_test::recall_exact_hit_early_stops_before_lower_rank_descendants_parity",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_exact_path_does_not_skip_newer_episode_when_path_ended_at_mismatches_parity",
-      "test_path": "memory_recall_test::recall_exact_path_does_not_skip_newer_episode_when_path_ended_at_mismatches_parity",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_includes_exact_farthest_ancestor_top_prefix_parity",
-      "test_path": "memory_recall_test::recall_includes_exact_farthest_ancestor_top_prefix_parity",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_preserves_custom_producer_across_repeated_recalls_without_leaking",
-      "test_path": "memory_recall_test::recall_preserves_custom_producer_across_repeated_recalls_without_leaking",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_rejects_overlong_and_overdeep_paths_and_supports_nested_ancestors",
-      "test_path": "memory_recall_test::recall_rejects_overlong_and_overdeep_paths_and_supports_nested_ancestors",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_rejects_zero_and_over_max_scan_budgets_on_sqlite_and_redb",
-      "test_path": "memory_recall_test::recall_rejects_zero_and_over_max_scan_budgets_on_sqlite_and_redb",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "recall_rejects_zero_and_unbounded_limits_without_panicking",
-      "test_path": "memory_recall_test::recall_rejects_zero_and_unbounded_limits_without_panicking",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "redb_bounded_path_recall_returns_exact_top_limit_across_ranks",
-      "test_path": "memory_recall_test::redb_bounded_path_recall_returns_exact_top_limit_across_ranks",
-      "compiled_lanes": {
-        "sqlite": false,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "redb-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_recall_test.rs",
-      "name": "temporal_edges_are_never_citations",
-      "test_path": "memory_recall_test::temporal_edges_are_never_citations",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "bm25_order_is_frozen",
-      "test_path": "memory_search_test::bm25_order_is_frozen",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "first_create_backfills_existing_rows",
-      "test_path": "memory_search_test::first_create_backfills_existing_rows",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "fts5_is_available_in_this_build",
-      "test_path": "memory_search_test::fts5_is_available_in_this_build",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "fts_top_up_is_repository_role_only",
-      "test_path": "memory_search_test::fts_top_up_is_repository_role_only",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "injected_capability_failure_degrades_search_only",
-      "test_path": "memory_search_test::injected_capability_failure_degrades_search_only",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "multi_batch_fts_deletion_and_replacement_preserves_integrity",
-      "test_path": "memory_search_test::multi_batch_fts_deletion_and_replacement_preserves_integrity",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "posting_updates_are_transactional",
-      "test_path": "memory_search_test::posting_updates_are_transactional",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "query_literal_escaping_is_adversarial_safe",
-      "test_path": "memory_search_test::query_literal_escaping_is_adversarial_safe",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "rebuild_propagates_real_fts_rebuild_error_and_rolls_back",
-      "test_path": "memory_search_test::rebuild_propagates_real_fts_rebuild_error_and_rolls_back",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
-    },
-    {
-      "target": "agent_ai_suite",
-      "file": "tests/memory_search_test.rs",
-      "name": "status_runs_fts_integrity_check",
-      "test_path": "memory_search_test::status_runs_fts_integrity_check",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": false,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "sqlite-only"
     },
     {
       "target": "agent_ai_suite",
@@ -133371,114 +132345,6 @@
     },
     {
       "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "list_show_rebuild_roundtrip",
-      "test_path": "command::memory_test::list_show_rebuild_roundtrip",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "memory_subcommands_parse_and_run",
-      "test_path": "command::memory_test::memory_subcommands_parse_and_run",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "memory_writes_no_operation_row",
-      "test_path": "command::memory_test::memory_writes_no_operation_row",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "recall_rejects_zero_and_oversized_limit_with_lbr_cli_002",
-      "test_path": "command::memory_test::recall_rejects_zero_and_oversized_limit_with_lbr_cli_002",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "stale_projection_fails_closed",
-      "test_path": "command::memory_test::stale_projection_fails_closed",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
-      "file": "tests/command/memory_test.rs",
-      "name": "status_envelope_is_frozen",
-      "test_path": "command::memory_test::status_envelope_is_frozen",
-      "compiled_lanes": {
-        "sqlite": true,
-        "redb": true,
-        "dual": true
-      },
-      "ignored_lanes": {
-        "sqlite": false,
-        "redb": false,
-        "dual": false
-      },
-      "ignored": false,
-      "gating": "ungated"
-    },
-    {
-      "target": "command_test",
       "file": "tests/command/merge_base_test.rs",
       "name": "all_lists_the_single_base_for_a_simple_merge",
       "test_path": "command::merge_base_test::all_lists_the_single_base_for_a_simple_merge",
@@ -213400,6 +212266,816 @@
     {
       "target": "command_test",
       "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_aggregation_entry_point_binds_to_the_approved_release_input",
+      "test_path": "command::upgrade_cmd_test::sqr317_aggregation_entry_point_binds_to_the_approved_release_input",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_bounded_execution_classifies_timeout_signal_and_reap",
+      "test_path": "command::upgrade_cmd_test::sqr317_bounded_execution_classifies_timeout_signal_and_reap",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_capture_reads_fail_closed",
+      "test_path": "command::upgrade_cmd_test::sqr317_capture_reads_fail_closed",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_check_human_output_is_read_only",
+      "test_path": "command::upgrade_cmd_test::sqr317_check_human_output_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_check_machine_result_matches_the_original_field_sample",
+      "test_path": "command::upgrade_cmd_test::sqr317_check_machine_result_matches_the_original_field_sample",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_child_environment_is_isolated_and_inherits_nothing",
+      "test_path": "command::upgrade_cmd_test::sqr317_child_environment_is_isolated_and_inherits_nothing",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_complete_sample_budget_covers_preparation_and_final_acceptance",
+      "test_path": "command::upgrade_cmd_test::sqr317_complete_sample_budget_covers_preparation_and_final_acceptance",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_config_schema_future_diagnostic_is_read_only",
+      "test_path": "command::upgrade_cmd_test::sqr317_config_schema_future_diagnostic_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": false,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "sqlite-only"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_copy_helper_fails_closed",
+      "test_path": "command::upgrade_cmd_test::sqr317_copy_helper_fails_closed",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_cumulative_sample_budget_is_enforced_across_invocations",
+      "test_path": "command::upgrade_cmd_test::sqr317_cumulative_sample_budget_is_enforced_across_invocations",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_deadline_is_rechecked_immediately_before_spawn",
+      "test_path": "command::upgrade_cmd_test::sqr317_deadline_is_rechecked_immediately_before_spawn",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_declared_install_state_must_match_the_isolated_sample",
+      "test_path": "command::upgrade_cmd_test::sqr317_declared_install_state_must_match_the_isolated_sample",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_evidence_parser_rejects_malformed_entries",
+      "test_path": "command::upgrade_cmd_test::sqr317_evidence_parser_rejects_malformed_entries",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_evidence_root_and_platform_names_are_validated",
+      "test_path": "command::upgrade_cmd_test::sqr317_evidence_root_and_platform_names_are_validated",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_executable_digest_and_size_are_reverified",
+      "test_path": "command::upgrade_cmd_test::sqr317_executable_digest_and_size_are_reverified",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_guidance_fixture_registers_the_read_only_contract",
+      "test_path": "command::upgrade_cmd_test::sqr317_guidance_fixture_registers_the_read_only_contract",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_historical_contract_rejects_abnormal_wrong_and_unsupported_outcomes",
+      "test_path": "command::upgrade_cmd_test::sqr317_historical_contract_rejects_abnormal_wrong_and_unsupported_outcomes",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_inconsistent_support_metadata_is_rejected",
+      "test_path": "command::upgrade_cmd_test::sqr317_inconsistent_support_metadata_is_rejected",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_invocation_dispatch_depends_on_state_invocation_and_eligibility",
+      "test_path": "command::upgrade_cmd_test::sqr317_invocation_dispatch_depends_on_state_invocation_and_eligibility",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_late_completion_is_classified_as_a_deadline_failure",
+      "test_path": "command::upgrade_cmd_test::sqr317_late_completion_is_classified_as_a_deadline_failure",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_loopback_counter_detects_an_attempted_connection",
+      "test_path": "command::upgrade_cmd_test::sqr317_loopback_counter_detects_an_attempted_connection",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_mixed_case_marker_digest_is_production_official",
+      "test_path": "command::upgrade_cmd_test::sqr317_mixed_case_marker_digest_is_production_official",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_negative_controls_detect_every_retired_instruction_class",
+      "test_path": "command::upgrade_cmd_test::sqr317_negative_controls_detect_every_retired_instruction_class",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_off_matrix_routing_matches_the_real_production_path",
+      "test_path": "command::upgrade_cmd_test::sqr317_off_matrix_routing_matches_the_real_production_path",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_official_positive_control_completes_through_its_real_environment",
+      "test_path": "command::upgrade_cmd_test::sqr317_official_positive_control_completes_through_its_real_environment",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_official_write_allowlist_rejects_unrelated_changes",
+      "test_path": "command::upgrade_cmd_test::sqr317_official_write_allowlist_rejects_unrelated_changes",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_real_native_host_install_samples_are_measured",
+      "test_path": "command::upgrade_cmd_test::sqr317_real_native_host_install_samples_are_measured",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored": true,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_refusal_and_guidance_make_zero_network_requests",
+      "test_path": "command::upgrade_cmd_test::sqr317_refusal_and_guidance_make_zero_network_requests",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_refusal_keeps_the_stable_code_and_publishes_no_executable_step",
+      "test_path": "command::upgrade_cmd_test::sqr317_refusal_keeps_the_stable_code_and_publishes_no_executable_step",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_refusal_leaves_an_empty_change_set",
+      "test_path": "command::upgrade_cmd_test::sqr317_refusal_leaves_an_empty_change_set",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_release_matrix_aggregation_is_complete",
+      "test_path": "command::upgrade_cmd_test::sqr317_release_matrix_aggregation_is_complete",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored": true,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_release_matrix_aggregation_is_exact",
+      "test_path": "command::upgrade_cmd_test::sqr317_release_matrix_aggregation_is_exact",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_repeated_current_and_historical_identities_are_rejected",
+      "test_path": "command::upgrade_cmd_test::sqr317_repeated_current_and_historical_identities_are_rejected",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_root_candidate_identity_is_bound_to_the_approved_samples",
+      "test_path": "command::upgrade_cmd_test::sqr317_root_candidate_identity_is_bound_to_the_approved_samples",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_sample_coverage_must_be_unique_and_complete",
+      "test_path": "command::upgrade_cmd_test::sqr317_sample_coverage_must_be_unique_and_complete",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_sample_preparation_is_inside_the_cumulative_budget",
+      "test_path": "command::upgrade_cmd_test::sqr317_sample_preparation_is_inside_the_cumulative_budget",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_sample_runnability_matches_the_native_host",
+      "test_path": "command::upgrade_cmd_test::sqr317_sample_runnability_matches_the_native_host",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_serialized_exit_codes_outside_the_i32_range_are_rejected",
+      "test_path": "command::upgrade_cmd_test::sqr317_serialized_exit_codes_outside_the_i32_range_are_rejected",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_signed_samples_reject_a_modified_root_candidate_identity",
+      "test_path": "command::upgrade_cmd_test::sqr317_signed_samples_reject_a_modified_root_candidate_identity",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_snapshots_fail_closed_and_designate_nothing",
+      "test_path": "command::upgrade_cmd_test::sqr317_snapshots_fail_closed_and_designate_nothing",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_static_help_publishes_no_executable_step",
+      "test_path": "command::upgrade_cmd_test::sqr317_static_help_publishes_no_executable_step",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_target_binary_names_are_validated_and_contained",
+      "test_path": "command::upgrade_cmd_test::sqr317_target_binary_names_are_validated_and_contained",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_typed_sample_schema_rejects_lossy_metadata",
+      "test_path": "command::upgrade_cmd_test::sqr317_typed_sample_schema_rejects_lossy_metadata",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_unauthorized_capture_files_in_every_measured_root_are_reported",
+      "test_path": "command::upgrade_cmd_test::sqr317_unauthorized_capture_files_in_every_measured_root_are_reported",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
+      "name": "sqr317_upgrade_settings_invalid_error_is_read_only",
+      "test_path": "command::upgrade_cmd_test::sqr317_upgrade_settings_invalid_error_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "command_test",
+      "file": "tests/command/upgrade_cmd_test.rs",
       "name": "upgrade_check_conflicts_with_yes",
       "test_path": "command::upgrade_cmd_test::upgrade_check_conflicts_with_yes",
       "compiled_lanes": {
@@ -228792,6 +228468,78 @@
       "file": "tests/compat/global_config_schema_future_test.rs",
       "name": "repository_receipt_keeps_global_config_values_readable",
       "test_path": "compat_global_config_schema_future::repository_receipt_keeps_global_config_values_readable",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": false,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "sqlite-only"
+    },
+    {
+      "target": "compat_suite",
+      "file": "tests/compat/global_config_schema_future_test.rs",
+      "name": "sqr317_install_command_detail_is_read_only_guidance",
+      "test_path": "compat_global_config_schema_future::sqr317_install_command_detail_is_read_only_guidance",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": false,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "sqlite-only"
+    },
+    {
+      "target": "compat_suite",
+      "file": "tests/compat/global_config_schema_future_test.rs",
+      "name": "sqr317_negative_controls_detect_every_retired_instruction_class",
+      "test_path": "compat_global_config_schema_future::sqr317_negative_controls_detect_every_retired_instruction_class",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": false,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "sqlite-only"
+    },
+    {
+      "target": "compat_suite",
+      "file": "tests/compat/global_config_schema_future_test.rs",
+      "name": "sqr317_schema_future_diagnostic_publishes_no_executable_step",
+      "test_path": "compat_global_config_schema_future::sqr317_schema_future_diagnostic_publishes_no_executable_step",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": false,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "sqlite-only"
+    },
+    {
+      "target": "compat_suite",
+      "file": "tests/compat/global_config_schema_future_test.rs",
+      "name": "sqr317_shared_read_only_vocabulary_is_pinned",
+      "test_path": "compat_global_config_schema_future::sqr317_shared_read_only_vocabulary_is_pinned",
       "compiled_lanes": {
         "sqlite": true,
         "redb": false,
@@ -245980,6 +245728,114 @@
     {
       "target": "upgrade_auto_test",
       "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_check_mode_keeps_the_original_status_and_fields",
+      "test_path": "sqr317_check_mode_keeps_the_original_status_and_fields",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_invalid_marker_is_not_official",
+      "test_path": "sqr317_invalid_marker_is_not_official",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_refusal_outcomes_publish_read_only_guidance_and_never_install",
+      "test_path": "sqr317_refusal_outcomes_publish_read_only_guidance_and_never_install",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_settings_persist_failure_hint_is_read_only",
+      "test_path": "sqr317_settings_persist_failure_hint_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_static_help_publishes_no_executable_step",
+      "test_path": "sqr317_static_help_publishes_no_executable_step",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
+      "name": "sqr317_wrong_provenance_marker_is_not_official",
+      "test_path": "sqr317_wrong_provenance_marker_is_not_official",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_auto_test",
+      "file": "tests/upgrade_auto_test.rs",
       "name": "upgrade_background_worker_is_silent_and_exits_zero_for_a_dev_build",
       "test_path": "upgrade_background_worker_is_silent_and_exits_zero_for_a_dev_build",
       "compiled_lanes": {
@@ -246180,6 +246036,78 @@
       "file": "tests/upgrade_auto_test.rs",
       "name": "upgrade_windows_uses_the_signed_install_plan",
       "test_path": "upgrade_windows_uses_the_signed_install_plan",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_publish_contract_test",
+      "file": "tests/upgrade_publish_contract_test.rs",
+      "name": "sqr317_published_guidance_vocabulary_is_read_only",
+      "test_path": "sqr317_published_guidance_vocabulary_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_publish_contract_test",
+      "file": "tests/upgrade_publish_contract_test.rs",
+      "name": "sqr317_published_install_command_detail_is_read_only",
+      "test_path": "sqr317_published_install_command_detail_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_publish_contract_test",
+      "file": "tests/upgrade_publish_contract_test.rs",
+      "name": "sqr317_published_static_help_is_read_only",
+      "test_path": "sqr317_published_static_help_is_read_only",
+      "compiled_lanes": {
+        "sqlite": true,
+        "redb": true,
+        "dual": true
+      },
+      "ignored_lanes": {
+        "sqlite": false,
+        "redb": false,
+        "dual": false
+      },
+      "ignored": false,
+      "gating": "ungated"
+    },
+    {
+      "target": "upgrade_publish_contract_test",
+      "file": "tests/upgrade_publish_contract_test.rs",
+      "name": "sqr317_unsupported_platform_prompt_matches_the_publish_matrix",
+      "test_path": "sqr317_unsupported_platform_prompt_matches_the_publish_matrix",
       "compiled_lanes": {
         "sqlite": true,
         "redb": true,

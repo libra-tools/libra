@@ -223,7 +223,6 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra maintenance` | 公开命令 | 运行仓库维护任务 | [maintenance.md](maintenance.md) |
 | `libra media` | 仅 fastcdc feature | FastCDC LFS 媒体分块 | [media.md](media.md) |
 | `libra mega2` | 公开命令 | 浏览 Mega2 远端仓库 | [mega2.md](mega2.md) |
-| `libra memory` | 公开命令 | 查看或重建确定性的 agent 开发历史投影 | [memory.md](memory.md) |
 | `libra notes` | 公开命令 | 管理提交附注 | [notes.md](notes.md) |
 | `libra op` | 公开命令 | 查看与恢复命令级操作历史 | [op.md](op.md) |
 | `libra pack-objects` | 隐藏 plumbing | 从 stdin 对象 ID 创建 pack | [pack-objects.md](pack-objects.md) |
@@ -236,6 +235,17 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra submodule` | 公开命令 | 初始化、更新与管理嵌套子模块仓库 | [submodule.md](submodule.md) |
 | `libra upgrade` | 公开命令 | 检查签名稳定通道并更新安装 | [upgrade.md](upgrade.md) |
 | `libra whoami` | 公开命令 | 查询当前 Libra host 会话身份 | [whoami.md](whoami.md) |
+
+## 移除 `libra memory` 后的升级说明
+
+`libra memory` 及其六个子命令（`status`、`list`、`show`、`recall`、`search`、`rebuild`）已移除。
+请从脚本中删除相关调用和对四个已停用错误码（`LBR-MEMORY-001` 至 `LBR-MEMORY-004`）的处理逻辑。
+Git 历史和代理记录仍可访问。
+
+现有 SQLite 仓库会保留迁移记录（`2026092901_memory_core` 和 `2026092902_memory_path_search`）
+以及已有的 Memory 派生表。导出或迁移到 Redb 时会跳过五张投影表
+（`memory_episode`、`memory_episode_evidence`、`memory_projection_state`、
+`memory_episode_path`、`memory_episode_search_doc`）以及可选的 `memory_episode_fts*` 索引及其影子表。
 
 ## 结构化输出信封
 

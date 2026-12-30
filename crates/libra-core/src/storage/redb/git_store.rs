@@ -201,7 +201,7 @@ pub const REVISION_ORDINAL_META_TABLE: TableDefinition<'static, &str, &[u8]> =
 /// Cross-store monotonic generation ledger (`ADR-RB-06`, `RB-06b`).
 ///
 /// Created lazily inside the first cross-store write transaction so freshly
-/// created `git.redb` files keep exact 61-table repository manifest parity and
+/// created `git.redb` files keep exact 56-table repository manifest parity and
 /// pre-`RB-06b` stores open read-only with generation `0`.
 pub const META_GENERATION_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(META_GENERATION_TABLE_NAME);
@@ -215,7 +215,7 @@ pub const META_CROSS_STORE_INTENT_TABLE: TableDefinition<'static, u64, &[u8]> =
 /// Issue #556 / SY-01..SY-05).
 ///
 /// Created lazily on first symbolic reference write so freshly created
-/// `git.redb` files keep exact 61-table repository manifest parity and stores
+/// `git.redb` files keep exact 56-table repository manifest parity and stores
 /// without generic symbolic refs open cleanly with zero table creation.
 pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
     TableDefinition::new(SYMBOLIC_REFERENCE_TABLE_NAME);
@@ -224,7 +224,7 @@ pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]
 /// PseudoRefStoredRow`, Issue #541 / RBT-02).
 ///
 /// Created lazily on first pseudo-reference write so freshly created `git.redb`
-/// files keep exact 61-table repository manifest parity.
+/// files keep exact 56-table repository manifest parity.
 pub const PSEUDO_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
     TableDefinition::new(PSEUDO_REFERENCE_TABLE_NAME);
 
@@ -233,7 +233,7 @@ pub const PSEUDO_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> 
 ///
 /// Stored in its own lazy table so generic refs like `refs/foo` never collide with
 /// local branches literally named `refs/foo` (`refs/heads/refs/foo`) in `REFERENCE_TABLE`,
-/// while keeping exact 61-table repository manifest parity on freshly created stores.
+/// while keeping exact 56-table repository manifest parity on freshly created stores.
 pub const GENERIC_REFERENCE_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(GENERIC_REFERENCE_TABLE_NAME);
 
@@ -1860,7 +1860,7 @@ impl RedbGitStore {
     /// Read the persisted cross-store `META_GENERATION` inside a read transaction.
     ///
     /// Returns `0` only when neither `meta_generation` nor `meta_cross_store_intent`
-    /// has been initialized yet (preserving fresh 61-table repository parity and
+    /// has been initialized yet (preserving fresh 56-table repository parity and
     /// pre-`RB-06b` read-only compatibility). Fails closed if `meta_generation`
     /// exists without its singleton entry or if `meta_cross_store_intent` exists
     /// without `meta_generation`.
