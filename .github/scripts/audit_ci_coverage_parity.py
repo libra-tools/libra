@@ -62,14 +62,17 @@ def required_recipes() -> dict[tuple[str, ...], Recipe]:
     recipes = {}
     sqlite_home = isolated_home("libra-ci-home")
     redb_home = isolated_home("libra-redb-ci-home")
-    sqlite_live = sqlite_home | {name: "${{ secrets." + name + " }}" for name in LIVE_SECRET_NAMES}
+    sqlite_live = {
+        **sqlite_home,
+        **{name: "${{ secrets." + name + " }}" for name in LIVE_SECRET_NAMES},
+    }
 
     def add(job: str, command: str, env: dict[str, str], *, umask: bool):
         argv = tuple(shlex.split(command))
         recipes[argv] = Recipe(job, argv, env, umask)
 
     def gate_env(env: dict[str, str], target: str) -> dict[str, str]:
-        return env | {"CARGO_TARGET_DIR": "${{ env.LIBRA_CI_GATE_TARGETS }}/" + target}
+        return {**env, "CARGO_TARGET_DIR": "${{ env.LIBRA_CI_GATE_TARGETS }}/" + target}
 
     for jobs, features, env in ((SQLITE_JOBS, SQLITE, sqlite_live), (REDB_JOBS, REDB, redb_home)):
         flags = f"--no-default-features --features {features}"
@@ -88,7 +91,7 @@ def required_recipes() -> dict[tuple[str, ...], Recipe]:
         gate_env(sqlite_home, "keyring"), umask=False)
     add(sqlite_gates, f"cargo test --no-default-features --features {SQLITE},test-upgrade --test upgrade_auto_test "
         "--test upgrade_publish_contract_test -- --test-threads=1",
-        gate_env(sqlite_home | {"LIBRA_TEST": "1"}, "upgrade"), umask=False)
+        gate_env({**sqlite_home, "LIBRA_TEST": "1"}, "upgrade"), umask=False)
     add(REDB_JOBS[-1], f"cargo nextest run --no-tests=fail --no-default-features --features {REDB} "
         f"--test storage_concurrency_stress_test {RETRY}", redb_home, umask=True)
 

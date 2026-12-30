@@ -34,7 +34,7 @@ class RunnerTest(unittest.TestCase):
         return str(path)
 
     def run_helper(self, script, *args, **overrides):
-        env = self.env | overrides
+        env = {**self.env, **overrides}
         self.github_env.write_text("", encoding="utf-8")
         result = subprocess.run([str(SCRIPTS / script), *args], cwd=self.root, env=env,
                                 capture_output=True, text=True, timeout=10)
