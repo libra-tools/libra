@@ -12,6 +12,22 @@ DIAGNOSTIC_REF = "refs/heads/ci/backend-agnostic-optimization"
 SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
+def read_pr_diff(base, head):
+    diff_cmd = ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"]
+    try:
+        return subprocess.check_output(diff_cmd, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        # Recover exact PR commits only if checkout lacked merge-base ancestry;
+        # never check out or execute the fetched commits.
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", base, head],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        return subprocess.check_output(diff_cmd, stderr=subprocess.DEVNULL)
+
+
 def plan(event_name, ref, dispatch_mode, event_path):
     if ref == "refs/heads/main" or ref.startswith("refs/heads/release/"):
         return "full", "protected_ref", "ci-gate"
@@ -36,10 +52,7 @@ def plan(event_name, ref, dispatch_mode, event_path):
         base, head = pr["base"]["sha"], pr["head"]["sha"]
         if not SHA.fullmatch(base) or not SHA.fullmatch(head):
             return unavailable
-        changed = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"],
-            stderr=subprocess.DEVNULL,
-        )
+        changed = read_pr_diff(base, head)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
         return unavailable
     if not changed or not changed.endswith(b"\0"):

@@ -988,9 +988,20 @@ class MatrixPlannerTest(RunnerTest):
         result, git = self.plan_pr(b"SECURITY.md\0", head="")
         self.assertEqual(result, ("full", "diff_unavailable", "ci-gate"))
         git.assert_not_called()
-        with patch.object(planner.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")):
+        with patch.object(planner.subprocess, "check_output", side_effect=subprocess.CalledProcessError(128, "git")), \
+             patch.object(planner.subprocess, "run", side_effect=subprocess.CalledProcessError(128, "git")) as fetch:
             result = planner.plan("pull_request", "refs/pull/23/merge", "", self.pr_event())
         self.assertEqual(result, ("full", "diff_unavailable", "ci-gate"))
+        self.assertEqual(fetch.call_args.args[0],
+                         ["git", "fetch", "--no-tags", "origin", "a" * 40, "b" * 40])
+        with patch.object(planner.subprocess, "check_output",
+                          side_effect=[subprocess.CalledProcessError(128, "git"), b"SECURITY.md\0"]) as diff, \
+             patch.object(planner.subprocess, "run") as fetch:
+            result = planner.plan("pull_request", "refs/pull/23/merge", "", self.pr_event())
+        self.assertEqual(result, ("pr-fast", "pr_fast_allowlist", "ci-gate"))
+        self.assertEqual(diff.call_count, 2)
+        self.assertEqual(fetch.call_args.args[0],
+                         ["git", "fetch", "--no-tags", "origin", "a" * 40, "b" * 40])
         result, git = self.plan_pr(b"SECURITY.md\0", labels=({"name": "ci:full-matrix"},))
         self.assertEqual(result, ("full", "pr_label_full", "ci-gate"))
         git.assert_not_called()
@@ -1174,16 +1185,12 @@ class CoverageAuditTest(unittest.TestCase):
                 with self.subTest(job=job, step=step, command=command, baseline=baseline):
                     self.assert_audit_rejects(mutated, f"{job}: {step}", baseline=baseline)
 
-    def test_audit_rejects_pr_ancestry_checkout_and_fetch_drift_with_or_without_baseline(self):
+    def test_audit_rejects_pr_ancestry_checkout_drift_with_or_without_baseline(self):
         for original, replacement, diagnostic in (
             ("          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}",
              "          fetch-depth: 1", "format: Checkout repository"),
-            ("        if: github.event_name == 'pull_request'\n",
-             "        if: false\n", "format: Ensure exact pull request commits are available"),
-            ('git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA"',
-             "true", "format: Ensure exact pull request commits are available"),
-            ("          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
-             "", "format: Ensure exact pull request commits are available"),
+            ("        with:\n          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}\n",
+             "", "format: Checkout repository"),
         ):
             self.assertIn(original, self.text)
             mutated = self.text.replace(original, replacement, 1)
@@ -1191,17 +1198,17 @@ class CoverageAuditTest(unittest.TestCase):
                 with self.subTest(mutation=original, baseline=baseline):
                     self.assert_audit_rejects(mutated, diagnostic, baseline=baseline)
 
-        fetch_marker = "      - name: Ensure exact pull request commits are available\n"
+        checkout_marker = "      - name: Checkout repository\n"
         plan_marker = "      - name: Plan test matrix\n"
         rust_marker = "      - name: Ensure Rust toolchain is available\n"
-        fetch_start = self.text.index(fetch_marker)
+        checkout_start = self.text.index(checkout_marker)
         plan_start = self.text.index(plan_marker)
         rust_start = self.text.index(rust_marker)
-        reordered = (self.text[:fetch_start] + self.text[plan_start:rust_start]
-                     + self.text[fetch_start:plan_start] + self.text[rust_start:])
+        reordered = (self.text[:checkout_start] + self.text[plan_start:rust_start]
+                     + self.text[checkout_start:plan_start] + self.text[rust_start:])
         for baseline in (False, True):
-            with self.subTest(mutation="plan-before-fetch", baseline=baseline):
-                self.assert_audit_rejects(reordered, "format: Checkout repository must precede PR commit fetch and Plan test matrix",
+            with self.subTest(mutation="plan-before-checkout", baseline=baseline):
+                self.assert_audit_rejects(reordered, "format: Checkout repository must precede Plan test matrix",
                                           baseline=baseline)
 
     def test_default_audit_rejects_missing_umask(self):

@@ -74,16 +74,6 @@ else
   exit 0
 fi'''
 PR_CHECKOUT_WITH = {"fetch-depth": "${{ github.event_name == 'pull_request' && '0' || '1' }}"}
-PR_FETCH_CONDITION = "github.event_name == 'pull_request'"
-PR_FETCH_ENV = {
-    "PR_BASE_SHA": "${{ github.event.pull_request.base.sha }}",
-    "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-}
-PR_FETCH_RUN = r'''if [[ $PR_BASE_SHA =~ ^[0-9a-f]{40}$ && $PR_HEAD_SHA =~ ^[0-9a-f]{40}$ ]] &&
-   ! git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA" >/dev/null; then
-  git fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA" ||
-    echo '::warning::PR history unavailable; the matrix planner will select full'
-fi'''
 CLIPPY_QUALITY = {
     "Run cargo clippy": "cargo clippy --all-targets --all-features -- -D warnings",
     "Check Rustdoc intra-doc links": 'RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features',
@@ -342,20 +332,14 @@ def check_gate(jobs: dict[str, list[str]]) -> list[str]:
                     or checkout[0][1].keys.get("uses") != "actions/checkout@v5"
                     or checkout[0][1].inputs != PR_CHECKOUT_WITH):
                 errors.append("format: Checkout repository must fetch full PR history via actions/checkout@v5")
-            fetch_pr = [(i, step) for i, step in enumerate(steps)
-                        if step.name == "Ensure exact pull request commits are available"]
-            if (len(fetch_pr) != 1 or not workflow.active(fetch_pr[0][1].keys, PR_FETCH_CONDITION)
-                    or fetch_pr[0][1].keys.get("shell", "bash") != "bash"
-                    or fetch_pr[0][1].env != PR_FETCH_ENV or dedent(fetch_pr[0][1].run).strip() != PR_FETCH_RUN):
-                errors.append("format: Ensure exact pull request commits are available must guard PR merge-base history")
             planner = workflow.required_step(steps, "Plan test matrix")
             planner_indices = [i for i, step in enumerate(steps) if step.name == "Plan test matrix"]
             if (not all(line in body for line in FORMAT_OUTPUTS) or not planner or planner.keys.get("id") != "plan"
                     or planner.env != {"DISPATCH_MODE": GATE_ENV["DISPATCH_MODE"]}):
                 errors.append("format must publish the matrix planner outputs")
-            if (len(checkout) == 1 and len(fetch_pr) == 1 and len(planner_indices) == 1
-                    and not (checkout[0][0] < fetch_pr[0][0] < planner_indices[0])):
-                errors.append("format: Checkout repository must precede PR commit fetch and Plan test matrix")
+            if (len(checkout) == 1 and len(planner_indices) == 1
+                    and not (checkout[0][0] < planner_indices[0])):
+                errors.append("format: Checkout repository must precede Plan test matrix")
         for name, command in QUALITY_STEPS.get(job, {}).items():
             step = workflow.required_step(steps, name)
             if not step or step.keys.get("shell", "bash") != "bash" or dedent(step.run).strip() != command:
