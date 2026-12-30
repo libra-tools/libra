@@ -1,6 +1,6 @@
 """Exercise the base.yml helpers with isolated runner fixtures."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from io import StringIO
 import json
 import os
@@ -211,10 +211,8 @@ class CargoTargetTest(RunnerTest):
                         for path in reversed(pid_files):
                             if path.is_file():
                                 for pid in reversed(path.read_text().split()):
-                                    try:
+                                    with suppress(ProcessLookupError):
                                         os.kill(int(pid), signal.SIGTERM)
-                                    except ProcessLookupError:
-                                        pass
                         try:
                             process.communicate(timeout=3)
                         except subprocess.TimeoutExpired:
@@ -254,10 +252,8 @@ class CargoTargetTest(RunnerTest):
                 os.kill(descendant, 0)
         finally:
             if descendant is not None:
-                try:
+                with suppress(ProcessLookupError):
                     os.kill(descendant, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=3)
@@ -295,10 +291,8 @@ class CargoTargetTest(RunnerTest):
                 os.kill(df_pid, 0)
         finally:
             if df_pid is not None:
-                try:
+                with suppress(ProcessLookupError):
                     os.kill(df_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=3)
@@ -333,10 +327,8 @@ class CargoTargetTest(RunnerTest):
             with self.assertRaises(ProcessLookupError, msg=f"launched step {step_pid} still alive after boundary SIGTERM"):
                 os.kill(step_pid, 0)
         finally:
-            try:
+            with suppress(ProcessLookupError):
                 os.kill(step_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
 
     def test_disk_sampler_stops_sigterm_ignoring_step_when_signaled_before_supervision_loop(self):
         self.cache_helper(lane="sg")
@@ -371,10 +363,8 @@ class CargoTargetTest(RunnerTest):
             with self.assertRaises(ProcessLookupError, msg=f"SIGTERM-ignoring step {step_pid} survived pre-loop SIGTERM"):
                 os.kill(step_pid, 0)
         finally:
-            try:
+            with suppress(ProcessLookupError):
                 os.kill(step_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
 
     def test_disk_sampler_returns_143_when_sigterm_arrives_during_final_probe_after_success(self):
         self.cache_helper(lane="sg")
@@ -432,10 +422,8 @@ class CargoTargetTest(RunnerTest):
         finally:
             for pid in (df_pid, desc_pid):
                 if pid is not None:
-                    try:
+                    with suppress(ProcessLookupError):
                         os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=3)
