@@ -148,24 +148,8 @@ barrier to `schema_versions` in the same transaction as the setting mutation.
 The current build recognizes its exact marker plus the valid configuration
 base receipt; v0.22.16 refuses it before writing. Readers, constructors and
 preflight do not write the marker; existing legacy receipts are preserved.
-The transition is forward-only. Never manually edit SQLite receipts.
-Support for a legacy receipt does not authorize repair. The `install_command`
-field for `LBR-CONFIG-001` contains read-only guidance.
-Keep the current binary, its installation directory, all configuration stores,
-state files and repositories unchanged. Confirm the original installation source,
-then ask a trusted Libra support channel for a separately approved version change
-or recovery. No install command is published for this state.
-
-If `{LIBRA_HOME}/upgrade/settings.json` is unreadable or corrupt
-(`LBR-UPGRADE-001`), keep the file and current installation unchanged. Confirm
-the original installation and settings sources, then ask a trusted Libra support
-channel for a separately approved recovery. No install command is published for
-this error. Do not rewrite, regenerate, or delete the file to clear it.
-
-If the binary was installed but the channel could not be recorded
-(`LBR-IO-002`), preserve the installed binary and current settings file.
-Confirm both sources and seek separately approved recovery through the same
-trusted support channel.
+The transition is forward-only. Never manually edit SQLite receipts. Support for a legacy receipt does not authorize repair. The `install_command` field for `LBR-CONFIG-001` contains read-only guidance. Keep the current binary, its installation directory, all configuration stores, state files and repositories unchanged. Confirm the original installation source, then ask a trusted Libra support channel for a separately approved version change or recovery. No install command is published for this state.
+If `{LIBRA_HOME}/upgrade/settings.json` is unreadable or corrupt (`LBR-UPGRADE-001`), keep the file and current installation unchanged. Confirm the original installation and settings sources, then ask a trusted Libra support channel for a separately approved recovery. No install command is published for this error. Do not rewrite, regenerate, or delete the file to clear it. If the binary was installed but the channel could not be recorded (`LBR-IO-002`), preserve the installed binary and current settings file. Confirm both sources and seek separately approved recovery through the same trusted support channel.
 
 `libra config doctor --global-schema` is a Libra-only read-only metadata
 diagnostic, not a Git config operation. Human/JSON reports include both ledgers,

@@ -1006,6 +1006,7 @@ const SQR317_REFUSAL_CODE: &str = "LBR-UNSUPPORTED-001";
 /// The production marker gate (`official_marker_for_target`) treats the
 /// expected platform as an OPAQUE string, so a fixed identifier keeps the
 /// deterministic control platform-independent without weakening parity.
+#[cfg(unix)]
 const SQR317_CONTROL_PLATFORM: &str = "linux-amd64";
 
 /// The package version this build was compiled from.
@@ -2263,10 +2264,12 @@ thread_local! {
 /// loop, the pre-spawn check and the post-invocation boundary — observes an
 /// open budget, and the real `deadline` argument is ignored. The guard is
 /// thread-local and disarms on drop, so no other test can observe it.
+#[cfg(unix)]
 struct Sqr317DeterministicBudget {
     _private: (),
 }
 
+#[cfg(unix)]
 impl Sqr317DeterministicBudget {
     /// Arm the hook so that ONLY the boundary tagged with `phase` observes an
     /// exhausted cumulative sample budget.
@@ -2276,6 +2279,7 @@ impl Sqr317DeterministicBudget {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Sqr317DeterministicBudget {
     fn drop(&mut self) {
         SQR317_EXHAUSTED_PHASE.with(|armed| armed.set(None));
@@ -2461,6 +2465,7 @@ struct Sqr317InvocationOutcome {
 
 impl Sqr317CaseObservation {
     /// Every changed path across the three measured roots, for diagnostics.
+    #[cfg(unix)]
     fn changed_paths_for_message(&self) -> Vec<String> {
         let mut all = Vec::new();
         all.extend_from_slice(&self.changed_install);

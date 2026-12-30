@@ -726,7 +726,8 @@ async fn candidate_insert<C: ConnectionTrait>(
     }
 }
 
-#[cfg(all(test, feature = "storage-sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "storage-sqlite")]
 mod storage_tests {
     use libra_core::{
         internal::db::{create_database, establish_connection},

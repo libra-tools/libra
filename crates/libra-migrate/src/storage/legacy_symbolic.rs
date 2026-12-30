@@ -2328,7 +2328,8 @@ pub fn commit_object_id(
     Ok(libra_core::internal::object_format::digest(kind, &framed).to_string())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, process::Command};
 
