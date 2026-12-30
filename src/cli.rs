@@ -61,7 +61,7 @@ Command Groups:
   History Inspection      log, shortlog, show, show-ref, show-branch, format-patch, ls-remote, ls-tree, diff, range-diff, grep, blame, describe, name-rev, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
-  AI And Automation       automation, memory, sandbox, agent, review, investigate, service
+  AI And Automation       automation, sandbox, agent, review, investigate, service
   Maintenance And Plumbing fsck, gc, prune, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
 
 Help Topics:
@@ -700,14 +700,19 @@ fn execute_shell_alias(inv: crate::internal::config::ShellAliasInvocation) -> Cl
 }
 
 fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
+    enum AliasQuote {
+        Single,
+        Double,
+    }
+
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut started = false;
     let mut chars = value.chars().peekable();
-    let mut quote: Option<char> = None;
+    let mut quote = None;
     while let Some(ch) = chars.next() {
         match quote {
-            Some('\'') => {
+            Some(AliasQuote::Single) => {
                 if ch == '\'' {
                     quote = None;
                 } else {
@@ -715,7 +720,7 @@ fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
                 }
                 started = true;
             }
-            Some('"') => match ch {
+            Some(AliasQuote::Double) => match ch {
                 '"' => quote = None,
                 '\\' => {
                     started = true;
@@ -725,10 +730,13 @@ fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
                 }
                 _ => current.push(ch),
             },
-            Some(_) => unreachable!(),
             None => match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
+                '\'' => {
+                    quote = Some(AliasQuote::Single);
+                    started = true;
+                }
+                '"' => {
+                    quote = Some(AliasQuote::Double);
                     started = true;
                 }
                 '\\' => {
@@ -1195,11 +1203,6 @@ enum Commands {
         after_help = command::metadata::METADATA_EXAMPLES
     )]
     Metadata(command::metadata::MetadataArgs),
-    #[command(
-        about = "Inspect or rebuild the deterministic Agent development-history projection",
-        after_help = command::memory::MEMORY_EXAMPLES
-    )]
-    Memory(command::memory::MemoryArgs),
     #[command(
         about = "Mark paths dirty in the dirty-set cache, or list it (Libra extension)",
         after_help = command::dirty::DIRTY_EXAMPLES
@@ -4227,7 +4230,6 @@ fn command_scope(command: &Commands) -> CommandScope {
         // `stash list/show` only inspect the shared stash namespace; they
         // must not acquire a writer boundary or create operation-log state.
         Commands::Stash(Stash::List) | Commands::Stash(Stash::Show { .. }) => ReadOnly,
-        Commands::Memory(_) => ReadOnly,
         Commands::Stash(_)
         // These run tools that edit the working tree.
         | Commands::Automation(_)
@@ -4936,7 +4938,6 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Open(_)
         | Commands::Mega2(_)
         | Commands::Whoami(_)
-        | Commands::Memory(_)
         | Commands::Var(_) => false,
     }
 }
@@ -5837,7 +5838,6 @@ fn command_requires_work_tree(
         | Commands::Deps(_)
         | Commands::SparseView(_)
         | Commands::Metadata(_)
-        | Commands::Memory(_)
         | Commands::Auth(_)
         | Commands::Login(_)
         | Commands::Whoami(_)
@@ -7287,7 +7287,10 @@ async fn maybe_execute_in_scope_cli_override_hook() -> CliResult<bool> {
                     "expected active cli config override scope before test panic",
                 ));
             }
-            panic!("CO-13 test panic inside cli config override scope");
+            // Exercise the worker join error without running the global panic hook.
+            std::panic::resume_unwind(Box::new(
+                "CO-13 test panic inside cli config override scope",
+            ));
         }
         CliOverrideLifecycleHook::CancelAndSubsequentRead => {
             let control = CLI_OVERRIDE_HOOK_CONTROL
@@ -8051,9 +8054,6 @@ async fn parse_async_scoped_inner(
                 }
                 Commands::Metadata(cmd_args) => {
                     command::metadata::execute_safe(cmd_args, &output).await?
-                }
-                Commands::Memory(cmd_args) => {
-                    command::memory::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Dirty(cmd_args) => {
                     command::dirty::execute_safe(cmd_args, &output).await?
@@ -10352,6 +10352,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tokenize_alias_value_handles_quotes_and_escapes() {
+        assert_eq!(
+            super::tokenize_alias_value(r#"log 'a\b' "a \"b\"" '' x\ y"#).unwrap(),
+            ["log", r"a\b", r#"a "b""#, "", "x y"]
+        );
+        for value in ["log 'open", "log \"open"] {
+            assert_eq!(super::tokenize_alias_value(value), Err("unclosed quote"));
+        }
+    }
+
     /// Scenario: the `branch` command advertises a `br` alias for ergonomics. This
     /// test ensures the alias keeps resolving even after the `Commands` enum is
     /// reordered or extended.
@@ -11793,7 +11804,6 @@ mod tests {
                 false,
             ),
             ("whoami", vec!["libra", "whoami"], false),
-            ("memory", vec!["libra", "memory", "list"], false),
             ("var", vec!["libra", "var", "-l"], false),
         ];
 

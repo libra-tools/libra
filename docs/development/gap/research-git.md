@@ -18,7 +18,7 @@
 
 **维持不变的判断：** 符号抽取器仍是 **Rust 单语言**；Libra 仍**没有** capsule 一等对象、持久 recall 与实验谱系（LR-10 状态「已验证」）；`src/internal/ai/` 仍无 memory 模块、`src/cli.rs` 仍无 `memory` 子命令——但 **MEM-01/MEM-02 已由「已验证」推进为「已排期」**（M2 计划 [`plan-20260819.md`](../plan/plan-20260819.md)）。
 
-**失效路径更正：** `docs/development/memory.md` → [`docs/development/tracing/memory.md`](../tracing/memory.md)；`docs/development/mcp.md` → [`docs/development/integration/integration-scenarios/mcp.md`](../integration/integration-scenarios/mcp.md)。
+**失效路径更正：** `docs/development/mcp.md` → [`docs/development/integration/integration-scenarios/mcp.md`](../integration/integration-scenarios/mcp.md)。
 
 **待复核：** ① 上一版「33 个 `#[tool]`」的历史口径无法从当前 checkout 复原（不确定是否包含 resources/templates），本文按 `mcp/resource.rs` 现有 `#[tool(` 站点计数改为 28；② `src/internal/ai/mcp/authz.rs` 的模块级 rustdoc 自身仍写 "not yet wired"，与 `server.rs` 现状矛盾，属竞品文档之外的 Libra 侧文档债，本文不引用它作为证据；③ `plan-long.md:252` 竞品能力矩阵对 research-git 的「不学」表述（「实验 DSL 绑定单一 Agent」）已与竞品现状不符，待在 plan-long 侧同步（见 §不应照搬）。
 
@@ -199,7 +199,7 @@ Libra 的优势在另一层：它已经是 AI-agent-native VCS，拥有 `.libra/
 | 按冻结内容复算 | `libra agent review --checkpoint <id>` / `agent investigate start --checkpoint <id>`（PD-02）：评审/调查的工作区就是 checkpoint 内容只读物化（`checkpoint-input/`，不做 worktree 快照），缺失或不可物化时在任何 run 创建前 fail closed（`COMPATIBILITY.md:193,194`）——与 research-git `provenance`（frozen artifact vs clean slice）同类。 |
 | Harness bridge | `libra agent bridge --stdio`（plan-20260818 LB-01）：repository-scoped JSON-RPC 2.0 NDJSON 入口，20 个 v1 方法自 v0.21.1 全部实现，含封闭 `mode` 的 `diff.get`（worktree/staged/checkpoint）、`commit.create`（仅当前 index）、要求显式 `expected_head` 围栏的 `checkpoint.restore`、`review.run`（`COMPATIBILITY.md:189`）。 |
 | Skill 检索与 registry | `libra agent skill search/list`（按 skill/provider/session/时间窗 keyset 分页检索已捕获的 skill 事件，读时投影无专表）与 `agent skill registry`（每 agent 的策展可发现 skill 注册表）；`libra agent graph <session>` 是只读捕获投影（session → turn → revision → subagent），frozen JSON v1 + 严格元数据白名单，与 orchestrator 线程的 `libra graph` 区分。 |
-| 规划中的持久记忆 | [`docs/development/tracing/memory.md`](../tracing/memory.md)（draft，Last updated 2026-08-10）已设计 branch-aware、namespace/path-keyed、review-gated 的 Memory 子系统；当前源码**仍没有 `src/internal/ai/memory` 实现**，`src/cli.rs` 也无 `memory` 子命令。但 **MEM-01/MEM-02 已由「已验证」推进为「已排期」**：M2 计划 [`plan-20260819.md`](../plan/plan-20260819.md) 已冻结 `MemoryNote`/`MemoryEvent` 自定义 JSON 对象、受保护本地分支 `refs/heads/libra/memory/repo`、单一写入器 `MemoryWriter`、SQLite **FTS5 + `bm25()`** 首个召回通道与最小命令面 `libra memory search / show / status / rebuild`；该计划明确**不实现 MCP Memory tools**；**该 MCP 表面**仍受 `SB-02` 的 default-deny authorizer 与 principal threading 前置约束，而 M2 切片本身因不注册 Memory MCP 而**不被 SB-02 阻塞**（`plan-20260819.md:22,342`）。 |
+| 持久记忆（历史提案） | [M2 计划](../plan/plan-20260819.md) 曾提出基于 FTS5 的检索方案。相关命令和投影实现已移除，SQLite 仅保留历史迁移以兼容既有仓库。 |
 | 唯一现存“research”痕迹 | `prompt/embedded/contexts/research.md` 只是一个 prompt context 模板，**不是** research-memory 基础设施。 |
 
 ### 当前缺口概览
@@ -210,7 +210,7 @@ Libra 的优势在另一层：它已经是 AI-agent-native VCS，拥有 `.libra/
 | 捕获入口 | `run` / `capture <REV\|A..B>` / `watch` / post-commit hook / `digest`（历史回填） | AI session、external hook（**归一 7 类，可安装 3 类**）、checkpoint、apply_patch diff、普通 commit、`agent import`（会话级历史回填） | 缺把一次 diff/session 切成 capsule proposal 的 pipeline；历史回填两边都有，但 Libra 回填「会话」、竞品回填「提交历史 → capsule」。 |
 | 人工审查 | `proposals` + `review --approve/--dismiss` + `curation.py` | MemoryAnchor 有 review_state；agent checkpoint 无 capsule review queue | 缺面向想法/capsule 的 review UX 与状态机。 |
 | 代码切片 | Python-only `libcst` top-level symbol（窄但闭环） | **已有 tree-sitter Rust 抽取器**，但仅 Rust、未做成通用 slice service | 差距缩小为：把现有 extractor 扩到多语言 + 包成可复用 slice/anchor 服务 + 永远保留 raw diff fallback。 |
-| 召回 | lexical + edge-aware recall（字段加权 + neighbor boost） | [`tracing/memory.md`](../tracing/memory.md) 规划了 recall，M2 计划已把首个召回通道冻结为 FTS5+`bm25()`（MEM-02「已排期」）；源码仍无持久 recall；MCP 无 research recall | 缺 capsule 召回工具与排序策略；实现时应与 MEM-02 的召回通道收敛，而不是另起一套。 |
+| 召回 | lexical + edge-aware recall（字段加权 + neighbor boost） | 已归档的记忆提案 规划了 recall，M2 计划已把首个召回通道冻结为 FTS5+`bm25()`（MEM-02「已排期」）；源码仍无持久 recall；MCP 无 research recall | 缺 capsule 召回工具与排序策略；实现时应与 MEM-02 的召回通道收敛，而不是另起一套。 |
 | 再生 | `compose` brief + capsule-regenerator（只 author） | 内部 AgentRuntime/subagent 可执行任务，但无 capsule regeneration protocol | 缺把 recalled capsule 变成当前代码 diff 的 workflow。 |
 | 实验分析 | compare / ablation / provenance / metric-dir | `usage` 聚合、graph JSON/Web Code UI；无按 feature variant 的 metric lineage | 缺 variant/run/metric/capsule 关系与研究表格。 |
 | 共享 | MCP query-only（7 tools，`recall` 可 `exclude_backfill`）+ local subagent | MCP 有 28 objects/resources tools；`McpAuthorizer` 已接线但**生产 `authz=None` = allow-all**，`tools/list` 与若干 tool impl 未接门 | 缺 research memory 的只读 MCP 工具；且需先**安装真实授权策略并补齐未接门站点**（DEFER-03）。 |
@@ -293,7 +293,7 @@ Libra 需要新增的是实验语义关系：
 
 ### Phase 0：定义研究记忆平面和契约
 
-新增设计文档或扩展 [`docs/development/tracing/memory.md`](../tracing/memory.md)，先固定对象和边界：
+新增设计文档，先固定对象和边界：
 
 - ref：`refs/libra/research`，用于 capsule/run/edge/proposal 的 Git blob/tree/commit 真源。**待与 MEM-01 owner 收敛**：M2 计划 [`plan-20260819.md`](../plan/plan-20260819.md) 已冻结 `refs/heads/libra/memory/repo`（受保护本地分支、单一写入器 `MemoryWriter`、普通 push/fetch/mirror 不传播）；两者 ref 命名空间形态不同（`refs/libra/*` vs `refs/heads/libra/*`），写入器纪律也需要对齐（Memory 侧是 single-writer，本文尚未规定）。本文不擅自改动 MEM-01 已冻结的命名。
 - projection：SQLite 表只做可重建索引，例如 `research_capsule`、`research_run`、`research_edge`、`research_proposal`、`research_metric_direction`。

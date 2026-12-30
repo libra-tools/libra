@@ -2094,12 +2094,12 @@ mod tests {
     #[cfg(feature = "storage-redb")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
-    async fn redb_worktree_op_memory_automation_and_hooks() {
+    async fn redb_worktree_op_automation_and_hooks() {
         use clap::Parser;
 
         use super::{WorktreeArgs, execute_safe};
         use crate::{
-            command::{add, automation, commit, hooks, init, memory, op},
+            command::{add, automation, commit, hooks, init, op},
             internal::{config::ConfigKv, head::Head},
             utils::{output::OutputConfig, test::ChangeDirGuard},
         };
@@ -2256,27 +2256,7 @@ mod tests {
         .await
         .expect("op reconcile on redb");
 
-        // 4. AC3: `memory`, `automation`, and `hooks` on Redb without opening `.libra/libra.db`.
-        memory::execute_safe(
-            memory::MemoryArgs::try_parse_from(["memory", "rebuild"])
-                .expect("parse memory rebuild"),
-            &output,
-        )
-        .await
-        .expect("memory rebuild on redb");
-        memory::execute_safe(
-            memory::MemoryArgs::try_parse_from(["memory", "status"]).expect("parse memory status"),
-            &output,
-        )
-        .await
-        .expect("memory status on redb");
-        memory::execute_safe(
-            memory::MemoryArgs::try_parse_from(["memory", "list"]).expect("parse memory list"),
-            &output,
-        )
-        .await
-        .expect("memory list on redb");
-
+        // 4. AC3: `automation` and `hooks` on Redb without opening `.libra/libra.db`.
         automation::execute_safe(
             automation::AutomationArgs::try_parse_from(["automation", "list"])
                 .expect("parse automation list"),
@@ -2310,7 +2290,7 @@ mod tests {
 
         assert!(
             !dot_libra.join("libra.db").exists(),
-            "worktree/op/memory/automation/hooks on Redb must never create .libra/libra.db"
+            "worktree/op/automation/hooks on Redb must never create .libra/libra.db"
         );
     }
 }

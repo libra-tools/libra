@@ -523,36 +523,21 @@ def test_missing_required_comparison_is_unavailable(mock_report, metric):
     assert bench.build_comparisons(backends, ["init"])["performance_budget_met"] is False
 
 
-def test_queue_and_memory_rounds(mock_report):
-    for backend, outcome in (("redb", "LBR-MEMORY-004"), ("sqlite", "hit")):
+def test_queue_rounds(mock_report):
+    for backend in ("redb", "sqlite"):
         scenarios = mock_report["backends"][backend]["scenarios"]
         for phase in ("cold", "warm"):
             queue = scenarios["queue_reopen"]["rounds"][phase]
             assert queue["exact_sessions"] and queue["requested"] == queue["reopened"] == 2
             assert queue["latency_ms"]["count"] > 0
-            query = scenarios["frozen_memory_query"]["rounds"][phase]
-            assert query["outcomes"] == [outcome] * (1 if phase == "cold" else 2)
-    for name in ("queue_reopen", "frozen_memory_query"):
-        report = copy.deepcopy(mock_report)
-        del report["backends"]["redb"]["scenarios"][name]["rounds"]["warm"]
-        assert any(name in e for e in bench.validate_report(report))
+    report = copy.deepcopy(mock_report)
+    del report["backends"]["redb"]["scenarios"]["queue_reopen"]["rounds"]["warm"]
+    assert any("queue_reopen" in e for e in bench.validate_report(report))
     backends = copy.deepcopy(mock_report["backends"])
     backends["sqlite"]["scenarios"]["queue_reopen"]["rounds"]["cold"]["foreground_peak_rss_bytes"] = None
     comparison = bench.build_comparisons(backends, bench.SCENARIO_NAMES)
     assert comparison["budget_status"]["queue_reopen_cold_foreground_peak_rss_bytes_within_budget"] == "unavailable"
     assert comparison["performance_budget_met"] is False
-
-
-@pytest.mark.parametrize("backend", ["redb", "sqlite"])
-def test_unexpected_memory_result_fails(backend, monkeypatch, tmp_path):
-    cfg = _parse_config(["--redb-bin", "/x", "--sqlite-bin", "/y"])
-    ctx = bench.ScenarioContext(backend, "frozen_memory_query", "/unused", cfg, tmp_path)
-    monkeypatch.setattr(ctx, "init_repo", ctx.repo_dir.mkdir)
-    monkeypatch.setattr(ctx, "must_run", lambda args: None)
-    result = _fake_cli_result(1, "LBR-MEMORY-003") if backend == "redb" else _fake_cli_result(0)
-    result.stdout = '{"data":{"hits":[]}}'
-    monkeypatch.setattr(ctx, "run", lambda *args, **kwargs: result)
-    assert not bench.run_frozen_memory_query_scenario(ctx)["checks"]["expected_behavior"]
 
 
 def test_queue_rejects_duplicate_substituted_for_missing_session(monkeypatch, tmp_path):
@@ -603,18 +588,14 @@ def test_frozen_preflight_rejects_before_either_probe(tmp_path, monkeypatch, cas
 
 
 @pytest.mark.parametrize("smoke", [True, False])
-def test_artifact_report_and_memory_semantics(tmp_path, smoke):
+def test_artifact_report_identity(tmp_path, smoke):
     sqlite = tmp_path / "sqlite-bin"
     redb = sqlite if smoke else tmp_path / "redb-bin"
     script = bench._MOCK_LIBRA_PY.replace("#!/usr/bin/env python3", "#!" + sys.executable)
-    if smoke:
-        # Simulate a future dual-engine build with successful Redb search.
-        script = script.replace('if "search" in args:\n        if backend == "redb":',
-                                'if "search" in args:\n        if False:')
     sqlite.write_text(script)
     sqlite.chmod(0o755)
     args = ["--sqlite-bin", str(sqlite), "--redb-bin", str(redb),
-            "--scenarios", "frozen_memory_query", "--iterations", "1"]
+            "--scenarios", "init", "--iterations", "1"]
     if smoke:
         args += ["--mode", "current-smoke"]
     else:
@@ -633,8 +614,6 @@ def test_artifact_report_and_memory_semantics(tmp_path, smoke):
         assert info["version"].startswith("libra ")
         assert info["sha256"] == bench.sha256_file(binary)
         assert info["expected_sha256"] == (None if smoke else info["sha256"])
-    query = report["backends"]["redb"]["scenarios"]["frozen_memory_query"]
-    assert query["rounds"]["cold"]["outcomes"] == ["hit" if smoke else "LBR-MEMORY-004"]
     report["frozen_identity_verified"] = smoke
     assert bench.validate_report(report)
 

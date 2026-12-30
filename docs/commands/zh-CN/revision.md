@@ -50,7 +50,7 @@ libra --json revision number HEAD        # 结构化输出
 
 ## 离线历史导入
 
-`revision import --manifest <file>` 将当前仓库、冻结 HEAD 下的不可变 Git 提交登记为持久 change 事实；普通 clone 和 `revision index` 不执行这一步。之后调用 `memory rebuild` 派生 Episode。
+`revision import --manifest <file>` 将当前仓库、冻结 HEAD 下的不可变 Git 提交登记为持久 change 事实；普通 clone 和 `revision index` 不执行这一步。
 
 版本 1 JSON 只接受 `schema_version`、`repo_id`、`object_format`、`base_commit`、`visibility_policy`、`cutoff_ms`、`commit_oids`、`commit_inventory_sha256`、`objects`、`object_inventory_sha256`、`shallow_cuts`、`sources`。对象条目为 `oid/kind/size`；来源为 `commit_oid/available_at_ms`；浅边界为 `child/parent`。各层未知字段均拒绝。提交摘要对排序后的 `OID\n` 行计算 SHA-256；对象摘要对排序后的 `OID TYPE SIZE\n` 行计算 SHA-256，均为 UTF-8，OID 必须是完整小写十六进制。
 
@@ -58,8 +58,8 @@ libra --json revision number HEAD        # 结构化输出
 
 `strict_time` 必须给截止时间，base 或祖先晚于截止均拒绝；`base_snapshot` 明确表示回顾性快照，不证明原历史任务合格。给出截止时间时，来源可见时间晚于截止始终拒绝。公开/合入时间需外部独立审计，Git 时间戳不能替代；原样保留清单、时间证据和导入回执。
 
-复用已登记且可见的 change；纯 Git 提交使用既有 object-format 隔离的 synthetic Change ID。不凭相似补丁猜身份，也不接受未经验证的外部 sidecar。通过既有 revision writer 在同一事务写入整批事实并使旧 Memory generation 失效；失败保留原事实与投影，操作日志可以记录本次失败。重复同一清单复用身份和 revision，不使未变化的投影失效。已有事实超出新 base 可见集合时拒绝。给出 cutoff 时，sources 必须列全该视图允许的既有 revision，遗漏即拒绝，避免较窄时间门继承旧的宽松视图。请为每个 base/cutoff/policy 使用新仓库。
+复用已登记且可见的 change；纯 Git 提交使用既有 object-format 隔离的 synthetic Change ID。不凭相似补丁猜身份，也不接受未经验证的外部 sidecar。通过既有 revision writer 写入新事实。操作日志可以记录本次失败。重复同一清单复用身份和 revision。已有事实超出新 base 可见集合时拒绝。给出 cutoff 时，sources 必须列全该视图允许的既有 revision，遗漏即拒绝，避免较窄时间门继承旧的宽松视图。请为每个 base/cutoff/policy 使用新仓库。
 
-当前 operation 记录清单 SHA-256 和现在的导入时间。导入成功不等于历史修复/测试成功：导入 Episode 的 outcome 为 `unknown`，不伪造历史成功 operation 或 agent_session。新批次成功后先 `memory rebuild` 再读取。路径召回、大窗口选择、撤销计数及 consumer 的既有缺口仍独立处理。
+当前 operation 记录清单 SHA-256 和现在的导入时间。导入成功不等于历史修复/测试成功：每条映射的 `historical_outcome` 为 `unknown`，不伪造历史成功 operation 或 agent_session。
 
 `--json` 回执含清单摘要、base、导入/复用数量、有限历史标记及 commit→change 映射。拒绝或事务失败退出 128，错误码 `LBR-IO-002`。被拒绝的清单字段名中的终端控制序列会从诊断中移除。

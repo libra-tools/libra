@@ -5,7 +5,7 @@
 本文是 `docs/development/gap/` 目录下的**独立对标提案**（draft proposal），职责是：以竞品项目 **mainline**（Go 实现的 "Git for the AI era"，把工程意图——目标 / 决策 / 被否方案 / 约束 / 风险 / 遗留项 / 语义指纹——存进 **Git refs + Git notes**，随 fetch / branch / merge / fork 天然流转）为参照系，逐能力对照 Libra 现有与计划中的 AI 意图 / agent / projection 基础设施，给出一份**可落地执行**的改进计划，并明确它相对同目录其他计划的**先后顺序与依赖**。设计权威文件仍位于 `../tracing/`。
 
 - 本文是**提案草稿**，与 `memory.md` / `sandbox.md` / `web-api.md` 同类，**不属于** [`plan.md`](../tracing/plan.md) 固定的 `agent.md → code.md`（AG-16~AG-24a → C1~C8）执行链条。按 `plan.md` §0 规则，本文不得从 `memory.md` / `sandbox.md` / `web-api.md` 引入验收标准；可引用的设计权威只有 [`agent.md`](../tracing/agent.md) 与 [`code.md`](../tracing/code.md)（以及它们背后的源码事实源 `docs/development/internal/code-agent-runtime.md`）。
-- 本文与 [`memory.md`](../tracing/memory.md) 存在**五轴重叠**（意图记忆 / 决策证据记录 / 上下文注入 / 约束 / Hub 读视图）。二者的收敛策略在 §9 明确：本文成为「意图可迁移 / commit-pin / recall」这一轴的**受纳计划（committed schedule）**，`memory.md` 由其 owner 对齐，避免出现第三条平行平面。
+- 本文与 已归档的记忆提案 存在**五轴重叠**（意图记忆 / 决策证据记录 / 上下文注入 / 约束 / Hub 读视图）。二者的收敛策略在 §9 明确：本文成为「意图可迁移 / commit-pin / recall」这一轴的**受纳计划（committed schedule）**，`memory.md` 由其 owner 对齐，避免出现第三条平行平面。
 - §5.1 / §15 纳入的开源 Agent Memory 调研只增加安全与可回放约束，**不**把通用 `MemoryObject`、`Memory Compiler`、M0–M3、外部 sidecar 或新的 `refs/libra/memory*` 排期偷偷塞进本文；这些仍须经过 ML-07 与 `memory.md` owner 的收敛。
 - **完成判定以代码为准**：本文所有源码锚点均在撰写时经过实测核对（见 §11 源码事实索引）；任何实现推进都必须重新核对锚点，且更新代码时同步更新本文。
 
@@ -405,7 +405,7 @@ flowchart TD
 1. **整体排在 plan.md 固定链之后**：mainline.md 必须排在 `plan.md` 已受纳的 `agent.md`（AG-16~AG-24a 外部捕获）**整体完成** → `code.md`（C1~C8 内部 runtime）**整体完成**之后，且**不得**与其中任一阶段交错插入。plan.md §0/§10 以代码+测试判完成，新平面不得插队或劈开在途的 Agent/Code 环。**2026-08-27 复核：该前置已满足**——A9（AG-24 closeout）于 2026-07-06 完成（v0.18.14），C4/C7/C8 分别为 v0.18.16 / v0.18.19 / v0.18.20，`plan.md` §10 执行记录 C8 行明写「**Code 阶段 C1-C8 全部完成**」。剩余唯一硬阻塞是 C9（见第 6 条）。
 2. **内部严格阶段序**：见 §7（0→6）。
 3. **不得引入三份 out-of-scope 草稿的验收项**：mainline.md 不得从 `memory.md` / `sandbox.md` / `web-api.md` 引入验收标准或实现项；可引用的设计权威仅 `agent.md` / `code.md`（plan.md §0 明确三者为 out-of-scope draft 且有已知冲突）。**例外（非验收引入）**：`plan-long.md` 与其日期计划 `plan-20260819.md` 属于路线图治理层而非本目录草稿，其 ADR（如 ADR-M2-10 的共享 receipt 类型）是**规范性收敛结论**，本文按治理对齐命名与所有权，不视为从 memory.md 引入验收项。
-4. **与 memory.md 五轴收敛**：把 ML-01~ML-06 作为「意图-pin/recall 轴」的 committed schedule，`memory.md` 对齐之，避免第三平面（§9）。**2026-08-27 订正**：`memory.md` 已不再是「未排期」——其 MEM-01 / MEM-02 在 `plan-long.md:316-317`（第九次竞品审计，2026-08-25）状态为「**已排期**」，日期计划为 [`plan-20260819.md`](../plan/plan-20260819.md)（M2 首个纵向切片：MemoryNote/MemoryEvent、MemoryWriter、FTS5/BM25、`libra memory` 命令面），`plan-long.md:121` 注明尚无实现合入。因此本条从「对齐一份未排期提案」升级为「与一份**已排期日期计划**的双向合同」。
+4. **历史提案的范围**：ML-01~ML-06 涵盖意图固定与召回（§9）。[M2 计划](../plan/plan-20260819.md) 中的记忆命令已移除，以下涉及 `memory.md` 的讨论仅保留设计背景。
 5. **任何 Hub/web 视图建在 C4**：只用 `code.md` C4 的 observe-only `/api/code/*`，**绝不**用 `web-api.md` 的 mutating `/api/v1`（plan.md 已标为冲突并留待独立仲裁）。
 6. **任何意图检索 MCP 面先过 C9 再走 C6**：C6 的 `libra code --stdio`（及 `libra code-control --stdio`）是 transport/control boundary，**不是授权**；在 C9 安装 default-deny production McpAuthorizer、覆盖 tools/list 与所有 calls 前，本文不注册任何 intent MCP tool，特别是 seal/pin/publish 等 mutating tool。C9 完成后才走 C6，**不用** `memory.md` 提议的 `libra mcp --stdio`。
 7. **hook 注入对齐 A4 的 13 变体**：ML-08 必须对齐 `agent.md` A4 落地的 13 个 LifecycleEventKind（新增 SubagentStart/SubagentEnd）；~~memory.md 的 11 变体断言已过时~~ →**【已解决，2026-08-27】** `memory.md:3` banner 与 `memory.md:1566` 正文均已改为 13 变体，冲突关闭。注入严格只读、绝不 mint 意图，保持 hook 只捕获边界。

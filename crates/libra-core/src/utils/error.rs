@@ -335,21 +335,6 @@ pub enum StableErrorCode {
     /// (plan-20260714 §A.3). Unsupported `config` spellings targeting the
     /// reserved `upgrade.*` namespace are plain usage errors (`LBR-CLI-002`).
     UpgradeSettingsInvalid,
-    /// `libra memory` read subcommands (`status`/`list`/`show`) were asked to
-    /// answer from a projection whose fingerprint no longer matches the
-    /// current horizon-window state; the stale index refuses to answer
-    /// (ADR-DM-10 fail-closed). Pass `--allow-stale` to read anyway (which
-    /// marks `stale: true` in the `--json` envelope).
-    MemoryProjectionStale,
-    /// `libra memory show <id>` was given an `episode_id` that is absent from
-    /// the current window projection (GC-DM-01; identity is ADR-DM-01).
-    MemoryEpisodeNotFound,
-    /// `libra memory search` query was empty, contained a NUL byte, or exceeded
-    /// the DM-08 query bounds (4 KiB total, 256 B per term, or 32 terms max).
-    MemorySearchQueryInvalid,
-    /// SQLite FTS5 full-text search index is unavailable for this repository or
-    /// runtime (`ADR-DM-06`, `DM-08`); other `libra memory` subcommands stay usable.
-    MemoryFtsUnavailable,
     /// The realtime capture queue cannot accept another durable envelope.
     /// `041`..`045` stay reserved for the capture-push plan.
     CaptureQueueFull,
@@ -435,10 +420,6 @@ impl StableErrorCode {
             Self::WorktreeCursorInvalid => "LBR-WORKTREE-001",
             Self::WorktreeScopeCorrupt => "LBR-WORKTREE-002",
             Self::UpgradeSettingsInvalid => "LBR-UPGRADE-001",
-            Self::MemoryProjectionStale => "LBR-MEMORY-001",
-            Self::MemoryEpisodeNotFound => "LBR-MEMORY-002",
-            Self::MemorySearchQueryInvalid => "LBR-MEMORY-003",
-            Self::MemoryFtsUnavailable => "LBR-MEMORY-004",
             Self::CaptureQueueFull => "LBR-AGENT-046",
             Self::CaptureDatabaseBusy => "LBR-AGENT-047",
             Self::CaptureSchemaTooNew => "LBR-AGENT-048",
@@ -464,9 +445,7 @@ impl StableErrorCode {
             | Self::RepoStateInvalid
             | Self::WorktreeCursorInvalid
             | Self::WorktreeScopeCorrupt
-            | Self::MemoryProjectionStale
-            | Self::MemoryEpisodeNotFound
-            | Self::MemoryFtsUnavailable => CliErrorCategory::Repo,
+            => CliErrorCategory::Repo,
             Self::ConfigSchemaFuture
             | Self::UpgradeSettingsInvalid
             | Self::CloudNotConfigured => CliErrorCategory::Config,
@@ -486,7 +465,7 @@ impl StableErrorCode {
             Self::WarningEmitted => CliErrorCategory::Warning,
             Self::AddNothingStaged
             | Self::MergeShortlogScanLimitExceeded
-            | Self::MemorySearchQueryInvalid => CliErrorCategory::Cli,
+            => CliErrorCategory::Cli,
             Self::BisectNotActive | Self::BisectNoCandidates => CliErrorCategory::Repo,
             // Obliteration: not-found/packed are object-state (Repo); the
             // confirmation refusal is a Conflict-style block against an
@@ -718,18 +697,6 @@ impl StableErrorCode {
             }
             Self::UpgradeSettingsInvalid => {
                 "The reserved upgrade settings file ({LIBRA_HOME}/upgrade/settings.json) is unreadable or corrupt. Keep the file and the current install exactly as they are, confirm the original install and settings source, then ask a trusted Libra support channel for a separately approved recovery; do not rewrite, regenerate, or delete the file to clear this error."
-            }
-            Self::MemoryProjectionStale => {
-                "The memory projection is stale and cannot answer; run libra memory rebuild (or pass --allow-stale to read anyway)."
-            }
-            Self::MemoryEpisodeNotFound => {
-                "The requested memory episode id is absent from the current window projection."
-            }
-            Self::MemorySearchQueryInvalid => {
-                "The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max)."
-            }
-            Self::MemoryFtsUnavailable => {
-                "The SQLite FTS5 full-text search index is unavailable for this repository; status, list, show, and recall remain available, while maintaining an already-built FTS index requires a supported FTS5 build."
             }
             Self::MergeShortlogScanLimitExceeded => {
                 "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
@@ -2479,10 +2446,6 @@ mod tests {
             (StableErrorCode::AgentFixExecutionFailed, "LBR-AGENT-040"),
             (StableErrorCode::WorktreeCursorInvalid, "LBR-WORKTREE-001"),
             (StableErrorCode::WorktreeScopeCorrupt, "LBR-WORKTREE-002"),
-            (StableErrorCode::MemoryProjectionStale, "LBR-MEMORY-001"),
-            (StableErrorCode::MemoryEpisodeNotFound, "LBR-MEMORY-002"),
-            (StableErrorCode::MemorySearchQueryInvalid, "LBR-MEMORY-003"),
-            (StableErrorCode::MemoryFtsUnavailable, "LBR-MEMORY-004"),
             (StableErrorCode::CaptureQueueFull, "LBR-AGENT-046"),
             (StableErrorCode::CaptureDatabaseBusy, "LBR-AGENT-047"),
             (StableErrorCode::CaptureSchemaTooNew, "LBR-AGENT-048"),
@@ -2548,24 +2511,6 @@ mod tests {
         );
         assert_eq!(
             StableErrorCode::WorktreeScopeCorrupt.category(),
-            CliErrorCategory::Repo,
-        );
-        // The memory projection pair reuses `repo`: both describe repository-side
-        // projection data state a caller must repair, never a CLI usage error.
-        assert_eq!(
-            StableErrorCode::MemoryProjectionStale.category(),
-            CliErrorCategory::Repo,
-        );
-        assert_eq!(
-            StableErrorCode::MemoryEpisodeNotFound.category(),
-            CliErrorCategory::Repo,
-        );
-        assert_eq!(
-            StableErrorCode::MemorySearchQueryInvalid.category(),
-            CliErrorCategory::Cli,
-        );
-        assert_eq!(
-            StableErrorCode::MemoryFtsUnavailable.category(),
             CliErrorCategory::Repo,
         );
         assert_eq!(

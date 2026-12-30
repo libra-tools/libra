@@ -81,16 +81,6 @@ mod grok_capture_test;
 #[cfg(unix)]
 #[path = "harness/mod.rs"]
 mod harness;
-#[path = "memory_agent_run_test.rs"]
-mod memory_agent_run_test;
-#[path = "memory_agent_session_test.rs"]
-mod memory_agent_session_test;
-#[path = "memory_projection_test.rs"]
-mod memory_projection_test;
-#[path = "memory_recall_test.rs"]
-mod memory_recall_test;
-#[path = "memory_search_test.rs"]
-mod memory_search_test;
 #[path = "opencode_hook_contract_test.rs"]
 mod opencode_hook_contract_test;
 #[path = "repo_hook_policy_test.rs"]

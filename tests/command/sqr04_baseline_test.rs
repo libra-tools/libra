@@ -136,7 +136,7 @@ impl Cli {
             .to_owned()
     }
 
-    fn seed_repo(&self, repo: &Path, spec: &Value) -> String {
+    fn seed_repo(&self, repo: &Path) -> String {
         self.run(repo, &["init"]);
         self.run(repo, &["config", "--local", "user.name", "SQR04"]);
         self.run(
@@ -145,8 +145,7 @@ impl Cli {
         );
         fs::write(repo.join("fixture.txt"), "frozen corpus\n").expect("write frozen corpus");
         self.run(repo, &["add", "fixture.txt"]);
-        let term = spec["frozen_memory_query"]["term"].as_str().expect("query");
-        self.run(repo, &["commit", "-m", term]);
+        self.run(repo, &["commit", "-m", "seed SQR-04 baseline"]);
         let oid = self.run(repo, &["rev-parse", "HEAD"]);
         assert!(matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(self.run(repo, &["cat-file", "-t", &oid]), "commit");
@@ -164,8 +163,6 @@ fn sqr04_workload_fixture_and_cli_baseline() {
     );
     assert_eq!(spec["p3"]["lost"], 0);
     assert_eq!(spec["p3"]["duplicates"], 0);
-    assert_eq!(spec["frozen_memory_query"]["redb"], "LBR-MEMORY-004");
-    assert_eq!(spec["frozen_memory_query"]["sqlite"]["hits"], 1);
     let mut digest = Sha256::new();
     let mut start = 0;
     for (index, count) in [1000, 100_000, 1_000_000].into_iter().enumerate() {
@@ -179,7 +176,7 @@ fn sqr04_workload_fixture_and_cli_baseline() {
     }
 
     let dir = tempfile::tempdir().expect("isolated baseline");
-    let oid = Cli::Current.seed_repo(dir.path(), &spec);
+    let oid = Cli::Current.seed_repo(dir.path());
     assert_eq!(Cli::Current.run(dir.path(), &["rev-parse", "HEAD"]), oid);
     assert!(
         Cli::Current
@@ -234,7 +231,7 @@ fn sample_backend(cli: &Cli, sqlite: bool) {
         for i in 0..spec["rounds_per_phase"].as_u64().expect("round count") {
             let dir = tempfile::tempdir().expect("isolated sample");
             let repo = dir.path().canonicalize().expect("canonical sample path");
-            let oid = cli.seed_repo(&repo, &spec);
+            let oid = cli.seed_repo(&repo);
             if phase == "warm" {
                 for args in reads {
                     cli.run(&repo, args);
@@ -259,31 +256,7 @@ fn sample_backend(cli: &Cli, sqlite: bool) {
             let start = Instant::now();
             sample_queue(cli, &repo, &format!("sqr04-{}-{i}", spec["seed"]));
             eprintln!("sqr04 {phase} {i} queue_reopen {:?}", start.elapsed());
-            cli.run(&repo, &["memory", "rebuild"]);
-            let term = spec["frozen_memory_query"]["term"].as_str().expect("query");
             assert_eq!(repo.join(".libra/libra.db").is_file(), sqlite);
-            let mut args = vec!["memory", "search", term, "--limit", "1"];
-            if sqlite {
-                args.insert(0, "--json");
-            }
-            for pass in 0..=usize::from(phase == "warm") {
-                let start = Instant::now();
-                let result = cli.output(&repo, &args, None);
-                if phase == "cold" || pass == 1 {
-                    eprintln!("sqr04 {phase} {i} memory search {:?}", start.elapsed());
-                }
-                if sqlite {
-                    assert_cli_success(&result, "SQLite memory hit");
-                    let output: Value =
-                        serde_json::from_slice(&result.stdout).expect("memory search JSON");
-                    let hits = output["data"]["hits"].as_array().expect("SQLite hits");
-                    assert_eq!(hits.len(), 1);
-                    assert_eq!(hits[0]["title"], term);
-                } else {
-                    assert!(!result.status.success());
-                    assert!(String::from_utf8_lossy(&result.stderr).contains("LBR-MEMORY-004"));
-                }
-            }
         }
     }
 }

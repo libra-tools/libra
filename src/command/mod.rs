@@ -84,7 +84,6 @@ pub mod media;
 pub mod mega2; // plan-20260912 MB-03: the single public `libra mega2 browser` surface
 pub mod mega2_browser; // plan-20260912 MB-02: mega2 browser TUI state + terminal lifecycle
 pub mod mega2_traces; // plan-20261015: scoped traces query and explicit fetch
-pub mod memory;
 pub mod merge;
 pub mod merge_base;
 pub mod merge_file;

@@ -582,25 +582,6 @@ pub async fn import_history_with_store(
                     historical_outcome: "unknown",
                 });
             }
-            if imported > 0
-                && let Some(mut proj) = state_store
-                    .get_memory_projection_state(
-                        &repo_id,
-                        crate::storage::git_state_store::MemorySourceKind::Commit,
-                    )
-                    .await
-                    .map_err(|err| {
-                        anyhow::anyhow!("failed to read memory projection state: {err}")
-                    })?
-            {
-                proj.fingerprint = format!("history-import:{manifest_sha256}");
-                state_store
-                    .upsert_memory_projection_state(&proj)
-                    .await
-                    .map_err(|err| {
-                        anyhow::anyhow!("failed to invalidate memory projection state: {err}")
-                    })?;
-            }
             Ok(ImportReceipt {
                 manifest_sha256: manifest_sha256.to_string(),
                 base_commit: manifest.base_commit.clone(),
@@ -736,13 +717,6 @@ pub async fn import_history(
             change_id: id.to_string(),
             historical_outcome: "unknown",
         });
-    }
-    if imported > 0 {
-        // Imported facts have no fictional historical AI link. Invalidate any
-        // existing generation explicitly until a normal Memory rebuild succeeds.
-        transaction.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
-            "UPDATE memory_projection_state SET fingerprint = ? WHERE repo_id = ? AND source_kind = 'commit'",
-            [format!("history-import:{manifest_sha256}").into(), repo_id.into()])).await?;
     }
     transaction
         .commit()
