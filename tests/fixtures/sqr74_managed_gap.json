@@ -1,0 +1,211 @@
+{
+  "inventory_id": "sqr74-inventory-1",
+  "note": "Frozen, desensitised managed-gap roster for the SQR-74 release guard. Host ids are opaque labels; no hostnames, accounts, paths or transcripts are recorded. Replay-only: production admission requires an explicitly supplied, authenticated roster.",
+  "policy_generation": "sqr74-policy-1",
+  "reject_groups": [
+    {
+      "description": "one host is missing a required handover piece",
+      "expect_codes": [
+        "managed-piece-missing"
+      ],
+      "expect_public_uploads": 0,
+      "id": "managed-gap-missing-piece",
+      "kind": "missing-piece",
+      "mutation": {
+        "op": "remove",
+        "path": [
+          "managed_gap",
+          "receipts",
+          {
+            "select": {
+              "host_id": "host-0002"
+            }
+          },
+          "pieces",
+          "preservation-receipt"
+        ]
+      }
+    },
+    {
+      "description": "one host's piece was replaced by a different object",
+      "expect_codes": [
+        "managed-piece-substituted"
+      ],
+      "expect_public_uploads": 0,
+      "id": "managed-gap-substituted-piece",
+      "kind": "substituted-piece",
+      "mutation": {
+        "op": "set",
+        "path": [
+          "managed_gap",
+          "receipts",
+          {
+            "select": {
+              "host_id": "host-0001"
+            }
+          },
+          "pieces",
+          "lock-receipt"
+        ],
+        "value": "35d845293ed59266db8ce1b573273a4e6fc49945f5ff4796cd2756ee0486f91c"
+      }
+    },
+    {
+      "description": "one host's support commitment was breached",
+      "expect_codes": [
+        "managed-commitment-breached"
+      ],
+      "expect_public_uploads": 0,
+      "id": "managed-gap-breached-commitment",
+      "kind": "breached-commitment",
+      "mutation": {
+        "op": "set",
+        "path": [
+          "managed_gap",
+          "receipts",
+          {
+            "select": {
+              "host_id": "host-0003"
+            }
+          },
+          "commitment",
+          "status"
+        ],
+        "value": "breached"
+      }
+    },
+    {
+      "description": "one host's per-machine lock was downgraded",
+      "expect_codes": [
+        "managed-lock-downgraded"
+      ],
+      "expect_public_uploads": 0,
+      "id": "managed-gap-downgraded-lock",
+      "kind": "downgraded",
+      "mutation": {
+        "op": "set",
+        "path": [
+          "managed_gap",
+          "receipts",
+          {
+            "select": {
+              "host_id": "host-0004"
+            }
+          },
+          "lock_state"
+        ],
+        "value": "unlocked"
+      }
+    },
+    {
+      "description": "a historical receipt is presented as the current state",
+      "expect_codes": [
+        "managed-stale-receipt"
+      ],
+      "expect_public_uploads": 0,
+      "id": "managed-gap-historical-as-current",
+      "kind": "historical-as-current",
+      "mutation": {
+        "op": "set",
+        "path": [
+          "managed_gap",
+          "receipts",
+          {
+            "select": {
+              "host_id": "host-0001"
+            }
+          },
+          "observed_at"
+        ],
+        "value": "2026-12-29T00:00:00Z"
+      }
+    }
+  ],
+  "replay_only": true,
+  "required_pieces": [
+    "lock-receipt",
+    "preservation-receipt",
+    "handover-receipt",
+    "support-handover"
+  ],
+  "roster": [
+    {
+      "channel": "stable",
+      "expected_piece_digests": {
+        "handover-receipt": "76f2b43dc2411af5df063a148d815f25d816ce9ced9902bddb456acb520b9ce6",
+        "lock-receipt": "81db747f3d9a16a5d8002359563f01963062581a8913707aa85933c01a96e6b5",
+        "preservation-receipt": "313a14a3e426b09af26314d3ea4ba755715f229e498011fc3117af1b2aa4d113",
+        "support-handover": "14120273b92230420cddb494563b2bddaa71708f197fefcb80bd96d93ffee05e"
+      },
+      "host_id": "host-0001",
+      "installed_version": "0.30.700",
+      "lock_state": "locked",
+      "strategy_generation": "sqr74-lock-1"
+    },
+    {
+      "channel": "stable",
+      "expected_piece_digests": {
+        "handover-receipt": "4452356104328c5fd294a62b874ec1b08dc81d5024c267b073edf47d035249ca",
+        "lock-receipt": "801ad026e202fbd61b8632b017229e33ef7f749be610bdee8e4d4de152724988",
+        "preservation-receipt": "319fec7488edcc48db5ff2e118aa006d150ea19f4e438c0d5c139484611ecae3",
+        "support-handover": "9cef88ed8892f585bd1630f32e253a10ec54f991a0c35f20bd169f665b1437dd"
+      },
+      "host_id": "host-0002",
+      "installed_version": "0.30.744",
+      "lock_state": "locked",
+      "strategy_generation": "sqr74-lock-1"
+    },
+    {
+      "channel": "beta",
+      "expected_piece_digests": {
+        "handover-receipt": "717cad5069bf9e4c4e5e37b88b2e67d38de219bb795ab11fb5c62e282d2b0405",
+        "lock-receipt": "a44ee26e4ef6944a2619c4145626d6a9751fd54a2bac06d02d797d4416783513",
+        "preservation-receipt": "2610c6eaa6240170a574d846c82ff4f4e0e3d586cc2b874482c1709ad4311b0a",
+        "support-handover": "87757dce0d91b5e86f55090944424d8ef4f045985a4132ded04a009b2c7b2460"
+      },
+      "host_id": "host-0003",
+      "installed_version": "0.30.801",
+      "lock_state": "locked",
+      "strategy_generation": "sqr74-lock-1"
+    },
+    {
+      "channel": "stable",
+      "expected_piece_digests": {
+        "handover-receipt": "19b5fa1cae2f876bacf86da367deedc7376c38f7cbf3d175656b7bf4a538dffc",
+        "lock-receipt": "56992e2d2980c66289be21852792f18006654e5db7a0c2a23eeffb91f67b42de",
+        "preservation-receipt": "9c0d3115ef405da5ea914f1ce7d040e8e064d6185c7a2de862814718f8b72312",
+        "support-handover": "705d3f4942c4c2911397330d1aa7428db84c402ce85b35206b24395377ccc1ff"
+      },
+      "host_id": "host-0004",
+      "installed_version": "0.30.790",
+      "lock_state": "retired",
+      "strategy_generation": "sqr74-lock-1"
+    }
+  ],
+  "roster_generation": "sqr74-roster-1",
+  "sample_spec": {
+    "desensitised": true,
+    "forbidden_fields": [
+      "hostname",
+      "account",
+      "path",
+      "transcript",
+      "credential"
+    ],
+    "record_fields": [
+      "host_id",
+      "channel",
+      "installed_version",
+      "lock_state",
+      "strategy_generation"
+    ],
+    "required_pieces": [
+      "lock-receipt",
+      "preservation-receipt",
+      "handover-receipt",
+      "support-handover"
+    ],
+    "source": "SQR-169 verified handover receipts; the guard consumes them, it never re-derives them"
+  },
+  "schema": "sqr74-managed-gap/2"
+}

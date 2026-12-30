@@ -1216,6 +1216,89 @@ pub struct MemoryEpisodePathRecord {
     pub ended_at: i64,
 }
 
+/// Frozen SQLite catalog contract shared with the direct projection writer.
+/// Data only: neither opens a connection nor grants access to a repository.
+/// -1 is invalid, 0 is content only, 1 is the complete external index.
+#[doc(hidden)]
+pub const MEMORY_FTS_LAYOUT_SQL: &str = r#"
+WITH objects AS (
+ SELECT name, type, tbl_name, sql FROM main.sqlite_schema
+ WHERE lower(name) GLOB 'memory_episode_fts*'
+), valid AS (
+ SELECT * FROM objects WHERE type='table' AND name=tbl_name AND sql IN (
+ 'CREATE VIRTUAL TABLE `memory_episode_fts` USING fts5( title, body, paths_text, content=''memory_episode_search_doc'', content_rowid=''rowid'', tokenize=''unicode61 remove_diacritics 2'' )',
+ 'CREATE TABLE ''memory_episode_fts_data''(id INTEGER PRIMARY KEY, block BLOB)',
+ 'CREATE TABLE ''memory_episode_fts_idx''(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID',
+ 'CREATE TABLE ''memory_episode_fts_docsize''(id INTEGER PRIMARY KEY, sz BLOB)',
+ 'CREATE TABLE ''memory_episode_fts_config''(k PRIMARY KEY, v) WITHOUT ROWID'
+ )), triggers AS (
+ SELECT lower(tbl_name) AS target FROM main.sqlite_schema WHERE type='trigger'
+ UNION ALL SELECT lower(tbl_name) FROM temp.sqlite_schema WHERE type='trigger'
+), docs AS (
+ SELECT * FROM pragma_table_xinfo('memory_episode_search_doc','main')
+), links AS (
+ SELECT * FROM pragma_foreign_key_list('memory_episode_search_doc','main')
+), indexes AS (
+ SELECT 'parent' AS owner,* FROM pragma_index_list('memory_episode','main') WHERE "unique" OR partial
+ UNION ALL SELECT 'doc',* FROM pragma_index_list('memory_episode_search_doc','main')
+), keys AS (
+ SELECT i.owner,i.origin,i.partial,i."unique",i.name,
+        count(*) AS width,
+        sum(x.coll='BINARY' AND x."desc"=0 AND x.cid>=0) AS ordinary,
+        max(CASE WHEN x.seqno=0 THEN x.name END) AS first,
+        max(CASE WHEN x.seqno=1 THEN x.name END) AS second,
+        max(CASE WHEN x.seqno=2 THEN x.name END) AS third
+ FROM indexes i CROSS JOIN pragma_index_xinfo(i.name,'main') x
+ WHERE x.key GROUP BY i.owner,i.name
+)
+SELECT CASE
+ WHEN EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE lower(name) GLOB 'memory_episode*'
+              OR lower(name)='memory_projection_state')
+ OR EXISTS (SELECT 1 FROM triggers WHERE target GLOB 'memory_episode*' OR target='memory_projection_state')
+ OR EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type='index' AND lower(tbl_name) GLOB 'memory_episode_fts*')
+ -- index_xinfo reports index overrides, not the default column collation.
+ -- Neither migration declares COLLATE. Reject explicit clauses conservatively
+ -- even when a BINARY unique index masks a different column default.
+ OR (SELECT count(*) FROM main.sqlite_schema WHERE type='table'
+     AND name IN ('memory_episode','memory_episode_search_doc')
+     AND instr(upper(sql),'COLLATE')=0)<>2
+ OR (SELECT count(*) FROM pragma_table_xinfo('memory_episode','main')
+     WHERE name IN ('episode_id','repo_id','source_kind','source_key')
+       AND type='TEXT' AND hidden=0)<>4
+ -- INTEGER PRIMARY KEY aliases rowid only on a rowid table with no separate PK index.
+ OR NOT EXISTS (SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table'
+                AND name='memory_episode_search_doc' AND wr=0 AND ncol=5)
+ OR (SELECT count(*) FROM docs WHERE hidden=0 AND dflt_value IS NULL AND (
+      (cid=0 AND name='rowid' AND type='INTEGER' AND pk=1 AND "notnull"=0)
+      OR (cid BETWEEN 1 AND 4 AND type='TEXT' AND pk=0 AND "notnull"=1 AND
+          name=CASE cid WHEN 1 THEN 'episode_id' WHEN 2 THEN 'title' WHEN 3 THEN 'body' ELSE 'paths_text' END)
+ ))<>5
+ OR (SELECT count(*) FROM links)<>1
+ OR NOT EXISTS (SELECT 1 FROM links WHERE "table"='memory_episode' AND "from"='episode_id'
+                AND "to"='episode_id' AND on_delete='CASCADE' AND on_update='NO ACTION')
+ -- REPLACE may displace exactly the two parent keys enumerated by the writer.
+ OR (SELECT count(*) FROM indexes WHERE owner='doc')<>1
+ OR (SELECT count(*) FROM indexes WHERE owner='parent')<>2
+ OR (SELECT count(*) FROM keys WHERE partial=0 AND "unique"=1 AND ordinary=width AND (
+      (owner='doc' AND origin='u' AND width=1 AND first='episode_id')
+      OR (owner='parent' AND origin='pk' AND width=1 AND first='episode_id')
+      OR (owner='parent' AND origin='u' AND width=3 AND first='repo_id' AND second='source_kind' AND third='source_key')
+ ))<>3
+ THEN -1
+ WHEN NOT EXISTS (SELECT 1 FROM objects) THEN 0
+ WHEN (SELECT count(*) FROM objects)=5 AND (SELECT count(*) FROM valid)=5 THEN 1
+ ELSE -1 END AS layout
+"#;
+
+#[doc(hidden)]
+pub const MEMORY_FTS_CONFIG_SQL: &str = r#"SELECT CASE WHEN count(*)<>1 OR min(k='version' AND typeof(v)='integer' AND v=4) IS NOT 1 THEN -1
+       ELSE (SELECT count(*) FROM pragma_table_list WHERE schema='main' AND (
+         (type='virtual' AND name='memory_episode_fts' AND ncol=5)
+         OR (type='shadow' AND name IN ('memory_episode_fts_data','memory_episode_fts_docsize') AND ncol=2 AND wr=0)
+         OR (type='shadow' AND name='memory_episode_fts_idx' AND ncol=3 AND wr=1)
+         OR (type='shadow' AND name='memory_episode_fts_config' AND ncol=2 AND wr=1)
+       ))=5 END AS valid FROM main.memory_episode_fts_config"#;
+
 /// One row in `memory_episode_search_doc` (`2026092902`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEpisodeSearchDocRecord {
@@ -2653,6 +2736,8 @@ pub trait GitStateStore: Send + Sync + fmt::Debug {
         limit: Option<usize>,
     ) -> StorageResult<Vec<MemoryEpisodePathRecord>>;
 
+    /// Preserve the existing rowid on update. Maintain any initialized external
+    /// index from the old and persisted columns in this same transaction.
     async fn upsert_memory_episode_search_doc(
         &self,
         episode_id: &str,

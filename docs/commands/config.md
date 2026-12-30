@@ -113,9 +113,15 @@ and the configuration change. Existing legacy receipts are retained.
 Scoped get/list, default-value cascades and remote preflight never write the
 barrier. Cascaded configuration reads are read-only and do not bootstrap a
 missing store. The compatibility transition is forward-only: older binaries
-must upgrade; never delete receipts or edit SQLite to force a downgrade.
+may refuse the store. Never delete receipts or edit SQLite to force a downgrade.
 Recognizing a supported Repository receipt is not permission for automatic
-repair. Unknown/unsupported state is upgrade-only in this release.
+repair.
+
+For `LBR-CONFIG-001`, the `install_command` field contains read-only guidance.
+Keep the current binary, its installation directory, all configuration stores,
+state files and repositories unchanged. Confirm the original installation source,
+then ask a trusted Libra support channel for a separately approved version change
+or recovery. No install command is published for this state.
 
 GlobalConfig uses `LIBRA_CONFIG_GLOBAL_DB` or the XDG configuration directory
 (`$XDG_CONFIG_HOME/libra/config.db`, defaulting to `<home>/.config/libra/config.db`
@@ -129,7 +135,7 @@ the legacy fallback and the migration.
 SystemConfig uses `LIBRA_CONFIG_SYSTEM_DB` or `/etc/libra/config.db`.
 Complete process/repo-local storage configuration may make GlobalConfig
 unnecessary, but does not bypass SystemConfig compatibility for remote/cloud
-defaults. Use `--offline` or `LIBRA_READ_POLICY=offline|local` only for
+defaults. Use `--offline` or `LIBRA_READ_POLICY=offline` / `LIBRA_READ_POLICY=local` only for
 intentional local-only object access, not to bypass remote synchronization
 safety checks.
 
@@ -252,8 +258,8 @@ receipts, a recognized configuration barrier, and unattributed state. The
 current manifest recognizes `2026090801` as `operation_v2_branch_convergence`;
 that does not prove which process/binary wrote this file. Mtime is diagnostic
 metadata, not producer attestation. **The default doctor's `repair_eligible`
-is always `false`**, including compatible/known receipts. Upgrade to a
-producer-compatible build for unsupported state; never manually edit SQLite
+is always `false`**, including compatible/known receipts. For unsupported
+state, follow the read-only guidance above. Never manually edit SQLite
 receipts. Doctor does not provide a remote-sync bypass.
 
 The reader uses a normal read-only SQLite snapshot, never `immutable` on a live
@@ -292,7 +298,7 @@ All 293 schema objects (including SQLite internal structures), all 60 original
 receipts and the runtime manifest must match. Repository data or storage paths,
 unknown tables/triggers/receipts, and altered bootstrap metadata are ineligible.
 Format attestation does **not** identify the historical writer/PID of your file.
-Unknown states remain upgrade-only; never change receipts to make a file match.
+Unknown states are ineligible for repair. Never change receipts to make a file match.
 
 Mutating repair is **Unix-only** with verified local filesystem semantics:
 Linux ext-family, XFS, Btrfs, tmpfs and overlayfs; macOS APFS/HFS. Windows,
@@ -913,8 +919,13 @@ unknown `upgrade.*` keys, and `--get-regexp` patterns that can match
 `list` and `--get-regexp` patterns that do not match `upgrade.mode` suppress
 any stale `upgrade.*` rows found in the config database (projecting the
 file-backed `upgrade.channel` entry when matching and explicitly set) so the
-settings file stays the single source of truth. A damaged settings file is
-`LBR-UPGRADE-001`.
+settings file stays the single source of truth.
+
+If `{LIBRA_HOME}/upgrade/settings.json` is unreadable or corrupt
+(`LBR-UPGRADE-001`), keep the file and current installation unchanged. Confirm
+the original installation and settings sources, then ask a trusted Libra support
+channel for a separately approved recovery. No install command is published for
+this error. Do not rewrite, regenerate, or delete the file to clear it.
 
 Resolution order for runtime config-backed environment variables is:
 

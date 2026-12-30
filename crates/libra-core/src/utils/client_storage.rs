@@ -1865,9 +1865,43 @@ pub(crate) fn parse_commit_header_refs(
 pub const DEFAULT_STORAGE_THRESHOLD_BYTES: usize = 1024 * 1024;
 /// Default local LRU disk budget for large cached objects (200 MiB).
 pub const DEFAULT_CACHE_SIZE_BYTES: usize = 200 * 1024 * 1024;
-/// Operator command shown when an old binary sees a newer global config schema.
-pub const INSTALL_NEWER_LIBRA_COMMAND: &str =
-    "curl --proto '=https' --tlsv1.2 -sSf https://download.libra.tools/install.sh | sh";
+/// SQR-317 read-only guidance step 1: preserve the original.
+///
+/// This phase publishes NO executable reinstall step — no download pipe, no
+/// source rebuild command, no reinstall from a self-reported version, and no
+/// PATH lookup of a same-named tool. Only the three read-only actions below
+/// are offered; the signed reinstall procedure is owned by SQR-235 and is not
+/// enabled here.
+pub const READ_ONLY_STEP_PRESERVE: &str =
+    "keep this binary, its install directory, and every existing state file exactly as they are";
+/// SQR-317 read-only guidance step 2: confirm the original install source.
+pub const READ_ONLY_STEP_CONFIRM_SOURCE: &str =
+    "confirm the original install source of this binary before changing anything";
+/// SQR-317 read-only guidance step 3: ask a trusted support channel.
+pub const READ_ONLY_STEP_TRUSTED_SUPPORT: &str =
+    "ask a trusted Libra support channel for a separately approved version change or recovery";
+
+/// The published read-only checklist, in order.
+pub const READ_ONLY_STEPS: [&str; 3] = [
+    READ_ONLY_STEP_PRESERVE,
+    READ_ONLY_STEP_CONFIRM_SOURCE,
+    READ_ONLY_STEP_TRUSTED_SUPPORT,
+];
+
+/// Render the read-only checklist as one user-facing sentence.
+pub fn read_only_next_steps() -> String {
+    format!(
+        "read-only next steps: {READ_ONLY_STEP_PRESERVE}; {READ_ONLY_STEP_CONFIRM_SOURCE}; then {READ_ONLY_STEP_TRUSTED_SUPPORT}"
+    )
+}
+
+/// Value of the published `install_command` diagnostic detail when an old
+/// binary sees a newer global/system config schema.
+///
+/// The detail KEY stays part of the schema (it is a published field sample);
+/// the VALUE is read-only guidance because this phase publishes no install
+/// command at all.
+pub const INSTALL_NEWER_LIBRA_COMMAND: &str = "none published in this phase — keep this binary, its install directory, and every existing state file exactly as they are, confirm the original install source of this binary before changing anything, then ask a trusted Libra support channel for a separately approved version change or recovery";
 
 static GLOBAL_CONFIG_SCHEMA_FUTURE_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 const REMOTE_STORAGE_ENV_KEYS_AFTER_TYPE: &[&str] = &[
@@ -1906,7 +1940,7 @@ impl GlobalConfigSchemaFuture {
 
     pub fn diagnostic_message(&self, action: &str) -> String {
         format!(
-            "{} config database {}; ledger: {}; binary: {}; version: {}; config database: {}; config schema version: {}; latest supported schema version: {}; {action}; update with: {INSTALL_NEWER_LIBRA_COMMAND}",
+            "{} config database {}; ledger: {}; binary: {}; version: {}; config database: {}; config schema version: {}; latest supported schema version: {}; {action}; read-only next step: {INSTALL_NEWER_LIBRA_COMMAND}",
             self.scope_name(),
             self.issue.reason(),
             self.issue.ledger.table_name(),

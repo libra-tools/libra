@@ -578,7 +578,7 @@ impl StableErrorCode {
                 "Repository state prevents the requested operation from proceeding."
             }
             Self::ConfigSchemaFuture => {
-                "Global config database schema is newer than this Libra binary supports."
+                "Global config database schema is newer than this Libra binary supports. Keep this binary, its configuration stores, and every repository exactly as they are, confirm the original install source of this binary before changing anything, then ask a trusted Libra support channel for a separately approved version change or recovery; no install command is published for this state."
             }
             Self::ConflictUnresolved => {
                 "Operation stopped because unresolved conflicts are present."
@@ -717,7 +717,7 @@ impl StableErrorCode {
                 "A worktree/workspace scope is corrupt or unreadable; repair it before trusting any diagnostic report."
             }
             Self::UpgradeSettingsInvalid => {
-                "The reserved upgrade settings file ({LIBRA_HOME}/upgrade/settings.json) is unreadable or corrupt; rewrite it with libra config set --global upgrade.mode <auto|manual|off>."
+                "The reserved upgrade settings file ({LIBRA_HOME}/upgrade/settings.json) is unreadable or corrupt. Keep the file and the current install exactly as they are, confirm the original install and settings source, then ask a trusted Libra support channel for a separately approved recovery; do not rewrite, regenerate, or delete the file to clear this error."
             }
             Self::MemoryProjectionStale => {
                 "The memory projection is stale and cannot answer; run libra memory rebuild (or pass --allow-stale to read anyway)."
@@ -729,7 +729,7 @@ impl StableErrorCode {
                 "The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max)."
             }
             Self::MemoryFtsUnavailable => {
-                "The SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available."
+                "The SQLite FTS5 full-text search index is unavailable for this repository; status, list, show, and recall remain available, while maintaining an already-built FTS index requires a supported FTS5 build."
             }
             Self::MergeShortlogScanLimitExceeded => {
                 "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
@@ -1992,6 +1992,53 @@ mod tests {
             StableErrorCode::AuthPermissionDenied.description(),
             "The remote rejected authentication or authorization; the exact cause is not established."
         );
+    }
+
+    /// SQR-317: the `LBR-UPGRADE-001` / `LBR-CONFIG-001` descriptions must be
+    /// read-only guidance. They may not publish an executable reinstall,
+    /// download-pipe, rebuild, or direct-rewrite step.
+    #[test]
+    fn sqr317_read_only_guidance_descriptions_publish_no_install_step() {
+        for (code, must_include) in [
+            (
+                StableErrorCode::UpgradeSettingsInvalid,
+                &[
+                    "The reserved upgrade settings file",
+                    "confirm the original install and settings source",
+                    "separately approved recovery",
+                    "do not rewrite, regenerate, or delete the file",
+                ][..],
+            ),
+            (
+                StableErrorCode::ConfigSchemaFuture,
+                &[
+                    "Global config database schema is newer than this Libra binary supports",
+                    "confirm the original install source of this binary before changing anything",
+                    "no install command is published for this state",
+                ][..],
+            ),
+        ] {
+            let desc = code.description();
+            for needle in must_include {
+                assert!(desc.contains(needle), "{code:?} description: {desc}");
+            }
+            for forbidden in [
+                "curl",
+                "wget",
+                "| sh",
+                "install.sh",
+                "install.ps1",
+                "cargo build",
+                "cargo install",
+                "rewrite it with",
+                "libra config set --global upgrade.mode",
+            ] {
+                assert!(
+                    !desc.to_ascii_lowercase().contains(forbidden),
+                    "{code:?} description must not publish {forbidden:?}: {desc}"
+                );
+            }
+        }
     }
 
     /// W5-07: the hint fires only for the `code` subcommand carrying a removed

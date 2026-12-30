@@ -95,9 +95,11 @@ GlobalConfig 与 SystemConfig 使用独立的配置 ledger `configuration_schema
 
 显式的 global/system 配置修改会把 configuration-owned legacy-reader barrier 与配置数据放在同一个事务内。该标记是 legacy ledger 中的保留 receipt，使固定旧版 `0.22.16` 等旧 binary 在写入前拒绝此库；本 build 只有在精确匹配标记且存在有效 configuration base receipt 时才承认它。事务失败时，标记和本次配置修改一起回滚，原有 legacy receipt 不会被覆盖或删除。
 
-scoped get/list、默认值级联与 remote preflight 不写入 barrier；配置级联以只读方式查询，不创建缺失的库。此兼容性迁移只能前滚，旧 binary 必须升级；禁止通过删除 receipt 或手工编辑 SQLite 强行降级。识别受支持的 Repository receipt 不等于允许自动 repair；本版本对未知／不支持的状态仅提供升级路径。
+scoped get/list、默认值级联与 remote preflight 不写入 barrier；配置级联以只读方式查询，不创建缺失的库。此兼容性迁移只能前滚，旧版二进制文件可能拒绝访问；禁止通过删除 receipt 或手工编辑 SQLite 强行降级。识别受支持的 Repository receipt 不等于允许自动 repair。
 
-全局路径为 `LIBRA_CONFIG_GLOBAL_DB` 或 XDG 配置目录（`$XDG_CONFIG_HOME/libra/config.db`，默认 `<home>/.config/libra/config.db`，各平台一致）；当只存在 legacy `<home>/.libra/config.db` 时，它仍是活动文件，因此读写不会分裂到两个库；第一条真正读写 global 配置的命令会把它一次性复制到 XDG 路径（见 [legacy global 库的首次使用自动迁移](#legacy-global-库的首次使用自动迁移)）。`LIBRA_CONFIG_GLOBAL_DB` 是逐字覆写，同时禁用 XDG 默认、legacy 回退与自动迁移。系统路径为 `LIBRA_CONFIG_SYSTEM_DB` 或 `/etc/libra/config.db`。完整的进程环境／repo-local 存储配置可以证明无需 GlobalConfig，但不能绕过 remote/cloud 对 SystemConfig 默认值的兼容性检查。只有在明确需要本地对象访问时才使用 `--offline` 或 `LIBRA_READ_POLICY=offline|local`，不能借此绕过远端同步安全检查。
+`LBR-CONFIG-001` 的 `install_command` 字段仅含只读指引。请原样保留当前二进制文件、安装目录、所有配置库、状态文件和仓库。核实最初的安装来源后，联系可信的 Libra 支持渠道，单独申请批准版本变更或恢复操作。此状态下不提供安装命令。
+
+全局路径为 `LIBRA_CONFIG_GLOBAL_DB` 或 XDG 配置目录（`$XDG_CONFIG_HOME/libra/config.db`，默认 `<home>/.config/libra/config.db`，各平台一致）；当只存在 legacy `<home>/.libra/config.db` 时，它仍是活动文件，因此读写不会分裂到两个库；第一条真正读写 global 配置的命令会把它一次性复制到 XDG 路径（见 [legacy global 库的首次使用自动迁移](#legacy-global-库的首次使用自动迁移)）。`LIBRA_CONFIG_GLOBAL_DB` 是逐字覆写，同时禁用 XDG 默认、legacy 回退与自动迁移。系统路径为 `LIBRA_CONFIG_SYSTEM_DB` 或 `/etc/libra/config.db`。完整的进程环境／repo-local 存储配置可以证明无需 GlobalConfig，但不能绕过 remote/cloud 对 SystemConfig 默认值的兼容性检查。只有在明确需要本地对象访问时才使用 `--offline` 或 `LIBRA_READ_POLICY=offline` / `LIBRA_READ_POLICY=local`，不能借此绕过远端同步安全检查。
 
 ## legacy global 库的首次使用自动迁移
 
@@ -189,7 +191,7 @@ hints 会说明它只是一份未被读取的备份。
 `producer_disposition` 区分已登记但未归因的 Repository receipt、合法配置 barrier 与未知来源。
 当前 manifest 将 `2026090801` 识别为 `operation_v2_branch_convergence`，但 receipt 或 mtime
 不能证明历史 writer PID/binary。**默认只读 doctor 的 `repair_eligible` 始终为 `false`**。
-不支持状态应升级到 producer-compatible build；禁止手工编辑 SQLite receipt，
+遇到不支持的状态时，请遵循上文的只读指引；禁止手工编辑 SQLite receipt，
 doctor 也不是 remote-sync bypass。
 
 使用标准 SQLite 只读 snapshot，不能以 `immutable` 跳过 live DB 的锁和变化检测。
@@ -220,7 +222,7 @@ SHA-256 为 `03447eb983178433425b5afffba351edae4044e7ded5b9e35c956dddb2bb68a6`�
 完整 293 个 schema objects（含 SQLite 内部结构）、60 个原始 receipts 和运行时 manifest
 都必须通过检查。Repository 数据／存储位置、未知表／trigger／receipt、被改动的 bootstrap
 metadata 均不合资格。格式 attestation **不能归因某个真实文件的历史 writer/PID**；未知状态
-仍须使用 producer-compatible binary，禁止改 receipt 来伪造匹配。
+不符合修复条件，禁止改 receipt 来伪造匹配。
 
 写入修复目前仅支持 **Unix** 的已验证本地文件系统：Linux ext-family、XFS、Btrfs、tmpfs、
 overlayfs，以及 macOS APFS/HFS。Windows、其他／未知文件系统、网络文件系统在任何 repair
@@ -758,7 +760,8 @@ exit 129）：local/system/worktree/省略作用域、`--add`、`--get-all`、`-
 条目并给出警告；`list` 与不匹配 `upgrade.mode` 的 `--get-regexp` 模式会抑制
 配置数据库中任何陈旧的 `upgrade.*` 行（并在匹配 `upgrade.channel` 且存在显式覆盖时
 投影文件承载的 `upgrade.channel` 条目），确保 settings 文件是唯一事实来源。
-settings 文件损坏为 `LBR-UPGRADE-001`。
+
+若 `{LIBRA_HOME}/upgrade/settings.json` 不可读或已损坏（`LBR-UPGRADE-001`），请保留原文件和当前安装，核实原始安装来源和设置来源，并联系可信的 Libra 支持渠道，单独申请批准恢复操作。此错误不提供安装命令。切勿为清除错误而改写、重新生成或删除该文件。
 
 运行时由配置支撑的环境变量解析顺序是：
 

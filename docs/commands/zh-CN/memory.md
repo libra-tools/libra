@@ -64,17 +64,21 @@ libra memory status --allow-stale
   `code_path_b64` / `code_path_text` 保真输出；`temporal` 证据边绝不进入
   `citations`（ADR-DM-11）。
 - `search <query>` 在按需创建的 SQLite FTS5 外部内容虚表 `memory_episode_fts`
-  （仅在 Repository 角色库首次使用时同事务创建并 `'rebuild'` 回填，ADR-DM-06）
+  （仅在 Repository 角色库首次搜索时同事务创建并 `'rebuild'` 回填，ADR-DM-06）
   上执行冻结权重 `bm25(memory_episode_fts, 8.0, 4.0, 2.0)`（依次对应
   `title`、`body`、`paths_text`）排序，tie-break 为 `ended_at DESC,
   episode_id ASC`。查询受 4 KiB 总长、每词 256 B、最多 32 词封顶，每词按双引
   号短语转义（内部 `"` 双写），非法或超限返回 `LBR-MEMORY-003`。FTS5 不可用时
-  （含 Redb 仓库），仅 `search` 优雅降级返回 `LBR-MEMORY-004`，其余子命令不受
-  影响。
+  （含 Redb 仓库），`search` 返回 `LBR-MEMORY-004`，`status`、`list`、`show` 和 `recall` 仍可用。
+  普通投影写入不会创建 FTS 索引。若索引原本不存在，`libra memory rebuild` 后也可能仍不存在。
 
 重建会先派生输入，再替换已存投影。Episode、证据、路径、搜索文档、FTS5 posting
 和投影状态在同一事务中提交。来源读取或持久化失败时，保留上一份已提交投影及其状
-态；原有的新鲜度检查仍然生效。修复报错原因后，可重新运行 `libra memory rebuild`。
+态；原有的新鲜度检查仍然生效。
+
+投影写入或 `libra memory rebuild` 期间，若维护已有的 SQLite FTS5 索引失败，
+写入事务会回滚并返回 `LBR-REPO-002`。请暂停投影写入和迁移，保留原始数据库和日志，
+使用支持 FTS5 的 SQLite 构建验证数据库副本后再重试。切勿删除索引。
 
 ## 子命令
 
@@ -213,4 +217,4 @@ libra --json memory status
 - 投影的 `--json` 绝不泄漏主机绝对路径（ER-11）；代码路径以仓库相对字节串形式输出。
 - 稳定错误码：`LBR-MEMORY-001`（投影陈旧 fail-closed）、`LBR-MEMORY-002`（Episode
   不存在）、`LBR-MEMORY-003`（检索查询非法或超限）、`LBR-MEMORY-004`（FTS5 不可
-  用，仅影响 `search`）。
+  用，仅影响 `search`）、`LBR-REPO-002`（已有 FTS5 索引维护失败，写入回滚）。

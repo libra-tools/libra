@@ -83,11 +83,12 @@ Complete process/repo-local storage settings can make GlobalConfig unnecessary
 defaults are unnecessary. Diagnostics identify the affected scope, ledger and
 version without printing configuration values or untrusted receipt names.
 
-Unknown or unsupported state is upgrade-only here, not automatically repaired.
-Install a compatible newer Libra binary:
-`curl --proto '=https' --tlsv1.2 -sSf https://download.libra.tools/install.sh | sh`.
+Keep the current binary, its installation directory, all configuration stores,
+state files and repositories unchanged. Confirm the original installation source,
+then ask a trusted Libra support channel for a separately approved version change
+or recovery. No install command is published for this state.
 Do not delete or edit SQLite receipts manually. Use `--offline` or
-`LIBRA_READ_POLICY=offline|local` only for intentional local-only object access;
+`LIBRA_READ_POLICY=offline` / `LIBRA_READ_POLICY=local` only for intentional local-only object access;
 these modes warn and are not authorization for remote synchronization.
 
 ## Options

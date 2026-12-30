@@ -1,0 +1,549 @@
+{
+  "schema": "libra-sqr245-upgrade/1",
+  "card": "SQR-245",
+  "synthetic": true,
+  "note": "Frozen external-install source roster, per-install applicability and handoff assignments, launch-entry identity table, old-beta-to-stable expectations, locked-version cases and signed dual-engine restore expectations for SQR-245. Synthetic and offline: no real package, signature, host store or receipt is represented. Real four-platform packages and release control stay deferred to DEP-SQR-04/DEP-SQR-05; full maintenance scheduling verification is SQR-451 and stdio host verification is SQR-460.",
+  "receipt_key_prefix": "sqr245",
+  "phases": [
+    "round-1",
+    "round-2"
+  ],
+  "receipt_policy": {
+    "max_validity_seconds": 2592000,
+    "require_expiry": true
+  },
+  "source_roster": [
+    {
+      "id": "src-official-linux",
+      "kind": "official-installer",
+      "platform": "linux-x86_64",
+      "native_eligible": true
+    },
+    {
+      "id": "src-official-macos",
+      "kind": "official-installer",
+      "platform": "macos-arm64",
+      "native_eligible": true
+    },
+    {
+      "id": "src-official-macos-x86_64",
+      "kind": "official-installer",
+      "platform": "macos-x86_64",
+      "native_eligible": true
+    },
+    {
+      "id": "src-official-windows",
+      "kind": "official-installer",
+      "platform": "windows-x86_64",
+      "native_eligible": true
+    },
+    {
+      "id": "src-homebrew",
+      "kind": "homebrew",
+      "platform": "macos-arm64",
+      "native_eligible": false,
+      "ineligible_reason": "package-manager install carries no official marker",
+      "alternative_entry": "signed-reinstall"
+    },
+    {
+      "id": "src-source-build",
+      "kind": "source",
+      "platform": "linux-x86_64",
+      "native_eligible": false,
+      "ineligible_reason": "local source build predates the trust root",
+      "alternative_entry": "signed-reinstall"
+    },
+    {
+      "id": "src-unknown",
+      "kind": "unknown",
+      "platform": "linux-x86_64",
+      "native_eligible": null,
+      "ineligible_reason": "install source identity is unproven"
+    }
+  ],
+  "external_cases": [
+    {
+      "id": "ext-official-linux",
+      "source": "src-official-linux",
+      "native_eligible": true,
+      "expected_outcome": "swapped",
+      "expected_replacements": 1,
+      "expected_category": null,
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [
+        {
+          "entry": "entry-claude-hook",
+          "action": "preserved"
+        },
+        {
+          "entry": "entry-codex-trust",
+          "action": "rebind-approved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [
+          "task-a",
+          "task-d"
+        ],
+        "mcp_http_clients": [
+          "http-client-1"
+        ],
+        "stdio_hosts": [
+          "host-ide-main"
+        ]
+      }
+    },
+    {
+      "id": "ext-official-macos",
+      "source": "src-official-macos",
+      "native_eligible": true,
+      "expected_outcome": "swapped",
+      "expected_replacements": 1,
+      "expected_category": null,
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [
+        {
+          "entry": "entry-pi-extension",
+          "action": "preserved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [
+          "http-client-2"
+        ],
+        "stdio_hosts": [
+          "host-ide-linked"
+        ]
+      }
+    },
+    {
+      "id": "ext-official-macos-x86_64",
+      "source": "src-official-macos-x86_64",
+      "native_eligible": true,
+      "expected_outcome": "swapped",
+      "expected_replacements": 1,
+      "expected_category": null,
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [
+        {
+          "entry": "entry-codex-trust",
+          "action": "preserved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": [
+          "host-ext-agent"
+        ]
+      }
+    },
+    {
+      "id": "ext-official-windows",
+      "source": "src-official-windows",
+      "native_eligible": true,
+      "expected_outcome": "swapped",
+      "expected_replacements": 1,
+      "expected_category": null,
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [
+        {
+          "entry": "entry-claude-hook",
+          "action": "preserved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [
+          "task-b"
+        ],
+        "mcp_http_clients": [],
+        "stdio_hosts": [
+          "host-harness"
+        ]
+      }
+    },
+    {
+      "id": "ext-homebrew",
+      "source": "src-homebrew",
+      "native_eligible": false,
+      "expected_outcome": "native-skipped",
+      "expected_replacements": 0,
+      "expected_category": "native-skip",
+      "invokes_official_script": false,
+      "requires_reinstall_verification": true,
+      "expected_hooks": [
+        {
+          "entry": "entry-opencode-native-v1",
+          "action": "preserved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    },
+    {
+      "id": "ext-source-build",
+      "source": "src-source-build",
+      "native_eligible": false,
+      "expected_outcome": "native-skipped",
+      "expected_replacements": 0,
+      "expected_category": "native-skip",
+      "invokes_official_script": false,
+      "requires_reinstall_verification": true,
+      "expected_hooks": [],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    },
+    {
+      "id": "ext-unknown-source",
+      "source": "src-unknown",
+      "native_eligible": false,
+      "expected_outcome": "rejected",
+      "expected_replacements": 0,
+      "expected_category": "rejected",
+      "invokes_official_script": false,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    },
+    {
+      "id": "ext-locked-version",
+      "source": "src-official-linux",
+      "native_eligible": true,
+      "expected_outcome": "locked",
+      "expected_replacements": 0,
+      "expected_category": "locked",
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    },
+    {
+      "id": "ext-revoked-replay",
+      "source": "src-official-linux",
+      "native_eligible": true,
+      "expected_outcome": "revoked-replay",
+      "expected_replacements": 0,
+      "expected_category": "revoked-replay",
+      "invokes_official_script": true,
+      "requires_reinstall_verification": false,
+      "expected_hooks": [],
+      "handoffs": {
+        "maintenance_tasks": [],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    },
+    {
+      "id": "ext-reinstall-verification",
+      "source": "src-official-linux",
+      "native_eligible": true,
+      "expected_outcome": "swapped",
+      "expected_replacements": 1,
+      "expected_category": null,
+      "invokes_official_script": true,
+      "requires_reinstall_verification": true,
+      "expected_hooks": [
+        {
+          "entry": "entry-pi-extension",
+          "action": "rebind-approved"
+        }
+      ],
+      "handoffs": {
+        "maintenance_tasks": [
+          "task-c"
+        ],
+        "mcp_http_clients": [],
+        "stdio_hosts": []
+      }
+    }
+  ],
+  "outcome_categories": {
+    "swapped": null,
+    "native-skipped": "native-skip",
+    "locked": "locked",
+    "revoked-replay": "revoked-replay",
+    "rejected": "rejected"
+  },
+  "launch_entries": [
+    {
+      "id": "entry-claude-hook",
+      "producer": "claude",
+      "template": "hook-v2",
+      "group": "ordinary-v2",
+      "expected_identity": "new",
+      "approved_path": "/opt/libra/bin/libra"
+    },
+    {
+      "id": "entry-codex-trust",
+      "producer": "codex",
+      "template": "trust-file",
+      "group": "ordinary-v2",
+      "expected_identity": "new",
+      "approved_path": "/opt/libra/bin/libra"
+    },
+    {
+      "id": "entry-opencode-native-v1",
+      "producer": "opencode-native",
+      "template": "v1-frozen-recipe",
+      "group": "historical-v1",
+      "expected_identity": "preserved",
+      "approved_path": "/opt/libra/bin/libra-v1"
+    },
+    {
+      "id": "entry-pi-extension",
+      "producer": "pi",
+      "template": "extension",
+      "group": "ordinary-v2",
+      "expected_identity": "preserved",
+      "approved_path": "/opt/libra/bin/libra"
+    },
+    {
+      "id": "entry-rejected",
+      "producer": "harness",
+      "template": "rejected-group",
+      "group": "rejected",
+      "expected_identity": "original",
+      "approved_path": "/opt/libra/bin/libra-original"
+    }
+  ],
+  "hook_actions": [
+    "preserved",
+    "removed",
+    "rebind-approved"
+  ],
+  "handoff_annotation_keys": [
+    "maintenance_tasks",
+    "mcp_http_clients",
+    "stdio_hosts"
+  ],
+  "old_labels": [
+    {
+      "label": "v0.31.0",
+      "entered_stable": false
+    },
+    {
+      "label": "signed-fix",
+      "entered_stable": true
+    }
+  ],
+  "beta_stable": {
+    "required_channel": "stable",
+    "required_storage": "sqlite",
+    "approval_transition_required": true,
+    "cases": [
+      {
+        "id": "beta-auto",
+        "setting": "auto",
+        "beta_version": "0.30.0-beta.1",
+        "min_target_version": "0.30.1"
+      },
+      {
+        "id": "beta-explicit-stable",
+        "setting": "explicit-stable",
+        "beta_version": "0.30.0-beta.1",
+        "min_target_version": "0.30.1"
+      }
+    ]
+  },
+  "locked_cases": [
+    {
+      "id": "locked-official-linux",
+      "source": "src-official-linux",
+      "locked_version": "0.29.4"
+    }
+  ],
+  "restore": {
+    "engines": [
+      "signature-primary",
+      "signature-secondary"
+    ],
+    "forbidden_methods": [
+      "generic-reinstall",
+      "unverified-reinstall"
+    ],
+    "cases": [
+      {
+        "id": "restore-official-linux",
+        "engine": "signature-primary",
+        "expected_records": [
+          "manifest",
+          "objects",
+          "channel"
+        ],
+        "expected_record_digests": {
+          "manifest": "sha256:b928aaadea7750b5fc91d911b4c5154cae7509066571d80071ed0c2922e225c0",
+          "objects": "sha256:76f36ea2f604ea9f199bea19d1437fb35d0c1dab82a1a4d8b26fb0d02e61acf5",
+          "channel": "sha256:462df4c7cbf6799468126a3356f9a025646dffcc74ccdbd7d49b7d64f69e6144"
+        },
+        "hooks": [
+          "entry-claude-hook"
+        ],
+        "expected_hook_delta": {
+          "before": 1,
+          "after": 1
+        },
+        "restore_method": "signed-dual-engine"
+      },
+      {
+        "id": "restore-opencode-v1",
+        "engine": "signature-secondary",
+        "expected_records": [
+          "manifest",
+          "objects",
+          "channel"
+        ],
+        "expected_record_digests": {
+          "manifest": "sha256:f7c8144a5c9cc197497878887a0a7cb3273a86dc9566b52514b0aaeecb03c365",
+          "objects": "sha256:e0aec472eb9ce520bbd2d39580c8b7203c3ad00d3b8ba4766d4f46cabe73ecf6",
+          "channel": "sha256:2640c2c733a6b03e78b7bb892a050f7256b9d0045000b2b6a906b6cc469b7d86"
+        },
+        "hooks": [
+          "entry-opencode-native-v1"
+        ],
+        "expected_hook_delta": {
+          "before": 1,
+          "after": 1
+        },
+        "restore_method": "approved-v1-recipe"
+      }
+    ]
+  },
+  "required_credentials": [
+    "external-install-roster",
+    "hook-handoff-approval"
+  ],
+  "receipt_subjects": {
+    "external": [
+      {
+        "id": "ext-official-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-official-macos",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-official-macos-x86_64",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-official-windows",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-homebrew",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-source-build",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-unknown-source",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-locked-version",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-revoked-replay",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "ext-reinstall-verification",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "beta-stable": [
+      {
+        "id": "beta-auto",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "beta-explicit-stable",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "locked": [
+      {
+        "id": "locked-official-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "restore": [
+      {
+        "id": "restore-official-linux",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "restore-opencode-v1",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ]
+  }
+}

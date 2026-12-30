@@ -78,20 +78,26 @@ the projection is refreshed on the next `libra memory rebuild`.
   `citations` (ADR-DM-11).
 - `search <query>` queries the on-demand SQLite FTS5 external-content virtual
   table `memory_episode_fts` (created and backfilled transactionally on first
-  use on the Repository database role only, ADR-DM-06) using frozen BM25
+  search on the Repository database role only, ADR-DM-06) using frozen BM25
   weights `(8.0, 4.0, 2.0)` over `(title, body, paths_text)` with deterministic
   tie-break `ended_at DESC, episode_id ASC`. Queries are capped at 4 KiB total,
   256 B per term, and 32 terms, with every term escaped as a double-quoted
   literal phrase (`LBR-MEMORY-003` on invalid/oversized queries). When FTS5 is
-  unavailable (including on Redb repositories), only `search` degrades cleanly
-  with `LBR-MEMORY-004` while `status`, `list`, `show`, `recall`, and `rebuild`
-  remain available.
+  unavailable (including on Redb repositories), `search` returns `LBR-MEMORY-004`.
+  `status`, `list`, `show`, and `recall` remain available. Ordinary projection
+  writes never create the FTS index. An absent index may remain absent during
+  `libra memory rebuild`.
 
 A rebuild derives its input before replacing the stored projection. Episode,
 evidence, path, search-doc, FTS5 posting, and projection-state writes commit in
 one transaction. If source loading or persistence fails, the last committed
 projection and its state remain available; the usual freshness checks still
-apply. Fix the reported error and retry `libra memory rebuild`.
+apply.
+
+If a projection write or `libra memory rebuild` fails to maintain an existing
+SQLite FTS5 index, the write rolls back with `LBR-REPO-002`. Pause projection
+writes and migration. Preserve the original database and logs. Verify a copy
+on a supported SQLite FTS5 build before retrying. Do not delete the index.
 
 ## Subcommands
 
@@ -237,5 +243,5 @@ CLI surface stay in sync (cross-cutting `--help` EXAMPLES rollout, see
   paths are emitted as repository-relative byte strings.
 - Stable error codes: `LBR-MEMORY-001` (stale projection fail-closed),
   `LBR-MEMORY-002` (episode not found), `LBR-MEMORY-003` (invalid or oversized
-  search query), `LBR-MEMORY-004` (FTS5 search unavailable; other subcommands
-  unaffected).
+  search query), `LBR-MEMORY-004` (FTS5 search unavailable),
+  `LBR-REPO-002` (existing FTS5 index maintenance failed and the write rolled back).

@@ -5489,9 +5489,15 @@ fn global_config_schema_future_error(
         "`libra {command_name}` requires {required_config} to be trusted and was stopped before using local fallback"
     )))
     .with_stable_code(utils::error::StableErrorCode::ConfigSchemaFuture)
+    // SQR-317: the `install_command` detail key stays (published field
+    // sample) but its value is read-only guidance — this phase publishes no
+    // executable reinstall step. `CliError::with_hint` keeps at most two
+    // hints, so the read-only checklist and the "no install command"
+    // statement share one hint and the offline escape hatch keeps the other.
     .with_hint(format!(
-        "install a newer Libra binary with: {}",
-        utils::client_storage::INSTALL_NEWER_LIBRA_COMMAND
+        "this binary cannot read a newer configuration schema, and no install command is published \
+         for this state (do not overwrite, reinstall, or rebuild this binary to clear it): {}",
+        utils::client_storage::read_only_next_steps()
     ))
     .with_hint("use --offline or LIBRA_READ_POLICY=offline/local only when local-only object access is intended")
     .with_detail("command", command_name)

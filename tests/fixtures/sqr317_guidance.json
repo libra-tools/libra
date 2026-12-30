@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "card": "SQR-317",
+  "axis": "guide users who cannot self-upgrade by install source",
+  "phase": "read-only-guidance",
+  "notes": [
+    "This phase publishes NO executable signed reinstall step. Only three read-only",
+    "actions are offered: preserve the original, confirm the install source, and ask a",
+    "trusted support channel for a separately approved change or recovery.",
+    "The table below is pre-registered independently of the production constants so the",
+    "sqr317_ guards fail when the shipped guidance drifts from the approved wording class."
+  ],
+  "published_install_command": false,
+  "read_only_steps": [
+    "keep this binary, its install directory, and every existing state file exactly as they are",
+    "confirm the original install source of this binary before changing anything",
+    "ask a trusted Libra support channel for a separately approved version change or recovery"
+  ],
+  "forbidden_substrings": [
+    "curl",
+    "wget",
+    "| sh",
+    "| bash",
+    "| iex",
+    "install.sh",
+    "install.ps1",
+    "download.libra.tools",
+    "cargo build",
+    "cargo install",
+    "cargo run",
+    "cargo +",
+    "libra-migrate --to sqlite",
+    "libra config set",
+    "libra config unset",
+    "config set --global",
+    "config unset --global"
+  ],
+  "forbidden_classes": {
+    "download_pipe": ["curl https://example.invalid/libra | sh", "wget -O - https://example.invalid/libra | bash", "irm https://example.invalid/libra | iex"],
+    "installer_script": ["sh install.sh", "powershell -File install.ps1", "download.libra.tools"],
+    "source_rebuild": ["cargo build --release", "cargo install --path .", "cargo run -- upgrade", "cargo +nightly build"],
+    "reverse_migration": ["libra-migrate --to sqlite"],
+    "config_rewrite": ["libra config set --global upgrade.channel beta", "libra config unset --global upgrade.mode", "config set --global upgrade.channel stable", "config unset --global upgrade.mode"]
+  },
+  "source_handling_table": [
+    {
+      "id": "official_signed_marker",
+      "condition": "an install marker with install_source=official_signed_manifest validates against the target binary",
+      "handling": "upgrade-manageable; the verified pipeline is unchanged and no read-only refusal is emitted"
+    },
+    {
+      "id": "marker_absent",
+      "condition": "no .libra-official-install.json next to the target binary",
+      "handling": "refuse without any network request; emit read-only guidance only"
+    },
+    {
+      "id": "marker_invalid",
+      "condition": "marker present but corrupt, wrong install_source, wrong schema_version, or mismatched sha256/size/platform",
+      "handling": "refuse without any network request; emit read-only guidance only"
+    },
+    {
+      "id": "no_trust_root",
+      "condition": "this build carries an empty release trust table (dev or source build)",
+      "handling": "refuse without any network request; emit read-only guidance only"
+    },
+    {
+      "id": "source_checkout",
+      "condition": "the binary was produced by a source build",
+      "handling": "change versions manually through the same source that produced this binary; a Cargo command without an explicit target is not offered because it can overwrite an existing program"
+    },
+    {
+      "id": "same_named_path_tool",
+      "condition": "a same-named libra executable is found on PATH",
+      "handling": "not a delivered migration capability and not verified by this binary"
+    },
+    {
+      "id": "unsupported_platform",
+      "condition": "Platform::current() is None or the platform is outside the signed release matrix",
+      "handling": "refuse without any network request; state the published release matrix and emit read-only guidance only"
+    },
+    {
+      "id": "config_schema_future",
+      "condition": "global or system configuration schema is newer than this binary supports",
+      "handling": "keep the existing configuration-error routing and codes; publish read-only guidance in the diagnostic and in the install_command detail"
+    },
+    {
+      "id": "upgrade_settings_invalid",
+      "condition": "the reserved upgrade settings file is unreadable or corrupt",
+      "handling": "keep the file and the current install unchanged; do not rewrite, regenerate, or delete it from this message"
+    },
+    {
+      "id": "settings_persist_failed",
+      "condition": "the post-install channel write to the upgrade settings file failed",
+      "handling": "report the failure without changing write behaviour; keep the installed binary and the current settings file unchanged"
+    }
+  ],
+  "machine_contract": {
+    "upgrade_check_statuses": ["not_official_install", "unsupported_platform"],
+    "upgrade_check_json_fields": [
+      "status",
+      "installed",
+      "latest",
+      "channel",
+      "current_channel",
+      "target_channel"
+    ],
+    "refusal_stable_code": "LBR-UNSUPPORTED-001",
+    "refusal_exit_code": 128,
+    "config_schema_future_stable_code": "LBR-CONFIG-001",
+    "config_schema_future_exit_code": 128,
+    "upgrade_settings_invalid_stable_code": "LBR-UPGRADE-001",
+    "settings_persist_failed_stable_code": "LBR-IO-002",
+    "config_schema_future_detail_keys": [
+      "command",
+      "binary_path",
+      "binary_version",
+      "config_database",
+      "config_schema_version",
+      "config_scope",
+      "schema_ledger",
+      "schema_reason",
+      "latest_supported_schema_version",
+      "install_command"
+    ]
+  },
+  "surfaces": {
+    "upgrade_check_human_not_official_install": {
+      "must_include": [
+        "not an official signed install",
+        "nothing was requested and nothing was changed",
+        "read-only next steps"
+      ]
+    },
+    "upgrade_refusal_not_official_install": {
+      "must_include": [
+        "not an official signed install",
+        "cannot confirm an official signed install marker",
+        "read-only next steps",
+        "must be changed manually through the same source that produced this binary",
+        "is not a delivered migration capability"
+      ]
+    },
+    "upgrade_check_human_unsupported_platform": {
+      "must_include": [
+        "outside the signed release matrix",
+        "no signed release is published for it",
+        "nothing was requested and nothing was changed",
+        "read-only next steps"
+      ]
+    },
+    "upgrade_refusal_unsupported_platform": {
+      "must_include": [
+        "outside the signed release matrix",
+        "linux-amd64, linux-arm64, darwin-arm64, windows-amd64",
+        "read-only next steps",
+        "is not a delivered migration capability"
+      ]
+    },
+    "upgrade_static_help": {
+      "must_include": [
+        "EXAMPLES:",
+        "Switching the binary does NOT convert repositories",
+        "stop writing",
+        "contact a verified reachable Libra support channel",
+        "read-only next steps"
+      ]
+    },
+    "config_schema_future_diagnostic": {
+      "must_include": [
+        "global config database schema is newer",
+        "read-only next step"
+      ]
+    },
+    "config_schema_future_install_command": {
+      "must_include": [
+        "none published in this phase",
+        "keep this binary, its install directory, and every existing state file exactly as they are",
+        "confirm the original install source of this binary before changing anything",
+        "ask a trusted Libra support channel for a separately approved version change or recovery"
+      ]
+    },
+    "upgrade_settings_invalid_display": {
+      "must_include": [
+        "is invalid:",
+        "read-only guidance:",
+        "confirm the original install and settings source",
+        "separately approved recovery",
+        "do not rewrite, regenerate, or delete the file"
+      ]
+    },
+    "upgrade_settings_invalid_description": {
+      "must_include": [
+        "The reserved upgrade settings file",
+        "confirm the original install and settings source",
+        "separately approved recovery",
+        "do not rewrite, regenerate, or delete the file"
+      ]
+    },
+    "config_schema_future_description": {
+      "must_include": [
+        "Global config database schema is newer than this Libra binary supports",
+        "confirm the original install source of this binary before changing anything",
+        "no install command is published for this state"
+      ]
+    },
+    "settings_persist_failed_hint": {
+      "must_include": [
+        "was not recorded",
+        "keep the installed binary and the current upgrade settings file exactly as they are",
+        "confirm the original install and settings source",
+        "separately approved recovery"
+      ]
+    }
+  }
+}

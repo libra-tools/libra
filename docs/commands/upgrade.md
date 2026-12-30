@@ -61,31 +61,7 @@ The new binary takes effect on the next `libra` command.
 The earlier `v0.31.0` tag has downloadable Linux and macOS arm64 binaries,
 but it predates fixes included in v0.30.85 and never entered the stable
 channel. Since 0.31.0 sorts higher, `libra upgrade` will not install v0.30.85
-over it. Once the signed stable channel contains v0.30.85 or a subsequent
-release with its fixes, rerun the
-default installer (without `-v` or `LIBRA_VERSION`/`LIBRA_BASE_URL`
-overrides) to replace an installed v0.31.0 binary:
-
-```sh
-curl -fsSL https://download.libra.tools/install.sh | sh
-libra --version
-```
-
-On macOS, the system `/usr/bin/openssl` may lack Ed25519 support. Install an
-Ed25519-capable OpenSSL and put it first on the installer's `PATH`. For example,
-with Homebrew:
-
-```sh
-brew install openssl@3
-curl -fsSL https://download.libra.tools/install.sh | PATH="$(brew --prefix openssl@3)/bin:$PATH" sh
-libra --version
-```
-
-Confirm that the installer reports `stable manifest verified`. If the
-manifest or a compatible signature verifier is unavailable, decline its
-unverified fallback. Install a compatible verifier or retry when the
-manifest is available; do not set `LIBRA_ALLOW_FALLBACK=1`.
-A pinned `-v` install also skips signed-manifest verification.
+over it. Follow the read-only guidance below for a version change.
 
 Starting with Libra 0.30.67, the first repository command run by the new binary
 records a forward-only worktree-layout capability marker, even if the repository
@@ -111,11 +87,32 @@ other filesystem and transfer changes explicitly when needed.
 
 The command manages the **installed binary next to the running executable**;
 it never reads or writes repository state and works outside a repository.
-Only official installs are upgrade-manageable: a dev build (`cargo run`), a
-renamed copy, or an install without the official marker is refused with a
-pointer to the install script. Declining an offered upgrade still persists the
+Declining an offered upgrade still persists the
 verified manifest's monotone floors, so control decisions (key rotations,
 revocations) are never forgotten.
+
+## Read-only recovery
+
+A missing or invalid official marker, a build without a release trust root,
+or an unsupported platform prevents self-upgrade before any network request.
+`--check` reports `not_official_install` or `unsupported_platform` (exit 0).
+An install request fails with `LBR-UNSUPPORTED-001` (exit 128).
+
+Keep the current binary, its installation directory, all configuration stores,
+state files and repositories unchanged. Confirm the original installation source,
+then ask a trusted Libra support channel for a separately approved version change
+or recovery. No install command is published for this state.
+
+If `{LIBRA_HOME}/upgrade/settings.json` is unreadable or corrupt
+(`LBR-UPGRADE-001`), keep the file and current installation unchanged. Confirm
+the original installation and settings sources, then ask a trusted Libra support
+channel for a separately approved recovery. No install command is published for
+this error. Do not rewrite, regenerate, or delete the file to clear it.
+
+If the binary was installed but the channel could not be recorded
+(`LBR-IO-002`), preserve the installed binary and current settings file.
+Confirm both sources and seek separately approved recovery through the same
+trusted support channel.
 
 ## Options
 

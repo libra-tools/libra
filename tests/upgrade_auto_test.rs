@@ -1723,3 +1723,372 @@ async fn ch06b_beta_to_stable_surfaces_migration_guidance_and_json_channel_field
         .unwrap();
     assert_eq!(marker.channel, Some(UpgradeChannel::Stable));
 }
+
+// ───────────────────────── SQR-317 read-only guidance ────────────────────────
+
+/// SQR-317 pre-registered read-only guidance table (shared with
+/// `tests/command/upgrade_cmd_test.rs` and the compat guard).
+const SQR317_GUIDANCE_FIXTURE: &str = include_str!("fixtures/sqr317_guidance.json");
+
+fn sqr317_guidance() -> serde_json::Value {
+    serde_json::from_str(SQR317_GUIDANCE_FIXTURE).expect("sqr317 guidance fixture must parse")
+}
+
+fn sqr317_string_list(pointer: &str) -> Vec<String> {
+    sqr317_guidance()
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("sqr317 fixture must expose an array at {pointer}"))
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .unwrap_or_else(|| panic!("sqr317 fixture {pointer} must hold strings"))
+                .to_string()
+        })
+        .collect()
+}
+
+fn assert_sqr317_read_only(surface: &str, text: &str) {
+    for needle in sqr317_string_list(&format!("/surfaces/{surface}/must_include")) {
+        assert!(
+            text.contains(&needle),
+            "{surface} must include {needle:?}, got:\n{text}"
+        );
+    }
+    let lowered = text.to_ascii_lowercase();
+    for forbidden in sqr317_string_list("/forbidden_substrings") {
+        assert!(
+            !lowered.contains(&forbidden.to_ascii_lowercase()),
+            "{surface} must not publish the executable step {forbidden:?}, got:\n{text}"
+        );
+    }
+}
+
+type Sqr317NeverInstall = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    ManualInstallReport,
+                    libra::internal::upgrade::orchestrator::ManualUpgradeError,
+                >,
+            > + Send,
+    >,
+>;
+
+fn sqr317_never_install(
+    _upgrade: libra::internal::upgrade::orchestrator::ManualUpgrade,
+) -> Sqr317NeverInstall {
+    Box::pin(async { panic!("a refusal must never reach the installer") })
+}
+
+/// SQR-317: both refusal outcomes keep the original stable code and exit code,
+/// publish read-only guidance only, and never prompt or install.
+#[tokio::test]
+async fn sqr317_refusal_outcomes_publish_read_only_guidance_and_never_install() {
+    use libra::{
+        command::upgrade::{UpgradeArgs, cli_test_hooks},
+        utils::{error::StableErrorCode, output::OutputConfig},
+    };
+
+    let contract = sqr317_guidance();
+    let expected_code = contract["machine_contract"]["refusal_stable_code"]
+        .as_str()
+        .expect("refusal stable code");
+    let expected_exit = contract["machine_contract"]["refusal_exit_code"]
+        .as_i64()
+        .expect("refusal exit code");
+
+    for (outcome, surface) in [
+        (
+            ManualCheckOutcome::NotOfficialInstall,
+            "upgrade_refusal_not_official_install",
+        ),
+        (
+            ManualCheckOutcome::UnsupportedPlatform,
+            "upgrade_refusal_unsupported_platform",
+        ),
+    ] {
+        let error = cli_test_hooks::run_upgrade_outcome(
+            UpgradeArgs {
+                check: false,
+                yes: true,
+                channel: None,
+                allow_downgrade: false,
+            },
+            &OutputConfig::default(),
+            UpgradeChannel::Stable,
+            UpgradeChannel::Stable,
+            outcome,
+            true,
+            |_| panic!("a refusal must never reach the confirmation prompt"),
+            sqr317_never_install,
+        )
+        .await
+        .expect_err("a refusal must fail closed");
+
+        assert_eq!(error.stable_code(), StableErrorCode::Unsupported);
+        assert_eq!(error.stable_code().as_str(), expected_code);
+        assert_eq!(error.exit_code() as i64, expected_exit);
+        // Pin the ACTUAL exit status a real process would terminate with.
+        assert_eq!(error.exit_code(), 128, "the refusal must exit 128");
+
+        let rendered = format!(
+            "{}\n{}",
+            error.message(),
+            error
+                .hints()
+                .iter()
+                .map(|hint| hint.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_sqr317_read_only(surface, &rendered);
+        // `with_hint` keeps at most two hints; both must be guidance.
+        assert_eq!(error.hints().len(), 2, "rendered: {rendered}");
+        for hint in error.hints() {
+            for executable in ["http://", "https://", "$(", "&&", ">>"] {
+                assert!(
+                    !hint.as_str().contains(executable),
+                    "a refusal hint must not publish an executable step ({executable:?}): {}",
+                    hint.as_str()
+                );
+            }
+        }
+    }
+}
+
+/// SQR-317: check mode keeps the original status vocabulary and the original
+/// machine field sample — no extra, renamed, or removed field.
+#[tokio::test]
+async fn sqr317_check_mode_keeps_the_original_status_and_fields() {
+    use libra::{
+        command::upgrade::{UpgradeArgs, cli_test_hooks},
+        utils::output::OutputConfig,
+    };
+
+    let allowed = sqr317_string_list("/machine_contract/upgrade_check_statuses");
+    let expected_fields = sqr317_string_list("/machine_contract/upgrade_check_json_fields");
+
+    for (outcome, expected_status) in [
+        (
+            ManualCheckOutcome::NotOfficialInstall,
+            "not_official_install",
+        ),
+        (
+            ManualCheckOutcome::UnsupportedPlatform,
+            "unsupported_platform",
+        ),
+    ] {
+        assert!(
+            allowed.iter().any(|entry| entry == expected_status),
+            "{expected_status} must stay in the original vocabulary {allowed:?}"
+        );
+
+        let rendered = cli_test_hooks::run_upgrade_outcome(
+            UpgradeArgs {
+                check: true,
+                yes: false,
+                channel: None,
+                allow_downgrade: false,
+            },
+            &json_output_config(),
+            UpgradeChannel::Stable,
+            UpgradeChannel::Stable,
+            outcome,
+            false,
+            |_| panic!("check mode must never prompt"),
+            sqr317_never_install,
+        )
+        .await
+        .expect("check mode is report-only");
+
+        let payload: serde_json::Value =
+            serde_json::from_str(rendered.trim()).expect("one JSON document");
+        let data = payload["data"].as_object().expect("data object");
+        assert_eq!(data["status"], expected_status);
+        // ALL SIX check-result fields pinned against the exact expected values
+        // for the channels this invocation actually selected (stable -> stable).
+        assert_eq!(data["installed"], serde_json::Value::Null, "{payload}");
+        assert_eq!(data["latest"], serde_json::Value::Null, "{payload}");
+        assert_eq!(data["channel"], "stable", "{payload}");
+        assert_eq!(data["current_channel"], "stable", "{payload}");
+        assert_eq!(data["target_channel"], "stable", "{payload}");
+
+        let mut actual: Vec<String> = data.keys().cloned().collect();
+        actual.sort();
+        let mut expected = expected_fields.clone();
+        expected.sort();
+        assert_eq!(actual, expected, "check-mode JSON fields must not drift");
+        assert!(
+            !data.contains_key("migration_warning"),
+            "a refusal status must not carry the channel-switch warning: {payload}"
+        );
+
+        // The human form of the same status must be read-only too.
+        let human = cli_test_hooks::run_upgrade_outcome(
+            UpgradeArgs {
+                check: true,
+                yes: false,
+                channel: None,
+                allow_downgrade: false,
+            },
+            &OutputConfig::default(),
+            UpgradeChannel::Stable,
+            UpgradeChannel::Stable,
+            match expected_status {
+                "not_official_install" => ManualCheckOutcome::NotOfficialInstall,
+                _ => ManualCheckOutcome::UnsupportedPlatform,
+            },
+            false,
+            |_| panic!("check mode must never prompt"),
+            sqr317_never_install,
+        )
+        .await
+        .expect("check mode is report-only");
+        let surface = if expected_status == "not_official_install" {
+            "upgrade_check_human_not_official_install"
+        } else {
+            "upgrade_check_human_unsupported_platform"
+        };
+        assert_sqr317_read_only(surface, &human);
+    }
+}
+
+/// SQR-317: the post-install channel-persist failure prompt is read-only. The
+/// write behaviour itself is unchanged (still `LBR-IO-002` / exit 128); only
+/// the guidance stops recommending a direct rewrite.
+#[test]
+fn sqr317_settings_persist_failure_hint_is_read_only() {
+    use libra::{
+        command::upgrade::manual_error_to_cli, internal::upgrade::orchestrator::ManualUpgradeError,
+        utils::error::StableErrorCode,
+    };
+
+    let contract = sqr317_guidance();
+    let error = manual_error_to_cli(
+        "upgrade failed",
+        ManualUpgradeError::SettingsPersist {
+            channel: UpgradeChannel::Beta,
+            detail: "read-only filesystem".to_string(),
+        },
+    );
+
+    assert_eq!(error.stable_code(), StableErrorCode::IoWriteFailed);
+    assert_eq!(
+        error.stable_code().as_str(),
+        contract["machine_contract"]["settings_persist_failed_stable_code"]
+            .as_str()
+            .expect("settings persist stable code")
+    );
+    assert_eq!(error.exit_code(), 128);
+    assert_eq!(error.hints().len(), 1, "exactly one guidance hint");
+
+    let rendered = format!(
+        "{}\n{}",
+        error.message(),
+        error
+            .hints()
+            .iter()
+            .map(|hint| hint.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_sqr317_read_only("settings_persist_failed_hint", &rendered);
+    // The retired hint told the operator to run `libra config set …`.
+    assert!(
+        !rendered.contains("libra config set"),
+        "the persistence-failure prompt must not recommend a direct rewrite: {rendered}"
+    );
+}
+
+/// SQR-317: the static help is corrected in this card while SQR-219 keeps the
+/// dynamic channel-switch warning. The examples must publish no direct
+/// reverse-migration advice and no executable reinstall step.
+#[test]
+fn sqr317_static_help_publishes_no_executable_step() {
+    let help = libra::command::upgrade::UPGRADE_EXAMPLES;
+    assert_sqr317_read_only("upgrade_static_help", help);
+    assert!(
+        !help.contains("libra-migrate --to sqlite"),
+        "static help must not publish a direct reverse-migration command: {help}"
+    );
+    for preserved in [
+        "libra upgrade --channel beta",
+        "libra upgrade --channel stable --allow-downgrade",
+        "--json upgrade --check",
+        "never prompt",
+    ] {
+        assert!(
+            help.contains(preserved),
+            "static help must keep {preserved:?}: {help}"
+        );
+    }
+    // SQR-219 owns the dynamic warning; this card must not have rewritten it.
+    assert!(
+        libra::command::upgrade::BETA_TO_STABLE_MIGRATION_WARNING
+            .contains("libra-migrate --to sqlite"),
+        "the dynamic channel-switch warning stays SQR-219's item"
+    );
+}
+
+/// SQR-317: a marker that is PRESENT but fails validation (digest mismatch)
+/// is the same non-official outcome as an absent marker, and the shared gate
+/// still refuses before any state or decision work.
+#[tokio::test]
+async fn sqr317_invalid_marker_is_not_official() {
+    let trust = install_test_trust();
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+
+    let bytes = b"manual-flow fake target binary";
+    std::fs::write(root.join(TARGET_BINARY_NAME), bytes).unwrap();
+    let mut marker = marker_for(env!("CARGO_PKG_VERSION"), bytes);
+    marker.sha256 = "b".repeat(64);
+    libra::internal::upgrade::marker::write_marker(&dir, &marker).unwrap();
+
+    let outcome = manual_test_hooks::manual_check_from_parts(
+        root.as_path(),
+        Platform::DarwinArm64,
+        &envelope(&payload("99.0.0", 7)),
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+    )
+    .await
+    .expect("an invalid marker is a refusal, not an error");
+    assert!(
+        matches!(outcome, ManualCheckOutcome::NotOfficialInstall),
+        "a marker that fails validation must be non-official"
+    );
+}
+
+/// SQR-317: a marker whose provenance is not `official_signed_manifest` is
+/// non-official too, and must not become upgrade-manageable.
+#[tokio::test]
+async fn sqr317_wrong_provenance_marker_is_not_official() {
+    let trust = install_test_trust();
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+
+    let bytes = b"manual-flow fake target binary";
+    std::fs::write(root.join(TARGET_BINARY_NAME), bytes).unwrap();
+    let mut marker = marker_for(env!("CARGO_PKG_VERSION"), bytes);
+    marker.install_source = "self_reported_version".to_string();
+    libra::internal::upgrade::marker::write_marker(&dir, &marker).unwrap();
+
+    let outcome = manual_test_hooks::manual_check_from_parts(
+        root.as_path(),
+        Platform::DarwinArm64,
+        &envelope(&payload("99.0.0", 7)),
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+    )
+    .await
+    .expect("a wrong-provenance marker is a refusal, not an error");
+    assert!(
+        matches!(outcome, ManualCheckOutcome::NotOfficialInstall),
+        "a marker that does not claim official_signed_manifest must be non-official"
+    );
+}
