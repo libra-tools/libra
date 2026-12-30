@@ -2444,6 +2444,7 @@ fn editor_buffers_are_worktree_local_not_shared() {
     // TTY). The probe records which TAG_EDITMSG path it was handed.
     for (dir, tag) in [(main, "t-main"), (wt.as_path(), "t-wt")] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(dir))
             .args(["tag", "-e", tag])
             .current_dir(dir)
             .env("GIT_EDITOR", probe.to_str().unwrap())
@@ -2462,6 +2463,7 @@ fn editor_buffers_are_worktree_local_not_shared() {
     // `branch --edit-description` always does.
     for (dir, target) in [(main, "HEAD"), (wt.as_path(), "HEAD")] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(dir))
             // `-f`: notes are repository-shared and both worktrees annotate
             // the same HEAD commit, so the second add is an overwrite.
             .args(["notes", "add", "-f", target])
@@ -2483,6 +2485,7 @@ fn editor_buffers_are_worktree_local_not_shared() {
     );
     for dir in [main, wt.as_path()] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(dir))
             .args(["branch", "--edit-description"])
             .current_dir(dir)
             .env("GIT_EDITOR", probe.to_str().unwrap())
@@ -2509,6 +2512,7 @@ fn editor_buffers_are_worktree_local_not_shared() {
             "commit the revert fixture",
         );
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(dir))
             .args(["revert", "--edit", "HEAD"])
             .current_dir(dir)
             .env("GIT_EDITOR", probe.to_str().unwrap())
@@ -5254,8 +5258,6 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     );
     #[cfg(not(windows))]
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    cmd.env("HOME", &home);
-    cmd.env("USERPROFILE", &home);
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env(
         "LIBRA_CONFIG_GLOBAL_DB",
@@ -5267,6 +5269,10 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
+    // Re-assert the private home after the dynamic keys so no caller can leak
+    // the ambient HOME into the pty-hosted launcher.
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
 
     let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
     drop(pair.slave);
@@ -8678,6 +8684,7 @@ fn concurrent_add_same_new_branch_single_winner() {
     let libra = env!("CARGO_BIN_EXE_libra");
     let spawn = |wt: &std::path::Path| {
         std::process::Command::new(libra)
+            .env("HOME", crate::command::test_home_dir(main))
             .args([
                 "worktree",
                 "add",
@@ -8810,6 +8817,7 @@ async fn interrupted_add_new_branch_crash_repair() {
     // closed — branch and journal both survive.
     let libra = env!("CARGO_BIN_EXE_libra");
     let faulted = std::process::Command::new(libra)
+        .env("HOME", crate::command::test_home_dir(main))
         .args(["worktree", "repair", "--confirm"])
         .env("LIBRA_TEST_FAULT", "branch-attach-probe")
         .current_dir(main)
@@ -8902,6 +8910,7 @@ fn injected_probe_fault_refuses_attach_and_switch() {
 
     let wt = main.join("wt-probe-fault");
     let add = std::process::Command::new(libra)
+        .env("HOME", crate::command::test_home_dir(main))
         .args([
             "worktree",
             "add",
@@ -8932,6 +8941,7 @@ fn injected_probe_fault_refuses_attach_and_switch() {
         "detached worktree add",
     );
     let switch = std::process::Command::new(libra)
+        .env("HOME", crate::command::test_home_dir(&wt))
         .args(["switch", "feature"])
         .env("LIBRA_TEST_FAULT", "branch-attach-probe")
         .current_dir(&wt)

@@ -10025,6 +10025,10 @@ fn rebase_sign_failpoint_inert_without_libra_test() {
     for (k, v) in &env {
         cmd.env(k, v);
     }
+    // Re-assert the private HOME after the dynamic keys: `rebase_signing_env`
+    // also carries HOME, but the loop key is opaque, so keep the isolated home
+    // last and unconditional.
+    cmd.env("HOME", home.path());
     cmd.env_remove("LIBRA_TEST");
     cmd.env("LIBRA_TEST_REBASE_SIGN_FAIL", t2);
     cmd.current_dir(p).args(["rebase", &fx.upstream]);

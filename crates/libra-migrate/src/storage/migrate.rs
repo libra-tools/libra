@@ -592,6 +592,11 @@ pub fn validate_any_migration_role(role: DatabaseRole) -> StorageResult<()> {
         | DatabaseRole::Capture
         | DatabaseRole::GlobalConfig
         | DatabaseRole::SystemConfig => Ok(()),
+        DatabaseRole::WorktreeConfig => Err(StorageBackendError::BackendInternal {
+            detail: "worktree configuration has no independent migration; \
+                     migrate the repository instead"
+                .to_string(),
+        }),
         DatabaseRole::Derived => Err(StorageBackendError::BackendInternal {
             detail: format!(
                 "migration explicitly rejected {role} at {}: derived/cache databases are never migrated or backed up (GC-RB-02)",
@@ -618,7 +623,7 @@ pub fn validate_forward_migration_role(role: DatabaseRole) -> StorageResult<()> 
                 ),
             })
         }
-        DatabaseRole::Derived => validate_any_migration_role(role),
+        DatabaseRole::WorktreeConfig | DatabaseRole::Derived => validate_any_migration_role(role),
     }
 }
 
@@ -54127,6 +54132,18 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn validate_worktree_config_migration_roles_fail_closed() {
+        for validate in [validate_any_migration_role, validate_forward_migration_role] {
+            let err = validate(DatabaseRole::WorktreeConfig).unwrap_err();
+            assert!(
+                matches!(&err, StorageBackendError::BackendInternal { detail }
+                if detail.contains("worktree configuration")),
+                "{err:?}"
+            );
+        }
+    }
 
     const RB10_CHILD_MODE_ENV: &str = "LIBRA_RB10_CHILD_MODE";
     const RB10_CHILD_DB_ENV: &str = "LIBRA_RB10_CHILD_DB";

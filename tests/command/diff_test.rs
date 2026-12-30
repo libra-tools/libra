@@ -10623,7 +10623,6 @@ fn diff_p7_run_libra(
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
     cmd.args(args)
         .current_dir(cwd)
-        .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
         .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
@@ -10638,6 +10637,9 @@ fn diff_p7_run_libra(
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Restore the private HOME last so no dynamic `extra_env` key can leak the
+    // ambient host HOME into the launched child.
+    cmd.env("HOME", home);
     cmd.output().expect("run libra diff")
 }
 
@@ -14720,6 +14722,7 @@ fn combined_raw_four_and_forty_trees_with_mktree_t4038() {
 
     let run_stdin = |bin: &str, args: &[&str], cwd: &Path, input: &[u8]| -> std::process::Output {
         let mut cmd = Command::new(bin);
+        cmd.env("HOME", crate::command::test_home_dir(cwd));
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -16345,6 +16348,7 @@ fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
 
     // With GIT_ATTR_SOURCE=attr-v1: resolves custom funcname AND driver wordRegex from tree.
     let with_env = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(&repo))
         .current_dir(&repo)
         .env("GIT_ATTR_SOURCE", "attr-v1")
         .args(["diff", "--word-diff=plain", "HEAD~1", "HEAD", "--", "a.c"])
@@ -16364,6 +16368,7 @@ fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
     // Invalid and empty GIT_ATTR_SOURCE must fail closed with exit 128.
     for bad in ["nonexistent-ref", ""] {
         let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", crate::command::test_home_dir(&repo))
             .current_dir(&repo)
             .env("GIT_ATTR_SOURCE", bad)
             .args(["diff", "HEAD~1", "HEAD"])
@@ -16421,6 +16426,7 @@ fn gic09_git_attr_source_diff_funcname_word_regex_and_bare_repo() {
         "bare config wordRegex",
     );
     let bare_diff = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(root.path()))
         .current_dir(root.path())
         .env("GIT_ATTR_SOURCE", "attr-v1")
         .args([

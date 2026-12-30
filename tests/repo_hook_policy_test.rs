@@ -35,8 +35,6 @@ fn isolated_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Co
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -65,6 +63,7 @@ fn isolated_command(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Co
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     cmd
 }
 

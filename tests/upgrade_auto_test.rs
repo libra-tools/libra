@@ -360,8 +360,10 @@ fn upgrade_same_version_artifact_identity_immutable() {
 fn upgrade_probe_entry_self_checks_the_running_binary() {
     let exe = env!("CARGO_BIN_EXE_libra");
     let version = installed_version_string(exe);
+    let home = tempfile::tempdir().unwrap();
     // Correct version → exit 0.
     let ok = Command::new(exe)
+        .env("HOME", home.path())
         .args([
             "__upgrade-probe",
             "--kind",
@@ -381,6 +383,7 @@ fn upgrade_probe_entry_self_checks_the_running_binary() {
     );
     // Wrong version → nonzero, still silent, and does NOT run a user command.
     let bad = Command::new(exe)
+        .env("HOME", home.path())
         .args([
             "__upgrade-probe",
             "--kind",
@@ -393,6 +396,7 @@ fn upgrade_probe_entry_self_checks_the_running_binary() {
     assert_eq!(bad.status.code(), Some(1));
     // Malformed probe fails closed.
     let malformed = Command::new(exe)
+        .env("HOME", home.path())
         .args([
             "__upgrade-probe",
             "--kind",
@@ -414,6 +418,7 @@ fn upgrade_background_worker_is_silent_and_exits_zero_for_a_dev_build() {
     let exe = env!("CARGO_BIN_EXE_libra");
     let home = tempfile::tempdir().unwrap();
     let out = Command::new(exe)
+        .env("HOME", home.path())
         .arg("__upgrade-background")
         .env("LIBRA_HOME", home.path())
         .output()
@@ -430,7 +435,12 @@ fn upgrade_background_worker_is_silent_and_exits_zero_for_a_dev_build() {
 }
 
 fn installed_version_string(exe: &str) -> String {
-    let out = Command::new(exe).arg("--version").output().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(exe)
+        .env("HOME", home.path())
+        .arg("--version")
+        .output()
+        .unwrap();
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()
@@ -1249,6 +1259,7 @@ fn ch06b_cli_allow_downgrade_and_invalid_channel_fail_closed_with_exit_129() {
 
     // 1. --allow-downgrade without --channel -> LBR-CLI-002, exit 129.
     let out = Command::new(exe)
+        .env("HOME", home.path())
         .args(["upgrade", "--allow-downgrade"])
         .env("LIBRA_HOME", home.path())
         .output()
@@ -1263,6 +1274,7 @@ fn ch06b_cli_allow_downgrade_and_invalid_channel_fail_closed_with_exit_129() {
 
     // 2. --channel stable --allow-downgrade when already on stable -> LBR-CLI-002, exit 129.
     let out_same = Command::new(exe)
+        .env("HOME", home.path())
         .args(["upgrade", "--channel", "stable", "--allow-downgrade"])
         .env("LIBRA_HOME", home.path())
         .output()
@@ -1293,6 +1305,7 @@ fn ch06b_cli_allow_downgrade_and_invalid_channel_fail_closed_with_exit_129() {
         );
         let copied_exe = install_root.join(TARGET_BINARY_NAME);
         let out_beta_same = Command::new(&copied_exe)
+            .env("HOME", home.path())
             .args(["upgrade", "--channel", "beta", "--allow-downgrade"])
             .env("LIBRA_HOME", home.path())
             .output()
@@ -1317,6 +1330,7 @@ fn ch06b_cli_allow_downgrade_and_invalid_channel_fail_closed_with_exit_129() {
     // 4. Unknown or whitespace-padded --channel rejected with exit 129 / LBR-CLI-002.
     for bad in ["nightly", " beta ", "stable\n", ""] {
         let out_bad = Command::new(exe)
+            .env("HOME", home.path())
             .args(["upgrade", "--channel", bad])
             .env("LIBRA_HOME", home.path())
             .output()
@@ -1513,6 +1527,7 @@ async fn ch06b_beta_to_stable_surfaces_migration_guidance_and_json_channel_field
     //    and preserves backward-compatible status/installed/latest keys.
     let exe = env!("CARGO_BIN_EXE_libra");
     let cli_json = Command::new(exe)
+        .env("HOME", home.path())
         .args(["--json", "upgrade", "--check", "--channel", "stable"])
         .env("LIBRA_HOME", home.path())
         .output()

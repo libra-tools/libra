@@ -40,6 +40,8 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Sta
 use serial_test::serial;
 use uuid::Uuid;
 
+use crate::gc14;
+
 #[cfg(feature = "test-live-cloud")]
 #[path = "helpers/reasoning_artifact.rs"]
 mod reasoning_lifecycle_fixture;
@@ -67,6 +69,7 @@ async fn reasoning_artifact_mirrors_and_erases_with_checkpoint() {
     let repo = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let init = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", home.path())
         .arg("init")
         .current_dir(repo.path())
         .env("LIBRA_TEST", "1")
@@ -146,6 +149,7 @@ async fn reasoning_artifact_live_scenario(
     use libra::utils::storage::Storage;
     let cli = |args: &[&str]| -> anyhow::Result<std::process::Output> {
         Ok(Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", home)
             .args(args)
             .current_dir(repo)
             .env("LIBRA_TEST", "1")
@@ -507,6 +511,7 @@ async fn cloud_tombstone_propagates_for_agent_capture() {
     // A real local repo, with the repo id and one agent session pinned.
     let repo = tempfile::tempdir().expect("repo tempdir");
     let init = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repo.path()))
         .arg("init")
         .current_dir(repo.path())
         .status()
@@ -891,6 +896,7 @@ async fn claude_legacy_revision_repair_is_idempotent_and_erases_with_the_old_che
     );
     let repo = tempfile::tempdir().expect("repo tempdir");
     let init = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repo.path()))
         .arg("init")
         .current_dir(repo.path())
         .env("LIBRA_TEST", "1")
@@ -1210,6 +1216,7 @@ async fn claude_legacy_revision_repair_is_idempotent_and_erases_with_the_old_che
 
 fn run_libra(repo: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repo))
         .args(args)
         .current_dir(repo)
         .env("LIBRA_TEST", "1")

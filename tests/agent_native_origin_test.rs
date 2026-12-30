@@ -67,11 +67,13 @@ impl Drop for ResumeAttestChild {
 }
 
 async fn stop_actual_attest_child(parent: u32, producer: &Path) -> ResumeAttestChild {
+    let ps_home = tempfile::tempdir().unwrap();
     let pid = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let out = Command::new("/bin/ps")
                 .args(["-axo", "pid=,ppid="])
                 .env_clear()
+                .env("HOME", ps_home.path())
                 .output()
                 .unwrap();
             assert!(out.status.success());
@@ -89,6 +91,7 @@ async fn stop_actual_attest_child(parent: u32, producer: &Path) -> ResumeAttestC
                 let args = Command::new("/bin/ps")
                     .args(["-p", &pid.to_string(), "-o", "args="])
                     .env_clear()
+                    .env("HOME", ps_home.path())
                     .output()
                     .unwrap();
                 let text = String::from_utf8(args.stdout).unwrap();

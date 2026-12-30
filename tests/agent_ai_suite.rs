@@ -72,6 +72,8 @@ mod ai_schema_migration_test;
 mod ai_session_jsonl_test;
 #[path = "claude_hook_contract_test.rs"]
 mod claude_hook_contract_test;
+#[path = "helpers/gc14.rs"]
+mod gc14;
 #[path = "grok_agent_kind_test.rs"]
 mod grok_agent_kind_test;
 #[path = "grok_capture_test.rs"]

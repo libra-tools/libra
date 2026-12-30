@@ -22,23 +22,10 @@
 //! line is another entry (or the end-of-section) instead of an
 //! indented description, fail with a list of the empty entries.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
-fn libra_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(libra_bin())
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/tmp")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .output()
-        .expect("failed to spawn libra binary")
-}
+use gc14::run_probe as run;
 
 /// Commands we cover. Mirrors `VISIBLE_COMMANDS` in
 /// `help_examples_banner.rs` minus subcommand-style families whose

@@ -14,6 +14,9 @@
 //! M5 adds real Claude subagent-file content attribution and a fail-closed
 //! assertion that a real Codex native hook produced boundary evidence.
 
+#[path = "helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
@@ -676,6 +679,7 @@ async fn live_m6_agent_graph_real_capture_is_private_and_readonly() {
 
     let before = live_capture_snapshot(&db).await;
     let json = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repo))
         .current_dir(repo)
         .args(["--json", "agent", "graph", &session_id])
         .output()
@@ -719,6 +723,7 @@ async fn live_m6_agent_graph_real_capture_is_private_and_readonly() {
     }
 
     let non_tty = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(repo))
         .current_dir(repo)
         .args(["agent", "graph", &session_id])
         .output()
@@ -741,6 +746,7 @@ async fn live_m6_agent_graph_real_capture_is_private_and_readonly() {
         .and_then(|row| row.try_get_by::<String, _>("erased_session_id").ok());
     if let Some(erased_session_id) = erased_session_id {
         let erased = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(repo))
             .current_dir(repo)
             .args(["--json", "agent", "graph", &erased_session_id])
             .output()
@@ -840,6 +846,16 @@ fn run_live_import(
     restore_erased: bool,
 ) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    command.env("HOME", gc14::repo_home(repo));
+    // The opt-in import gate selects a real session by ID. Expose only the
+    // selected provider's source directory while keeping Libra's HOME private.
+    let source = home().expect("live import requires provider data");
+    match agent {
+        "claude-code" => command.env("CLAUDE_CONFIG_DIR", source.join(".claude")),
+        "codex" => command.env("CODEX_HOME", source.join(".codex")),
+        "opencode" => command.env("XDG_DATA_HOME", source.join(".local/share")),
+        _ => &mut command,
+    };
     command.current_dir(repo).args([
         "agent", "import", selector, value, "--agent", agent, "--yes", "--json",
     ]);

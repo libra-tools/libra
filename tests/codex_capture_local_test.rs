@@ -247,9 +247,11 @@ async fn codex_child_usage_uri_real_helper_preserves_data_or_reports_incomplete_
     request.extend_from_slice(&u16::try_from(binding.len()).unwrap().to_le_bytes());
     request.extend_from_slice(&binding);
     request.extend_from_slice(raw.as_bytes());
+    let helper_home = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_libra"))
         .arg("--libra-internal-agent-subagent-projection-helper")
         .env_clear()
+        .env("HOME", helper_home.path())
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -10492,6 +10494,13 @@ impl LocalCodexSession {
             .env("PATH", "/usr/bin:/bin")
             .env("LIBRA_TEST_HOME", &self.home)
             .env("LIBRA_TEST", "1")
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .env(
+                "LIBRA_CONFIG_GLOBAL_DB",
+                self.home.join(".config").join("libra").join("config.db"),
+            )
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system-config.db"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

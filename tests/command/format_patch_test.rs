@@ -13821,6 +13821,7 @@ fn encode_email_headers_default_on() {
         assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "libra add");
         if let Some((name, email)) = author {
             let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+                .env("HOME", crate::command::test_home_dir(lp))
                 .args(["commit", "-m", msg, "--no-verify"])
                 .current_dir(lp)
                 .env("GIT_AUTHOR_NAME", name)

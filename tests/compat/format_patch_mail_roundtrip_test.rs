@@ -1,5 +1,8 @@
 //! P2-03 mail-output compatibility and Git/Libra round trips.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,38 +14,23 @@ use tempfile::{TempDir, tempdir};
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
-    home: PathBuf,
+    env: gc14::Gc14TestEnv,
 }
 
 impl Fixture {
     fn new() -> Self {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path().to_path_buf();
-        let home = root.join("home");
-        fs::create_dir_all(home.join(".config")).expect("create isolated config home");
+
         Self {
             _temp: temp,
             root,
-            home,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
         }
     }
 
     fn libra(&self, cwd: &Path, args: &[&str]) -> Output {
-        let global_db = self.home.join(".libra").join("config.db");
-        Command::new(env!("CARGO_BIN_EXE_libra"))
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("LIBRA_CONFIG_GLOBAL_DB", global_db)
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C")
-            .output()
-            .expect("spawn libra")
+        self.env.command(cwd, args).output().expect("spawn libra")
     }
 
     fn libra_success(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -57,7 +45,7 @@ impl Fixture {
             .current_dir(cwd)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home)
+            .env("HOME", &self.env.home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LANG", "C")
@@ -193,7 +181,7 @@ fn no_numbered_series_applies_with_git_am_glob() {
         .current_dir(&target)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &fixture.home)
+        .env("HOME", &fixture.env.home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LANG", "C")
@@ -548,22 +536,8 @@ fn git_format_patch_stdout_mbox_applies_with_libra_am_stdin() {
     fixture.libra_commit(&target, "base\n", "base");
 
     use std::{io::Write, process::Stdio};
-    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+    let mut command = fixture.env.command(&target, &["am", "-"]);
     command
-        .args(["am", "-"])
-        .current_dir(&target)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &fixture.home)
-        .env("USERPROFILE", &fixture.home)
-        .env("XDG_CONFIG_HOME", fixture.home.join(".config"))
-        .env(
-            "LIBRA_CONFIG_GLOBAL_DB",
-            fixture.home.join(".libra").join("config.db"),
-        )
-        .env("LIBRA_TEST", "1")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -807,7 +781,7 @@ fn fixed_envelope_mbox_applies_with_git_am() {
         .current_dir(&target)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &fixture.home)
+        .env("HOME", &fixture.env.home)
         .env("GIT_AUTHOR_NAME", "Mail Tester")
         .env("GIT_AUTHOR_EMAIL", "mail-tester@example.com")
         .env("GIT_COMMITTER_NAME", "Mail Tester")

@@ -3,6 +3,9 @@
 //! L1 is deterministic and always runs. Real `git` checks are conditional so
 //! environments without a system Git still exercise Libra's complete round trip.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     io::Write,
@@ -10,28 +13,10 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use libra::utils::pager::LIBRA_TEST_ENV;
 use tempfile::tempdir;
 
 fn libra_command(cwd: &Path, args: &[&str]) -> Command {
-    let home = cwd.join(".libra-test-home");
-    let config_home = home.join(".config");
-    let global_db = home.join(".libra").join("config.db");
-    fs::create_dir_all(&config_home).expect("create isolated config home");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .env(LIBRA_TEST_ENV, "1");
-    command
+    gc14::repo_command(cwd, args)
 }
 
 fn run_libra(cwd: &Path, args: &[&str]) -> Output {

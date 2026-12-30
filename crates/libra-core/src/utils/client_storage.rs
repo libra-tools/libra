@@ -1923,6 +1923,7 @@ impl GlobalConfigSchemaFuture {
             DatabaseRole::GlobalConfig => "global",
             DatabaseRole::SystemConfig => "system",
             DatabaseRole::Repository => "repository",
+            DatabaseRole::WorktreeConfig => "worktree",
             DatabaseRole::Derived => "derived",
             DatabaseRole::Capture => "capture",
         }
@@ -4944,7 +4945,10 @@ async fn read_config_env_value_once(
     let scope = match role {
         DatabaseRole::GlobalConfig => "global",
         DatabaseRole::Repository => "local",
-        DatabaseRole::SystemConfig | DatabaseRole::Derived | DatabaseRole::Capture => {
+        DatabaseRole::SystemConfig
+        | DatabaseRole::WorktreeConfig
+        | DatabaseRole::Derived
+        | DatabaseRole::Capture => {
             return Err(format!(
                 "{role} cannot supply storage credentials; use local or global configuration"
             )

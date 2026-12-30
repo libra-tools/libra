@@ -15,23 +15,10 @@
 //! These tests run in the `compat-offline-core` job — they need no network
 //! and no credentials.
 
-use std::process::Command;
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 
-fn libra_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libra")
-}
-
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(libra_bin())
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/tmp")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .output()
-        .expect("failed to spawn libra binary")
-}
+use gc14::run_probe as run;
 
 #[test]
 fn stash_help_lists_full_subcommand_surface() {

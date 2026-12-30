@@ -102,17 +102,13 @@ fn version_output_is_not_treated_as_an_error() {
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some(expected_first.as_str()));
     let channel_line = lines.next().expect("--version should report channel line");
-    if cfg!(feature = "storage-redb") {
-        assert!(
-            channel_line.contains("beta") && channel_line.contains("redb"),
-            "expected beta/redb channel line, got: {channel_line}"
-        );
-    } else {
-        assert!(
-            channel_line.contains("stable") && channel_line.contains("sqlite"),
-            "expected stable/sqlite channel line, got: {channel_line}"
-        );
-    }
+    let expected_channel = libra::storage::StorageBackendKind::compiled_release_channel();
+    let expected_default = libra::storage::StorageBackendKind::compiled_default().as_str();
+    assert_eq!(
+        channel_line,
+        format!("channel: {expected_channel} (default storage: {expected_default})"),
+        "expected {expected_channel}/{expected_default} channel line, got: {channel_line}"
+    );
     assert!(lines.next().is_none(), "unexpected extra lines: {stdout}");
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }
@@ -309,8 +305,6 @@ fn run_libra_with_env(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
     cmd.args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env_remove("RUST_LOG")
         .env_remove("LIBRA_LOG")
@@ -318,6 +312,8 @@ fn run_libra_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Private HOME must be restored after any dynamic `extra_env` key.
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     cmd.output().expect("spawn libra")
 }
 

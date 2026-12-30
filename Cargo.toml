@@ -22,6 +22,8 @@ categories = ["command-line-utilities", "development-tools"]
 readme = "README.md"
 
 [features]
+stable-channel = ["libra-core/stable-channel"]
+redb-default = ["libra-core/redb-default"]
 default = ["storage-sqlite"]
 storage-sqlite = ["libra-core/storage-sqlite", "libra-ai/storage-sqlite", "libra-migrate/storage-sqlite", "libra-protocol/storage-sqlite", "libra-cloud/storage-sqlite"]
 storage-redb = ["storage-queue", "dep:redb", "dep:postcard", "dep:crc32c", "libra-core/storage-redb", "libra-ai/storage-redb", "libra-migrate/storage-redb", "libra-protocol/storage-redb", "libra-cloud/storage-redb"]
@@ -205,6 +207,26 @@ jsonschema = { version = "=0.68.0", default-features = false }
 # the explicitly registered compat_suite target below.
 
 # Explicit registrations retained or feature-gated by TBC-01 target census.
+[[test]]
+name = "sqr29_channel_truth_table_test"
+path = "tests/sqr29_channel_truth_table_test.rs"
+
+[[test]]
+name = "sqr67_repo_v2_barrier_test"
+path = "tests/sqr67_repo_v2_barrier_test.rs"
+
+[[test]]
+name = "sqr443_reflog_barrier_test"
+path = "tests/sqr443_reflog_barrier_test.rs"
+
+[[test]]
+name = "sqr470_identity_isolation_test"
+path = "tests/sqr470_identity_isolation_test.rs"
+
+[[test]]
+name = "sqr04_concurrency_baseline_test"
+path = "tests/sqr04_concurrency_baseline_test.rs"
+
 [[test]]
 name = "cloud_storage_backup_test"
 path = "tests/cloud_storage_backup_test.rs"

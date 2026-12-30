@@ -30,6 +30,7 @@ fn init_temp_repo() -> tempfile::TempDir {
     let temp_path = temp_dir.path();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["init", "--vault", "false"])
         .output()
@@ -48,6 +49,7 @@ fn init_temp_repo() -> tempfile::TempDir {
 /// Configure user identity for commits using CLI.
 fn configure_user_identity(temp_path: &std::path::Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["config", "user.name", "Test User"])
         .output()
@@ -61,6 +63,7 @@ fn configure_user_identity(temp_path: &std::path::Path) {
     }
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["config", "user.email", "test@example.com"])
         .output()
@@ -81,6 +84,7 @@ fn create_commit(temp_path: &std::path::Path, filename: &str, content: &str, mes
 
     // Add file
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["add", filename])
         .output()
@@ -95,6 +99,7 @@ fn create_commit(temp_path: &std::path::Path, filename: &str, content: &str, mes
 
     // Commit
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["commit", "-m", message, "--no-verify"])
         .output()
@@ -111,6 +116,7 @@ fn create_commit(temp_path: &std::path::Path, filename: &str, content: &str, mes
 /// Create a lightweight tag using CLI.
 fn create_lightweight_tag(temp_path: &std::path::Path, tag_name: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["tag", tag_name])
         .output()
@@ -127,6 +133,7 @@ fn create_lightweight_tag(temp_path: &std::path::Path, tag_name: &str) {
 /// Create an annotated tag using CLI.
 fn create_annotated_tag(temp_path: &std::path::Path, tag_name: &str, message: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["tag", tag_name, "-m", message])
         .output()
@@ -789,6 +796,7 @@ async fn test_show_lightweight_tag() {
 
     // Show the tag via CLI
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["show", "v1.0-light", "--no-patch"])
         .output()
@@ -827,6 +835,7 @@ async fn test_show_annotated_tag() {
 
     // Show the annotated tag via CLI
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["show", "v1.0-annotated", "--no-patch"])
         .output()
@@ -883,6 +892,7 @@ async fn test_show_multiple_tags() {
 
     // Show first tag via CLI
     let output1 = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["show", "v0.1.0", "--no-patch"])
         .output()
@@ -903,6 +913,7 @@ async fn test_show_multiple_tags() {
 
     // Show second tag via CLI
     let output2 = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["show", "v0.2.0", "--no-patch"])
         .output()
@@ -933,6 +944,7 @@ async fn test_show_nonexistent_tag() {
 
     // Show a non-existent tag via CLI
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path))
         .current_dir(temp_path)
         .args(["show", "nonexistent-tag"])
         .output()

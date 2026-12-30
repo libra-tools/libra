@@ -55,13 +55,13 @@ require independent source verification. See the [capture reference](docs/comman
 ### Install
 
 ```bash
-# macOS (Apple Silicon) / Linux (amd64, arm64) — recommended (default: stable / SQLite)
-# Intel macOS has no prebuilt binary; build from source with `cargo build --release`.
+# macOS (Apple Silicon) / Linux (amd64, arm64) — recommended (default channel: stable; SQLite default backend)
+# Intel macOS has no prebuilt binary; build from source from the source-build notes below.
 # The installer verifies an Ed25519-signed release manifest and the binary's
 # sha256/size before installing; see docs/installation.md for the trust model.
 curl -fsSL https://download.libra.tools/install.sh | sh
 
-# Beta channel (Redb default storage backend; strict Ed25519 verification, no unverified fallback)
+# Beta channel (compiles SQLite + Redb backends and defaults NEW repos to Redb; strict Ed25519 verification, no unverified fallback)
 curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
 # Or via environment variable: curl -fsSL https://download.libra.tools/install.sh | LIBRA_CHANNEL=beta sh
 
@@ -72,15 +72,51 @@ curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
 
 # Homebrew (macOS / Linux — tracks stable / SQLite)
 brew install libra-tools/libra/libra
-
-# From source (requires Rust)
-git clone https://github.com/libra-tools/libra.git
-cd libra
-cargo build --release --locked
 ```
 
-The source build writes `target/release/libra`; run that binary directly, or use
-`cargo install --path . --locked` to install it in Cargo's binary directory.
+<!-- verify-source-approval -->
+**Source builds are candidates until independently verified.** A public branch,
+tag, or source archive only identifies a *source candidate*, not an approved
+installable release. Official ordinary source installation requires selecting the
+channel, platform, exact version, and release record `RELEASE_ID` from that
+version's entry on the official release/install page and running an independently
+obtained verifier before Cargo starts:
+`"$SOURCE_VERIFY" verify-source --release "$RELEASE_ID" --root "$SOURCE" --purpose ordinary`
+(`SOURCE_VERIFY` is an absolute path to the independently verified verifier binary
+and `SOURCE` is an isolated read-only source directory outside this repository).
+If verification fails, is paused, or is revoked/expired, stop immediately: do not
+substitute another or "latest" tag, do not overwrite an existing binary, and keep
+the previous working version. Help paths: see [docs/installation.md](docs/installation.md)
+and the [official releases page](https://github.com/libra-tools/libra/releases); when
+reporting a failure, include platform, exact version/commit, and error code. Until
+an official `SOURCE_VERIFY` verifier and signed source-approval record are
+available for a release, source builds remain local candidate builds (they are not
+marked official and never auto-upgrade).
+
+```bash
+# From source (requires Rust; default Cargo features build SQLite-default libra only).
+# SOURCE_VERIFY above must have approved the read-only tree at /path/to/verified-source
+# (including its Cargo.lock digest) before Cargo starts; a checkout or tag alone is
+# still an unapproved source candidate.
+# Run Cargo from an empty scratch directory, never from inside the source tree, so
+# the checkout's own .cargo/config.toml cannot alter the verified recipe.
+cd /path/to/empty-scratch-dir
+CARGO_TARGET_DIR=/path/to/external-target cargo build --manifest-path /path/to/verified-source/Cargo.toml --locked --release --bin libra
+```
+
+The build writes `/path/to/external-target/release/libra`; run that binary directly,
+or install it into a fresh, dedicated `CARGO_INSTALL_ROOT` from the same empty
+scratch directory with
+`CARGO_TARGET_DIR=/path/to/external-target CARGO_INSTALL_ROOT=/path/to/fresh-empty-root cargo install --path /path/to/verified-source --locked --bin libra`
+(which places the binary at `/path/to/fresh-empty-root/bin/libra`). Do not run a bare
+`cargo build`/`cargo install` from the checkout directory: Cargo discovers its
+configuration from the current directory, not from `--manifest-path`, and the
+`.cargo/config.toml` of an unverified tree would silently change what is built.
+Plain Cargo default features (`default = ["storage-sqlite", "gui"]`) make a default
+source build SQLite-default, and it reports exactly two lines in `libra --version`:
+`libra <version>` then `channel: stable (default storage: sqlite)`. To build a
+Redb-default binary with both backends compiled (matching the `beta` release
+recipe), pass `--no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring`.
 
 Current main source builds support native Windows Agent Session Capture on
 local NTFS drives with OpenCode 2.x. This support is not included in the
@@ -99,9 +135,9 @@ Official script installs can opt in to automatic upgrades:
 
 ```bash
 libra config set --global upgrade.mode auto        # auto | manual | off (default off)
-libra config set --global upgrade.channel beta     # stable (default, SQLite) | beta (Redb)
-libra upgrade --channel beta                       # switch channel explicitly (--allow-downgrade for older targets)
-libra upgrade --channel stable                     # switch back to SQLite (migrate Redb repos via: libra-migrate --to sqlite)
+libra config set --global upgrade.channel beta     # stable (default, SQLite default) | beta (Redb default)
+libra upgrade --channel beta                       # switch update channel explicitly (--allow-downgrade for older targets)
+libra upgrade --channel stable                     # switch update channel back to stable (does NOT convert existing repos)
 ```
 
 When `auto` is set, Libra checks a signed release manifest at
@@ -114,6 +150,89 @@ installs (Homebrew, from-source, package managers) never auto-upgrade and are
 never marked official. Failed upgrades roll back to the previous version
 automatically. The mode lives in `{LIBRA_HOME}/upgrade/settings.json`, not in
 the SQLite config. See [auto-upgrade](docs/auto-upgrade.md).
+
+Official script installers install `libra` (plus the optional `lba` alias); they do
+not install `libra-migrate`, which is not part of the four-platform release binary
+matrix. Switching channels or upgrading never converts an existing repository's
+physical backend. If you must migrate a Redb repository to SQLite or back, do not
+rely on switching channels or run a bare `libra-migrate --to ...` that discovers a
+parent directory: use an approved, verified migration build and specify the exact
+repository (`--repo`), `--dry-run` preflight, and an independent backup first.
+
+### Storage backends and release channels
+
+In the current `v0.30.812` transition state, three separate concepts must not be
+conflated:
+
+1. **Physical repository storage backend (`sqlite` vs `redb`)** — where repository
+   metadata lives:
+   - SQLite-backed repositories store metadata in `.libra/libra.db` (plus capture
+     storage). Pure `storage-sqlite` builds, the `stable` release channel, and
+     dual-backend `stable-channel` builds without `redb-default` all default new
+     repositories to `sqlite`.
+   - Redb-backed repositories store `.libra/redb/git.gen-00000001.redb`,
+     `.libra/private/capture.gen-00000001.redb`, and `.libra/storage-format.json`.
+   - Only two recipes default **new** repositories to `redb`: the dual-backend
+     `beta` recipe (`storage-sqlite,storage-redb,storage-queue`, compiled without
+     `stable-channel`) and any build that explicitly enables `redb-default`. A
+     dual-backend build compiled with the `stable-channel` feature but **without**
+     `redb-default` keeps defaulting new repositories to `sqlite` and reports
+     `channel: stable (default storage: sqlite)`, while still accepting
+     `--ref-storage-format=redb` and, once the Redb runtime unlock is active in that
+     build, `LIBRA_STORAGE_BACKEND=redb` for a new repository.
+   - Wherever `redb` is the compiled default, a new repository can still override it
+     with `LIBRA_STORAGE_BACKEND=sqlite`; existing repositories always open with
+     their recorded backend authority, and a conflicting `LIBRA_STORAGE_BACKEND`
+     fails closed (`LBR-CLI-003`) rather than overriding or migrating them.
+   - `vault.db` (encrypted signing keys and credentials) is SQLite-backed via
+     `libvault` on **every** repository backend; its presence does not mean the
+     repository engine is SQLite.
+2. **Build / release channel (`stable` vs `beta`)** — which release recipe and
+   binary capabilities you installed (not the Git ref format and not an automatic
+   migration command):
+   - `stable` release binaries are compiled with `--no-default-features --features
+     storage-sqlite,gui,keyring` (SQLite only; default storage `sqlite`).
+   - `beta` release binaries are compiled with `--no-default-features --features
+     storage-sqlite,storage-redb,storage-queue,gui,keyring` (both engines compiled;
+     default new-repo storage `redb`).
+   - A dual-backend build compiled with `stable-channel` (so it reports `stable`)
+     without `redb-default` keeps `sqlite` as the new-repository default; only
+     `redb-default` or the `beta` recipe switches the new-repository default to `redb`.
+   - `LIBRA_STORAGE_BACKEND=sqlite` (or `redb`, if compiled into the binary)
+     selects the backend only for a *new* repository with no existing manifest,
+     `libra.db`, or Redb fragments; on an existing repository a conflicting value
+     fails closed (`LBR-CLI-003`) and never silently switches engines.
+   - Later SQLite retirement milestones (not yet active in `v0.30.812` / Wave 1) may
+     change channel defaults; SQLite has **not** been removed in Wave 1.
+3. **Logical ref-storage format** — Git reference-format compatibility metadata
+   (`extensions.refstorage`), distinct from the physical engine. Libra persists refs
+   inside the repository database on either backend; `--ref-storage-format` accepts
+   `files`, `reftable`, `sqlite`, or `redb`.
+
+Check which binary you have:
+
+```bash
+libra -V                      # prints only: libra <version>
+libra version                 # same identity line as -V
+libra --version               # prints exactly two lines: libra <version>, then channel: <stable|beta> (default storage: <sqlite|redb>)
+# e.g. stable release: libra 0.30.812 / channel: stable (default storage: sqlite)
+# e.g. beta release:   libra 0.30.812 / channel: beta (default storage: redb)
+libra version --build-options # identity + default-hash: sha1 + default-ref-storage-format: files
+```
+
+The `beta` release recipe (both engines, no `stable-channel` feature) prints
+`channel: beta (default storage: redb)`. A dual-backend `stable-channel` build without
+`redb-default` prints `channel: stable (default storage: sqlite)` exactly like the
+SQLite-only stable release; with `redb-default` it keeps the `stable` channel name but
+its default storage is `redb`. `libra --version` is the authority for the compiled
+default of the binary you actually run.
+
+`libra version --build-options` reports `default-ref-storage-format: files` for
+upstream Git `test-lib.sh` discovery; that `files` value is the Git-compatible
+logical reference-format probe and is **not** the SQLite or Redb storage backend.
+Use `libra --version` to inspect compiled channel/storage defaults, and inspect
+`.libra/storage-format.json` (or the repository manifest) to confirm an existing
+repository's physical backend.
 
 ### Initialize Your First Repository
 
@@ -166,8 +285,9 @@ The former `libra code` UI/runtime and `libra publish` site host were removed in
 
 ```
 .libra/
-├── libra.db              # SQLite: VCS state + agent capture metadata
-├── vault.db              # Encrypted signing keys and credentials
+├── libra.db              # SQLite-backed repos: VCS state (Redb repos use redb/ + private/capture.gen-*.redb)
+├── storage-format.json   # Present on Redb repos: manifest / backend authority record
+├── vault.db              # Encrypted signing keys and credentials (SQLite via libvault on all backends)
 ├── objects/              # Object store (loose + pack, compatible with Git)
 └── sessions/agent/       # Local agent capture event logs
 ```

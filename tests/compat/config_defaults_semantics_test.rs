@@ -777,9 +777,13 @@ fn pull_config_selected_rebase_is_present_in_json_output() {
 }
 
 fn git_available() -> bool {
+    let Ok(git_home) = tempfile::tempdir() else {
+        return false;
+    };
     Command::new("git")
         .arg("--version")
         .env_clear()
+        .env("HOME", git_home.path())
         .env("PATH", PATH_ENV)
         .output()
         .is_ok_and(|output| output.status.success())

@@ -94,13 +94,16 @@ fn identity_tests_preserve_inherited_environment() {
         let isolated = tempfile::tempdir().expect("supervised identity sandbox");
         let root = isolated.path();
         let libra_home = root.join("caller-libra-home");
+        let caller_home = root.join("caller-home");
         let ready = root.join("child-ready");
         let returned = root.join("original-returned");
         std::fs::create_dir_all(&libra_home).expect("isolated Libra home");
+        std::fs::create_dir_all(&caller_home).expect("isolated caller home");
         let mut command = Command::new(std::env::current_exe().expect("command-test executable"));
         command
             .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
             .env_clear()
+            .env("HOME", &caller_home)
             .env(CHILD_CASE, case)
             .env(CHILD_READY, &ready)
             .env(CHILD_RETURNED, &returned)

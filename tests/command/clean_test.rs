@@ -74,6 +74,7 @@ async fn test_clean_requires_flag() {
     file.write_all(b"content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .arg("clean")
         .output()
@@ -308,6 +309,7 @@ async fn test_clean_force_with_corrupted_index_returns_fatal_128() {
     fs::write("untracked.txt", "content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
@@ -333,6 +335,7 @@ async fn test_clean_dry_run_output_format() {
     fs::write(&file_path, "content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-n")
@@ -354,6 +357,7 @@ async fn test_clean_force_and_dry_run_prefers_dry_run() {
     fs::write(test_dir.path().join("untracked.txt"), "content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
@@ -466,6 +470,7 @@ async fn test_clean_force_permission_error_returns_io_exit_code() {
     fs::set_permissions("protected", perms).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
@@ -763,6 +768,7 @@ async fn test_clean_x_and_x_together_returns_error() {
     fs::write("file.txt", "content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .args(["clean", "-f", "-x", "-X"])
         .output()
@@ -785,6 +791,7 @@ async fn test_clean_d_dry_run_shows_directories() {
     fs::write("untracked_dir/file.txt", "content").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(test_dir.path()))
         .current_dir(test_dir.path())
         .args(["clean", "-n", "-d"])
         .output()

@@ -5436,11 +5436,10 @@ fn test_clone_ref_storage_format() {
     let src = create_committed_repo_via_cli();
     let source_url = format!("file://{}", src.path().display());
     let root = tempdir().unwrap();
-    let default_backend = if cfg!(feature = "storage-redb") {
-        "redb\n"
-    } else {
-        "sqlite\n"
-    };
+    let default_backend = format!(
+        "{}\n",
+        libra::storage::StorageBackendKind::compiled_default()
+    );
 
     // Explicit `sqlite` and `redb` are accepted and default init/mirror report the active backend.
     let d = root.path().join("d");

@@ -1,5 +1,8 @@
 //! P1-05b end-to-end coverage for history-changing Git config defaults.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -9,40 +12,25 @@ use std::{
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 
-const PATH_ENV: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
-    home: PathBuf,
+    env: gc14::Gc14TestEnv,
 }
 
 impl Fixture {
     fn new() -> Self {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path().to_path_buf();
-        let home = root.join("home");
-        fs::create_dir_all(&home).expect("create isolated home");
         Self {
             _temp: temp,
             root,
-            home,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
         }
     }
 
     fn command(&self, repo: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-        command
-            .args(args)
-            .current_dir(repo)
-            .env_clear()
-            .env("PATH", PATH_ENV)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C");
-        command
+        self.env.command(repo, args)
     }
 
     fn run(&self, repo: &Path, args: &[&str]) -> Output {
@@ -392,8 +380,8 @@ fn merge_cli_ff_only_combines_with_squash_and_no_commit() {
 
 #[test]
 fn commit_help_documents_gpgsign_precedence() {
-    let fixture = Fixture::new();
-    let help = fixture.success(&fixture.root, &["commit", "--help"]);
+    let help = gc14::run_probe(&["commit", "--help"]);
+    assert!(help.status.success(), "{help:?}");
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(
         text.contains("commit.gpgSign"),

@@ -5205,11 +5205,7 @@ fn plm10_show_ref_format_and_object_format_from_subdir_and_dash_c() {
     let sub = p.join("nested").join("dir");
     std::fs::create_dir_all(&sub).expect("mkdir nested/dir");
 
-    let expected_ref_format = if cfg!(feature = "storage-redb") {
-        "redb"
-    } else {
-        "sqlite"
-    };
+    let expected_ref_format = libra::storage::StorageBackendKind::compiled_default().as_str();
 
     for flag in ["--show-ref-format", "--show-ref-storage-format"] {
         // From repo root

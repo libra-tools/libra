@@ -18,28 +18,7 @@ use sea_orm::{
 };
 
 use super::{SchemaCompatibility, SchemaUpgradeReport, migration::Migration};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum DatabaseRole {
-    Repository,
-    GlobalConfig,
-    SystemConfig,
-    Derived,
-    /// Catalog file `.libra/private/capture.db`. Opened only by the capture store.
-    Capture,
-}
-
-impl fmt::Display for DatabaseRole {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Repository => "repository",
-            Self::GlobalConfig => "global configuration",
-            Self::SystemConfig => "system configuration",
-            Self::Derived => "derived",
-            Self::Capture => "capture",
-        })
-    }
-}
+pub use crate::storage::DatabaseRole;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchemaLedger {
@@ -293,6 +272,10 @@ pub fn ledger_for_role(role: DatabaseRole) -> io::Result<SchemaLedger> {
         DatabaseRole::Repository => Ok(SchemaLedger::Repository),
         DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => Ok(SchemaLedger::Configuration),
         DatabaseRole::Capture => Ok(SchemaLedger::Capture),
+        DatabaseRole::WorktreeConfig => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree configuration has no independent schema ledger; use repository configuration",
+        )),
         DatabaseRole::Derived => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "derived databases are owned by their subsystem; use its schema API instead of runtime migrations",
@@ -333,7 +316,9 @@ pub fn latest_schema_version_for_role(role: DatabaseRole) -> io::Result<Option<i
         DatabaseRole::GlobalConfig => 1,
         DatabaseRole::SystemConfig => 2,
         DatabaseRole::Capture => 3,
-        DatabaseRole::Derived => return ledger_for_role(role).map(|_| None),
+        DatabaseRole::WorktreeConfig | DatabaseRole::Derived => {
+            return ledger_for_role(role).map(|_| None);
+        }
     };
     LATEST[index]
         .get_or_init(|| {

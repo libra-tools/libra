@@ -25,8 +25,6 @@ fn libra_command(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Command {
     command
         .args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -47,6 +45,7 @@ fn libra_command(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Command {
     for (key, value) in env {
         command.env(key, value);
     }
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command
 }
 

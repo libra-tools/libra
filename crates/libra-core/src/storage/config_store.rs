@@ -19,13 +19,11 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    internal::db::schema::DatabaseRole,
-    storage::{
-        backend::StorageBackendKind,
-        error::{StorageBackendError, StorageResult},
-        manifest::{Phase2DbState, fsync_dir},
-    },
+use crate::storage::{
+    DatabaseRole,
+    backend::StorageBackendKind,
+    error::{StorageBackendError, StorageResult},
+    manifest::{Phase2DbState, fsync_dir},
 };
 
 /// Environment variable overriding the global configuration database path (`GC-13`).
@@ -80,7 +78,10 @@ pub const fn expected_config_tombstone_mode(role: DatabaseRole) -> Option<u32> {
     match role {
         DatabaseRole::GlobalConfig => Some(GLOBAL_CONFIG_TOMBSTONE_MODE),
         DatabaseRole::SystemConfig => Some(SYSTEM_CONFIG_TOMBSTONE_MODE),
-        DatabaseRole::Repository | DatabaseRole::Capture | DatabaseRole::Derived => None,
+        DatabaseRole::Repository
+        | DatabaseRole::Capture
+        | DatabaseRole::WorktreeConfig
+        | DatabaseRole::Derived => None,
     }
 }
 
@@ -113,7 +114,7 @@ pub const fn expected_config_file_mode(role: DatabaseRole) -> Option<u32> {
         DatabaseRole::Repository => Some(REPOSITORY_CONFIG_FILE_MODE),
         DatabaseRole::GlobalConfig => Some(GLOBAL_CONFIG_FILE_MODE),
         DatabaseRole::SystemConfig => Some(SYSTEM_CONFIG_FILE_MODE),
-        DatabaseRole::Capture | DatabaseRole::Derived => None,
+        DatabaseRole::Capture | DatabaseRole::WorktreeConfig | DatabaseRole::Derived => None,
     }
 }
 

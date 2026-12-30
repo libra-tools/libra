@@ -90,7 +90,7 @@ async fn fix_npr_config_encrypted_case_replacement() {
         let db = if scope == "--local" {
             repo.path().join(".libra/libra.db")
         } else {
-            repo.path().join(".libra-test-home/.libra/config.db")
+            super::test_global_config_db(repo.path())
         };
         for (spelling, input, value) in [
             ("probe.value", "yes", "true"),
@@ -144,7 +144,7 @@ async fn fix_npr_config_plaintext_existing_encrypted_rejected() {
         let db = if scope == "--local" {
             repo.path().join(".libra/libra.db")
         } else {
-            repo.path().join(".libra-test-home/.libra/config.db")
+            super::test_global_config_db(repo.path())
         };
         let before = fix_npr_config_rows(&db).await;
         for spelling in ["probe.value", "PROBE.Value"] {
@@ -294,7 +294,7 @@ async fn fix_npr_config_import_refuses_plaintext_over_encrypted() {
         let db = if scope == "--local" {
             repo.path().join(".libra/libra.db")
         } else {
-            repo.path().join(".libra-test-home/.libra/config.db")
+            super::test_global_config_db(repo.path())
         };
         let before = fix_npr_config_rows(&db).await;
         let encrypted_before = before
@@ -450,7 +450,7 @@ async fn fix_npr_config_selection_and_system_guard() {
         &call(&["config", "set", "--system", "guard.value", "synthetic"]),
         "create isolated system database",
     );
-    let system_path = repo.path().join(".libra-test-home/.libra/system-config.db");
+    let system_path = super::test_system_config_db(repo.path());
     let system = open_database_without_migrations(&system_path)
         .await
         .unwrap();
@@ -2876,7 +2876,7 @@ fn test_config_typed_path_expands_windows_tilde() {
     let p = temp.path();
     assert_cli_success(&run_libra_command(&["init"], p), "init repo");
     let raw = r"~\.gitignore";
-    let expected = p.join(".libra-test-home").join(".gitignore");
+    let expected = super::test_home_dir(p).join(".gitignore");
 
     assert_cli_success(
         &run_libra_command(&["config", "--local", "path.winRead", raw], p),
@@ -3015,12 +3015,13 @@ async fn test_config_typed_set() {
 // Reserved `upgrade.*` namespace (plan-20260714 §A.3)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Settings path used by the spawned binary: `base_libra_command` pins HOME to
-/// `<cwd>/.libra-test-home`, so `resolve_libra_home()` lands on
-/// `<cwd>/.libra-test-home/.libra`.
+/// Settings path used by the spawned binary: `base_libra_command` pins
+/// `LIBRA_CONFIG_GLOBAL_DB` to the GC-14 identity directory, so
+/// `resolve_libra_home()` lands on that parent directory.
 fn upgrade_settings_file(cwd: &std::path::Path) -> std::path::PathBuf {
-    cwd.join(".libra-test-home")
-        .join(".libra")
+    super::test_global_config_db(cwd)
+        .parent()
+        .expect("GC-14 global config DB parent")
         .join("upgrade")
         .join("settings.json")
 }
@@ -3176,10 +3177,7 @@ fn test_config_upgrade_mode_rejects_invalid_value_and_scopes() {
         "rejected operations must not write settings.json"
     );
     assert!(
-        !p.join(".libra-test-home")
-            .join(".libra")
-            .join("config.db")
-            .exists(),
+        !super::test_global_config_db(p).exists(),
         "rejected operations must not create the global config store"
     );
 }
@@ -3270,8 +3268,8 @@ async fn test_config_upgrade_mode_list_uses_file_and_suppresses_sqlite() {
     let p = temp.path();
 
     // Plant a stale legacy `upgrade.mode` row directly into the SQLite store
-    // the spawned binary reads (`<home>/.libra/config.db`).
-    let db = p.join(".libra-test-home").join(".libra").join("config.db");
+    // the spawned binary reads (`LIBRA_CONFIG_GLOBAL_DB`).
+    let db = super::test_global_config_db(p);
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let conn = libra::internal::db::create_database(db.to_str().unwrap())
         .await
@@ -3534,9 +3532,10 @@ async fn test_config_upgrade_channel_config_crud() {
     assert_eq!(doc["channel"], "beta");
 
     // Verify no global config database was created by upgrade.channel operations.
-    let home = p.join(".libra-test-home");
+    let home = super::test_home_dir(p);
+    let global_db = super::test_global_config_db(p);
     assert!(
-        !home.join(".libra").join("config.db").exists(),
+        !global_db.exists() && !home.join(".libra").join("config.db").exists(),
         "upgrade.channel must never create legacy global config.db"
     );
     assert!(
@@ -3566,7 +3565,6 @@ async fn test_config_upgrade_channel_config_crud() {
     assert_eq!(String::from_utf8_lossy(&get_flag.stdout).trim(), "beta");
 
     // Also verify zero rows written to an existing SQLite global config_kv table.
-    let global_db = home.join(".libra").join("config.db");
     std::fs::create_dir_all(global_db.parent().unwrap()).unwrap();
     let conn = libra::internal::db::create_database(global_db.to_str().unwrap())
         .await
@@ -3831,7 +3829,10 @@ async fn test_config_upgrade_channel_config_list_regexp() {
     // Seed stale `upgrade.channel` and `upgrade.mode` rows (plus an ordinary
     // `user.name` row to prove the store itself is read) directly into the
     // active global config store (Redb or SQLite depending on compiled features).
-    let global_dir = p.join(".libra-test-home").join(".libra");
+    let global_dir = super::test_global_config_db(p)
+        .parent()
+        .expect("global config dir")
+        .to_path_buf();
     std::fs::create_dir_all(&global_dir).unwrap();
     match libra::storage::StorageBackendKind::compiled_default() {
         libra::storage::StorageBackendKind::Redb => {
@@ -4602,8 +4603,9 @@ fn stored_config_value(repo: &std::path::Path, key: &str) -> String {
     })
 }
 
-fn configure_pty_runtime(cmd: &mut portable_pty::CommandBuilder) {
+fn configure_pty_runtime(cmd: &mut portable_pty::CommandBuilder, home: &std::path::Path) {
     cmd.env_clear();
+    cmd.env("HOME", home);
     #[cfg(not(windows))]
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     #[cfg(windows)]
@@ -4632,9 +4634,7 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-    let home = cwd.join(".libra-test-home");
-    let config_home = home.join(".config");
-    std::fs::create_dir_all(&config_home).expect("isolated config dir");
+    let identity = super::gc14::repo_identity(cwd).expect("resolve GC-14 PTY identity");
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -4650,18 +4650,11 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
         cmd.arg(arg);
     }
     cmd.cwd(cwd);
-    configure_pty_runtime(&mut cmd);
-    cmd.env("HOME", &home);
-    cmd.env("USERPROFILE", &home);
-    cmd.env("XDG_CONFIG_HOME", &config_home);
-    cmd.env(
-        "LIBRA_CONFIG_GLOBAL_DB",
-        home.join(".libra").join("config.db"),
-    );
-    cmd.env(
-        "LIBRA_CONFIG_SYSTEM_DB",
-        home.join(".libra").join("system-config.db"),
-    );
+    configure_pty_runtime(&mut cmd, &identity.home);
+    cmd.env("USERPROFILE", &identity.home);
+    cmd.env("XDG_CONFIG_HOME", &identity.xdg_config_home);
+    cmd.env("LIBRA_CONFIG_GLOBAL_DB", &identity.global_config_db);
+    cmd.env("LIBRA_CONFIG_SYSTEM_DB", &identity.system_config_db);
     cmd.env("LANG", "C");
     cmd.env("LC_ALL", "C");
     cmd.env("TERM", "dumb");
@@ -7016,9 +7009,7 @@ fn merge_gpg_sign_uses_imported_key() {
 #[test]
 fn tty_prompt_collects_passphrase() {
     let repo = create_committed_repo_via_cli();
-    let home = repo.path().join(".libra-test-home");
-    let config_home = home.join(".config");
-    std::fs::create_dir_all(&config_home).unwrap();
+    let identity = super::gc14::repo_identity(repo.path()).expect("resolve GC-14 PTY identity");
 
     let inner = format!(
         "{} config import-gpg-key --file {} --replace",
@@ -7034,17 +7025,11 @@ fn tty_prompt_collects_passphrase() {
         .current_dir(repo.path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env(
-            "LIBRA_CONFIG_GLOBAL_DB",
-            home.join(".libra").join("config.db"),
-        )
-        .env(
-            "LIBRA_CONFIG_SYSTEM_DB",
-            home.join(".libra").join("system-config.db"),
-        )
+        .env("HOME", &identity.home)
+        .env("USERPROFILE", &identity.home)
+        .env("XDG_CONFIG_HOME", &identity.xdg_config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &identity.global_config_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &identity.system_config_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("LIBRA_TEST", "1")
@@ -15006,9 +14991,7 @@ fn run_config_in_pty_expect_immediate_exit(args: &[&str], cwd: &std::path::Path)
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-    let home = cwd.join(".libra-test-home");
-    let config_home = home.join(".config");
-    std::fs::create_dir_all(&config_home).expect("isolated config dir");
+    let identity = super::gc14::repo_identity(cwd).expect("resolve GC-14 PTY identity");
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -15024,18 +15007,11 @@ fn run_config_in_pty_expect_immediate_exit(args: &[&str], cwd: &std::path::Path)
         cmd.arg(arg);
     }
     cmd.cwd(cwd);
-    configure_pty_runtime(&mut cmd);
-    cmd.env("HOME", &home);
-    cmd.env("USERPROFILE", &home);
-    cmd.env("XDG_CONFIG_HOME", &config_home);
-    cmd.env(
-        "LIBRA_CONFIG_GLOBAL_DB",
-        home.join(".libra").join("config.db"),
-    );
-    cmd.env(
-        "LIBRA_CONFIG_SYSTEM_DB",
-        home.join(".libra").join("system-config.db"),
-    );
+    configure_pty_runtime(&mut cmd, &identity.home);
+    cmd.env("USERPROFILE", &identity.home);
+    cmd.env("XDG_CONFIG_HOME", &identity.xdg_config_home);
+    cmd.env("LIBRA_CONFIG_GLOBAL_DB", &identity.global_config_db);
+    cmd.env("LIBRA_CONFIG_SYSTEM_DB", &identity.system_config_db);
     cmd.env("LANG", "C");
     cmd.env("LC_ALL", "C");
     cmd.env("TERM", "dumb");

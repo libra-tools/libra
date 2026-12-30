@@ -585,14 +585,14 @@ mod cln10_support {
             cmd.args(args).current_dir(cwd).env_clear();
             crate::command::apply_windows_runtime_env(&mut cmd);
             cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", &self.home)
-                .env("USERPROFILE", &self.home)
                 .env("XDG_CONFIG_HOME", self.home.join(".config"))
                 .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global-config.db"))
                 .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system-config.db"));
             for (k, v) in envs {
                 cmd.env(k, v);
             }
+            // Private HOME must be restored after any dynamic `envs` key.
+            cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
             cmd
         }
 

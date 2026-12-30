@@ -1,5 +1,8 @@
 //! Object-integrity guards for plan-20260708 P0-09.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -13,7 +16,7 @@ const MISSING_BLOB: &str = "1111111111111111111111111111111111111111";
 struct CliFixture {
     _temp: TempDir,
     root: PathBuf,
-    home: PathBuf,
+    env: gc14::Gc14TestEnv,
     repo: PathBuf,
 }
 
@@ -21,39 +24,17 @@ impl CliFixture {
     fn new() -> Self {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path().to_path_buf();
-        let home = root.join("home");
         let repo = root.join("repo");
-        fs::create_dir_all(&home).expect("create isolated home");
         Self {
             _temp: temp,
             root,
-            home,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
             repo,
         }
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let config_home = self.home.join(".config");
-        let global_db = self.home.join(".libra").join("config.db");
-        fs::create_dir_all(&config_home).expect("create isolated config dir");
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-        command
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C");
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
-        command
+        self.env.command(cwd, args)
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {

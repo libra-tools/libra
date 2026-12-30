@@ -2189,6 +2189,15 @@ pub fn home_dir() -> Option<PathBuf> {
             }
         }
     }
+    // Only Windows uses USERPROFILE, handled above. On Unix it must not
+    // suppress the isolated fallback when HOME is absent or empty.
+    if env::var_os("HOME").is_none_or(|value| value.is_empty())
+        && env::var_os("LIBRA_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && let Some(test_home) = env::var_os("LIBRA_TEST_HOME")
+        && !test_home.is_empty()
+    {
+        return Some(PathBuf::from(test_home));
+    }
     dirs::home_dir()
 }
 
@@ -11309,5 +11318,42 @@ mod effective_bare_classification_tests {
             BareClassificationError::ReadFailed("boom".to_string()).to_string(),
             "cannot read core.bare to classify this repository: boom"
         );
+    }
+}
+
+#[cfg(test)]
+mod home_dir_test_isolation_tests {
+    use serial_test::serial;
+
+    use super::*;
+    use crate::utils::test::ScopedEnvVar;
+
+    #[test]
+    #[serial(env)]
+    fn home_dir_uses_libra_test_home_only_when_home_unset_under_libra_test() {
+        let test_home = std::env::temp_dir().join("libra-util-test-home-override");
+        let _home = ScopedEnvVar::unset("HOME");
+        let _profile = ScopedEnvVar::unset("USERPROFILE");
+        let _libra_home = ScopedEnvVar::set("LIBRA_TEST_HOME", &test_home);
+        let _libra_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        assert_eq!(home_dir().as_deref(), Some(test_home.as_path()));
+
+        {
+            let profile_home = std::env::temp_dir().join("libra-util-userprofile-override");
+            let _profile_set = ScopedEnvVar::set("USERPROFILE", &profile_home);
+            #[cfg(not(windows))]
+            assert_eq!(home_dir().as_deref(), Some(test_home.as_path()));
+            #[cfg(windows)]
+            assert_eq!(home_dir().as_deref(), Some(profile_home.as_path()));
+        }
+
+        {
+            let _profile_empty = ScopedEnvVar::set("USERPROFILE", "");
+            let _home_empty = ScopedEnvVar::set("HOME", "");
+            assert_eq!(home_dir().as_deref(), Some(test_home.as_path()));
+        }
+
+        let _libra_test_off = ScopedEnvVar::unset("LIBRA_TEST");
+        assert_ne!(home_dir().as_deref(), Some(test_home.as_path()));
     }
 }

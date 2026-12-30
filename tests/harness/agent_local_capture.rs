@@ -673,6 +673,7 @@ impl SmokeAgent {
         for (key, value) in self.extra_env() {
             cmd.env(key, value);
         }
+        cmd.env("HOME", &self.root);
         cmd.output()
             .unwrap_or_else(|err| panic!("{}: spawn libra {args:?}: {err}", self.spec.slug))
     }

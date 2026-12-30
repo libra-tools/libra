@@ -1,5 +1,8 @@
 //! Shared test utilities and re-exports for the command integration test suite.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -10,7 +13,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::{Condvar, LazyLock, Mutex},
+    sync::{Arc, Condvar, LazyLock, Mutex},
 };
 
 use git_internal::{
@@ -345,6 +348,7 @@ static CLI_SPAWN_LIMITER: LazyLock<CliSpawnLimiter> = LazyLock::new(|| {
 /// `Command` wrapper that holds a limiter permit for the life of the child.
 pub(crate) struct LimitedCommand {
     inner: Command,
+    identity: Option<Arc<gc14::Gc14TestEnv>>,
 }
 
 impl LimitedCommand {
@@ -396,6 +400,7 @@ impl LimitedCommand {
         let permit = CLI_SPAWN_LIMITER.acquire();
         Ok(LimitedChild {
             child: self.inner.spawn()?,
+            _identity: self.identity.clone(),
             permit: Some(permit),
         })
     }
@@ -403,6 +408,7 @@ impl LimitedCommand {
 
 pub(crate) struct LimitedChild {
     child: Child,
+    _identity: Option<Arc<gc14::Gc14TestEnv>>,
     permit: Option<CliSpawnPermit<'static>>,
 }
 
@@ -475,39 +481,74 @@ pub(crate) fn apply_windows_runtime_env(command: &mut Command) {
     }
 }
 
+fn is_isolated_cli_probe(args: &[&str]) -> bool {
+    let mut trimmed = args;
+    while let Some((&first, rest)) = trimmed.split_first() {
+        if matches!(
+            first,
+            "--no-pager" | "--json" | "-v" | "--verbose" | "-q" | "--quiet"
+        ) {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    matches!(
+        trimmed,
+        ["version", ..] | ["--version"] | ["-V"] | ["help", ..]
+    ) || args
+        .iter()
+        .take_while(|arg| **arg != "--")
+        .any(|arg| *arg == "--help")
+}
+
+fn identity_dir_for_args(args: &[&str], cwd: &Path) -> PathBuf {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let target = if arg == "-C" {
+            iter.next()
+        } else {
+            arg.strip_prefix("-C=")
+        };
+        if let Some(dir) = target
+            && !dir.is_empty()
+        {
+            let candidate = Path::new(dir);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                cwd.join(candidate)
+            };
+            if resolved.exists() {
+                return resolved;
+            }
+            break;
+        }
+    }
+    cwd.to_path_buf()
+}
+
 /// Run the Libra binary with an isolated HOME so host config never leaks into tests.
 fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
-    let home = cwd.join(".libra-test-home");
-    let config_home = home.join(".config");
-    let global_db = home.join(".libra").join("config.db");
-    let system_db = home.join(".libra").join("system-config.db");
-    let llvm_profile_file = std::env::var_os("LLVM_PROFILE_FILE");
-    fs::create_dir_all(&config_home).expect("failed to create isolated config directory");
-
-    let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-    command.args(args).current_dir(cwd).env_clear();
-    apply_windows_runtime_env(&mut command);
-    #[cfg(not(windows))]
-    command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    command
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .env(LIBRA_TEST_ENV, "1")
-        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
-    if let Some(llvm_profile_file) = llvm_profile_file {
-        // Preserve the llvm-cov profile target for child CLI processes so they
-        // do not fall back to writing `default.profraw` inside the temp repo.
-        command.env("LLVM_PROFILE_FILE", llvm_profile_file);
+    let probe = is_isolated_cli_probe(args);
+    let identity = if probe {
+        Arc::new(gc14::Gc14TestEnv::new().expect("allocate empty CLI probe directory"))
+    } else {
+        // Some callers pass a new directory to init. The old nested HOME
+        // setup implicitly created that working directory before spawning.
+        fs::create_dir_all(cwd).expect("prepare synthetic working directory");
+        let id_dir = identity_dir_for_args(args, cwd);
+        gc14::repo_identity(&id_dir).expect("prepare private CLI identity")
+    };
+    let mut inner = identity.command(if probe { &identity.probe_cwd } else { cwd }, args);
+    inner.env(LIBRA_TEST_ENV, "1");
+    LimitedCommand {
+        inner,
+        identity: Some(identity),
     }
-    if let Some(storage) = std::env::var_os("LIBRA_PROTECTED_REPO_STORAGE") {
-        command.env("LIBRA_PROTECTED_REPO_STORAGE", storage);
-    }
-    LimitedCommand { inner: command }
 }
 
 /// Run the Libra binary with an isolated HOME so host config never leaks into tests.
@@ -515,6 +556,33 @@ fn run_libra_command(args: &[&str], cwd: &Path) -> Output {
     base_libra_command(args, cwd)
         .output()
         .expect("failed to execute libra binary")
+}
+
+#[allow(dead_code)]
+fn test_home_dir(cwd: &Path) -> PathBuf {
+    fs::create_dir_all(cwd)
+        .and_then(|()| gc14::repo_identity(cwd))
+        .expect("resolve isolated GC-14 home directory")
+        .home
+        .clone()
+}
+
+#[allow(dead_code)]
+fn test_global_config_db(cwd: &Path) -> PathBuf {
+    fs::create_dir_all(cwd)
+        .and_then(|()| gc14::repo_identity(cwd))
+        .expect("resolve isolated GC-14 global config DB path")
+        .global_config_db
+        .clone()
+}
+
+#[allow(dead_code)]
+fn test_system_config_db(cwd: &Path) -> PathBuf {
+    fs::create_dir_all(cwd)
+        .and_then(|()| gc14::repo_identity(cwd))
+        .expect("resolve isolated GC-14 system config DB path")
+        .system_config_db
+        .clone()
 }
 
 #[allow(dead_code)]
@@ -1310,6 +1378,10 @@ mod show_ref_test;
 mod show_test;
 mod sparse_checkout_test;
 mod sparse_view_test;
+mod sqr04_baseline_test;
+mod sqr29_channel_test;
+#[cfg(feature = "storage-redb")]
+mod sqr443_cli_test;
 mod stash_test;
 mod status_error_test;
 mod status_json_test;

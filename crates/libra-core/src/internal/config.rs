@@ -4540,9 +4540,11 @@ async fn open_scoped_config_reader(
                 schema::check_configuration_schema(&conn, role).await?;
                 Ok(conn)
             }
-            DatabaseRole::Derived | DatabaseRole::Capture => Err(anyhow!(
-                "{role} databases cannot supply configuration defaults; select the owning configuration scope"
-            )),
+            DatabaseRole::WorktreeConfig | DatabaseRole::Derived | DatabaseRole::Capture => {
+                Err(anyhow!(
+                    "{role} databases cannot supply configuration defaults; select the owning configuration scope"
+                ))
+            }
         },
     }
 }
@@ -4646,7 +4648,7 @@ async fn open_redb_config_store_for_db_path(
             )
             .await
         }
-        DatabaseRole::Derived | DatabaseRole::Capture => {
+        DatabaseRole::WorktreeConfig | DatabaseRole::Derived | DatabaseRole::Capture => {
             return Err(anyhow!(
                 "{role} databases cannot supply configuration defaults; select the owning configuration scope"
             ));

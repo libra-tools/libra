@@ -1749,8 +1749,6 @@ fn run_libra_os_command(
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -1760,6 +1758,8 @@ fn run_libra_os_command(
     for (k, v) in extra_env {
         command.env(k, v);
     }
+    // Private HOME must be restored after any dynamic `extra_env` key.
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command
         .output()
         .expect("execute libra binary with OsString args")
@@ -4625,14 +4625,15 @@ impl IsolatedConfigScopesFixture {
             .current_dir(&self.repo_dir)
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &self.home_dir)
-            .env("USERPROFILE", &self.home_dir)
             .env("XDG_CONFIG_HOME", &self.xdg_dir)
             .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
             .env("LANG", "C")
             .env("LC_ALL", "C")
-            .env(LIBRA_TEST_ENV, "1");
+            .env(LIBRA_TEST_ENV, "1")
+            // Private HOME must be set after the dynamic `LIBRA_TEST_ENV` key.
+            .env("HOME", &self.home_dir)
+            .env("USERPROFILE", &self.home_dir);
         command.output().expect("execute isolated libra binary")
     }
 
@@ -5654,6 +5655,7 @@ fn gic09_tc0146_bare_repo_info_attributes_and_attr_source_guard() {
 
     // Invalid GIT_ATTR_SOURCE must fail closed with exit 128.
     let bad_attr_source = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(root.path()))
         .current_dir(root.path())
         .env("GIT_ATTR_SOURCE", "no-such-treeish")
         .args(["--git-dir", bare.to_str().unwrap(), "archive", "HEAD"])

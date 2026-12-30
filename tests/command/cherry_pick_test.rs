@@ -5564,6 +5564,7 @@ fn cherry_pick_ff_root_commit_matches_git_oid_tc0512() {
     for (key, value) in envs {
         init.env(key, value);
     }
+    init.env("HOME", work.path());
     assert!(init.output().unwrap().status.success(), "libra init");
 
     // AC1: the created commit equals Git's.
@@ -5577,6 +5578,7 @@ fn cherry_pick_ff_root_commit_matches_git_oid_tc0512() {
     for (key, value) in envs {
         pick.env(key, value);
     }
+    pick.env("HOME", work.path());
     let out = pick.output().unwrap();
     assert!(out.status.success(), "libra cherry-pick --ff: {out:?}");
     let libra_oid = String::from_utf8_lossy(
@@ -5627,6 +5629,7 @@ fn cherry_pick_ff_root_commit_matches_git_oid_tc0512() {
     for (key, value) in envs {
         init2.env(key, value);
     }
+    init2.env("HOME", work2.path());
     assert!(init2.output().unwrap().status.success(), "libra init 2");
     let reset = Command::new(libra)
         .args(["reset", "--hard", &first])
@@ -5641,6 +5644,7 @@ fn cherry_pick_ff_root_commit_matches_git_oid_tc0512() {
     for (key, value) in envs {
         ff.env(key, value);
     }
+    ff.env("HOME", work2.path());
     let out = ff.output().unwrap();
     assert!(out.status.success(), "AC2 cherry-pick --ff: {out:?}");
     let head = String::from_utf8_lossy(
@@ -6002,6 +6006,7 @@ fn cherry_pick_t3501_12_signoff_dash_tc0484() {
         let run = |args: &[&str]| {
             let out = if libra {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+                cmd.env("HOME", crate::command::test_home_dir(root));
                 cmd.args(args).current_dir(root);
                 cmd.env("GIT_AUTHOR_NAME", "t")
                     .env("GIT_AUTHOR_EMAIL", "t@t")
@@ -10943,6 +10948,7 @@ fn cherry_pick_unborn_allow_empty_t3501_tc0515() {
     fs::write(p.join("foo"), "initial content\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "foo"], p), "add foo");
     let c1_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
@@ -10977,6 +10983,7 @@ fn cherry_pick_unborn_allow_empty_t3501_tc0515() {
     );
 
     let pick_allow_empty = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_COMMITTER_DATE", "2020-01-02T00:00:00Z")
         .args(["cherry-pick", &initial, "--allow-empty"])
@@ -11004,6 +11011,7 @@ fn cherry_pick_unborn_allow_empty_t3501_tc0515() {
         "switch --orphan empty-src",
     );
     let empty_root_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_AUTHOR_DATE", "2020-01-03T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2020-01-03T00:00:00Z")
@@ -11023,6 +11031,7 @@ fn cherry_pick_unborn_allow_empty_t3501_tc0515() {
         "empty root cherry-pick without --allow-empty must fail"
     );
     let allowed = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(p))
         .current_dir(p)
         .env("GIT_COMMITTER_DATE", "2020-01-04T00:00:00Z")
         .args(["cherry-pick", &empty_root, "--allow-empty"])

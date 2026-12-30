@@ -20,8 +20,6 @@ fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::proces
     command
         .args(args)
         .current_dir(cwd)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env_remove("RUST_LOG")
         .env_remove("LIBRA_LOG")
@@ -31,6 +29,8 @@ fn run_libra_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> std::proces
     for (k, v) in env {
         command.env(k, v);
     }
+    // Private HOME must be restored after any dynamic `env` key.
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command.output().unwrap()
 }
 
@@ -872,8 +872,6 @@ async fn commit_fixup_amend_and_reword() {
         command
             .args(args)
             .current_dir(repo)
-            .env("HOME", home)
-            .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
             .env(
@@ -890,6 +888,8 @@ async fn commit_fixup_amend_and_reword() {
         for (k, v) in extra_env {
             command.env(k, v);
         }
+        // Private HOME must be restored after any dynamic `extra_env` key.
+        command.env("HOME", home).env("USERPROFILE", home);
         command.output().unwrap()
     }
 

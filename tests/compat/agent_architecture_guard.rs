@@ -6,6 +6,8 @@
 //! adapter, external agents cannot enter the static roster, and the SQL
 //! CHECK constraint / doc roster / Rust enum stay in sync.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
 #[path = "../helpers/workspace_sources.rs"]
 mod workspace_sources;
 
@@ -8607,17 +8609,10 @@ async fn agent_kind_enum_sql_check_and_doc_roster_stay_in_sync() {
     // migrated database, including CHECK-only forward migrations.
     let temp = tempfile::tempdir().expect("isolated current-schema repository");
     let repo = temp.path().join("repo");
-    let home = temp.path().join("home");
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let init = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("LIBRA_TEST_HOME", &home)
-        .arg("init")
+    fs::create_dir_all(&repo).expect("create schema fixture");
+    let init = gc14::repo_command(&repo, &["init"])
         .output()
-        .unwrap();
+        .expect("initialize isolated schema fixture");
     assert!(
         init.status.success(),
         "isolated init failed: {}",

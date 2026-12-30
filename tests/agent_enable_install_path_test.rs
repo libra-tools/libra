@@ -113,8 +113,6 @@ impl HookRepo {
             .current_dir(&self.repo)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.home)
-            .env("LIBRA_TEST_HOME", &self.home)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -125,6 +123,8 @@ impl HookRepo {
         for (key, value) in envs {
             cmd.env(key, value);
         }
+        cmd.env("HOME", &self.home)
+            .env("LIBRA_TEST_HOME", &self.home);
         let mut child = cmd.spawn().expect("spawn libra binary");
         if let Some(payload) = stdin {
             child

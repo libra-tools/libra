@@ -300,6 +300,7 @@ fn shallow_git_server_clone_persists_only_missing_history_boundaries() {
     );
     checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&shallow_dest)
             .arg("fsck"),
     );
@@ -330,16 +331,19 @@ fn shallow_git_server_clone_persists_only_missing_history_boundaries() {
     );
     checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&full_dest)
             .args(["remote", "set-url", "origin", &shallow_url]),
     );
     checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&full_dest)
             .arg("fetch"),
     );
     let fetched = checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&full_dest)
             .args(["rev-parse", "refs/remotes/origin/main"]),
     );
@@ -354,6 +358,7 @@ fn shallow_git_server_clone_persists_only_missing_history_boundaries() {
     );
     checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&full_dest)
             .arg("fsck"),
     );
@@ -592,6 +597,7 @@ async fn http_shallow_source_change_aborts_before_persisting_pack_or_refs() {
     );
     checked(
         Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", &home)
             .current_dir(&fetch_dest)
             .args(["remote", "add", "origin", &url]),
     );
@@ -620,6 +626,7 @@ async fn http_shallow_source_change_aborts_before_persisting_pack_or_refs() {
         "failed fetch must not update the remote-tracking ref"
     );
     let missing_ref = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", &home)
         .current_dir(&fetch_dest)
         .args(["rev-parse", "refs/remotes/origin/main"])
         .output()
@@ -693,6 +700,7 @@ async fn http_shallow_source_change_aborts_before_persisting_pack_or_refs() {
         "ABA fetch must not write shallow metadata"
     );
     let missing_aba_ref = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", &home)
         .current_dir(&fetch_dest)
         .args(["rev-parse", "refs/remotes/origin/main"])
         .output()
@@ -1425,8 +1433,9 @@ async fn http_fetch_all_reuses_same_pack_and_releases_keep_after_fetch_head() {
         .await
         .expect("bind HTTP fixture");
     let address = listener.local_addr().expect("HTTP address");
-    let first_url = format!("http://{address}/a/");
-    let second_url = format!("http://{address}/b/");
+    // Use the canonical remote spelling recorded by FETCH_HEAD.
+    let first_url = format!("http://{address}/a");
+    let second_url = format!("http://{address}/b");
     let server = tokio::spawn(async move {
         axum::serve(
             listener,

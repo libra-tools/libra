@@ -41,6 +41,8 @@ use sea_orm::Database;
 use serde_json::Value;
 use serial_test::serial;
 
+use crate::gc14;
+
 const REPO_ID: &str = "repo-vcs";
 
 /// A bridge context whose durable tables are in memory. The repository the VCS
@@ -498,6 +500,7 @@ async fn bridge_publication_refuses_head_advanced_by_another_process() {
     write_file(dir.path(), "external.txt", "external\n");
     stage(&["external.txt"]).await;
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", gc14::repo_home(dir.path()))
         .current_dir(dir.path())
         .args(["commit", "--no-verify", "-m", "external commit"])
         .output()
@@ -1787,6 +1790,7 @@ async fn a_bridge_publication_blocks_another_libra_index_writer() {
         .expect("fence");
     let mut child = ChildGuard(
         std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(dir.path()))
             .args(["add", "written-by-add.txt"])
             .current_dir(dir.path())
             .stdout(std::process::Stdio::null())
@@ -1891,6 +1895,7 @@ fn commit_create_refuses_another_cross_process_publisher() {
     );
     let mut bridge = ChildGuard(
         std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .env("HOME", gc14::repo_home(&root))
             .args(["agent", "bridge", "--stdio"])
             .current_dir(&root)
             .env("LIBRA_TEST", "1")

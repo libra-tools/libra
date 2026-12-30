@@ -145,16 +145,30 @@ mod local_cloud_preflight_tests {
         Empty(&'a str),
     }
 
-    fn fake_environment(command: &mut Command, r2_endpoint: &str, fake_home: &Path) {
+    fn fake_environment(
+        command: &mut Command,
+        r2_endpoint: &str,
+        fake_home: &Path,
+        changed: Option<CloudVarOverride<'_>>,
+    ) {
         std::fs::create_dir_all(fake_home).expect("create fake cloud test home");
         command.env_clear();
         for (name, value) in FAKE_CLOUD_ENV {
             command.env(name, value);
         }
         command.env("LIBRA_STORAGE_ENDPOINT", r2_endpoint);
+        command.env("XDG_CONFIG_HOME", fake_home.join(".config"));
+        match changed {
+            Some(CloudVarOverride::Missing(name)) => {
+                command.env_remove(name);
+            }
+            Some(CloudVarOverride::Empty(name)) => {
+                command.env(name, "");
+            }
+            None => {}
+        }
         command.env("HOME", fake_home);
         command.env("USERPROFILE", fake_home);
-        command.env("XDG_CONFIG_HOME", fake_home.join(".config"));
     }
 
     fn preflight_child(
@@ -171,17 +185,8 @@ mod local_cloud_preflight_tests {
         } else {
             command.arg("--nocapture");
         }
-        fake_environment(&mut command, endpoint, isolation.path());
+        fake_environment(&mut command, endpoint, isolation.path(), changed);
         command.current_dir(isolation.path());
-        match changed {
-            Some(CloudVarOverride::Missing(name)) => {
-                command.env_remove(name);
-            }
-            Some(CloudVarOverride::Empty(name)) => {
-                command.env(name, "");
-            }
-            None => {}
-        }
         command.output().expect("run isolated cloud preflight")
     }
 
@@ -666,6 +671,7 @@ fn run_live_cloud_cli(dir: &Path, args: &[&str]) -> std::process::Output {
     for name in REQUIRED_LIVE_CLOUD_ENV {
         command.env(name, required_env(name));
     }
+    command.env("HOME", &home).env("USERPROFILE", &home);
     command.env(
         "LIBRA_STORAGE_REGION",
         std::env::var("LIBRA_STORAGE_REGION")
@@ -1435,12 +1441,11 @@ async fn cloud_full_workflow_end_to_end() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
         cmd.current_dir(dir)
             .args(args)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("USERPROFILE", &home);
+            .env("XDG_CONFIG_HOME", &config_home);
         for (k, v) in &envs {
             cmd.env(k, v);
         }
+        cmd.env("HOME", &home).env("USERPROFILE", &home);
         let output = cmd.output().expect("Failed to execute libra");
         if !output.status.success() {
             eprintln!("Command failed: libra {}", args.join(" "));
@@ -1565,12 +1570,13 @@ async fn cloud_full_workflow_end_to_end() {
     restore_cmd
         .current_dir(restore_path_a)
         .args(["cloud", "restore", "--repo-id", &repo_id_a])
-        .env("HOME", &restore_home_a)
-        .env("XDG_CONFIG_HOME", &restore_config_a)
-        .env("USERPROFILE", &restore_home_a);
+        .env("XDG_CONFIG_HOME", &restore_config_a);
     for (k, v) in &envs {
         restore_cmd.env(k, v);
     }
+    restore_cmd
+        .env("HOME", &restore_home_a)
+        .env("USERPROFILE", &restore_home_a);
     let out = restore_cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -1624,12 +1630,13 @@ async fn cloud_full_workflow_end_to_end() {
     restore_cmd_b
         .current_dir(restore_path_b)
         .args(["cloud", "restore", "--name", &name_b])
-        .env("HOME", &restore_home_b)
-        .env("XDG_CONFIG_HOME", &restore_config_b)
-        .env("USERPROFILE", &restore_home_b);
+        .env("XDG_CONFIG_HOME", &restore_config_b);
     for (k, v) in &envs {
         restore_cmd_b.env(k, v);
     }
+    restore_cmd_b
+        .env("HOME", &restore_home_b)
+        .env("USERPROFILE", &restore_home_b);
     let out_b = restore_cmd_b.output().unwrap();
     assert!(
         out_b.status.success(),
@@ -1813,12 +1820,11 @@ async fn fsck_heal_restores_object_from_durable_tier() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
         cmd.current_dir(repo)
             .args(args)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("USERPROFILE", &home);
+            .env("XDG_CONFIG_HOME", home.join(".config"));
         for (key, value) in &envs {
             cmd.env(key, value);
         }
+        cmd.env("HOME", &home).env("USERPROFILE", &home);
         cmd.output().expect("failed to execute libra")
     };
 

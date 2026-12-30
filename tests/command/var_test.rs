@@ -394,7 +394,11 @@ fn var_sequence_editor_variable() {
 #[test]
 fn var_misc_variables_and_list_order() {
     let repo = init_identity_repo();
-    let home = repo.path().join(".libra-test-home");
+    let identity = super::gc14::repo_identity(repo.path()).expect("resolve GC-14 identity");
+    let home = identity.home.clone();
+    let xdg_config_home = identity.xdg_config_home.clone();
+    let global_db = identity.global_config_db.clone();
+    let system_db = identity.system_config_db.clone();
     let set = |key: &str, value: &str| {
         assert_cli_success(
             &run_libra_command(&["config", "set", key, value], repo.path()),
@@ -529,10 +533,7 @@ fn var_misc_variables_and_list_order() {
     assert_cli_success(&out, "GIT_CONFIG_SYSTEM default");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        home.join(".libra")
-            .join("system-config.db")
-            .display()
-            .to_string()
+        system_db.display().to_string()
     );
 
     let out = run_libra_command_with_env(
@@ -547,7 +548,7 @@ fn var_misc_variables_and_list_order() {
     assert_cli_success(&out, "GIT_CONFIG_GLOBAL default");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        home.join(".libra").join("config.db").display().to_string()
+        global_db.display().to_string()
     );
 
     let out = run_libra_command_with_env(
@@ -595,12 +596,9 @@ GIT_CONFIG_GLOBAL={}\n",
         } else {
             std::env::var("COMSPEC").unwrap_or_else(|_| "sh".to_string())
         },
-        home.join(".config")
-            .join("git")
-            .join("attributes")
-            .display(),
-        home.join(".libra").join("system-config.db").display(),
-        home.join(".libra").join("config.db").display(),
+        xdg_config_home.join("git").join("attributes").display(),
+        system_db.display(),
+        global_db.display(),
     );
     assert!(
         text.starts_with(&expected_prefix),
@@ -1008,7 +1006,10 @@ fn var_list_fails_closed_on_corrupt_or_unreadable_config_scope() {
     assert!(String::from_utf8_lossy(&ok_out.stdout).contains("custom.ok=gval\n"));
 
     // Corrupt the active global config database file (Redb or SQLite).
-    let global_dir = p.join(".libra-test-home").join(".libra");
+    let global_dir = super::test_global_config_db(p)
+        .parent()
+        .expect("global config dir")
+        .to_path_buf();
     let active_global_db = if global_dir.join("config.redb").exists() {
         global_dir.join("config.redb")
     } else {
@@ -1043,7 +1044,7 @@ fn var_list_fails_closed_on_corrupt_or_unreadable_config_scope() {
     assert_cli_success(&skipped_global, "var -l with empty GIT_CONFIG_GLOBAL");
 
     // Corrupting the system config file must also fail closed unless NOSYSTEM is set.
-    let system_db = global_dir.join("system-config.db");
+    let system_db = super::test_system_config_db(p);
     std::fs::write(&system_db, b"corrupt-system-config\x00\xff").expect("corrupt system db");
     let corrupt_sys = run_libra_command_with_env(&["var", "-l"], p, &[("GIT_CONFIG_GLOBAL", "")]);
     assert_eq!(
@@ -1079,7 +1080,10 @@ fn var_list_fails_closed_on_corrupt_or_unreadable_config_scope() {
             &run_libra_command(&["config", "--global", "custom.perm", "val"], p2),
             "init global config for permission test",
         );
-        let gdir2 = p2.join(".libra-test-home").join(".libra");
+        let gdir2 = super::test_global_config_db(p2)
+            .parent()
+            .expect("global config dir")
+            .to_path_buf();
         let gdb2 = if gdir2.join("config.redb").exists() {
             gdir2.join("config.redb")
         } else {
@@ -1288,7 +1292,10 @@ fn var_pager_and_forced_paging_fail_closed_on_corrupt_config() {
         &run_libra_command(&["config", "--global", "custom.ok", "v"], p),
         "seed global config",
     );
-    let global_dir = p.join(".libra-test-home").join(".libra");
+    let global_dir = super::test_global_config_db(p)
+        .parent()
+        .expect("global config dir")
+        .to_path_buf();
     let active_global_db = if global_dir.join("config.redb").exists() {
         global_dir.join("config.redb")
     } else {

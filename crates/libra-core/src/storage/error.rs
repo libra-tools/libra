@@ -9,7 +9,7 @@ use std::io;
 use thiserror::Error;
 
 use crate::{
-    internal::db::schema::DatabaseRole,
+    storage::DatabaseRole,
     utils::error::{CliError, StableErrorCode},
 };
 
@@ -176,9 +176,9 @@ impl StorageBackendError {
             Self::ProtectedRepositoryStorage { .. } => StableErrorCode::RepoStateInvalid,
             Self::SchemaTooNew { role, .. } => match role {
                 DatabaseRole::Capture => StableErrorCode::CaptureSchemaTooNew,
-                DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
-                    StableErrorCode::ConfigSchemaFuture
-                }
+                DatabaseRole::WorktreeConfig
+                | DatabaseRole::GlobalConfig
+                | DatabaseRole::SystemConfig => StableErrorCode::ConfigSchemaFuture,
                 DatabaseRole::Repository | DatabaseRole::Derived => StableErrorCode::IoReadFailed,
             },
             Self::WriteLockBusy {

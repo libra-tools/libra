@@ -310,6 +310,7 @@ async fn test_mv_verbose_prints_rename_message() {
     stage_file("verbose.txt", "v").await;
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "-v", "verbose.txt", "verbose_new.txt"])
         .output()
         .expect("failed to execute libra mv -v");
@@ -341,6 +342,7 @@ async fn test_mv_dry_run_output_matches_command_text() {
     stage_file("dry_cli.txt", "d").await;
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "-n", "dry_cli.txt", "dry_cli_new.txt"])
         .output()
         .expect("failed to execute libra mv -n");
@@ -460,6 +462,7 @@ async fn test_mv_usage_output_matches_command_text() {
     let _guard = ChangeDirGuard::new(temp_path.path());
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv"])
         .output()
         .expect("failed to execute libra mv");
@@ -487,6 +490,7 @@ async fn test_mv_bad_source_output_matches_command_text() {
     let _guard = ChangeDirGuard::new(temp_path.path());
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "11", "22"])
         .output()
         .expect("failed to execute libra mv bad source case");
@@ -519,6 +523,7 @@ async fn test_mv_rejects_source_path_outside_workdir() {
     let outside_src_arg = format!("../{outside_dir_name}/source.txt");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", &outside_src_arg, "renamed.txt"])
         .output()
         .expect("failed to execute libra mv outside-source case");
@@ -553,6 +558,7 @@ async fn test_mv_rejects_destination_path_outside_workdir() {
     let outside_dst_arg = format!("../{outside_dir_name}/destination.txt");
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "inside.txt", &outside_dst_arg])
         .output()
         .expect("failed to execute libra mv outside-destination case");
@@ -579,6 +585,7 @@ async fn test_mv_rejects_untracked_source() {
     test::ensure_file("untracked.txt", Some("u"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "untracked.txt", "renamed.txt"])
         .output()
         .expect("failed to execute libra mv untracked case");
@@ -630,6 +637,7 @@ async fn test_mv_rejects_conflicted_source_file() {
     assert!((1..=3).all(|stage| index.tracked("conflict.txt", stage)));
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "conflict.txt", "renamed.txt"])
         .output()
         .expect("failed to execute libra mv conflict case");
@@ -658,6 +666,7 @@ async fn test_mv_rejects_multiple_sources_with_same_target_name() {
     fs::create_dir_all("dest").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "a/same.txt", "b/same.txt", "dest"])
         .output()
         .expect("failed to execute libra mv duplicate target case");
@@ -689,6 +698,7 @@ async fn test_mv_skip_errors_moves_valid_sources_and_skips_invalid_sources() {
     fs::create_dir_all("dest").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args([
             "mv",
             "-k",
@@ -726,6 +736,7 @@ async fn test_mv_skip_errors_succeeds_when_all_sources_are_skipped() {
     fs::create_dir_all("dest").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "-k", "missing.txt", "dest"])
         .output()
         .expect("failed to execute libra mv -k all skipped case");
@@ -751,6 +762,7 @@ async fn test_mv_skip_errors_keeps_first_source_when_targets_duplicate() {
     fs::create_dir_all("dest").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "-k", "a/same.txt", "b/same.txt", "dest"])
         .output()
         .expect("failed to execute libra mv -k duplicate target case");
@@ -816,6 +828,7 @@ async fn test_mv_moves_directory_without_tracked_files() {
     fs::create_dir_all("dest").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "src_dir", "dest"])
         .output()
         .expect("failed to execute libra mv untracked-only directory case");
@@ -878,6 +891,7 @@ async fn test_mv_rejects_directory_to_non_directory_destination() {
     test::ensure_file("dest_file.txt", Some("d"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "dir", "dest_file.txt"])
         .output()
         .expect("failed to execute libra mv directory->file case");
@@ -905,6 +919,7 @@ async fn test_mv_rejects_same_source_and_destination_path() {
     test::ensure_file("same.txt", Some("x"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "same.txt", "same.txt"])
         .output()
         .expect("failed to execute libra mv same-path case");
@@ -932,6 +947,7 @@ async fn test_mv_rejects_moving_directory_into_subdirectory() {
     fs::create_dir_all("dir/sub").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp_path.path()))
         .args(["mv", "dir", "dir/sub"])
         .output()
         .expect("failed to execute libra mv directory-into-subdirectory case");

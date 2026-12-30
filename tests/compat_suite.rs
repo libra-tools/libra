@@ -138,6 +138,8 @@ mod compat_serial_registry;
 mod compat_shallow_walk_helper;
 #[path = "compat/compat_shared_repo_permissions.rs"]
 mod compat_shared_repo_permissions;
+#[path = "compat/sqr92_isolation.rs"]
+mod compat_sqr92_isolation;
 #[path = "compat/stash_subcommand_surface.rs"]
 mod compat_stash_subcommand_surface;
 #[path = "compat/status_args_parser_compile.rs"]

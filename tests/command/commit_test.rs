@@ -8005,8 +8005,6 @@ async fn commit_include_pathspec() {
                 .current_dir(&root3)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("HOME", &home3)
-                .env("USERPROFILE", &home3)
                 .env("XDG_CONFIG_HOME", &config_home3)
                 .env("LIBRA_CONFIG_GLOBAL_DB", home3.join(".libra/config.db"))
                 .env(
@@ -8019,6 +8017,9 @@ async fn commit_include_pathspec() {
             for (k, v) in extra_env {
                 cmd.env(k, v);
             }
+            // Restore the private HOME last so no dynamic `extra_env` key can
+            // leak the ambient host HOME/USERPROFILE into the launched child.
+            cmd.env("HOME", &home3).env("USERPROFILE", &home3);
             cmd.output().expect("spawn libra in AC7")
         };
         assert_cli_success(&run3(&["init", "--vault", "false"], &[]), "AC7 init");
@@ -9658,8 +9659,6 @@ async fn commit_patch_hunk_selection() {
                 .stderr(std::process::Stdio::piped())
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("HOME", &home3)
-                .env("USERPROFILE", &home3)
                 .env("XDG_CONFIG_HOME", &config_home3)
                 .env("LIBRA_CONFIG_GLOBAL_DB", home3.join(".libra/config.db"))
                 .env(
@@ -9672,6 +9671,9 @@ async fn commit_patch_hunk_selection() {
             for (k, v) in extra_env {
                 cmd.env(k, v);
             }
+            // Restore the private HOME last so no dynamic `extra_env` key can
+            // leak the ambient host HOME/USERPROFILE into the launched child.
+            cmd.env("HOME", &home3).env("USERPROFILE", &home3);
             let mut child = cmd.spawn().expect("spawn libra in AC5");
             if let Some(mut stdin) = child.stdin.take() {
                 stdin.write_all(stdin_bytes).unwrap();
@@ -10498,8 +10500,10 @@ async fn commit_interactive_abort_without_staging() {
         stdin_bytes: &[u8],
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
-        let home = cwd.join(".libra-test-home");
+        let home = crate::command::test_home_dir(cwd);
         let config_home = home.join(".config");
+        let global_db = crate::command::test_global_config_db(cwd);
+        let system_db = crate::command::test_system_config_db(cwd);
         fs::create_dir_all(&config_home).unwrap();
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
         cmd.args(args)
@@ -10507,20 +10511,18 @@ async fn commit_interactive_abort_without_staging() {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
-            .env(
-                "LIBRA_CONFIG_SYSTEM_DB",
-                home.join(".libra/system-config.db"),
-            )
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("LIBRA_TEST", "1");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Restore the private HOME last so no dynamic `extra_env` key can leak
+        // the ambient host HOME/USERPROFILE into the launched child.
+        cmd.env("HOME", &home).env("USERPROFILE", &home);
         let mut child = cmd.spawn().expect("spawn interactive commit");
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(stdin_bytes);
@@ -11975,7 +11977,6 @@ async fn commit_amend_notes_rewrite_contention() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
         cmd.args(args)
             .current_dir(cwd)
-            .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -11989,6 +11990,9 @@ async fn commit_amend_notes_rewrite_contention() {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Restore the private HOME last so no dynamic `extra_env` key can leak
+        // the ambient host HOME into the launched child.
+        cmd.env("HOME", &home);
         cmd.spawn().expect("spawn libra")
     }
 
@@ -12603,8 +12607,6 @@ mod commit_auto_maint_helpers {
             .env_remove("LIBRA_NO_AUTO_MAINTENANCE")
             .env_remove("NEXTEST_RUN_ID")
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
@@ -12621,6 +12623,9 @@ mod commit_auto_maint_helpers {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // Restore the private HOME last so no dynamic `extra_env` key can leak
+        // the ambient host HOME/USERPROFILE into the launched child.
+        cmd.env("HOME", &home).env("USERPROFILE", &home);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

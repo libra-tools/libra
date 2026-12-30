@@ -1,8 +1,11 @@
 //! Conflict-aware status/diff compatibility contracts for plan-20260708 P0-01.
 
+#[path = "../helpers/gc14.rs"]
+mod gc14;
+
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -28,6 +31,7 @@ impl ConflictFlow {
 }
 
 struct TestRepo {
+    env: gc14::Gc14TestEnv,
     _temp: TempDir,
     repo: PathBuf,
 }
@@ -37,7 +41,11 @@ impl TestRepo {
         let temp = tempdir().expect("create tempdir");
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).expect("create repo dir");
-        let repo = Self { _temp: temp, repo };
+        let repo = Self {
+            _temp: temp,
+            repo,
+            env: gc14::Gc14TestEnv::new().expect("create isolated CLI identity"),
+        };
         repo.success(&["init"]);
         repo.success(&["config", "user.name", "Conflict Test"]);
         repo.success(&["config", "user.email", "conflict@example.com"]);
@@ -51,36 +59,15 @@ impl TestRepo {
         self.command_in(&self.repo, args)
     }
 
-    fn command_in(&self, cwd: &PathBuf, args: &[&str]) -> Command {
-        let home = self.repo.join(".libra-test-home");
-        let config_home = home.join(".config");
-        let global_db = home.join(".libra").join("config.db");
-        fs::create_dir_all(&config_home).expect("create isolated config dir");
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
-        command
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
-            .env("LIBRA_TEST", "1")
-            .env("LANG", "C")
-            .env("LC_ALL", "C");
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
-        command
+    fn command_in(&self, cwd: &Path, args: &[&str]) -> Command {
+        self.env.command(cwd, args)
     }
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("spawn libra")
     }
 
-    fn run_in(&self, cwd: &PathBuf, args: &[&str]) -> Output {
+    fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
         self.command_in(cwd, args).output().expect("spawn libra")
     }
 

@@ -62,6 +62,7 @@ async fn test_show_ref_empty_repo() {
     test::setup_with_new_libra_in(temp.path()).await;
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .output()
@@ -85,6 +86,7 @@ async fn test_show_ref_lists_branch() {
     let head_commit = Head::current_commit().await.unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--heads")
@@ -246,6 +248,7 @@ async fn test_show_ref_lists_remote_tracking_refs() {
         .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .output()
@@ -322,6 +325,7 @@ async fn test_show_ref_surfaces_corrupt_branch_storage() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--heads")
@@ -350,6 +354,7 @@ async fn test_show_ref_lists_tag() {
         .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--tags")
@@ -382,6 +387,7 @@ async fn test_show_ref_surfaces_corrupt_tag_storage() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--tags")
@@ -407,6 +413,7 @@ async fn test_show_ref_includes_head() {
     let head_commit = Head::current_commit().await.unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--head")
@@ -439,6 +446,7 @@ async fn test_show_ref_hash_only() {
     let head_commit = Head::current_commit().await.unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--hash")
@@ -468,6 +476,7 @@ async fn test_show_ref_pattern_no_match() {
     let _guard = setup_repo_with_commit(&temp).await;
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("nonexistent-xyz")
@@ -497,6 +506,7 @@ async fn test_show_ref_pattern_match() {
         .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--heads")
@@ -527,6 +537,7 @@ async fn test_show_ref_default_shows_both() {
         .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .output()
@@ -548,6 +559,7 @@ async fn test_show_ref_head_exempt_from_pattern_filter() {
     let _guard = setup_repo_with_commit(&temp).await;
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .env("HOME", crate::command::test_home_dir(temp.path()))
         .current_dir(temp.path())
         .arg("show-ref")
         .arg("--head")
