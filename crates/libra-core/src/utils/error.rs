@@ -335,21 +335,6 @@ pub enum StableErrorCode {
     /// (plan-20260714 §A.3). Unsupported `config` spellings targeting the
     /// reserved `upgrade.*` namespace are plain usage errors (`LBR-CLI-002`).
     UpgradeSettingsInvalid,
-    /// `libra memory` read subcommands (`status`/`list`/`show`) were asked to
-    /// answer from a projection whose fingerprint no longer matches the
-    /// current horizon-window state; the stale index refuses to answer
-    /// (ADR-DM-10 fail-closed). Pass `--allow-stale` to read anyway (which
-    /// marks `stale: true` in the `--json` envelope).
-    MemoryProjectionStale,
-    /// `libra memory show <id>` was given an `episode_id` that is absent from
-    /// the current window projection (GC-DM-01; identity is ADR-DM-01).
-    MemoryEpisodeNotFound,
-    /// `libra memory search` query was empty, contained a NUL byte, or exceeded
-    /// the DM-08 query bounds (4 KiB total, 256 B per term, or 32 terms max).
-    MemorySearchQueryInvalid,
-    /// SQLite FTS5 full-text search index is unavailable for this repository or
-    /// runtime (`ADR-DM-06`, `DM-08`); other `libra memory` subcommands stay usable.
-    MemoryFtsUnavailable,
     /// The realtime capture queue cannot accept another durable envelope.
     /// `041`..`045` stay reserved for the capture-push plan.
     CaptureQueueFull,
@@ -435,10 +420,6 @@ impl StableErrorCode {
             Self::WorktreeCursorInvalid => "LBR-WORKTREE-001",
             Self::WorktreeScopeCorrupt => "LBR-WORKTREE-002",
             Self::UpgradeSettingsInvalid => "LBR-UPGRADE-001",
-            Self::MemoryProjectionStale => "LBR-MEMORY-001",
-            Self::MemoryEpisodeNotFound => "LBR-MEMORY-002",
-            Self::MemorySearchQueryInvalid => "LBR-MEMORY-003",
-            Self::MemoryFtsUnavailable => "LBR-MEMORY-004",
             Self::CaptureQueueFull => "LBR-AGENT-046",
             Self::CaptureDatabaseBusy => "LBR-AGENT-047",
             Self::CaptureSchemaTooNew => "LBR-AGENT-048",
@@ -464,9 +445,7 @@ impl StableErrorCode {
             | Self::RepoStateInvalid
             | Self::WorktreeCursorInvalid
             | Self::WorktreeScopeCorrupt
-            | Self::MemoryProjectionStale
-            | Self::MemoryEpisodeNotFound
-            | Self::MemoryFtsUnavailable => CliErrorCategory::Repo,
+            => CliErrorCategory::Repo,
             Self::ConfigSchemaFuture
             | Self::UpgradeSettingsInvalid
             | Self::CloudNotConfigured => CliErrorCategory::Config,
@@ -486,7 +465,7 @@ impl StableErrorCode {
             Self::WarningEmitted => CliErrorCategory::Warning,
             Self::AddNothingStaged
             | Self::MergeShortlogScanLimitExceeded
-            | Self::MemorySearchQueryInvalid => CliErrorCategory::Cli,
+            => CliErrorCategory::Cli,
             Self::BisectNotActive | Self::BisectNoCandidates => CliErrorCategory::Repo,
             // Obliteration: not-found/packed are object-state (Repo); the
             // confirmation refusal is a Conflict-style block against an
@@ -578,7 +557,7 @@ impl StableErrorCode {
                 "Repository state prevents the requested operation from proceeding."
             }
             Self::ConfigSchemaFuture => {
-                "Global config database schema is newer than this Libra binary supports."
+                "Global config database schema is newer than this Libra binary supports. Keep this binary, its configuration stores, and every repository exactly as they are, confirm the original install source of this binary before changing anything, then ask a trusted Libra support channel for a separately approved version change or recovery; no install command is published for this state."
             }
             Self::ConflictUnresolved => {
                 "Operation stopped because unresolved conflicts are present."
@@ -717,19 +696,7 @@ impl StableErrorCode {
                 "A worktree/workspace scope is corrupt or unreadable; repair it before trusting any diagnostic report."
             }
             Self::UpgradeSettingsInvalid => {
-                "The reserved upgrade settings file ({LIBRA_HOME}/upgrade/settings.json) is unreadable or corrupt; rewrite it with libra config set --global upgrade.mode <auto|manual|off>."
-            }
-            Self::MemoryProjectionStale => {
-                "The memory projection is stale and cannot answer; run libra memory rebuild (or pass --allow-stale to read anyway)."
-            }
-            Self::MemoryEpisodeNotFound => {
-                "The requested memory episode id is absent from the current window projection."
-            }
-            Self::MemorySearchQueryInvalid => {
-                "The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max)."
-            }
-            Self::MemoryFtsUnavailable => {
-                "The SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available."
+                "The reserved upgrade settings file ({LIBRA_HOME}/upgrade/settings.json) is unreadable or corrupt. Keep the file and the current install exactly as they are, confirm the original install and settings source, then ask a trusted Libra support channel for a separately approved recovery; do not rewrite, regenerate, or delete the file to clear this error."
             }
             Self::MergeShortlogScanLimitExceeded => {
                 "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
@@ -1994,6 +1961,53 @@ mod tests {
         );
     }
 
+    /// SQR-317: the `LBR-UPGRADE-001` / `LBR-CONFIG-001` descriptions must be
+    /// read-only guidance. They may not publish an executable reinstall,
+    /// download-pipe, rebuild, or direct-rewrite step.
+    #[test]
+    fn sqr317_read_only_guidance_descriptions_publish_no_install_step() {
+        for (code, must_include) in [
+            (
+                StableErrorCode::UpgradeSettingsInvalid,
+                &[
+                    "The reserved upgrade settings file",
+                    "confirm the original install and settings source",
+                    "separately approved recovery",
+                    "do not rewrite, regenerate, or delete the file",
+                ][..],
+            ),
+            (
+                StableErrorCode::ConfigSchemaFuture,
+                &[
+                    "Global config database schema is newer than this Libra binary supports",
+                    "confirm the original install source of this binary before changing anything",
+                    "no install command is published for this state",
+                ][..],
+            ),
+        ] {
+            let desc = code.description();
+            for needle in must_include {
+                assert!(desc.contains(needle), "{code:?} description: {desc}");
+            }
+            for forbidden in [
+                "curl",
+                "wget",
+                "| sh",
+                "install.sh",
+                "install.ps1",
+                "cargo build",
+                "cargo install",
+                "rewrite it with",
+                "libra config set --global upgrade.mode",
+            ] {
+                assert!(
+                    !desc.to_ascii_lowercase().contains(forbidden),
+                    "{code:?} description must not publish {forbidden:?}: {desc}"
+                );
+            }
+        }
+    }
+
     /// W5-07: the hint fires only for the `code` subcommand carrying a removed
     /// Web alias (exact or `=value` form), never for other subcommands or
     /// unrelated flags.
@@ -2432,10 +2446,6 @@ mod tests {
             (StableErrorCode::AgentFixExecutionFailed, "LBR-AGENT-040"),
             (StableErrorCode::WorktreeCursorInvalid, "LBR-WORKTREE-001"),
             (StableErrorCode::WorktreeScopeCorrupt, "LBR-WORKTREE-002"),
-            (StableErrorCode::MemoryProjectionStale, "LBR-MEMORY-001"),
-            (StableErrorCode::MemoryEpisodeNotFound, "LBR-MEMORY-002"),
-            (StableErrorCode::MemorySearchQueryInvalid, "LBR-MEMORY-003"),
-            (StableErrorCode::MemoryFtsUnavailable, "LBR-MEMORY-004"),
             (StableErrorCode::CaptureQueueFull, "LBR-AGENT-046"),
             (StableErrorCode::CaptureDatabaseBusy, "LBR-AGENT-047"),
             (StableErrorCode::CaptureSchemaTooNew, "LBR-AGENT-048"),
@@ -2501,24 +2511,6 @@ mod tests {
         );
         assert_eq!(
             StableErrorCode::WorktreeScopeCorrupt.category(),
-            CliErrorCategory::Repo,
-        );
-        // The memory projection pair reuses `repo`: both describe repository-side
-        // projection data state a caller must repair, never a CLI usage error.
-        assert_eq!(
-            StableErrorCode::MemoryProjectionStale.category(),
-            CliErrorCategory::Repo,
-        );
-        assert_eq!(
-            StableErrorCode::MemoryEpisodeNotFound.category(),
-            CliErrorCategory::Repo,
-        );
-        assert_eq!(
-            StableErrorCode::MemorySearchQueryInvalid.category(),
-            CliErrorCategory::Cli,
-        );
-        assert_eq!(
-            StableErrorCode::MemoryFtsUnavailable.category(),
             CliErrorCategory::Repo,
         );
         assert_eq!(

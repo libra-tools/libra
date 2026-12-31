@@ -17,30 +17,11 @@ libra upgrade [--check | -y|--yes] [--channel <stable|beta>] [--allow-downgrade]
 确认后会重新获取并验证 manifest，通道暂停、撤销或目标版本变化时不继续安装。
 
 下载时校验 SHA256 和大小（最多 256 MiB），在运行 executable 旁暂存并执行安装前自检，
-然后原子替换并执行安装后探测；仅在原子替换和安装后探测全部成功后，才会更新 `settings.json` 中的 `upgrade.channel`（保留既有 `upgrade.mode`）并在 install marker 中记录目标通道。任何失败或回滚都会恢复原 binary 并保持原 `settings.json` 通道不变。新版本在下次命令生效。
+然后原子替换并执行安装后探测；仅在原子替换和安装后探测全部成功后，才会更新 `settings.json` 中的 `upgrade.channel`（保留既有 `upgrade.mode`）并在 install marker 中记录目标通道。安装后探测失败时会恢复原 binary 并保持原 `settings.json` 通道不变。新版本在下次命令生效。
 较早打标的 `v0.31.0` 有可下载的 Linux/macOS arm64 二进制，但未进入稳定通道，
 且缺少 v0.30.85 包含的修复。因为 0.31.0 的版本号更高，`libra upgrade` 不会将它
-替换为 v0.30.85。签名稳定通道提供 v0.30.85 或包含其修复的后续发行版后，清除 `LIBRA_VERSION` / `LIBRA_BASE_URL`
-覆盖值并重新运行不带 `-v` 的默认安装脚本：
+替换为 v0.30.85。如需变更版本，请遵循下文的只读恢复指引。
 
-```sh
-curl -fsSL https://download.libra.tools/install.sh | sh
-libra --version
-```
-
-macOS 系统自带的 `/usr/bin/openssl` 可能不支持 Ed25519。请安装支持 Ed25519 的
-OpenSSL，并在安装脚本的 `PATH` 中将它放在最前面。例如使用 Homebrew：
-
-```sh
-brew install openssl@3
-curl -fsSL https://download.libra.tools/install.sh | PATH="$(brew --prefix openssl@3)/bin:$PATH" sh
-libra --version
-```
-
-确认安装器显示 `stable manifest verified`。若稳定清单或签名验证程序不可用，
-拒绝未验证回退；安装兼容的验证程序或待清单可用时重试。不要设置
-`LIBRA_ALLOW_FALLBACK=1`。指定 `-v` 的安装路径
-也不使用签名清单验证。
 从 Libra 0.30.67 起，新版 binary 首次在任意仓库执行命令时会写入不可回退的 worktree 布局能力标记，
 即使该仓库没有额外的 worktree 也一样。此后 0.30.66 及更早版本在打开该仓库数据库时会拒绝所有命令；
 要继续使用该仓库，须使用支持 2026101902 能力标记的构建：已发布二进制在 Linux 上始于 v0.30.67，
@@ -51,8 +32,21 @@ libra --version
 现有 worktree 目录不会移动。
 `worktree move` 也要求目标位于同一文件系统；跨文件系统请求会保留源目录和注册记录，
 不再尝试可能丢失符号链接语义的复制。需要使用另一文件系统时，请新建独立 worktree 并显式转移修改。
-只管理有官方 marker 的安装；dev build、改名副本或缺 marker 的文件会被拒绝并提示使用安装脚本。
+
+此命令仅管理通过官方安装标记验证的二进制文件。
 此命令可在仓库外运行，不读取或修改仓库状态。
+
+## 只读恢复指引
+
+官方安装标记缺失或无效、构建缺少发布信任根或平台不受支持时，命令在联网前停止。
+`--check` 报告 `not_official_install` 或 `unsupported_platform`（退出码 0），
+安装请求则返回 `LBR-UNSUPPORTED-001`（退出码 128）。
+
+请原样保留当前二进制文件、安装目录、所有配置库、状态文件和仓库。核实最初的安装来源后，联系可信的 Libra 支持渠道，单独申请批准版本变更或恢复操作。此状态下不提供安装命令。
+
+若 `{LIBRA_HOME}/upgrade/settings.json` 不可读或已损坏（`LBR-UPGRADE-001`），请保留原文件和当前安装，核实原始安装来源和设置来源，并联系可信的 Libra 支持渠道，单独申请批准恢复操作。此错误不提供安装命令。切勿为清除错误而改写、重新生成或删除该文件。
+
+若二进制文件已安装但通道未能写入（`LBR-IO-002`），请保留已安装的二进制文件和现有设置文件，核实两者来源，并通过可信的 Libra 支持渠道单独申请批准恢复操作。
 
 ## 选项
 

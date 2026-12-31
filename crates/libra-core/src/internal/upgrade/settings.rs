@@ -172,9 +172,17 @@ pub enum UpgradeSettingsError {
         source: io::Error,
     },
     /// The settings file is present but not usable by this binary.
+    ///
+    /// SQR-317: the Display is read-only guidance. It no longer recommends
+    /// rewriting the file — an older writer may legitimately carry extensions
+    /// this binary does not understand, so the original must be preserved and
+    /// any recovery separately approved.
     #[error(
-        "upgrade settings file {path} is invalid: {detail}; rewrite it with: \
-         libra config set --global upgrade.mode <auto|manual|off>"
+        "upgrade settings file {path} is invalid: {detail}; read-only guidance: keep this file \
+         and the current install exactly as they are, confirm the original install and settings \
+         source for the reserved upgrade.mode / upgrade.channel keys, then ask a trusted Libra \
+         support channel for a separately approved recovery; do not rewrite, regenerate, or \
+         delete the file to clear this error"
     )]
     Invalid { path: PathBuf, detail: String },
     /// The settings file could not be written.
@@ -462,7 +470,10 @@ mod tests {
 
     #[test]
     fn invalid_error_display_is_actionable() {
-        // Pin the user-facing Display: names the file and the exact rewrite command.
+        // Pin the user-facing Display: names the file and the read-only
+        // guidance (SQR-317). The old "rewrite it with: libra config set …"
+        // assertion is retired — an older writer may carry extensions this
+        // binary does not understand, so the original must be preserved.
         let err = UpgradeSettingsError::Invalid {
             path: PathBuf::from("/x/upgrade/settings.json"),
             detail: "boom".to_string(),
@@ -470,10 +481,34 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("/x/upgrade/settings.json"), "{msg}");
         assert!(msg.contains("boom"), "{msg}");
+        assert!(msg.contains("read-only guidance:"), "{msg}");
         assert!(
-            msg.contains("libra config set --global upgrade.mode <auto|manual|off>"),
+            msg.contains("confirm the original install and settings source"),
             "{msg}"
         );
+        assert!(
+            msg.contains("separately approved recovery"),
+            "the Display must point at a separately approved recovery: {msg}"
+        );
+        assert!(
+            msg.contains("do not rewrite, regenerate, or delete the file"),
+            "the Display must forbid rewriting the original: {msg}"
+        );
+        // No executable reinstall or overwrite step may be published here.
+        for forbidden in [
+            "rewrite it with",
+            "libra config set --global upgrade.mode",
+            "curl",
+            "wget",
+            "install.sh",
+            "cargo build",
+            "cargo install",
+        ] {
+            assert!(
+                !msg.to_ascii_lowercase().contains(forbidden),
+                "read-only guidance must not publish {forbidden:?}: {msg}"
+            );
+        }
     }
 
     #[test]

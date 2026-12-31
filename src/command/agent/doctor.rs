@@ -7820,7 +7820,7 @@ fn check_provider(
                         ),
                         PiDiagnostic::VersionDrift { .. } => (
                             "version",
-                            "the installed Pi release differs from the audited 1.10.0 baseline; re-audit the source before relying on capture",
+                            "the installed Pi release differs from the audited 1.12.0 baseline; re-audit the source before relying on capture",
                         ),
                     };
                     ProviderHookEventStatus {

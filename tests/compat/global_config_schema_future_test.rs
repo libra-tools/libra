@@ -15,8 +15,13 @@ use tempfile::{TempDir, tempdir};
 
 const SECRET_VALUE: &str = "SECRET_SCHEMA_FUTURE_SHOULD_NOT_LEAK";
 const ENV_SECRET_VALUE: &str = "ENV_STORAGE_SECRET_SHOULD_NOT_LEAK";
-const INSTALL_COMMAND: &str =
-    "curl --proto '=https' --tlsv1.2 -sSf https://download.libra.tools/install.sh | sh";
+/// SQR-317 pre-registered read-only guidance table, shared with
+/// `tests/command/upgrade_cmd_test.rs`.
+const SQR317_GUIDANCE_FIXTURE: &str = include_str!("../fixtures/sqr317_guidance.json");
+/// The published `install_command` diagnostic detail. SQR-317 keeps the detail
+/// KEY (it is a published field sample) and replaces the retired download pipe
+/// with read-only guidance.
+const INSTALL_COMMAND: &str = libra::utils::client_storage::INSTALL_NEWER_LIBRA_COMMAND;
 
 #[cfg(unix)]
 #[path = "../helpers/config_repair.rs"]
@@ -2536,6 +2541,95 @@ fn stderr_text(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is utf8")
 }
 
+// ───────────────────────── SQR-317 read-only guidance ────────────────────────
+
+fn sqr317_guidance() -> serde_json::Value {
+    serde_json::from_str(SQR317_GUIDANCE_FIXTURE).expect("sqr317 guidance fixture must parse")
+}
+
+fn sqr317_string_list(pointer: &str) -> Vec<String> {
+    sqr317_guidance()
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("sqr317 fixture must expose an array at {pointer}"))
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .unwrap_or_else(|| panic!("sqr317 fixture {pointer} must hold strings"))
+                .to_string()
+        })
+        .collect()
+}
+
+/// Every reason `text` fails the pre-registered read-only contract for
+/// `surface` (missing required wording, or a published executable step).
+///
+/// Returned instead of asserted so negative controls can prove the checker
+/// actually detects each retired instruction class.
+fn sqr317_violations(surface: &str, text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for needle in sqr317_string_list(&format!("/surfaces/{surface}/must_include")) {
+        if !text.contains(&needle) {
+            violations.push(format!("missing required wording {needle:?}"));
+        }
+    }
+    let lowered = text.to_ascii_lowercase();
+    for forbidden in sqr317_string_list("/forbidden_substrings") {
+        if lowered.contains(&forbidden.to_ascii_lowercase()) {
+            violations.push(format!("published executable step {forbidden:?}"));
+        }
+    }
+    violations
+}
+
+/// Assert one surface satisfies its pre-registered `must_include` list and
+/// publishes none of the forbidden executable steps.
+fn assert_sqr317_read_only(surface: &str, text: &str) {
+    let violations = sqr317_violations(surface, text);
+    assert!(
+        violations.is_empty(),
+        "{surface} violates the SQR-317 read-only contract: {violations:?}, got:\n{text}"
+    );
+}
+
+/// Parse a CLI error envelope's `hints` field strictly: EXACTLY two
+/// non-empty strings.
+///
+/// `CliError::with_hint` silently drops a third hint, so the read-only
+/// checklist, the "no install command is published" statement and the offline
+/// escape hatch must all survive inside two hints. An empty array, a missing
+/// field or a non-string entry is a contract failure, never a silent skip.
+fn sqr317_parse_two_hints(payload: &serde_json::Value) -> Result<[String; 2], String> {
+    let Some(hints) = payload["hints"].as_array() else {
+        return Err(format!(
+            "the error envelope must carry a hints array: {payload}"
+        ));
+    };
+    if hints.len() != 2 {
+        return Err(format!(
+            "the configuration diagnostic must publish exactly two hints (got {}): {payload}",
+            hints.len()
+        ));
+    }
+    let mut parsed: Vec<String> = Vec::with_capacity(2);
+    for (index, hint) in hints.iter().enumerate() {
+        let Some(hint) = hint.as_str() else {
+            return Err(format!("hint {index} must be a string: {payload}"));
+        };
+        if hint.trim().is_empty() {
+            return Err(format!("hint {index} must not be empty: {payload}"));
+        }
+        parsed.push(hint.to_string());
+    }
+    Ok([parsed[0].clone(), parsed[1].clone()])
+}
+
+fn sqr317_two_hints(payload: &serde_json::Value) -> [String; 2] {
+    sqr317_parse_two_hints(payload)
+        .unwrap_or_else(|error| panic!("SQR-317 two-hint contract violated: {error}"))
+}
+
 fn assert_schema_future_diagnostic(fixture: &CliFixture, stderr: &str) {
     assert!(
         stderr.contains("LBR-CONFIG-001") || stderr.contains("warning:"),
@@ -2873,4 +2967,214 @@ fn json_error_reports_config_schema_future_details() {
         fixture.latest_schema_version.to_string()
     );
     assert_eq!(payload["details"]["install_command"], INSTALL_COMMAND);
+}
+
+/// SQR-317: every fail-closed configuration diagnostic (and the deduplicated
+/// warning path) must publish read-only guidance only — no download pipe, no
+/// rebuild command, no reinstall from a self-reported version.
+#[test]
+fn sqr317_schema_future_diagnostic_publishes_no_executable_step() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.write_future_global_config();
+
+    let clone_source = "https://example.invalid/schema-future.git";
+    let cases = [
+        ("pull", fixture.repo.as_path(), vec!["pull"]),
+        ("fetch", fixture.repo.as_path(), vec!["fetch"]),
+        ("push", fixture.repo.as_path(), vec!["push"]),
+        ("cloud", fixture.repo.as_path(), vec!["cloud", "status"]),
+        (
+            "clone",
+            fixture.root.as_path(),
+            vec!["clone", clone_source, "copy"],
+        ),
+        ("local", fixture.repo.as_path(), vec!["status", "--short"]),
+        ("offline", fixture.repo.as_path(), vec!["--offline", "pull"]),
+    ];
+
+    for (label, cwd, args) in cases {
+        let output = fixture.run(cwd, &args);
+        let stderr = stderr_text(&output);
+        assert_schema_future_diagnostic(&fixture, &stderr);
+        assert_sqr317_read_only("config_schema_future_diagnostic", &stderr);
+        assert!(
+            !stderr.contains("update with:"),
+            "{label}: the retired `update with:` phrasing must be gone:\n{stderr}"
+        );
+    }
+}
+
+/// SQR-317: the `install_command` detail key stays in the published schema and
+/// its value is the shared read-only guidance.
+#[test]
+fn sqr317_install_command_detail_is_read_only_guidance() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.write_future_global_config();
+
+    let output = fixture.run(&fixture.repo, &["--json", "pull"]);
+    assert_not_success(&["--json", "pull"], &output);
+    let stderr = stderr_text(&output);
+    let payload: serde_json::Value =
+        serde_json::from_str(&stderr).expect("stderr should be a JSON error envelope");
+
+    let details = payload["details"]
+        .as_object()
+        .expect("details object must stay an object");
+    let mut actual: Vec<String> = details.keys().cloned().collect();
+    actual.sort();
+    let mut expected = sqr317_string_list("/machine_contract/config_schema_future_detail_keys");
+    expected.sort();
+    assert_eq!(
+        actual, expected,
+        "the configuration diagnostic detail keys must stay field-for-field identical"
+    );
+
+    let install_command = details["install_command"]
+        .as_str()
+        .expect("install_command stays a string detail");
+    assert_eq!(install_command, INSTALL_COMMAND);
+    assert_sqr317_read_only("config_schema_future_install_command", install_command);
+
+    // Exactly two hints, both non-empty strings — no silent skipping.
+    let hints = sqr317_two_hints(&payload);
+
+    // Both hints must survive the two-hint budget: the read-only checklist AND
+    // the "no install command is published" statement share one hint, and the
+    // offline escape hatch keeps the other.
+    let joined = hints.join("\n");
+    for step in sqr317_string_list("/read_only_steps") {
+        assert!(
+            joined.contains(step.as_str()),
+            "the published hints must still carry the read-only step {step:?}:\n{joined}"
+        );
+    }
+    assert!(
+        joined.contains("no install command is published for this state"),
+        "the published hints must still state that no install command exists:\n{joined}"
+    );
+    assert!(
+        joined.contains("use --offline or LIBRA_READ_POLICY=offline/local"),
+        "the published hints must still carry the offline escape hatch:\n{joined}"
+    );
+
+    for hint in &hints {
+        let lowered = hint.to_ascii_lowercase();
+        for forbidden in sqr317_string_list("/forbidden_substrings") {
+            assert!(
+                !lowered.contains(&forbidden.to_ascii_lowercase()),
+                "a configuration hint must not publish {forbidden:?}: {hint}"
+            );
+        }
+    }
+}
+
+/// SQR-317 negative controls: the shared checker must actually DETECT every
+/// retired instruction class, otherwise the positive guards above prove
+/// nothing.
+#[test]
+fn sqr317_negative_controls_detect_every_retired_instruction_class() {
+    let classes = sqr317_guidance()["forbidden_classes"]
+        .as_object()
+        .expect("the fixture must register forbidden instruction classes")
+        .clone();
+    assert!(
+        classes.len() >= 5,
+        "the negative-control classes must cover download, installer, rebuild, \
+         reverse-migration and config-rewrite: {:?}",
+        classes.keys().collect::<Vec<_>>()
+    );
+
+    for (class, samples) in &classes {
+        let samples = samples
+            .as_array()
+            .unwrap_or_else(|| panic!("forbidden class {class} must hold an array"));
+        assert!(
+            !samples.is_empty(),
+            "forbidden class {class} must register at least one sample"
+        );
+        for sample in samples {
+            let sample = sample
+                .as_str()
+                .unwrap_or_else(|| panic!("forbidden class {class} must hold strings"));
+            // The published guidance text plus the retired instruction must be
+            // rejected by the checker.
+            let text = format!(
+                "global config database schema is newer; read-only next step: none published \
+                 in this phase; {sample}"
+            );
+            let violations = sqr317_violations("config_schema_future_diagnostic", &text);
+            assert!(
+                !violations.is_empty(),
+                "the shared checker must reject the retired {class} instruction {sample:?}"
+            );
+        }
+    }
+
+    // A clean surface must NOT produce a violation (the checker is not a
+    // blanket reject).
+    let clean = "global config database schema is newer than this binary supports; read-only \
+                 next step: none published in this phase";
+    assert!(
+        sqr317_violations("config_schema_future_diagnostic", clean).is_empty(),
+        "the shared checker must accept read-only guidance"
+    );
+
+    // An empty / short / non-string hints array is a contract failure, never a
+    // silent pass.
+    for (label, bad) in [
+        ("missing", serde_json::json!({})),
+        ("empty", serde_json::json!({ "hints": [] })),
+        ("single", serde_json::json!({ "hints": ["only one"] })),
+        ("three", serde_json::json!({ "hints": ["a", "b", "c"] })),
+        ("non-string", serde_json::json!({ "hints": ["a", 7] })),
+        ("blank", serde_json::json!({ "hints": ["a", "   "] })),
+    ] {
+        assert!(
+            sqr317_parse_two_hints(&bad).is_err(),
+            "a {label} hints array must be rejected"
+        );
+    }
+    assert!(
+        sqr317_parse_two_hints(&serde_json::json!({ "hints": ["a", "b"] })).is_ok(),
+        "exactly two non-empty string hints must be accepted"
+    );
+}
+
+/// SQR-317: the shipped read-only vocabulary itself is pinned, so the guidance
+/// cannot silently drift back to an executable step in any surface.
+#[test]
+fn sqr317_shared_read_only_vocabulary_is_pinned() {
+    let steps = sqr317_string_list("/read_only_steps");
+    for step in &steps {
+        assert!(
+            libra::utils::client_storage::READ_ONLY_STEPS
+                .iter()
+                .any(|published| published == step),
+            "the shipped read-only checklist must contain {step:?}"
+        );
+    }
+    assert_eq!(
+        libra::utils::client_storage::READ_ONLY_STEPS.len(),
+        steps.len(),
+        "the shipped read-only checklist must not grow an unapproved action"
+    );
+
+    let rendered = libra::utils::client_storage::read_only_next_steps();
+    for step in &steps {
+        assert!(
+            rendered.contains(step.as_str()),
+            "the rendered checklist must contain {step:?}: {rendered}"
+        );
+    }
+    assert!(rendered.starts_with("read-only next steps: "), "{rendered}");
+
+    let lowered = rendered.to_ascii_lowercase();
+    for forbidden in sqr317_string_list("/forbidden_substrings") {
+        assert!(
+            !lowered.contains(&forbidden.to_ascii_lowercase()),
+            "the shared checklist must not publish {forbidden:?}: {rendered}"
+        );
+    }
 }

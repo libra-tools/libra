@@ -101,11 +101,11 @@ pub const RB05_WORKFLOW_STATE_SOURCE_TABLES: [&str; 21] = [
     "sparse_view_meta",
 ];
 
-/// Static manifest of the 29 AI, memory, governance/audit, and bridge
+/// Static manifest of the 24 AI, governance/audit, and bridge
 /// two-phase publication repository source tables completed in `RB-05b`
-/// (28 newly added to `GitStateStore` plus `agent_bridge_publication` shared
+/// (23 newly added to `GitStateStore` plus `agent_bridge_publication` shared
 /// with `GitStore`).
-pub const RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES: [&str; 29] = [
+pub const RB05B_AI_BRIDGE_SOURCE_TABLES: [&str; 24] = [
     // 19 `ai_*` tables
     "ai_thread",
     "ai_thread_participant",
@@ -130,18 +130,12 @@ pub const RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES: [&str; 29] = [
     "automation_log",
     "approved_permission",
     "source_call_log",
-    // 5 `memory_*` projection tables
-    "memory_episode",
-    "memory_episode_evidence",
-    "memory_projection_state",
-    "memory_episode_path",
-    "memory_episode_search_doc",
     // 2 bridge two-phase publication tables
     "agent_bridge_publication",
     "agent_bridge_index_publication",
 ];
 
-/// The 7 retired repository tables explicitly excluded from the 61 active
+/// The 7 retired repository tables explicitly excluded from the 56 active
 /// persistent repository source table manifest (`plan-20261121`清单 A).
 pub const RETIRED_REPOSITORY_SOURCE_TABLES: [&str; 7] = [
     "legacy_operation",
@@ -158,12 +152,8 @@ pub const RETIRED_REPOSITORY_SOURCE_TABLES: [&str; 7] = [
 #[cfg(any(test, all(feature = "storage-sqlite", feature = "storage-redb")))]
 pub const SQLITE_ONLY_SYMBOLIC_REF: &str = "symbolic_ref";
 
-/// Exact count of active persistent Repository source tables (`4 + 7 + 21 + 29 = 61`).
-pub const REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT: usize = 61;
-
-/// Canonical same-transaction redb secondary index name for `memory_episode_path`
-/// lookups ordered by `(code_path, ended_at DESC, episode_id ASC)` (`RB-05b`).
-pub const MEMORY_BY_PATH_INDEX_NAME: &str = "MEMORY_BY_PATH";
+/// Exact count of active persistent Repository source tables (`4 + 7 + 21 + 24 = 56`).
+pub const REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT: usize = 56;
 
 /// Canonical same-transaction redb secondary index name for `workspace_record`
 /// lookups ordered by `(repo_id, workspace_id)` ASC.
@@ -183,7 +173,7 @@ pub const OPERATIONS_BY_REPO_TIME_INDEX_NAME: &str = "operations_by_repo_time";
 /// jump in O(distinct_layers * log N).
 pub const LAYER_PATHS_BY_LAYER_INDEX_NAME: &str = "layer_paths_by_layer";
 
-/// Returns the deduplicated, lexicographically sorted manifest of all 61 active
+/// Returns the deduplicated, lexicographically sorted manifest of all 56 active
 /// persistent Repository source tables across `ConfigStore`, `GitStore`, and
 /// `GitStateStore`.
 #[must_use]
@@ -192,7 +182,7 @@ pub fn repository_active_source_tables() -> Vec<&'static str> {
     set.extend(CONFIG_STORE_REPO_SOURCE_TABLES);
     set.extend(GIT_STORE_CORE_SOURCE_TABLES);
     set.extend(RB05_WORKFLOW_STATE_SOURCE_TABLES);
-    set.extend(RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES);
+    set.extend(RB05B_AI_BRIDGE_SOURCE_TABLES);
     set.into_iter().collect()
 }
 
@@ -963,318 +953,7 @@ pub struct AiFinalDecisionRecord {
 }
 
 // =============================================================================
-// Group 7 (`RB-05b` AC2 & AC3): 5 `memory_*` Tables + `MEMORY_BY_PATH` Index
-// =============================================================================
-
-/// Storage spelling matching `memory_episode.source_kind` and `memory_projection_state.source_kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemorySourceKind {
-    Commit,
-    AgentSession,
-    AgentRun,
-    BridgeOperation,
-}
-
-impl MemorySourceKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Commit => "commit",
-            Self::AgentSession => "agent_session",
-            Self::AgentRun => "agent_run",
-            Self::BridgeOperation => "bridge_operation",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "commit" => Ok(Self::Commit),
-            "agent_session" => Ok(Self::AgentSession),
-            "agent_run" => Ok(Self::AgentRun),
-            "bridge_operation" => Ok(Self::BridgeOperation),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory source_kind value".to_string(),
-            }),
-        }
-    }
-}
-
-/// Storage spelling matching `memory_episode.outcome`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemoryOutcome {
-    Succeeded,
-    Failed,
-    Aborted,
-    Partial,
-    Unknown,
-}
-
-impl MemoryOutcome {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Aborted => "aborted",
-            Self::Partial => "partial",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "succeeded" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            "aborted" => Ok(Self::Aborted),
-            "partial" => Ok(Self::Partial),
-            "unknown" => Ok(Self::Unknown),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory_episode outcome value".to_string(),
-            }),
-        }
-    }
-}
-
-/// Storage spelling matching `memory_episode_evidence.kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemoryEvidenceKind {
-    Commit,
-    Checkpoint,
-    ReviewRun,
-    Operation,
-}
-
-impl MemoryEvidenceKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Commit => "commit",
-            Self::Checkpoint => "checkpoint",
-            Self::ReviewRun => "review_run",
-            Self::Operation => "operation",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "commit" => Ok(Self::Commit),
-            "checkpoint" => Ok(Self::Checkpoint),
-            "review_run" => Ok(Self::ReviewRun),
-            "operation" => Ok(Self::Operation),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory_episode_evidence kind value".to_string(),
-            }),
-        }
-    }
-}
-
-/// Storage spelling matching `memory_episode_evidence.link_confidence`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemoryLinkConfidence {
-    Identity,
-    Operation,
-    Temporal,
-}
-
-impl MemoryLinkConfidence {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::Operation => "operation",
-            Self::Temporal => "temporal",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "identity" => Ok(Self::Identity),
-            "operation" => Ok(Self::Operation),
-            "temporal" => Ok(Self::Temporal),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory_episode_evidence link_confidence value".to_string(),
-            }),
-        }
-    }
-}
-
-/// Storage spelling matching `memory_episode_evidence.resolution_status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemoryResolutionStatus {
-    Resolved,
-    Unresolved,
-}
-
-impl MemoryResolutionStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Resolved => "resolved",
-            Self::Unresolved => "unresolved",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "resolved" => Ok(Self::Resolved),
-            "unresolved" => Ok(Self::Unresolved),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory_episode_evidence resolution_status value".to_string(),
-            }),
-        }
-    }
-}
-
-/// Storage spelling matching `memory_episode_path.change_kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemoryPathChangeKind {
-    Added,
-    Modified,
-    Deleted,
-    Renamed,
-}
-
-impl MemoryPathChangeKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Modified => "modified",
-            Self::Deleted => "deleted",
-            Self::Renamed => "renamed",
-        }
-    }
-
-    pub fn parse(raw: &str) -> StorageResult<Self> {
-        match raw {
-            "added" => Ok(Self::Added),
-            "modified" => Ok(Self::Modified),
-            "deleted" => Ok(Self::Deleted),
-            "renamed" => Ok(Self::Renamed),
-            _ => Err(StorageBackendError::BackendInternal {
-                detail: "invalid memory_episode_path change_kind value".to_string(),
-            }),
-        }
-    }
-}
-
-/// One row in `memory_episode` (`2026092901`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryEpisodeRecord {
-    pub episode_id: String,
-    pub repo_id: String,
-    pub source_kind: MemorySourceKind,
-    pub source_key: String,
-    pub outcome: MemoryOutcome,
-    pub actor: Option<String>,
-    pub started_at: i64,
-    pub ended_at: i64,
-    pub anchor_commit: Option<String>,
-    pub change_id: Option<String>,
-    pub title: String,
-    pub body: String,
-    pub content_digest: String,
-    pub producer: String,
-    pub rules_version: i64,
-}
-
-/// One row in `memory_episode_evidence` (`2026092901`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryEpisodeEvidenceRecord {
-    pub episode_id: String,
-    pub ordinal: i64,
-    pub kind: MemoryEvidenceKind,
-    pub ref_id: String,
-    pub link_confidence: MemoryLinkConfidence,
-    pub resolution_status: MemoryResolutionStatus,
-}
-
-/// One row in `memory_projection_state` (`2026092901`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryProjectionStateRecord {
-    pub repo_id: String,
-    pub source_kind: MemorySourceKind,
-    pub cursor_json: String,
-    pub fingerprint: String,
-    pub rules_version: i64,
-    pub schema_version: i64,
-    pub horizon_truncated: bool,
-    pub revoked_count: i64,
-    pub aged_out_count: i64,
-    pub rebuilt_at: i64,
-}
-
-/// One row in `memory_episode_path` (`2026092902`).
-///
-/// `code_path` is raw Git path bytes (non-empty and must not start with `b'/'`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryEpisodePathRecord {
-    pub episode_id: String,
-    pub code_path: Vec<u8>,
-    pub change_kind: MemoryPathChangeKind,
-    pub blob_oid_at_end: Option<String>,
-    pub ended_at: i64,
-}
-
-/// One row in `memory_episode_search_doc` (`2026092902`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryEpisodeSearchDocRecord {
-    pub rowid: i64,
-    pub episode_id: String,
-    pub title: String,
-    pub body: String,
-    pub paths_text: String,
-}
-
-/// Maximum normalized byte length permitted for a memory path recall query.
-pub const MAX_MEMORY_RECALL_PATH_BYTES: usize = 4096;
-
-/// Maximum directory component depth permitted for a memory path recall query.
-pub const MAX_MEMORY_RECALL_PATH_DEPTH: usize = 128;
-
-/// Maximum number of hits (`--limit`) permitted for a memory path recall query.
-pub const MAX_MEMORY_RECALL_LIMIT: usize = 500;
-
-/// Maximum number of candidate `memory_episode_path` index entries scanned
-/// during a single memory path recall query before failing closed.
-pub const MAX_MEMORY_RECALL_SCAN_CANDIDATES: usize = 10_000;
-
-/// Complete record bundle for atomically publishing one `memory_episode` along
-/// with its evidence edges, code-path rows, and search document.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryEpisodeBundle {
-    pub episode: MemoryEpisodeRecord,
-    pub evidence: Vec<MemoryEpisodeEvidenceRecord>,
-    pub paths: Vec<MemoryEpisodePathRecord>,
-    pub paths_text: String,
-}
-
-/// Scope of existing projected episodes cleared inside an atomic projection
-/// replacement transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MemoryProjectionReplaceScope {
-    /// Remove all existing episodes (and their cascaded child rows) for `repo_id`.
-    AllForRepo,
-    /// Remove only episodes for `repo_id` matching the given `source_kind`.
-    BySourceKind(MemorySourceKind),
-    /// Remove only the specific episode IDs listed for `repo_id`.
-    EpisodeIds(Vec<String>),
-}
-
-/// One bounded path-recall hit returned by
-/// [`GitStateStore::recall_memory_episodes_by_path`], ordered in frozen
-/// `selector_version=1` order with only the winning `<= limit` episodes hydrated.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryPathRecallMatch {
-    pub match_rank: usize,
-    pub matched_path: MemoryEpisodePathRecord,
-    pub episode: MemoryEpisodeRecord,
-    pub evidence: Vec<MemoryEpisodeEvidenceRecord>,
-    pub paths: Vec<MemoryEpisodePathRecord>,
-}
-
-// =============================================================================
-// Group 8 (`RB-05b` AC4): Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
+// Group 7 (`RB-05b` AC4): Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
 // =============================================================================
 
 /// One row in `approved_permission` (`2026050601` + `2026081301`).
@@ -1325,7 +1004,7 @@ pub struct SourceCallLogRecord {
 }
 
 // =============================================================================
-// Group 9 (`RB-05b` AC5): Bridge Two-Phase Index Publication
+// Group 8 (`RB-05b` AC5): Bridge Two-Phase Index Publication
 // =============================================================================
 
 /// One row in `agent_bridge_index_publication` (`agent_bridge/publication.rs:36`).
@@ -1836,240 +1515,6 @@ pub(crate) fn validate_ai_final_decision(rec: &AiFinalDecisionRecord) -> Storage
     validate_no_nul(&rec.summary_json, "ai_final_decision summary_json")
 }
 
-pub(crate) fn validate_memory_episode(rec: &MemoryEpisodeRecord) -> StorageResult<()> {
-    validate_non_empty_identifier(&rec.episode_id, "memory_episode episode_id")?;
-    validate_non_empty_identifier(&rec.repo_id, "memory_episode repo_id")?;
-    validate_non_empty_identifier(&rec.source_key, "memory_episode source_key")?;
-    validate_opt_no_nul(rec.actor.as_deref(), "memory_episode actor")?;
-    validate_opt_hex_oid(rec.anchor_commit.as_deref(), "memory_episode anchor_commit")?;
-    validate_opt_no_nul(rec.change_id.as_deref(), "memory_episode change_id")?;
-    validate_no_nul(&rec.title, "memory_episode title")?;
-    validate_no_nul(&rec.body, "memory_episode body")?;
-    validate_non_empty_identifier(&rec.content_digest, "memory_episode content_digest")?;
-    validate_non_empty_identifier(&rec.producer, "memory_episode producer")
-}
-
-pub(crate) fn validate_memory_episode_evidence(
-    rec: &MemoryEpisodeEvidenceRecord,
-) -> StorageResult<()> {
-    validate_non_empty_identifier(&rec.episode_id, "memory_episode_evidence episode_id")?;
-    validate_non_empty_identifier(&rec.ref_id, "memory_episode_evidence ref_id")
-}
-
-pub(crate) fn validate_memory_projection_state(
-    rec: &MemoryProjectionStateRecord,
-) -> StorageResult<()> {
-    validate_non_empty_identifier(&rec.repo_id, "memory_projection_state repo_id")?;
-    validate_no_nul(&rec.cursor_json, "memory_projection_state cursor_json")?;
-    validate_non_empty_identifier(&rec.fingerprint, "memory_projection_state fingerprint")
-}
-
-pub(crate) fn validate_memory_code_path(code_path: &[u8]) -> StorageResult<()> {
-    if code_path.is_empty() || code_path[0] == b'/' {
-        return Err(StorageBackendError::BackendInternal {
-            detail: "memory_episode_path code_path must be non-empty and relative (must not start with '/')"
-                .to_string(),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_memory_episode_path(rec: &MemoryEpisodePathRecord) -> StorageResult<()> {
-    validate_non_empty_identifier(&rec.episode_id, "memory_episode_path episode_id")?;
-    validate_memory_code_path(&rec.code_path)?;
-    validate_opt_hex_oid(
-        rec.blob_oid_at_end.as_deref(),
-        "memory_episode_path blob_oid_at_end",
-    )
-}
-
-pub(crate) fn validate_memory_episode_bundles(
-    bundles: &[MemoryEpisodeBundle],
-    expected_repo_id: Option<&str>,
-) -> StorageResult<()> {
-    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut seen_unique_keys: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
-    for bundle in bundles {
-        validate_memory_episode(&bundle.episode)?;
-        if let Some(repo_id) = expected_repo_id
-            && bundle.episode.repo_id != repo_id
-        {
-            return Err(StorageBackendError::BackendInternal {
-                detail: format!(
-                    "memory_episode repo_id mismatch: expected `{repo_id}`, got `{}`",
-                    bundle.episode.repo_id
-                ),
-            });
-        }
-        if !seen_ids.insert(bundle.episode.episode_id.as_str()) {
-            return Err(StorageBackendError::BackendInternal {
-                detail: "duplicate episode_id in memory episode batch".to_string(),
-            });
-        }
-        if !seen_unique_keys.insert((
-            bundle.episode.repo_id.as_str(),
-            bundle.episode.source_kind.as_str(),
-            bundle.episode.source_key.as_str(),
-        )) {
-            return Err(StorageBackendError::BackendInternal {
-                detail: "duplicate (repo_id, source_kind, source_key) in memory episode batch"
-                    .to_string(),
-            });
-        }
-        validate_no_nul(&bundle.paths_text, "memory_episode_search_doc paths_text")?;
-
-        let mut seen_ords: BTreeSet<i64> = BTreeSet::new();
-        for ev in &bundle.evidence {
-            validate_memory_episode_evidence(ev)?;
-            if ev.episode_id != bundle.episode.episode_id {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "memory_episode_evidence episode_id mismatch".to_string(),
-                });
-            }
-            if !seen_ords.insert(ev.ordinal) {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "duplicate ordinal in memory_episode_evidence".to_string(),
-                });
-            }
-        }
-
-        let mut seen_paths: BTreeSet<&[u8]> = BTreeSet::new();
-        for path in &bundle.paths {
-            validate_memory_episode_path(path)?;
-            if path.episode_id != bundle.episode.episode_id {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "memory_episode_path episode_id mismatch".to_string(),
-                });
-            }
-            if !seen_paths.insert(path.code_path.as_slice()) {
-                return Err(StorageBackendError::BackendInternal {
-                    detail: "duplicate code_path in memory_episode_path batch".to_string(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_memory_recall_limit(limit: usize) -> StorageResult<()> {
-    if limit == 0 || limit > MAX_MEMORY_RECALL_LIMIT {
-        return Err(StorageBackendError::BackendInternal {
-            detail: format!(
-                "memory recall limit {limit} is outside allowed range 1..={MAX_MEMORY_RECALL_LIMIT}"
-            ),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_memory_recall_scan_budget(max_scan_candidates: usize) -> StorageResult<()> {
-    if max_scan_candidates == 0 || max_scan_candidates > MAX_MEMORY_RECALL_SCAN_CANDIDATES {
-        return Err(StorageBackendError::BackendInternal {
-            detail: format!(
-                "memory recall scan candidate budget {max_scan_candidates} is outside allowed range 1..={MAX_MEMORY_RECALL_SCAN_CANDIDATES}"
-            ),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_memory_recall_path(normalized_query_path: &[u8]) -> StorageResult<()> {
-    if normalized_query_path.len() > MAX_MEMORY_RECALL_PATH_BYTES {
-        return Err(StorageBackendError::BackendInternal {
-            detail: format!(
-                "memory recall query path length {} exceeds maximum allowed bytes ({MAX_MEMORY_RECALL_PATH_BYTES})",
-                normalized_query_path.len()
-            ),
-        });
-    }
-    if !normalized_query_path.is_empty() {
-        let depth = normalized_query_path.split(|&b| b == b'/').count();
-        if depth > MAX_MEMORY_RECALL_PATH_DEPTH {
-            return Err(StorageBackendError::BackendInternal {
-                detail: format!(
-                    "memory recall query path depth {depth} exceeds maximum allowed depth ({MAX_MEMORY_RECALL_PATH_DEPTH})"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Zero-copy ancestor directory prefix enumeration `(rank, prefix_slice)` from
-/// direct directory (`rank = 1`) to farthest non-empty ancestor.
-pub(crate) fn memory_recall_directory_prefixes(query: &[u8]) -> Vec<(usize, &[u8])> {
-    let mut prefixes = Vec::new();
-    if query.is_empty() {
-        return prefixes;
-    }
-    prefixes.push((1usize, query));
-    let mut steps_up = 0usize;
-    let mut current = query;
-    while let Some(slash_pos) = current.iter().rposition(|&b| b == b'/') {
-        let ancestor = &current[..slash_pos];
-        if ancestor.is_empty() {
-            break;
-        }
-        steps_up += 1;
-        prefixes.push((1 + steps_up, ancestor));
-        current = ancestor;
-    }
-    prefixes
-}
-
-/// Build the ordered, disjoint half-open `[lower, upper)` byte ranges covering
-/// all descendants under `prefix/` (`[prefix/, prefix0)`) while excluding
-/// `{prev_prefix} U [prev_prefix/, prev_prefix0)` already scanned in strictly
-/// better ranks.
-///
-/// Ranges are emitted in strictly ascending byte order so every
-/// `memory_episode_path` row is scanned at most once across ranks and
-/// lexicographically smaller `code_path` values always win intra-rank ties.
-pub(crate) fn memory_recall_rank_descendant_ranges(
-    prefix: &[u8],
-    prev_prefix: Option<&[u8]>,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut prefix_lower = Vec::with_capacity(prefix.len() + 1);
-    prefix_lower.extend_from_slice(prefix);
-    prefix_lower.push(b'/');
-    let mut prefix_upper = Vec::with_capacity(prefix.len() + 1);
-    prefix_upper.extend_from_slice(prefix);
-    prefix_upper.push(b'0');
-
-    let Some(prev) = prev_prefix else {
-        return vec![(prefix_lower, prefix_upper)];
-    };
-
-    let mut prev_after = Vec::with_capacity(prev.len() + 1);
-    prev_after.extend_from_slice(prev);
-    prev_after.push(0u8);
-    let mut prev_slash = Vec::with_capacity(prev.len() + 1);
-    prev_slash.extend_from_slice(prev);
-    prev_slash.push(b'/');
-    let mut prev_upper = Vec::with_capacity(prev.len() + 1);
-    prev_upper.extend_from_slice(prev);
-    prev_upper.push(b'0');
-
-    let mut ranges = Vec::with_capacity(3);
-    if prefix_lower.as_slice() < prev {
-        ranges.push((prefix_lower, prev.to_vec()));
-    }
-    ranges.push((prev_after, prev_slash));
-    ranges.push((prev_upper, prefix_upper));
-    ranges
-}
-
-/// Frozen `selector_version=1` outcome weight (`failed > partial > aborted > unknown > succeeded`).
-pub(crate) const fn memory_outcome_rank_weight(outcome: MemoryOutcome) -> u8 {
-    match outcome {
-        MemoryOutcome::Failed => 4,
-        MemoryOutcome::Partial => 3,
-        MemoryOutcome::Aborted => 2,
-        MemoryOutcome::Unknown => 1,
-        MemoryOutcome::Succeeded => 0,
-    }
-}
-
 pub(crate) fn validate_approved_permission(rec: &ApprovedPermissionRecord) -> StorageResult<()> {
     validate_non_empty_identifier(&rec.project_id, "approved_permission project_id")?;
     validate_non_empty_identifier(&rec.permission, "approved_permission permission")?;
@@ -2131,22 +1576,6 @@ pub(crate) fn validate_bridge_operation_id(operation_id: &str) -> StorageResult<
         });
     }
     Ok(())
-}
-
-/// Order-reversing bijection `i64 -> u64` so ascending B-tree iteration over
-/// `(code_path, invert_ended_at(ended_at), episode_id)` visits `ended_at DESC,
-/// episode_id ASC` without overflow even at `i64::MIN` / `i64::MAX`.
-#[cfg(feature = "storage-redb")]
-#[must_use]
-pub const fn invert_ended_at(ts: i64) -> u64 {
-    !((ts as u64) ^ (1u64 << 63))
-}
-
-/// Exact inverse of [`invert_ended_at`], recovering the original `ended_at`
-/// timestamp from a `MEMORY_BY_PATH` index key.
-#[allow(dead_code)]
-pub const fn uninvert_ended_at(inv: u64) -> i64 {
-    ((!inv) ^ (1u64 << 63)) as i64
 }
 
 // =============================================================================
@@ -2598,128 +2027,6 @@ pub trait GitStateStore: Send + Sync + fmt::Debug {
         &self,
         thread_id: &str,
     ) -> StorageResult<Vec<AiFinalDecisionRecord>>;
-
-    // -------------------------------------------------------------------------
-    // RB-05b AC2 & AC3: 5 `memory_*` Tables + `MEMORY_BY_PATH` Secondary Index
-    // -------------------------------------------------------------------------
-
-    async fn upsert_memory_episode(&self, record: &MemoryEpisodeRecord) -> StorageResult<()>;
-    async fn get_memory_episode(
-        &self,
-        episode_id: &str,
-    ) -> StorageResult<Option<MemoryEpisodeRecord>>;
-    async fn list_memory_episodes(&self, repo_id: &str) -> StorageResult<Vec<MemoryEpisodeRecord>>;
-    async fn delete_memory_episode(&self, episode_id: &str) -> StorageResult<bool>;
-
-    async fn replace_memory_episode_evidence(
-        &self,
-        episode_id: &str,
-        evidence: &[MemoryEpisodeEvidenceRecord],
-    ) -> StorageResult<()>;
-    async fn list_memory_episode_evidence(
-        &self,
-        episode_id: &str,
-    ) -> StorageResult<Vec<MemoryEpisodeEvidenceRecord>>;
-
-    async fn upsert_memory_projection_state(
-        &self,
-        record: &MemoryProjectionStateRecord,
-    ) -> StorageResult<()>;
-    async fn get_memory_projection_state(
-        &self,
-        repo_id: &str,
-        source_kind: MemorySourceKind,
-    ) -> StorageResult<Option<MemoryProjectionStateRecord>>;
-    async fn list_memory_projection_states(
-        &self,
-        repo_id: &str,
-    ) -> StorageResult<Vec<MemoryProjectionStateRecord>>;
-
-    async fn upsert_memory_episode_path(
-        &self,
-        record: &MemoryEpisodePathRecord,
-    ) -> StorageResult<()>;
-    async fn list_memory_episode_paths(
-        &self,
-        episode_id: &str,
-    ) -> StorageResult<Vec<MemoryEpisodePathRecord>>;
-    /// Queries `memory_episode_path` via the `MEMORY_BY_PATH` path + time
-    /// secondary index ordered strictly by `(ended_at DESC, episode_id ASC)`.
-    async fn query_memory_paths_by_path(
-        &self,
-        code_path: &[u8],
-        since_ended_at: Option<i64>,
-        until_ended_at: Option<i64>,
-        limit: Option<usize>,
-    ) -> StorageResult<Vec<MemoryEpisodePathRecord>>;
-
-    async fn upsert_memory_episode_search_doc(
-        &self,
-        episode_id: &str,
-        title: &str,
-        body: &str,
-        paths_text: &str,
-    ) -> StorageResult<MemoryEpisodeSearchDocRecord>;
-    async fn get_memory_episode_search_doc(
-        &self,
-        episode_id: &str,
-    ) -> StorageResult<Option<MemoryEpisodeSearchDocRecord>>;
-    async fn list_memory_episode_search_docs(
-        &self,
-    ) -> StorageResult<Vec<MemoryEpisodeSearchDocRecord>>;
-
-    /// Atomically publishes a batch of memory episode bundles (episode, evidence,
-    /// code paths + secondary path index, and search documents) inside a single
-    /// storage write transaction. On any failure, the transaction aborts cleanly.
-    async fn project_memory_episodes_atomic(
-        &self,
-        bundles: &[MemoryEpisodeBundle],
-    ) -> StorageResult<()>;
-
-    /// Atomically clears scoped existing memory episodes for `repo_id`, writes
-    /// all replacement episode bundles, and updates `memory_projection_state`
-    /// rows inside a single storage write transaction.
-    ///
-    /// On any validation or storage error, the transaction aborts cleanly so no
-    /// partial episodes or stale-masking projection state remain committed.
-    async fn replace_memory_projection_atomic(
-        &self,
-        repo_id: &str,
-        scope: MemoryProjectionReplaceScope,
-        bundles: &[MemoryEpisodeBundle],
-        states: &[MemoryProjectionStateRecord],
-    ) -> StorageResult<()>;
-
-    /// Bounded path-indexed recall for `repo_id` matching `normalized_query_path`
-    /// (exact path, direct directory, or nearest ancestor directory) in frozen
-    /// `selector_version=1` order (`match_rank ASC, ended_at DESC, outcome_weight
-    /// DESC, episode_id ASC`), hydrating at most `limit` winning episodes while
-    /// enforcing the default candidate scan budget ([`MAX_MEMORY_RECALL_SCAN_CANDIDATES`]).
-    async fn recall_memory_episodes_by_path(
-        &self,
-        repo_id: &str,
-        normalized_query_path: &[u8],
-        limit: usize,
-    ) -> StorageResult<Vec<MemoryPathRecallMatch>> {
-        self.recall_memory_episodes_by_path_with_budget(
-            repo_id,
-            normalized_query_path,
-            limit,
-            MAX_MEMORY_RECALL_SCAN_CANDIDATES,
-        )
-        .await
-    }
-
-    /// Same as [`Self::recall_memory_episodes_by_path`] with an explicit
-    /// candidate scan budget (`max_scan_candidates` in
-    /// `1..=MAX_MEMORY_RECALL_SCAN_CANDIDATES`) enforced fail-closed.
-    async fn recall_memory_episodes_by_path_with_budget(
-        &self,
-        repo_id: &str,
-        normalized_query_path: &[u8],
-        limit: usize,
-        max_scan_candidates: usize,
-    ) -> StorageResult<Vec<MemoryPathRecallMatch>>;
 
     // -------------------------------------------------------------------------
     // RB-05b AC4: Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
@@ -4116,9 +3423,9 @@ mod tests {
         }
     }
 
-    /// `RB-05` (AC1–AC5): Runs dual-backend equivalence (`SqliteGitStateStore`
+    /// `RB-05` (AC1, AC4 and AC5): Runs dual-backend equivalence (`SqliteGitStateStore`
     /// vs `RedbGitStateStore`) when both features are enabled, and full
-    /// `RedbGitStateStore` AC1–AC5 + RB-04b upgrade compatibility regression
+    /// `RedbGitStateStore` AC1, AC4 and AC5 + RB-04b upgrade compatibility regression
     /// under `--no-default-features --features storage-redb,storage-queue`.
     #[cfg(feature = "storage-redb")]
     #[tokio::test]
@@ -4211,7 +3518,7 @@ mod tests {
         );
     }
 
-    /// `RB-05` single-feature SQLite regression smoke test covering AC1–AC5
+    /// `RB-05` single-feature SQLite regression smoke test covering AC1, AC4 and AC5
     /// without requiring `storage-redb`.
     #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
@@ -4240,7 +3547,6 @@ mod tests {
 
     async fn run_all_rb05b_ac_assertions(stores: &[Arc<dyn GitStateStore>]) {
         assert!(!stores.is_empty());
-        let repo_id = "repo-rb05b-001";
 
         // =====================================================================
         // AC1: All 19 `ai_*` thread, scheduler, runtime-contract & index tables
@@ -4719,326 +4025,6 @@ mod tests {
         }
 
         // =====================================================================
-        // AC2 & AC3: 5 `memory_*` tables + `MEMORY_BY_PATH` path+time index
-        // =====================================================================
-        let ep1 = MemoryEpisodeRecord {
-            episode_id: "ep-001".to_string(),
-            repo_id: repo_id.to_string(),
-            source_kind: MemorySourceKind::Commit,
-            source_key: sha1(501),
-            outcome: MemoryOutcome::Succeeded,
-            actor: Some("eli".to_string()),
-            started_at: 1000,
-            ended_at: 1100,
-            anchor_commit: Some(sha1(501)),
-            change_id: Some("chg-m1".to_string()),
-            title: "Initial storage commit".to_string(),
-            body: "Added redb opener".to_string(),
-            content_digest: sha256(501),
-            producer: "derived-v1".to_string(),
-            rules_version: 1,
-        };
-        let ep2 = MemoryEpisodeRecord {
-            episode_id: "ep-002".to_string(),
-            repo_id: repo_id.to_string(),
-            source_kind: MemorySourceKind::AgentRun,
-            source_key: "run-502".to_string(),
-            outcome: MemoryOutcome::Partial,
-            actor: Some("agent-1".to_string()),
-            started_at: 2000,
-            ended_at: 2500,
-            anchor_commit: Some(sha1(502)),
-            change_id: None,
-            title: "Follow-up refactor".to_string(),
-            body: "Refined git state store".to_string(),
-            content_digest: sha256(502),
-            producer: "derived-v1".to_string(),
-            rules_version: 1,
-        };
-        let ep3 = MemoryEpisodeRecord {
-            episode_id: "ep-003".to_string(),
-            repo_id: repo_id.to_string(),
-            source_kind: MemorySourceKind::BridgeOperation,
-            source_key: "op-503".to_string(),
-            outcome: MemoryOutcome::Succeeded,
-            actor: None,
-            started_at: 2400,
-            ended_at: 2500, // tie on ended_at with ep-002 to verify deterministic tie-break!
-            anchor_commit: None,
-            change_id: None,
-            title: "Bridge tie timestamp".to_string(),
-            body: "Tied timestamp ordering test".to_string(),
-            content_digest: sha256(503),
-            producer: "derived-v1".to_string(),
-            rules_version: 1,
-        };
-        let ep_del = MemoryEpisodeRecord {
-            episode_id: "ep-delete-me".to_string(),
-            repo_id: repo_id.to_string(),
-            source_kind: MemorySourceKind::AgentSession,
-            source_key: "sess-del".to_string(),
-            outcome: MemoryOutcome::Aborted,
-            actor: None,
-            started_at: 3000,
-            ended_at: 3500,
-            anchor_commit: None,
-            change_id: None,
-            title: "Will be deleted".to_string(),
-            body: "Cascade removes MEMORY_BY_PATH entry".to_string(),
-            content_digest: sha256(504),
-            producer: "derived-v1".to_string(),
-            rules_version: 1,
-        };
-
-        let shared_path = b"src/storage/git_state_store.rs".to_vec();
-        let non_utf8_path = vec![
-            b'd', b'a', b't', b'a', b'/', 0xff, 0xfe, b'.', b'b', b'i', b'n',
-        ];
-
-        let ev_list = vec![
-            MemoryEpisodeEvidenceRecord {
-                episode_id: "ep-001".to_string(),
-                ordinal: 0,
-                kind: MemoryEvidenceKind::Commit,
-                ref_id: sha1(501),
-                link_confidence: MemoryLinkConfidence::Identity,
-                resolution_status: MemoryResolutionStatus::Resolved,
-            },
-            MemoryEpisodeEvidenceRecord {
-                episode_id: "ep-001".to_string(),
-                ordinal: 1,
-                kind: MemoryEvidenceKind::Operation,
-                ref_id: "op-001".to_string(),
-                link_confidence: MemoryLinkConfidence::Operation,
-                resolution_status: MemoryResolutionStatus::Unresolved,
-            },
-        ];
-        let proj_state = MemoryProjectionStateRecord {
-            repo_id: repo_id.to_string(),
-            source_kind: MemorySourceKind::Commit,
-            cursor_json: "{\"head\":\"abc\"}".to_string(),
-            fingerprint: "fp-v1".to_string(),
-            rules_version: 1,
-            schema_version: 2,
-            horizon_truncated: true,
-            revoked_count: 3,
-            aged_out_count: 1,
-            rebuilt_at: 1_795_401_000,
-        };
-
-        for store in stores {
-            store.upsert_memory_episode(&ep1).await.expect("ep1");
-            store.upsert_memory_episode(&ep2).await.expect("ep2");
-            store.upsert_memory_episode(&ep3).await.expect("ep3");
-            store.upsert_memory_episode(&ep_del).await.expect("ep_del");
-
-            // Reject duplicate natural key `(repo_id, source_kind, source_key)` on distinct episode_id.
-            let dup_ep = MemoryEpisodeRecord {
-                episode_id: "ep-dup".to_string(),
-                ..ep1.clone()
-            };
-            assert!(store.upsert_memory_episode(&dup_ep).await.is_err());
-
-            // Reject leading '/' path per SQLite CHECK constraint.
-            assert!(
-                store
-                    .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                        episode_id: "ep-001".to_string(),
-                        code_path: b"/abs/forbidden.rs".to_vec(),
-                        change_kind: MemoryPathChangeKind::Added,
-                        blob_oid_at_end: None,
-                        ended_at: 1100,
-                    })
-                    .await
-                    .is_err()
-            );
-
-            store
-                .replace_memory_episode_evidence("ep-001", &ev_list)
-                .await
-                .expect("replace evidence");
-            store
-                .upsert_memory_projection_state(&proj_state)
-                .await
-                .expect("upsert proj state");
-
-            // Insert paths including a timestamp update (to prove old MEMORY_BY_PATH entry is pruned)
-            // and a raw non-UTF-8 Git path.
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-001".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Added,
-                    blob_oid_at_end: Some(sha1(601)),
-                    ended_at: 900,
-                })
-                .await
-                .expect("insert ep1 path old ts");
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-001".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Modified,
-                    blob_oid_at_end: Some(sha1(602)),
-                    ended_at: 1100,
-                })
-                .await
-                .expect("update ep1 path new ts");
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-002".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Modified,
-                    blob_oid_at_end: Some(sha1(603)),
-                    ended_at: 2500,
-                })
-                .await
-                .expect("insert ep2 path");
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-003".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Renamed,
-                    blob_oid_at_end: None,
-                    ended_at: 2500,
-                })
-                .await
-                .expect("insert ep3 tied path");
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-002".to_string(),
-                    code_path: non_utf8_path.clone(),
-                    change_kind: MemoryPathChangeKind::Added,
-                    blob_oid_at_end: Some(sha256(604)),
-                    ended_at: -50, // negative timestamp verifies signed order inversion
-                })
-                .await
-                .expect("insert non-utf8 negative ts path");
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-delete-me".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Deleted,
-                    blob_oid_at_end: None,
-                    ended_at: 3500,
-                })
-                .await
-                .expect("insert ep_del path");
-
-            let doc1 = store
-                .upsert_memory_episode_search_doc("ep-001", "T1", "B1", "src/storage")
-                .await
-                .expect("insert doc1");
-            let doc1_upd = store
-                .upsert_memory_episode_search_doc("ep-001", "T1-upd", "B1-upd", "src/storage")
-                .await
-                .expect("update doc1 keeps rowid");
-            assert_eq!(doc1.rowid, doc1_upd.rowid);
-            let _doc_del = store
-                .upsert_memory_episode_search_doc("ep-delete-me", "TD", "BD", "src/storage")
-                .await
-                .expect("insert doc_del");
-
-            // Delete `ep-delete-me` and verify cascade purges `MEMORY_BY_PATH` & `search_doc`.
-            assert!(
-                store
-                    .delete_memory_episode("ep-delete-me")
-                    .await
-                    .expect("delete ep_del")
-            );
-            assert_eq!(
-                store
-                    .get_memory_episode_search_doc("ep-delete-me")
-                    .await
-                    .expect("deleted search doc"),
-                None
-            );
-
-            // AC3: `MEMORY_BY_PATH` exact ordering: `(ended_at DESC, episode_id ASC)`.
-            let all_for_path = store
-                .query_memory_paths_by_path(&shared_path, None, None, None)
-                .await
-                .expect("query MEMORY_BY_PATH all");
-            let ids: Vec<&str> = all_for_path.iter().map(|r| r.episode_id.as_str()).collect();
-            assert_eq!(ids, vec!["ep-002", "ep-003", "ep-001"]);
-
-            // Explicitly verify stale timestamp `900` for `ep-001` was pruned from `MEMORY_BY_PATH`.
-            assert!(
-                store
-                    .query_memory_paths_by_path(&shared_path, Some(800), Some(950), None)
-                    .await
-                    .expect("old timestamp window must be empty")
-                    .is_empty()
-            );
-
-            // Re-update an existing `(ep-001, shared_path)` timestamp from 1100 -> 3000 AFTER
-            // `ep-002`/`ep-003` exist, proving stale index pruning & re-ordering across both windows.
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-001".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Modified,
-                    blob_oid_at_end: Some(sha1(605)),
-                    ended_at: 3000,
-                })
-                .await
-                .expect("promote ep1 ended_at 1100 -> 3000");
-            assert!(
-                store
-                    .query_memory_paths_by_path(&shared_path, Some(1000), Some(1200), None)
-                    .await
-                    .expect("previous 1100 window must now be empty")
-                    .is_empty()
-            );
-            let promoted_win = store
-                .query_memory_paths_by_path(&shared_path, Some(2900), Some(3100), None)
-                .await
-                .expect("new 3000 window must contain ep-001");
-            assert_eq!(promoted_win.len(), 1);
-            assert_eq!(promoted_win[0].episode_id, "ep-001");
-            assert_eq!(promoted_win[0].ended_at, 3000);
-            let reordered = store
-                .query_memory_paths_by_path(&shared_path, None, None, None)
-                .await
-                .expect("query MEMORY_BY_PATH after timestamp promotion");
-            let reordered_ids: Vec<&str> =
-                reordered.iter().map(|r| r.episode_id.as_str()).collect();
-            assert_eq!(reordered_ids, vec!["ep-001", "ep-002", "ep-003"]);
-
-            // Move `ep-001` back to 1100 and verify deterministic bounded range + limit query.
-            store
-                .upsert_memory_episode_path(&MemoryEpisodePathRecord {
-                    episode_id: "ep-001".to_string(),
-                    code_path: shared_path.clone(),
-                    change_kind: MemoryPathChangeKind::Modified,
-                    blob_oid_at_end: Some(sha1(602)),
-                    ended_at: 1100,
-                })
-                .await
-                .expect("restore ep1 ended_at 3000 -> 1100");
-            assert!(
-                store
-                    .query_memory_paths_by_path(&shared_path, Some(2900), Some(3100), None)
-                    .await
-                    .expect("pruned 3000 window must now be empty")
-                    .is_empty()
-            );
-            let windowed = store
-                .query_memory_paths_by_path(&shared_path, Some(1000), Some(2500), Some(2))
-                .await
-                .expect("query MEMORY_BY_PATH windowed");
-            let win_ids: Vec<&str> = windowed.iter().map(|r| r.episode_id.as_str()).collect();
-            assert_eq!(win_ids, vec!["ep-002", "ep-003"]);
-
-            let non_utf8_res = store
-                .query_memory_paths_by_path(&non_utf8_path, Some(-100), Some(0), None)
-                .await
-                .expect("query non-utf8 negative ts");
-            assert_eq!(non_utf8_res.len(), 1);
-            assert_eq!(non_utf8_res[0].episode_id, "ep-002");
-        }
-
-        // =====================================================================
         // AC4: Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
         // =====================================================================
         let perm1 = ApprovedPermissionRecord {
@@ -5424,34 +4410,6 @@ mod tests {
                 rb.list_ai_final_decisions("thr-001").await.expect("rb")
             );
             assert_eq!(
-                sq.list_memory_episodes(repo_id).await.expect("sq"),
-                rb.list_memory_episodes(repo_id).await.expect("rb")
-            );
-            assert_eq!(
-                sq.list_memory_episode_evidence("ep-001").await.expect("sq"),
-                rb.list_memory_episode_evidence("ep-001").await.expect("rb")
-            );
-            assert_eq!(
-                sq.list_memory_projection_states(repo_id).await.expect("sq"),
-                rb.list_memory_projection_states(repo_id).await.expect("rb")
-            );
-            assert_eq!(
-                sq.list_memory_episode_paths("ep-001").await.expect("sq"),
-                rb.list_memory_episode_paths("ep-001").await.expect("rb")
-            );
-            assert_eq!(
-                sq.query_memory_paths_by_path(&shared_path, None, None, None)
-                    .await
-                    .expect("sq"),
-                rb.query_memory_paths_by_path(&shared_path, None, None, None)
-                    .await
-                    .expect("rb")
-            );
-            assert_eq!(
-                sq.list_memory_episode_search_docs().await.expect("sq"),
-                rb.list_memory_episode_search_docs().await.expect("rb")
-            );
-            assert_eq!(
                 sq.list_approved_permissions("proj-001").await.expect("sq"),
                 rb.list_approved_permissions("proj-001").await.expect("rb")
             );
@@ -5482,12 +4440,12 @@ mod tests {
         }
     }
 
-    /// `RB-05b` (AC1–AC5): Dual-backend equivalence across all 19 `ai_*`,
-    /// 5 `memory_*` (+ `MEMORY_BY_PATH`), 3 governance/audit, and 2 bridge
+    /// `RB-05b` (AC1, AC4 and AC5): Dual-backend equivalence across all 19 `ai_*`,
+    /// 3 governance/audit, and 2 bridge
     /// two-phase publication tables + `RedbGitStore` interoperability check.
     #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
     #[tokio::test]
-    async fn dual_backend_28_ai_memory_bridge_tables_equivalence() {
+    async fn dual_backend_23_ai_bridge_tables_equivalence() {
         let dir = tempdir().expect("create RB-05b tempdir");
         let sqlite_store = SqliteGitStateStore::create(dir.path().join("libra.db"))
             .await
@@ -5610,23 +4568,23 @@ mod tests {
     }
 
     /// `RB-05b` (AC6): Static & live-disk manifest guard asserting that
-    /// `ConfigStore` (4) + `GitStore` (7) + `GitStateStore` (21 + 29 = 50)
-    /// matches the exact **61** active persistent Repository source tables from
+    /// `ConfigStore` (4) + `GitStore` (7) + `GitStateStore` (21 + 24 = 45)
+    /// matches the exact **56** active persistent Repository source tables from
     /// baseline — excluding the 7 retired tables and all `META_*`/secondary
     /// index internal tables. Runs on dual-feature, pure-redb, and pure-sqlite.
     #[tokio::test]
-    async fn repository_61_source_tables_manifest_complete() {
+    async fn repository_56_source_tables_manifest_complete() {
         // 1. Disjointness & exact cardinality across the 4 storage domain slices.
         assert_eq!(CONFIG_STORE_REPO_SOURCE_TABLES.len(), 4);
         assert_eq!(GIT_STORE_CORE_SOURCE_TABLES.len(), 7);
         assert_eq!(RB05_WORKFLOW_STATE_SOURCE_TABLES.len(), 21);
-        assert_eq!(RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES.len(), 29);
+        assert_eq!(RB05B_AI_BRIDGE_SOURCE_TABLES.len(), 24);
 
         let manifest = repository_active_source_tables();
         assert_eq!(
             manifest.len(),
             REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT,
-            "expected exactly 61 distinct active Repository source tables (4 + 7 + 21 + 29)"
+            "expected exactly 56 distinct active Repository source tables (4 + 7 + 21 + 24)"
         );
 
         let manifest_set: BTreeSet<&str> = manifest.iter().copied().collect();
@@ -5635,7 +4593,7 @@ mod tests {
         for retired in RETIRED_REPOSITORY_SOURCE_TABLES {
             assert!(
                 !manifest_set.contains(retired),
-                "retired table `{retired}` must NOT appear in the 61 active source tables"
+                "retired table `{retired}` must NOT appear in the 56 active source tables"
             );
         }
 
@@ -5670,7 +4628,6 @@ mod tests {
             WORKSPACES_BY_REPO_STATE_INDEX_NAME,
             OPERATIONS_BY_REPO_TIME_INDEX_NAME,
             LAYER_PATHS_BY_LAYER_INDEX_NAME,
-            MEMORY_BY_PATH_INDEX_NAME,
         ] {
             assert!(
                 !manifest_set.contains(internal_or_index),
@@ -5689,20 +4646,10 @@ mod tests {
             .chain(CAPTURE_INTERNAL_META_AND_QUEUE_TABLES.iter().copied())
             .collect();
         let retired_set: BTreeSet<&str> = RETIRED_REPOSITORY_SOURCE_TABLES.into_iter().collect();
-        let memory_projection_5: BTreeSet<&str> = [
-            "memory_episode",
-            "memory_episode_evidence",
-            "memory_projection_state",
-            "memory_episode_path",
-            "memory_episode_search_doc",
-        ]
-        .into_iter()
-        .collect();
-
         // Dedicated `.libra/mcp/store.redb` tables (plan-20261019 MC-03) and
         // SQLite-only symbolic/namespace ref tables represented inside
         // `RedbGitStore`'s `REF_TABLE` are tracked in `MUTABLE_STATE_OWNERSHIP`
-        // outside the 61 `cfg_repo.redb + git.redb` source tables.
+        // outside the 56 `cfg_repo.redb + git.redb` source tables.
         let external_or_sqlite_ref_tables: BTreeSet<&str> = [
             SQLITE_ONLY_SYMBOLIC_REF,
             "symbolic_reference",
@@ -5720,7 +4667,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        let mut baseline: BTreeSet<&str> =
+        let baseline: BTreeSet<&str> =
             crate::internal::mutable_state_ownership::MUTABLE_STATE_OWNERSHIP
                 .iter()
                 .map(|s| s.table)
@@ -5730,16 +4677,15 @@ mod tests {
                         && !external_or_sqlite_ref_tables.contains(t)
                 })
                 .collect();
-        baseline.extend(memory_projection_5);
 
         assert_eq!(
             manifest_set, baseline,
-            "61-table manifest diverged from MUTABLE_STATE_OWNERSHIP + memory_* baseline"
+            "56-table manifest diverged from MUTABLE_STATE_OWNERSHIP baseline"
         );
 
         // 5. Under `storage-redb`, verify live on-disk redb initialization materializes
-        //    all 50 `GitStateStore` source tables + `MEMORY_BY_PATH` & `change_revision_by_commit`,
-        //    and that combined with `RedbGitStore` & `RedbConfigStore` covers all 61 source tables.
+        //    all 45 `GitStateStore` source tables + `change_revision_by_commit`,
+        //    and that combined with `RedbGitStore` & `RedbConfigStore` covers all 56 source tables.
         #[cfg(feature = "storage-redb")]
         {
             use ::redb::TableHandle;
@@ -5748,7 +4694,7 @@ mod tests {
             let cfg_redb = dir.path().join("cfg_repo.redb");
             let git_redb = dir.path().join("git.redb");
 
-            // Initialize ConfigStore (4 source tables) and GitStore (7) + GitStateStore (50).
+            // Initialize ConfigStore (4 source tables) and GitStore (7) + GitStateStore (45).
             let cfg_store = crate::storage::redb::RedbConfigStore::create(
                 &cfg_redb,
                 crate::internal::db::schema::DatabaseRole::Repository,
@@ -5789,8 +4735,8 @@ mod tests {
             let mut all_live_tables = cfg_tables;
             all_live_tables.extend(git_tables.iter().cloned());
 
-            // Every one of the 61 active source tables MUST be materialized across
-            // RedbConfigStore (4) + RedbGitStore (7) + RedbGitStateStore (50).
+            // Every one of the 56 active source tables MUST be materialized across
+            // RedbConfigStore (4) + RedbGitStore (7) + RedbGitStateStore (45).
             for expected in &manifest {
                 assert!(
                     all_live_tables.contains(*expected),
@@ -5812,7 +4758,6 @@ mod tests {
                 WORKSPACES_BY_REPO_STATE_INDEX_NAME,
                 OPERATIONS_BY_REPO_TIME_INDEX_NAME,
                 LAYER_PATHS_BY_LAYER_INDEX_NAME,
-                MEMORY_BY_PATH_INDEX_NAME,
             ]
             .into_iter()
             .collect();
@@ -5822,7 +4767,7 @@ mod tests {
                     "live redb repository stores missing expected internal/index table `{required_internal}`"
                 );
             }
-            // Strict bidirectional equality: live tables minus known internal/index tables == exact 61!
+            // Strict bidirectional equality: live tables minus known internal/index tables == exact 56!
             let live_source_tables: BTreeSet<&str> = all_live_tables
                 .iter()
                 .map(String::as_str)
@@ -5830,20 +4775,20 @@ mod tests {
                 .collect();
             assert_eq!(
                 live_source_tables, manifest_set,
-                "live redb repository source tables diverged from the 61-table manifest"
+                "live redb repository source tables diverged from the 56-table manifest"
             );
 
-            // Also run the full RB-05b AC1–AC5 suite on pure-redb!
+            // Also run the full RB-05b AC1, AC4 and AC5 suite on pure-redb!
             let redb_only_store: [Arc<dyn GitStateStore>; 1] = [Arc::new(state_store)];
             run_all_rb05b_ac_assertions(&redb_only_store).await;
         }
     }
 
-    /// `RB-05b` single-feature SQLite regression smoke test covering AC1–AC5
+    /// `RB-05b` single-feature SQLite regression smoke test covering AC1, AC4 and AC5
     /// and read-only tolerance of absent on-demand bridge publication tables.
     #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
-    async fn sqlite_ai_memory_bridge_tables_smoke() {
+    async fn sqlite_ai_bridge_tables_smoke() {
         let dir = tempdir().expect("create RB-05b sqlite smoke tempdir");
         let db_path = dir.path().join("libra.db");
         let sqlite_store = SqliteGitStateStore::create(&db_path)
@@ -5920,22 +4865,5 @@ mod tests {
                 phase: BridgePublicationPhase::Published,
             })
         );
-    }
-
-    #[test]
-    fn memory_recall_scan_budget_rejects_zero_and_over_max() {
-        for valid in [1usize, 5, MAX_MEMORY_RECALL_SCAN_CANDIDATES] {
-            validate_memory_recall_scan_budget(valid)
-                .unwrap_or_else(|err| panic!("budget {valid} must succeed, got: {err}"));
-        }
-        for invalid in [0usize, MAX_MEMORY_RECALL_SCAN_CANDIDATES + 1, usize::MAX] {
-            let err = validate_memory_recall_scan_budget(invalid)
-                .err()
-                .unwrap_or_else(|| panic!("budget {invalid} must fail closed"));
-            assert!(
-                err.to_string().contains("budget"),
-                "expected budget error for {invalid}, got: {err}"
-            );
-        }
     }
 }

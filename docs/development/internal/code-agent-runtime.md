@@ -2972,7 +2972,7 @@ GAIT（"Git for AI Turns"）是一个 Python 实现（`pip install gait-ai`）�
 | 与 git 的关系 | git 范式启发，自有 `.gait/` 格式（**非** git 磁盘格式） | **完整 git on-disk 格式兼容**（objects/index/pack）+ SQLite 事务元数据 |
 | 核心原子对象 | `Turn`（prompt+response，SHA-256）、`Commit`（DAG） | git blob/tree/commit + git-internal AI 对象族（Intent/Plan/Task/Run/PatchSet/...，见 [`docs/ai/object-model-reference.md`](../ai/object-model-reference.md)） |
 | 分支 / 合并 | **对话分支**；merge 拼接历史并去重带入 pinned memory（`--with-memory`，冲突算法未明确） | git 语义的分支/merge/rebase/cherry-pick（作用于代码）+ AI 历史孤儿分支 `libra/intent` |
-| 记忆模型 | **HEAD+ `/pin`** → 持久 System Prompt 注入 + memory reflog（revert 回卷）。简单、显式、上手低 | Memory 子系统（path/namespace/scope + trust/sensitivity/confidence 门禁、snapshot/event/projection、MemoryAnchor 注入，见 [`memory.md`](memory.md)）。更丰富但更重 |
+| 记忆模型 | **HEAD+ `/pin`** → 持久 System Prompt 注入 + memory reflog（revert 回卷）。简单、显式、上手低 | Memory 子系统（path/namespace/scope + trust/sensitivity/confidence 门禁、snapshot/event/projection、MemoryAnchor 注入，见 已归档的记忆提案）。更丰富但更重 |
 | agent 执行 / 工具 | **无**（纯对话/prompt 版本化） | 完整 AgentRuntime：tools / apply_patch / shell / sandbox / approval gate / orchestrator / sub-agent / goal |
 | 外部 agent 捕获 | 无（但有 Gemini-CLI MCP 扩展把 GAIT 当后端） | `libra agent` 捕获 Claude/Codex hook + transcript（见 [`tracing/agent.md`](../tracing/agent.md)） |
 | MCP | 核心无；扩展经 MCP 以 GAIT 为后端 | `libra mcp` server（历史拆分计划 `mcp.md` 已删除；现存的 `docs/development/integration/integration-scenarios/mcp.md` 只是 integration scenario，非事实源）+ 统一 provider 接口计划 |

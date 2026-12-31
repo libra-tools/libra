@@ -239,41 +239,21 @@ fn revision_import_materializes_unknown_history_and_is_idempotent() {
     ];
     let first = run_libra_command(&args, repo.path());
     assert_cli_success(&first, "import historical commits");
-    assert_eq!(parse_json_stdout(&first)["data"]["imported"], 2);
-    let rebuilt = run_libra_command(&["--json", "memory", "rebuild"], repo.path());
-    assert_cli_success(&rebuilt, "derive imported history");
-    assert_eq!(parse_json_stdout(&rebuilt)["data"]["projected"], 2);
-    let listing = run_libra_command(&["--json", "memory", "list"], repo.path());
-    assert_cli_success(&listing, "list imported history");
-    let json = parse_json_stdout(&listing);
-    for episode in json["data"]["episodes"].as_array().unwrap() {
-        let shown = run_libra_command(
-            &[
-                "--json",
-                "memory",
-                "show",
-                episode["episode_id"].as_str().unwrap(),
-            ],
-            repo.path(),
-        );
-        assert_cli_success(&shown, "show imported history");
-        let shown = parse_json_stdout(&shown);
-        assert_eq!(shown["data"]["outcome"], "unknown", "{shown}");
+    let first = parse_json_stdout(&first);
+    assert_eq!(first["data"]["imported"], 2);
+    let mappings = first["data"]["mappings"]
+        .as_array()
+        .expect("import mappings");
+    assert_eq!(mappings.len(), 2);
+    for mapping in mappings {
+        assert_eq!(mapping["historical_outcome"], "unknown");
     }
     let repeat = run_libra_command(&args, repo.path());
     assert_cli_success(&repeat, "repeat identical import");
     let repeat = parse_json_stdout(&repeat);
     assert_eq!(repeat["data"]["imported"], 0);
     assert_eq!(repeat["data"]["reused"], 2);
-    assert_eq!(
-        repeat["data"]["mappings"],
-        parse_json_stdout(&first)["data"]["mappings"]
-    );
-    // A no-op import must not invalidate the already-built generation.
-    assert_cli_success(
-        &run_libra_command(&["--json", "memory", "list"], repo.path()),
-        "read after idempotent import",
-    );
+    assert_eq!(repeat["data"]["mappings"], first["data"]["mappings"]);
     let (other, _) = history_import_fixture();
     let wrong_repo = run_libra_command(&args, other.path());
     assert_eq!(wrong_repo.status.code(), Some(128));
@@ -293,10 +273,11 @@ fn revision_import_materializes_unknown_history_and_is_idempotent() {
     );
     assert_eq!(omitted.status.code(), Some(128));
     assert!(String::from_utf8_lossy(&omitted.stderr).contains("omitted from this cutoff"));
-    assert_cli_success(
-        &run_libra_command(&["--json", "memory", "list"], repo.path()),
-        "a refused cutoff must preserve the previously admitted generation",
-    );
+    let retry = run_libra_command(&args, repo.path());
+    assert_cli_success(&retry, "retry after a refused cutoff");
+    let retry = parse_json_stdout(&retry);
+    assert_eq!(retry["data"]["imported"], 0);
+    assert_eq!(retry["data"]["mappings"], first["data"]["mappings"]);
     let mut hostile = manifest.clone();
     hostile["\u{1b}[2Jforged"] = serde_json::json!(true);
     let hostile_path = repo.path().join("hostile-history.json");

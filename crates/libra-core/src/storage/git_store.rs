@@ -2349,6 +2349,218 @@ pub trait GitStore: Send + Sync + fmt::Debug {
     async fn prune_revision_ordinals_except(&self, live_refs: &[String]) -> StorageResult<usize>;
 }
 
+/// A canonical namespace and its complete inner name. Display expansion is many-to-one.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct NamespaceKey {
+    namespace: String,
+    inner: String,
+}
+
+pub const NAME_OCCUPIED: &str = "Qualified reference name already occupied. Contact the repository owner to resolve the conflict.";
+
+impl NamespaceKey {
+    pub fn new(namespace: &str, inner: &str) -> StorageResult<Self> {
+        fn valid(s: &str) -> bool {
+            !s.is_empty()
+                && s != "@"
+                && !s.starts_with('.')
+                && !s.ends_with('.')
+                && !s.ends_with(".lock")
+                && !s.contains("..")
+                && !s.contains("@{")
+                && !s
+                    .bytes()
+                    .any(|b| b <= 32 || b == 127 || b"~^:?*[\\".contains(&b))
+        }
+        if !(inner == "HEAD" || inner.starts_with("refs/"))
+            || !namespace.split('/').chain(inner.split('/')).all(valid)
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "Invalid namespace key. Check the canonical scope and inner reference."
+                    .into(),
+            });
+        }
+        Ok(Self {
+            namespace: namespace.into(),
+            inner: inner.into(),
+        })
+    }
+
+    pub fn components(&self) -> (&str, &str) {
+        (&self.namespace, &self.inner)
+    }
+
+    pub fn qualified(&self) -> String {
+        let mut name = String::new();
+        for component in self.namespace.split('/') {
+            name.push_str("refs/namespaces/");
+            name.push_str(component);
+            name.push('/');
+        }
+        name.push_str(&self.inner);
+        name
+    }
+
+    /// Enumerate every legal indexed lookup, including shorter, non-greedy splits.
+    pub fn owners(mut name: &str) -> Vec<Self> {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        while let Some((part, rest)) = name
+            .strip_prefix("refs/namespaces/")
+            .and_then(|s| s.split_once('/'))
+        {
+            parts.push(part);
+            if let Ok(key) = Self::new(&parts.join("/"), rest) {
+                keys.push(key);
+            }
+            name = rest;
+        }
+        keys
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QualifiedSource {
+    Namespace(NamespaceKey, i64, String),
+    Generic(String, String),
+    SharedSymbolic(String, String),
+}
+
+#[cfg(all(test, feature = "test-bridge-hooks"))]
+fn proposed_owner(cmd: &UpdateRefBatchCommand) -> Option<bool> {
+    match cmd.op {
+        UpdateRefBatchOp::SymrefCreate { .. } | UpdateRefBatchOp::SymrefUpdate { .. } => Some(true),
+        UpdateRefBatchOp::Create { .. } | UpdateRefBatchOp::Update { .. } => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    pub(super) fn request(name: &str, symbolic: bool) -> UpdateRefBatchRequest {
+        UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            notes_sync: vec![],
+            reflog_meta: UpdateRefLogMeta {
+                committer_name: Some("Test".into()),
+                committer_email: Some("test@example.org".into()),
+                timestamp: 43,
+                action: "update-ref".into(),
+                message: "create".into(),
+            },
+            commands: vec![UpdateRefBatchCommand {
+                target: UpdateRefBatchTarget::Generic { name: name.into() },
+                op: if symbolic {
+                    UpdateRefBatchOp::SymrefCreate {
+                        new_target: "refs/heads/topic".into(),
+                    }
+                } else {
+                    UpdateRefBatchOp::Create {
+                        new_oid: "a".repeat(40),
+                    }
+                },
+                no_deref: true,
+            }],
+        }
+    }
+
+    #[cfg(any(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+    pub(super) fn tag_create() -> UpdateRefBatchCommand {
+        let mut cmd = request("refs/tags/rollback", false).commands.remove(0);
+        cmd.target = UpdateRefBatchTarget::Tag {
+            name: "rollback".into(),
+        };
+        cmd
+    }
+
+    #[cfg(any(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+    pub(super) async fn assert_occupied(
+        store: &dyn GitStore,
+        req: &UpdateRefBatchRequest,
+        index: usize,
+        atomic_index: Option<usize>,
+    ) {
+        let preflight = store
+            .validate_update_ref_batch(None, req.hash_kind, &req.commands)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&preflight,Some((Some(i),UpdateRefBatchRejection::Storage(message))) if *i==index && message.contains(NAME_OCCUPIED)),
+            "{preflight:?}"
+        );
+        let outcome = store.apply_update_ref_batch_atomic(req).await.unwrap();
+        assert!(
+            matches!(&outcome,UpdateRefBatchOutcome::Rejected{failed_index,rejection:UpdateRefBatchRejection::Storage(message)} if *failed_index==atomic_index && message.contains(NAME_OCCUPIED)),
+            "{outcome:?}"
+        );
+    }
+
+    #[cfg(feature = "test-bridge-hooks")]
+    pub(super) async fn alias_checks(
+        store: &dyn GitStore,
+        destination: &str,
+        atomic_index: Option<usize>,
+    ) {
+        for symbolic in [false, true] {
+            let alias = format!("refs/other/alias-{symbolic}");
+            let mut req = request(&alias, true);
+            req.commands[0].op = UpdateRefBatchOp::SymrefCreate {
+                new_target: destination.into(),
+            };
+            assert!(matches!(
+                store.apply_update_ref_batch_atomic(&req).await.unwrap(),
+                UpdateRefBatchOutcome::Applied(_)
+            ));
+            req.commands[0].op = if symbolic {
+                UpdateRefBatchOp::SymrefUpdate {
+                    new_target: "refs/heads/topic".into(),
+                    expected: None,
+                }
+            } else {
+                UpdateRefBatchOp::Update {
+                    new_oid: "b".repeat(40),
+                    expected: None,
+                }
+            };
+            req.commands[0].no_deref = false;
+            assert_occupied(store, &req, 0, atomic_index).await;
+            req.commands[0].no_deref = true;
+            assert_eq!(
+                store
+                    .validate_update_ref_batch(None, req.hash_kind, &req.commands)
+                    .await
+                    .unwrap(),
+                None
+            );
+            let result = store.apply_update_ref_batch_atomic(&req).await.unwrap();
+            assert!(
+                matches!(result, UpdateRefBatchOutcome::Applied(_)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqr325_every_split_is_distinct() {
+        let f: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/sqr325_namespace.json"
+        ))
+        .unwrap();
+        let keys = NamespaceKey::owners(f["full"].as_str().unwrap());
+        assert_eq!(keys.len(), 2);
+        for (k, row) in keys.iter().zip(f["keys"].as_array().unwrap()) {
+            assert_eq!(
+                k.components(),
+                (row[0].as_str().unwrap(), row[1].as_str().unwrap())
+            );
+            assert_eq!(k.qualified(), f["full"]);
+        }
+        assert!(NamespaceKey::owners("refs/heads/main").is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

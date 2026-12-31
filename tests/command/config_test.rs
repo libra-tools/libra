@@ -3227,7 +3227,7 @@ fn test_config_upgrade_mode_corrupt_file_is_strict_error() {
     );
     assert!(
         stderr.contains("upgrade.mode"),
-        "actionable rewrite hint present: {stderr}"
+        "diagnostic names upgrade.mode without prescribing a rewrite command: {stderr}"
     );
 
     // list --global inherits the strict failure (same source of truth).

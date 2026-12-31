@@ -923,3 +923,216 @@ fn up01_channel_rejected_vectors_carry_no_envelope_and_pin_reasons() {
         "expected exactly the three rejected channel vectors"
     );
 }
+
+// ───────────────────────── SQR-317 read-only guidance ────────────────────────
+//
+// The publish surface must not tell an operator to run anything: this phase
+// publishes preservation, source confirmation, and trusted support only.
+
+/// SQR-317 pre-registered read-only guidance table (shared with the command
+/// and compat guards).
+const SQR317_GUIDANCE_FIXTURE: &str = include_str!("fixtures/sqr317_guidance.json");
+/// The clause the unsupported-platform prompt uses to advertise the platforms
+/// a publish actually ships.
+const SQR317_PUBLISHED_CLAUSE: &str = "signed releases are published only for:";
+/// OS families that may appear in a platform identifier.
+const SQR317_PLATFORM_OS_FAMILIES: [&str; 12] = [
+    "linux",
+    "darwin",
+    "macos",
+    "windows",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "dragonfly",
+    "android",
+    "ios",
+    "illumos",
+    "solaris",
+];
+/// Architecture suffixes that may appear in a platform identifier.
+const SQR317_PLATFORM_ARCHES: [&str; 16] = [
+    "amd64", "arm64", "armv7", "armv6", "i386", "i686", "x86", "x86_64", "riscv64", "ppc64le",
+    "ppc64", "s390x", "mips", "mipsel", "wasm32", "wasm64",
+];
+
+fn sqr317_guidance() -> serde_json::Value {
+    serde_json::from_str(SQR317_GUIDANCE_FIXTURE).expect("sqr317 guidance fixture must parse")
+}
+
+fn sqr317_string_list(pointer: &str) -> Vec<String> {
+    sqr317_guidance()
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("sqr317 fixture must expose an array at {pointer}"))
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .unwrap_or_else(|| panic!("sqr317 fixture {pointer} must hold strings"))
+                .to_string()
+        })
+        .collect()
+}
+
+fn assert_sqr317_read_only(surface: &str, text: &str) {
+    for needle in sqr317_string_list(&format!("/surfaces/{surface}/must_include")) {
+        assert!(
+            text.contains(&needle),
+            "{surface} must include {needle:?}, got:\n{text}"
+        );
+    }
+    let lowered = text.to_ascii_lowercase();
+    for forbidden in sqr317_string_list("/forbidden_substrings") {
+        assert!(
+            !lowered.contains(&forbidden.to_ascii_lowercase()),
+            "{surface} must not publish the executable step {forbidden:?}, got:\n{text}"
+        );
+    }
+}
+
+/// Every platform identifier that appears ANYWHERE in the rendered guidance.
+///
+/// A token is treated as a platform identifier when it splits into a known OS
+/// family and a known architecture suffix, so ordinary hyphenated prose
+/// (`self-upgrade`, `read-only`) is never mistaken for a platform.
+fn sqr317_platform_identifiers(text: &str) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '.' | '(' | ')' | ':' | '"' | '\'')
+    }) {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some((os, arch)) = token.split_once('-') else {
+            continue;
+        };
+        if SQR317_PLATFORM_OS_FAMILIES.contains(&os) && SQR317_PLATFORM_ARCHES.contains(&arch) {
+            found.insert(token.to_string());
+        }
+    }
+    found
+}
+
+/// SQR-317: the unsupported-platform prompt must advertise EXACTLY the
+/// platforms a publish actually ships — no more, no fewer — and must stay
+/// read-only.
+///
+/// The guard reads the *rendered* guidance through the shared accessor, so it
+/// measures what an operator is actually shown instead of this repository's
+/// source representation of the constant.
+#[test]
+fn sqr317_unsupported_platform_prompt_matches_the_publish_matrix() {
+    // The publish contract mandates one artifact per release-matrix platform.
+    assert_eq!(Platform::RELEASE_MATRIX.len(), 4);
+
+    let rendered = libra::command::upgrade::unsupported_platform_guidance().join("\n");
+
+    let expected: std::collections::BTreeSet<String> = Platform::RELEASE_MATRIX
+        .iter()
+        .map(|platform| platform.as_str().to_string())
+        .collect();
+    assert_eq!(expected.len(), 4, "the release matrix must stay unique");
+
+    // 1. The advertised list itself is exactly the release matrix.
+    let clause_start = rendered.find(SQR317_PUBLISHED_CLAUSE).unwrap_or_else(|| {
+        panic!("the prompt must advertise {SQR317_PUBLISHED_CLAUSE:?}: {rendered}")
+    });
+    let clause = &rendered[clause_start + SQR317_PUBLISHED_CLAUSE.len()..];
+    let clause = clause
+        .split(';')
+        .next()
+        .expect("the advertised clause must be terminated");
+    let advertised: std::collections::BTreeSet<String> = clause
+        .split(',')
+        .map(|entry| entry.trim().to_string())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    assert_eq!(
+        advertised, expected,
+        "the advertised platform list must be exactly the release matrix: {rendered}"
+    );
+
+    // 2. No platform identifier may appear ANYWHERE else in the guidance
+    //    (an extra unlisted platform cannot be smuggled in through a second
+    //    clause or a hint).
+    assert_eq!(
+        sqr317_platform_identifiers(&rendered),
+        expected,
+        "the guidance must name exactly the published platforms and nothing else: {rendered}"
+    );
+
+    // 3. And the prompt must stay read-only.
+    let lowered = rendered.to_ascii_lowercase();
+    for forbidden in sqr317_string_list("/forbidden_substrings") {
+        assert!(
+            !lowered.contains(&forbidden.to_ascii_lowercase()),
+            "the unsupported-platform prompt must not publish {forbidden:?}: {rendered}"
+        );
+    }
+}
+
+/// SQR-317: the published `install_command` diagnostic detail keeps its key
+/// and carries read-only guidance, not a command line.
+#[test]
+fn sqr317_published_install_command_detail_is_read_only() {
+    let value = libra::utils::client_storage::INSTALL_NEWER_LIBRA_COMMAND;
+    assert_sqr317_read_only("config_schema_future_install_command", value);
+    assert!(
+        !value.contains('\n'),
+        "the detail must stay a single machine-readable string: {value}"
+    );
+}
+
+/// SQR-317: the shared read-only vocabulary and the two touched error-code
+/// descriptions publish no executable reinstall step.
+#[test]
+fn sqr317_published_guidance_vocabulary_is_read_only() {
+    let steps = sqr317_string_list("/read_only_steps");
+    assert_eq!(steps.len(), 3, "exactly three read-only actions");
+    for step in &steps {
+        assert!(
+            libra::utils::client_storage::READ_ONLY_STEPS
+                .iter()
+                .any(|published| published == step),
+            "the shipped read-only checklist must contain {step:?}"
+        );
+    }
+    assert_eq!(
+        libra::utils::client_storage::READ_ONLY_STEPS.len(),
+        steps.len(),
+        "the shipped read-only checklist must not grow an unapproved action"
+    );
+
+    for (code, surface) in [
+        (
+            libra::utils::error::StableErrorCode::UpgradeSettingsInvalid,
+            "upgrade_settings_invalid_description",
+        ),
+        (
+            libra::utils::error::StableErrorCode::ConfigSchemaFuture,
+            "config_schema_future_description",
+        ),
+    ] {
+        assert_sqr317_read_only(surface, code.description());
+    }
+}
+
+/// SQR-317: the static upgrade help publishes no direct reverse-migration
+/// command and no executable reinstall step, while the dynamic channel-switch
+/// warning stays owned by SQR-219.
+#[test]
+fn sqr317_published_static_help_is_read_only() {
+    let help = libra::command::upgrade::UPGRADE_EXAMPLES;
+    assert_sqr317_read_only("upgrade_static_help", help);
+    assert!(
+        !help.contains("libra-migrate --to sqlite"),
+        "static help must not publish a direct reverse-migration command: {help}"
+    );
+    assert!(
+        libra::command::upgrade::BETA_TO_STABLE_MIGRATION_WARNING
+            .contains("libra-migrate --to sqlite"),
+        "the dynamic channel-switch warning stays SQR-219's item"
+    );
+}

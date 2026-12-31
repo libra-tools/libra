@@ -1319,7 +1319,6 @@ mod mega2_traces_cli_test;
 mod mega2_traces_live_support;
 mod mega2_traces_live_test;
 mod mega2_tree_transport_test;
-mod memory_test;
 mod merge_base_test;
 mod merge_file_test;
 mod merge_test;

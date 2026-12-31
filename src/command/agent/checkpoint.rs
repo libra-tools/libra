@@ -1385,6 +1385,14 @@ pub(crate) async fn resolve_checkpoint_input_spec(
 /// raw access (grant or deny) appends one row to the append-only
 /// `agent_audit_log`.
 async fn export(args: super::CheckpointExportArgs, output: &OutputConfig) -> CliResult<()> {
+    if args.thinking && (args.raw || args.reasoning_artifact.is_some()) {
+        return Err(CliError::fatal(
+            "--thinking cannot be combined with --raw or --reasoning-artifact",
+        )
+        .with_hint(
+            "--thinking projects the capture-time redacted transcript; omit the other export modes",
+        ));
+    }
     let storage = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
     match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
@@ -1598,6 +1606,9 @@ async fn export_redb(
         .map_err(|e| CliError::fatal(format!("read max_transcript_read_bytes config: {e:#}")))?;
     let (bytes, truncated, redacted_at_capture) =
         load_checkpoint_transcript_bytes_with_layout(&row, cap)?;
+    if args.thinking {
+        return emit_pi_thinking_export(&row, &bytes, &args, output);
+    }
     let transcript_captured = !bytes.is_empty();
     let effective_mode = export_effective_mode(wants_raw, redacted_at_capture);
 
@@ -1789,6 +1800,9 @@ async fn export_sqlite(
         .map_err(|e| CliError::fatal(format!("read max_transcript_read_bytes config: {e:#}")))?;
     let (bytes, truncated, redacted_at_capture) =
         load_checkpoint_transcript_bytes_with_layout(&row, cap)?;
+    if args.thinking {
+        return emit_pi_thinking_export(&row, &bytes, &args, output);
+    }
     let transcript_captured = !bytes.is_empty();
     let effective_mode = export_effective_mode(wants_raw, redacted_at_capture);
 
@@ -2303,6 +2317,91 @@ fn write_private_export_file(path_str: &str, bytes: &[u8], force: bool) -> CliRe
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
+    }
+    Ok(())
+}
+
+/// `--thinking`: project the stored redacted Pi transcript into its thinking
+/// blocks (PI-33). The bytes are exactly what the default redacted export
+/// emits, so this projection needs no raw authorization and no audit row.
+fn emit_pi_thinking_export(
+    row: &CheckpointRow,
+    bytes: &[u8],
+    args: &super::CheckpointExportArgs,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    use crate::internal::ai::observed_agents::builtin::pi::{
+        pi_retained_thinking_blocks_json, pi_worker_frame_authorized,
+    };
+
+    let metadata =
+        load_checkpoint_metadata_blob(&row.checkpoint_id, &row.tree_oid, &row.metadata_blob_oid)?;
+    let document = crate::internal::ai::observed_agents::parse_canon_value(metadata.as_bytes())
+        .map_err(|_| checkpoint_show_store_inconsistent())?;
+    let agent_kind = document.get("agent_kind").and_then(|value| value.as_str());
+    if agent_kind != Some("pi") {
+        return Err(CliError::fatal(format!(
+            "--thinking is only supported for Pi checkpoints (this checkpoint is {})",
+            agent_kind.unwrap_or("unknown")
+        ))
+        .with_hint("choose a pi__ checkpoint from `libra agent checkpoint list`, or export the transcript without --thinking"));
+    }
+
+    let blocks = if bytes.is_empty() {
+        serde_json::Value::Array(Vec::new())
+    } else {
+        let frame = pi_worker_frame_authorized(bytes, None).map_err(|error| {
+            CliError::fatal(format!(
+                "project Pi thinking from the stored transcript: {error}"
+            ))
+        })?;
+        pi_retained_thinking_blocks_json(&frame.thinking).map_err(|error| {
+            CliError::fatal(format!("encode the projected Pi thinking blocks: {error}"))
+        })?
+    };
+    let count = blocks.as_array().map_or(0, Vec::len);
+
+    let mut jsonl = String::new();
+    for block in blocks.as_array().into_iter().flatten() {
+        let line = serde_json::to_string(block)
+            .map_err(|error| CliError::fatal(format!("encode one Pi thinking block: {error}")))?;
+        jsonl.push_str(&line);
+        jsonl.push('\n');
+    }
+
+    let destination = args.output_path.as_deref();
+    if let Some(path) = destination {
+        write_private_export_file(path, jsonl.as_bytes(), args.force)?;
+    } else if !output.is_json() {
+        use std::io::Write;
+        std::io::stdout().write_all(jsonl.as_bytes()).map_err(|e| {
+            CliError::fatal(format!("failed to write thinking export to stdout: {e}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+
+    if output.is_json() {
+        emit_json_data(
+            "agent_pi_thinking_export",
+            &serde_json::json!({
+                "checkpoint_id": row.checkpoint_id,
+                "agent_kind": "pi",
+                "thinking_blocks": count,
+                "output_path": destination,
+                "blocks": blocks,
+            }),
+            output,
+        )?;
+    } else if !output.quiet
+        && let Some(path) = destination
+    {
+        println!("Exported {count} Pi thinking block(s) to {path}");
+    }
+    if bytes.is_empty() {
+        emit_post_envelope_warning(format!(
+            "checkpoint {} has no captured transcript (metadata-only capture), so no Pi thinking is available",
+            row.checkpoint_id
+        ));
     }
     Ok(())
 }
@@ -3753,6 +3852,7 @@ mod tests {
             raw: false,
             justification: Some("operator recovery".into()),
             reasoning_artifact: Some("a".repeat(64)),
+            thinking: false,
             output_path: Some(destination.to_str().unwrap().to_owned()),
             force: false,
         };

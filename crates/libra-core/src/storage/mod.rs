@@ -18,6 +18,7 @@ const _: () = assert!(
 compile_error!("redb-default requires storage-redb");
 
 pub mod backend;
+pub mod capture_origin;
 pub mod capture_store;
 #[cfg(any(feature = "storage-redb", feature = "storage-queue"))]
 pub mod codec;
@@ -125,16 +126,10 @@ pub use git_state_store::{
     BisectStateRecord, BridgeIndexPublicationRecord, CONFIG_STORE_REPO_SOURCE_TABLES,
     ChangeIdentityRecord, ChangePredecessorRecord, ChangeRevisionRecord,
     GIT_STORE_CORE_SOURCE_TABLES, GitStateStore, INITIAL_WORKTREE_REGISTRY_CAPABILITIES,
-    LayerPathRecord, LayerRecord, MAX_MEMORY_RECALL_LIMIT, MAX_MEMORY_RECALL_PATH_BYTES,
-    MAX_MEMORY_RECALL_PATH_DEPTH, MAX_MEMORY_RECALL_SCAN_CANDIDATES, MEMORY_BY_PATH_INDEX_NAME,
-    MemoryEpisodeBundle, MemoryEpisodeEvidenceRecord, MemoryEpisodePathRecord, MemoryEpisodeRecord,
-    MemoryEpisodeSearchDocRecord, MemoryEvidenceKind, MemoryLinkConfidence, MemoryOutcome,
-    MemoryPathChangeKind, MemoryPathRecallMatch, MemoryProjectionReplaceScope,
-    MemoryProjectionStateRecord, MemoryResolutionStatus, MemorySourceKind,
-    OP_HEAD_GENERATION_SENTINEL, OperationHeadCasOutcome, OperationHeadConvergeOutcome,
-    OperationHeadsSnapshot, OperationJournalRecord, OperationRecord, OperationScopeKind,
-    OperationScopeProvenance, RB05_WORKFLOW_STATE_SOURCE_TABLES,
-    RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES, REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT,
+    LayerPathRecord, LayerRecord, OP_HEAD_GENERATION_SENTINEL, OperationHeadCasOutcome,
+    OperationHeadConvergeOutcome, OperationHeadsSnapshot, OperationJournalRecord, OperationRecord,
+    OperationScopeKind, OperationScopeProvenance, RB05_WORKFLOW_STATE_SOURCE_TABLES,
+    RB05B_AI_BRIDGE_SOURCE_TABLES, REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT,
     RETIRED_REPOSITORY_SOURCE_TABLES, RebaseStateRecord, SequenceStateRecord, SourceCallLogRecord,
     SparseViewSnapshot, WorkingDirtyEntryRecord, WorkingDirtyMetaRecord,
     WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome, WorkspaceRecordKind,

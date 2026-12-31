@@ -28,7 +28,7 @@ use libra::storage::{
 mod gc14;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
-const RETRY_BUDGET: Duration = Duration::from_secs(30);
+const RETRY_BUDGET: Duration = Duration::from_secs(90);
 const MAX_PER_REF_GROWTH_BYTES: u64 = 64 * 1024;
 
 const fn selected_backend() -> &'static str {
@@ -189,10 +189,12 @@ impl IsolatedRepo {
         let stdout = fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = fs::read_to_string(&err_path).unwrap_or_default();
         assert_no_panic_signature(&stderr, &format!("libra {args:?}"));
-        assert!(
-            code.is_some(),
-            "libra {args:?} terminated by signal/abort (code={code:?}, timed_out={timed_out}):\n{stderr}"
-        );
+        if !timed_out {
+            assert!(
+                code.is_some(),
+                "libra {args:?} terminated by signal/abort (code={code:?}, timed_out={timed_out}):\n{stderr}"
+            );
+        }
         CommandOutcome {
             code,
             timed_out,

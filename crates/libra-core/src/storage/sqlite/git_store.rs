@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS agent_bridge_publication ( \
 #[derive(Clone)]
 pub struct SqliteGitStore {
     conn: DatabaseConnection,
+    #[cfg(all(test, feature = "test-bridge-hooks"))]
+    isolated: bool,
     read_only: bool,
 }
 
@@ -193,6 +195,8 @@ impl SqliteGitStore {
         }
         Ok(Self {
             conn,
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            isolated: false,
             read_only: false,
         })
     }
@@ -211,6 +215,8 @@ impl SqliteGitStore {
         ensure_bridge_publication_table(&conn).await?;
         Ok(Self {
             conn,
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            isolated: false,
             read_only: false,
         })
     }
@@ -246,13 +252,20 @@ impl SqliteGitStore {
         })?;
         Ok(Self {
             conn,
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            isolated: false,
             read_only: true,
         })
     }
 
     /// Wrap an already-opened repository [`DatabaseConnection`].
     pub fn from_connection(conn: DatabaseConnection, read_only: bool) -> Self {
-        Self { conn, read_only }
+        Self {
+            conn,
+            read_only,
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            isolated: false,
+        }
     }
 
     fn ensure_writable(&self) -> StorageResult<()> {
@@ -2463,6 +2476,16 @@ impl GitStore for SqliteGitStore {
                         cmd.target.clone()
                     };
                 let eff_name = effective_target.full_ref_name();
+                #[cfg(all(test, feature = "test-bridge-hooks"))]
+                if self.isolated
+                    && let Some(symbolic) = super::proposed_owner(cmd)
+                    && let Err(e) = check_owner(&self.conn, &eff_name, symbolic).await
+                {
+                    return Ok(Some((
+                        Some(idx),
+                        UpdateRefBatchRejection::Storage(e.to_string()),
+                    )));
+                }
                 let state = match sqlite_read_ref_state(
                     &self.conn,
                     &effective_target,
@@ -2548,6 +2571,17 @@ impl GitStore for SqliteGitStore {
                 }
             };
 
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            if self.isolated
+                && let Some(symbolic) = super::proposed_owner(cmd)
+                && let Err(e) =
+                    check_owner(&self.conn, &effective_target.full_ref_name(), symbolic).await
+            {
+                return Ok(Some((
+                    Some(idx),
+                    UpdateRefBatchRejection::Storage(e.to_string()),
+                )));
+            }
             if !is_verify
                 && let UpdateRefBatchTarget::LocalBranch { name } = &effective_target
                 && let Err(rej) = sqlite_check_local_branch_guards(
@@ -3073,6 +3107,16 @@ impl GitStore for SqliteGitStore {
                                 }
                             }
                             _ => {
+                                #[cfg(all(test, feature = "test-bridge-hooks"))]
+                                if self.isolated
+                                    && let Err(e) = check_owner(&txn, &eff_name, true).await
+                                {
+                                    drop(txn);
+                                    return Ok(UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection: UpdateRefBatchRejection::Storage(e.to_string()),
+                                    });
+                                }
                                 // Atomically clear any exact-name direct ref before inserting
                                 // into `symbolic_reference` so SY-14 triggers permit replacement.
                                 if matches!(state, BatchRefState::Direct(_)) {
@@ -3474,6 +3518,16 @@ impl GitStore for SqliteGitStore {
                         });
                     }
                     if let Some(new_oid) = new_value {
+                        #[cfg(all(test, feature = "test-bridge-hooks"))]
+                        if self.isolated
+                            && let Err(e) = check_owner(&txn, name, false).await
+                        {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(e.to_string()),
+                            });
+                        }
                         if let Err(err) =
                             sqlite_upsert_generic_ref_in_conn(&txn, name, new_oid).await
                         {
@@ -6673,4 +6727,364 @@ async fn upsert_revision_ordinal_meta_in_conn<C: ConnectionTrait>(
         )
     })?;
     Ok(())
+}
+
+/// Test harness capability only. There is no repository or environment switch for production.
+#[doc(hidden)]
+pub const NAMESPACE_TEST_HOOKS: bool = cfg!(feature = "test-bridge-hooks");
+
+fn namespace_predicate(name: &str, values: &mut Vec<Value>) -> String {
+    let mut sql = String::from("0");
+    for key in super::NamespaceKey::owners(name) {
+        let (scope, inner) = key.components();
+        sql.push_str(
+            " OR EXISTS(SELECT 1 FROM main.namespace_reference WHERE namespace=? AND refname=?)",
+        );
+        values.extend([Value::from(scope), Value::from(inner)]);
+    }
+    sql
+}
+
+/// Conditional write for the verified current SQLite layout. A rejected first INSERT
+/// must abort the statement, since INSERT SELECT with zero rows can seed sqlite_sequence.
+#[doc(hidden)]
+pub fn namespace_insert_statement(key: &super::NamespaceKey, oid: &str, upsert: bool) -> Statement {
+    let (scope, inner) = key.components();
+    let name = key.qualified();
+    let mut values: Vec<Value> = vec![
+        scope.into(),
+        inner.into(),
+        scope.into(),
+        inner.into(),
+        name.clone().into(),
+        name.clone().into(),
+    ];
+    let owners = namespace_predicate(&name, &mut values);
+    values.push(oid.into());
+    let suffix = if upsert {
+        " ON CONFLICT(namespace,refname) DO UPDATE SET target_oid=excluded.target_oid"
+    } else {
+        ""
+    };
+    Statement::from_sql_and_values(sea_orm::DbBackend::Sqlite,format!(
+        "INSERT INTO main.namespace_reference(namespace,refname,target_oid)
+         SELECT ?,?,CASE WHEN EXISTS(SELECT 1 FROM main.namespace_reference WHERE namespace=? AND refname=?)
+         OR NOT (EXISTS(SELECT 1 FROM main.generic_reference WHERE name=?)
+         OR EXISTS(SELECT 1 FROM main.symbolic_reference WHERE name=? AND worktree_id IS NULL)
+         OR {owners}) THEN ? ELSE NULL END WHERE 1{suffix}"),values)
+}
+
+#[cfg(all(test, feature = "test-bridge-hooks"))]
+async fn check_owner<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    symbolic: bool,
+) -> StorageResult<()> {
+    if !name.starts_with("refs/namespaces/") {
+        return Ok(());
+    }
+    let mut values = vec![Value::from(name)];
+    let same = if symbolic {
+        "main.symbolic_reference WHERE name=? AND worktree_id IS NULL"
+    } else {
+        "main.generic_reference WHERE name=?"
+    };
+    let owners = namespace_predicate(name, &mut values);
+    let stmt = Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        format!("SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM {same}) AND ({owners})"),
+        values,
+    );
+    if conn
+        .query_one_raw(stmt)
+        .await
+        .map_err(|e| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "verify qualified name ownership",
+                e,
+            )
+        })?
+        .is_some()
+    {
+        return Err(StorageBackendError::BackendInternal {
+            detail: super::NAME_OCCUPIED.into(),
+        });
+    }
+    Ok(())
+}
+
+/// UNION ALL preserves every participant, including dangling shared symbols.
+#[doc(hidden)]
+pub async fn qualified_inventory<C: ConnectionTrait>(
+    conn: &C,
+) -> StorageResult<Vec<super::QualifiedSource>> {
+    use super::QualifiedSource;
+    let stmt=Statement::from_string(conn.get_database_backend(),
+    "SELECT 0, namespace,refname,id,target_oid FROM main.namespace_reference
+     UNION ALL SELECT 1,'',name,0,target_oid FROM main.generic_reference
+     UNION ALL SELECT 2,'',name,0,target FROM main.symbolic_reference WHERE worktree_id IS NULL AND substr(name,1,5)='refs/'");
+    let map = |e| map_sqlite_db_err(DatabaseRole::Repository, "read qualified name inventory", e);
+    conn.query_all_raw(stmt)
+        .await
+        .map_err(map)?
+        .into_iter()
+        .map(|r| {
+            let name: String = r.try_get_by_index(2).map_err(map)?;
+            let target: String = r.try_get_by_index(4).map_err(map)?;
+            Ok(match r.try_get_by_index::<i64>(0).map_err(map)? {
+                0 => QualifiedSource::Namespace(
+                    super::NamespaceKey::new(
+                        &r.try_get_by_index::<String>(1).map_err(map)?,
+                        &name,
+                    )?,
+                    r.try_get_by_index(3).map_err(map)?,
+                    target,
+                ),
+                1 => QualifiedSource::Generic(name, target),
+                _ => QualifiedSource::SharedSymbolic(name, target),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    use crate::storage::git_store::{NamespaceKey, QualifiedSource, namespace_tests::request};
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    use crate::storage::git_store::namespace_tests::{assert_occupied, tag_create};
+
+    async fn raw_state(
+        conn: &DatabaseConnection,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        async fn strings(conn: &DatabaseConnection, sql: String) -> Vec<String> {
+            conn.query_all_raw(Statement::from_string(sea_orm::DbBackend::Sqlite, sql))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.try_get_by_index(0).unwrap())
+                .collect()
+        }
+        let mut out = std::collections::BTreeMap::new();
+        // Include sqlite_sequence and retain types, nulls, blobs and duplicate rows.
+        for name in strings(
+            conn,
+            "SELECT name FROM main.sqlite_schema WHERE type='table'".into(),
+        )
+        .await
+        {
+            let literal = name.replace('\'', "''");
+            let table = name.replace('"', r#""""#);
+            let columns = strings(
+                conn,
+                format!(r#"SELECT name FROM pragma_table_info('{literal}')"#),
+            )
+            .await;
+            let fields = columns
+                .iter()
+                .map(|c| {
+                    let c = c.replace('"', r#""""#);
+                    format!(r#"typeof("{c}")||':'||hex("{c}")"#)
+                })
+                .collect::<Vec<_>>()
+                .join("||','||");
+            let rows = strings(
+                conn,
+                format!(r#"SELECT {fields} FROM main."{table}" ORDER BY 1"#),
+            )
+            .await;
+            out.insert(name, rows);
+        }
+        out
+    }
+
+    #[cfg(feature = "test-bridge-hooks")]
+    #[tokio::test]
+    async fn sqr325_sqlite_effective_target() {
+        if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteGitStore::create(dir.path().join("repo.db"))
+            .await
+            .unwrap();
+        store.isolated = true;
+        let key = NamespaceKey::new("a", "refs/heads/main").unwrap();
+        store
+            .conn
+            .execute_raw(namespace_insert_statement(&key, A, true))
+            .await
+            .unwrap();
+        crate::storage::git_store::namespace_tests::alias_checks(&store, &key.qualified(), Some(0))
+            .await;
+        store.conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqr325_sqlite_original_and_candidate_orders() {
+        let key = NamespaceKey::new("a", "refs/heads/main").unwrap();
+        let name = key.qualified();
+        let controlled = NAMESPACE_TEST_HOOKS && std::env::var("LIBRA_TEST").as_deref() == Ok("1");
+        for symbolic in [true, false] {
+            for first_ns in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("libra.db");
+                let store = SqliteGitStore::create(&path).await.unwrap();
+                #[cfg(feature = "test-bridge-hooks")]
+                let store = SqliteGitStore {
+                    isolated: controlled,
+                    ..store
+                };
+                let mut req = request(&name, symbolic);
+                if first_ns {
+                    store
+                        .conn
+                        .execute_raw(namespace_insert_statement(&key, A, true))
+                        .await
+                        .unwrap();
+                }
+                if first_ns && controlled {
+                    req.commands.insert(0, tag_create());
+                    let before = raw_state(&store.conn).await;
+                    assert_occupied(&store, &req, 1, Some(1)).await;
+                    store.conn.close().await.unwrap();
+                    let reopened = SqliteGitStore::open(&path).await.unwrap();
+                    assert_eq!(raw_state(&reopened.conn).await, before);
+                    assert_eq!(
+                        qualified_inventory(&reopened.conn).await.unwrap(),
+                        vec![QualifiedSource::Namespace(key.clone(), 1, A.into())]
+                    );
+                    req.commands.truncate(1);
+                    assert!(matches!(
+                        reopened.apply_update_ref_batch_atomic(&req).await.unwrap(),
+                        UpdateRefBatchOutcome::Applied(_)
+                    ));
+                    assert_eq!(reopened.list_all_reflogs().await.unwrap().len(), 1);
+                    reopened.conn.close().await.unwrap();
+                    continue;
+                }
+                let outcome = store.apply_update_ref_batch_atomic(&req).await.unwrap();
+                assert!(
+                    matches!(outcome, UpdateRefBatchOutcome::Applied(_)),
+                    "{outcome:?}"
+                );
+                if !first_ns && controlled {
+                    assert!(
+                        store
+                            .conn
+                            .execute_raw(namespace_insert_statement(&key, A, true))
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        store
+                            .conn
+                            .query_one_raw(Statement::from_string(
+                                sea_orm::DbBackend::Sqlite,
+                                "SELECT seq FROM sqlite_sequence WHERE name='namespace_reference'"
+                            ))
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                drop(store);
+                let store = SqliteGitStore::open(&path).await.unwrap();
+                let mut expected = vec![];
+                if first_ns {
+                    expected.push(QualifiedSource::Namespace(key.clone(), 1, A.into()));
+                }
+                if !first_ns || !controlled {
+                    expected.push(if symbolic {
+                        QualifiedSource::SharedSymbolic(name.clone(), "refs/heads/topic".into())
+                    } else {
+                        QualifiedSource::Generic(name.clone(), A.into())
+                    });
+                }
+                assert_eq!(qualified_inventory(&store.conn).await.unwrap(), expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-bridge-hooks")]
+    #[tokio::test]
+    async fn sqr325_sqlite_contenders() {
+        if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
+            return;
+        }
+        for sym in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("libra.db");
+            let mut store = SqliteGitStore::create(&path).await.unwrap();
+            store.isolated = true;
+            let second = SqliteGitStore::open(&path).await.unwrap();
+            let key = NamespaceKey::new("a/b", "refs/heads/main").unwrap();
+            let name = key.qualified();
+            let req = request(&name, sym);
+            let gate = tokio::sync::Barrier::new(2);
+            let (ns, batch) = tokio::join!(
+                async {
+                    gate.wait().await;
+                    second
+                        .conn
+                        .execute_raw(namespace_insert_statement(&key, A, true))
+                        .await
+                },
+                async {
+                    gate.wait().await;
+                    store.apply_update_ref_batch_atomic(&req).await.unwrap()
+                }
+            );
+            assert_ne!(
+                ns.is_ok(),
+                matches!(batch, UpdateRefBatchOutcome::Applied(_))
+            );
+            drop(second);
+            drop(store);
+            let s = SqliteGitStore::open(&path).await.unwrap();
+            let want = if let Err(e) = ns {
+                assert!(
+                    e.to_string()
+                        .contains("NOT NULL constraint failed: namespace_reference.target_oid"),
+                    "{e}"
+                );
+                if sym {
+                    QualifiedSource::SharedSymbolic(name, "refs/heads/topic".into())
+                } else {
+                    QualifiedSource::Generic(name, A.into())
+                }
+            } else {
+                QualifiedSource::Namespace(key, 1, A.into())
+            };
+            assert_eq!(qualified_inventory(&s.conn).await.unwrap(), vec![want]);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr07_ref_gen_sqlite_rejects_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteGitStore::create(dir.path().join("libra.db"))
+            .await
+            .unwrap();
+        let key = RefKey::LocalBranch {
+            name: "main".into(),
+        };
+        let result = s
+            .update_ref_cas_with_reflog_ops(
+                &key,
+                None,
+                Some(0),
+                Some(&RefTarget::Direct(A.into())),
+                None,
+                &[],
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(StorageBackendError::UnsupportedBackend { .. })
+        ));
+        assert!(s.get_ref(&key).await.unwrap().is_none());
+    }
 }

@@ -1,0 +1,9 @@
+[
+  {"source":"absent","version":"1","seq":null,"encoded":null,"next":"1"},
+  {"source":"empty","version":"1","seq":null,"encoded":null,"next":"1"},
+  {"source":"zero","version":"2","seq":"0","encoded":"1","next":"1"},
+  {"source":"deleted","version":"2","seq":"22","encoded":"23","next":"23"},
+  {"source":"retained","version":"2","seq":"22","encoded":"23","id":"7","next":"23"},
+  {"source":"advanced","version":"2","seq":"23","encoded":"24","next":"24"},
+  {"source":"exhausted","version":"2","seq":"9223372036854775807","encoded":"9223372036854775808","next":null}
+]

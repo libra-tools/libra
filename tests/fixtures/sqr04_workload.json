@@ -37,8 +37,7 @@
     "log",
     "for-each-ref",
     "update-ref",
-    "queue_reopen",
-    "frozen_memory_query"
+    "queue_reopen"
   ],
   "p1": {
     "p95_ratio_max": 1.2,
@@ -56,16 +55,5 @@
     "throughput_ratio_min": 0.9,
     "lost": 0,
     "duplicates": 0
-  },
-  "frozen_memory_query": {
-    "term": "sqrrareterm",
-    "limit": 1,
-    "candidates": 1,
-    "pages": 1,
-    "sqlite": {
-      "hits": 1,
-      "title": "sqrrareterm"
-    },
-    "redb": "LBR-MEMORY-004"
   }
 }

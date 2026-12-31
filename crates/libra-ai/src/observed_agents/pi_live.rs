@@ -375,7 +375,7 @@ fn select_pi_session_source(control: &PiSourceControl, cap: u64) -> SourceSelect
         #[cfg(any(test, debug_assertions))]
         pi_live_counters::opened();
         test_stall("header");
-        let header = match read_strictly_bounded(&mut file, control.max_header_bytes) {
+        let header = match read_session_header_bounded(&mut file, control.max_header_bytes) {
             StrictBoundedRead::Complete(bytes) => bytes,
             StrictBoundedRead::Oversize { .. } => return failure(PI_SOURCE_OVERSIZE),
             StrictBoundedRead::Failed { .. } => return failure(PI_SOURCE_READ_ERROR),
@@ -474,6 +474,72 @@ fn header_matches(bytes: &[u8], session_id: &str, cwd: &str) -> bool {
     value.get("type").and_then(serde_json::Value::as_str) == Some("session")
         && value.get("id").and_then(serde_json::Value::as_str) == Some(session_id)
         && pi_cwds_match(recorded_cwd, cwd)
+}
+
+/// Read the session header, stopping after the first non-empty line.
+///
+/// [`read_strictly_bounded`] reads a reader to EOF, so using it for the header
+/// probe required the *whole session file* to fit `max_header_bytes`: every
+/// real transcript is larger than its header line, so it was rejected as
+/// oversize before the body was ever read and the checkpoint degraded to
+/// metadata-only. [`header_matches`] inspects the first non-empty line, so
+/// bound exactly those bytes instead and leave the total-size cap to the body
+/// read below. The file is rewound to the start before the body read, so
+/// stopping early here cannot truncate the captured transcript.
+#[cfg(any(unix, windows))]
+fn read_session_header_bounded<R: std::io::Read>(reader: &mut R, cap: u64) -> StrictBoundedRead {
+    let Ok(capacity) = usize::try_from(cap) else {
+        return StrictBoundedRead::Failed {
+            bytes_read: 0,
+            error: std::io::Error::other("bounded header cap exceeds address space"),
+        };
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        if bytes.len() >= capacity {
+            // No newline within the cap: the header line itself is oversize.
+            return StrictBoundedRead::Oversize {
+                observed_bytes: cap.saturating_add(1),
+            };
+        }
+        let read_len = (capacity - bytes.len()).min(chunk.len());
+        match reader.read(&mut chunk[..read_len]) {
+            Ok(0) => return StrictBoundedRead::Complete(bytes),
+            Ok(read) => {
+                // `read_len` is capped by the remaining budget, so the whole
+                // chunk fits. Consume it line by line: bytes after a newline
+                // belong to the next line and must not be dropped.
+                let consumed = &chunk[..read];
+                let mut offset = 0;
+                while offset < consumed.len() {
+                    let slice = &consumed[offset..];
+                    match slice.iter().position(|byte| *byte == b'\n') {
+                        Some(newline) => {
+                            bytes.extend_from_slice(&slice[..=newline]);
+                            offset += newline + 1;
+                            // `header_matches` skips leading blank lines, so
+                            // stop only after a line that carries content.
+                            if bytes.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                                return StrictBoundedRead::Complete(bytes);
+                            }
+                        }
+                        None => {
+                            bytes.extend_from_slice(slice);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return StrictBoundedRead::Failed {
+                    bytes_read: bytes.len() as u64,
+                    error,
+                };
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -698,6 +764,185 @@ mod tests {
             std::env::set_var("PI_CODING_AGENT_DIR", "/tmp/../escape/pi-agent");
         }
         assert_eq!(default_pi_session_directory(cwd), Some(default_dir));
+    }
+
+    #[test]
+    fn session_header_reader_bounds_the_line_not_the_file() {
+        // A short header followed by a large body yields only the header line.
+        let mut payload = b"{\"type\":\"session\"}\n".to_vec();
+        payload.extend_from_slice("x".repeat(200_000).as_bytes());
+        let mut cursor = std::io::Cursor::new(payload);
+        match read_session_header_bounded(&mut cursor, 64 * 1024) {
+            StrictBoundedRead::Complete(bytes) => assert_eq!(bytes, b"{\"type\":\"session\"}\n"),
+            _ => panic!("a short header in a large session file must be readable"),
+        }
+
+        // A header line of exactly cap bytes, newline included, still fits.
+        let exact = format!("{}\n", "h".repeat(15));
+        let mut cursor = std::io::Cursor::new(exact.clone().into_bytes());
+        match read_session_header_bounded(&mut cursor, 16) {
+            StrictBoundedRead::Complete(bytes) => assert_eq!(bytes, exact.as_bytes()),
+            _ => panic!("a header line of exactly cap bytes must be accepted"),
+        }
+
+        // One more byte without a newline is an oversize header line.
+        let mut cursor = std::io::Cursor::new(vec![b'h'; 17]);
+        assert!(matches!(
+            read_session_header_bounded(&mut cursor, 16),
+            StrictBoundedRead::Oversize { .. }
+        ));
+
+        // A single line without a trailing newline ends at EOF.
+        let mut cursor = std::io::Cursor::new(b"{\"type\":\"session\"}".to_vec());
+        match read_session_header_bounded(&mut cursor, 64 * 1024) {
+            StrictBoundedRead::Complete(bytes) => assert_eq!(bytes, b"{\"type\":\"session\"}"),
+            _ => panic!("an unterminated final header line ends at EOF"),
+        }
+
+        // Leading blank lines are part of the returned prefix, matching the
+        // first-non-empty-line rule `header_matches` applies.
+        let mut cursor = std::io::Cursor::new(b"\n  \n{\"type\":\"session\"}\nrest".to_vec());
+        match read_session_header_bounded(&mut cursor, 64 * 1024) {
+            StrictBoundedRead::Complete(bytes) => {
+                assert_eq!(bytes, b"\n  \n{\"type\":\"session\"}\n")
+            }
+            _ => panic!("leading blank lines must not hide the session header"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pi_session_source_reads_body_beyond_header_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = PiEnvGuard::clear(home.path());
+        let session_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_SESSION_DIR", session_dir.path()) };
+        let cwd = Path::new("/tmp/repo-pi");
+        let sid = "019d0000-0000-7000-8000-000000000003";
+
+        // Both candidates share the session-id suffix and exceed the header
+        // cap. The one recorded for another cwd is skipped by the header
+        // check, not failed as oversize, so selection still finds exactly one.
+        let mut other = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/other-repo\"}}\n"
+        )
+        .into_bytes();
+        other.extend_from_slice("y".repeat(150_000).as_bytes());
+        std::fs::write(
+            session_dir
+                .path()
+                .join(format!("2025-01-01T00-00-00Z_{sid}.jsonl")),
+            &other,
+        )
+        .unwrap();
+
+        let header = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/repo-pi\"}}\n"
+        );
+        let thinking = format!(
+            "{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{}\",\"thinkingSignature\":\"reasoning_content\"}}]}}}}\n",
+            "t".repeat(150_000)
+        );
+        let payload = format!("{header}{thinking}");
+        assert!(payload.len() > 64 * 1024);
+        std::fs::write(
+            session_dir
+                .path()
+                .join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+            &payload,
+        )
+        .unwrap();
+
+        let ctrl = pi_source_control_for_test(
+            session_dir.path(),
+            sid,
+            cwd,
+            PiDiscoveryLimits::default(),
+            5_000,
+        );
+        let (status, bytes) = select_pi_session_source_for_test(&ctrl, 4 * 1024 * 1024);
+        assert_eq!(status, pi_source_status::COMPLETE);
+        assert_eq!(bytes, payload.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pi_session_source_rejects_body_beyond_total_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = PiEnvGuard::clear(home.path());
+        let session_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_SESSION_DIR", session_dir.path()) };
+        let cwd = Path::new("/tmp/repo-pi");
+        let sid = "019d0000-0000-7000-8000-000000000005";
+
+        let header = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/repo-pi\"}}\n"
+        );
+        let thinking = format!(
+            "{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{}\",\"thinkingSignature\":\"reasoning_content\"}}]}}}}\n",
+            "t".repeat(17 * 1024 * 1024)
+        );
+        let payload = format!("{header}{thinking}");
+        assert!(payload.len() > 16 * 1024 * 1024);
+        std::fs::write(
+            session_dir
+                .path()
+                .join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+            &payload,
+        )
+        .unwrap();
+
+        let ctrl = pi_source_control_for_test(
+            session_dir.path(),
+            sid,
+            cwd,
+            PiDiscoveryLimits::default(),
+            30_000,
+        );
+        // The header line is short enough to read, but the body exceeds the
+        // 16 MiB total cap, so the source is refused as oversize.
+        let cap = PiDiscoveryLimits::default().max_total_bytes;
+        let (status, _) = select_pi_session_source_for_test(&ctrl, cap);
+        assert_eq!(status, pi_source_status::OVERSIZE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn pi_session_source_rejects_oversize_header_line() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = PiEnvGuard::clear(home.path());
+        let session_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_SESSION_DIR", session_dir.path()) };
+        let cwd = Path::new("/tmp/repo-pi");
+        let sid = "019d0000-0000-7000-8000-000000000004";
+
+        // The header line itself exceeds the cap, so a small body cap is not
+        // what fails this source: the header probe reports oversize.
+        let mut payload = vec![b'h'; 100_000];
+        payload.extend_from_slice(b"\n{}\n");
+        std::fs::write(
+            session_dir
+                .path()
+                .join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+            &payload,
+        )
+        .unwrap();
+
+        let ctrl = pi_source_control_for_test(
+            session_dir.path(),
+            sid,
+            cwd,
+            PiDiscoveryLimits::default(),
+            5_000,
+        );
+        let (status, _) = select_pi_session_source_for_test(&ctrl, 4 * 1024 * 1024);
+        assert_eq!(status, pi_source_status::OVERSIZE);
     }
 
     #[cfg(windows)]

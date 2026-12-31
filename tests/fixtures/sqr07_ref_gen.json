@@ -1,0 +1,5 @@
+{"baseline": 5, "keys":[
+  {"branch":"deleted","stored":9,"read":9,"after":10},
+  {"branch":"unseen","stored":null,"read":5,"after":6},
+  {"branch":"overflow","stored":18446744073709551615,"read":18446744073709551615,"after":null}
+]}

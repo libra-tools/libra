@@ -97,7 +97,7 @@ CAPTURE_SCHEMA_VERSION = 2026111601
 CAPTURE_SCHEMA_NAME = "capture_database"
 CAPTURE_SQL_FILE = "2026111601_capture_database.sql"
 
-# On-demand derived FTS5 virtual table DDL from crates/libra-ai/src/memory/fts.rs (DM-08).
+# Retain the retired DM-08 FTS5 schema to exercise legacy migration tolerance.
 FTS5_DDL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS `memory_episode_fts` USING fts5( "
     "title, body, paths_text, "

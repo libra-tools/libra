@@ -178,7 +178,6 @@ fenced_commit_race_single_reflog_entry	lane:cwd+env	classifier-derived cwd/env l
 fenced_write_refuses_a_cross_process_publisher	lane:cwd+env+hash_kind	bridge integration test uses process cwd, environment, and hash kind while isolating Libra repository state
 fetch_rejects_sha256_git_source	lane:cwd	B3-12 local Git sha256 fetch reject; serial(cwd) while spawning CLI subprocesses
 fsck_heal_restores_object_from_durable_tier	lane:cloud_live	shares a live cloud account/bucket with the other cloud tests
-fts_top_up_is_repository_role_only	lane:env	uses the shared config database fixture to prove DM-08 FTS5 virtual table top-up is Repository role only
 fuse_repair_audit_accepts_completed_external_snapshot_with_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
 fuse_repair_audit_rejects_null_snapshot_metadata	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for serial test
 fuse_repair_failure_closes_the_shared_audit_row_failed	lane:cwd+env+hash_kind	fail-closed body (TA-01 global verdict) mechanically expanded by TA-03; narrowed 2026-09-17 (DEFER-NP-02, user-directed) from the full named key set to the in-process closed set cwd+env+hash_kind — the classifier's process model can only prove pollution of these three lanes, so they carry the full in-process exclusion strength; cloud_live/workspace_failpoints were never resource evidence for this body and only serialized it inside the nextest `external` group

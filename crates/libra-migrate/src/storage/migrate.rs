@@ -82,17 +82,13 @@ use libra_core::{
             AiThreadIntentRecord, AiThreadParticipantRecord, AiThreadProviderMetadataRecord,
             AiThreadRecord, AiValidationReportRecord, ApprovedPermissionRecord,
             AutomationLogRecord, BisectStateRecord, ChangeIdentityRecord, ChangePredecessorRecord,
-            ChangeRevisionRecord, LayerPathRecord, LayerRecord, MemoryEpisodeEvidenceRecord,
-            MemoryEpisodePathRecord, MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord,
-            MemoryEvidenceKind, MemoryLinkConfidence, MemoryOutcome, MemoryPathChangeKind,
-            MemoryProjectionStateRecord, MemoryResolutionStatus, MemorySourceKind,
-            OperationJournalRecord, OperationRecord, OperationScopeKind, OperationScopeProvenance,
+            ChangeRevisionRecord, LayerPathRecord, LayerRecord, OperationJournalRecord,
+            OperationRecord, OperationScopeKind, OperationScopeProvenance,
             REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT, RebaseStateRecord, SequenceStateRecord,
             SourceCallLogRecord, WorkingDirtyEntryRecord, WorkingDirtyMetaRecord,
             WorkspaceRecordKind, WorkspaceRecordOwnerKind, WorkspaceRecordRow,
             WorkspaceRecordState, WorktreeIntentOp, WorktreeIntentRecord, WorktreeLifecycleRecord,
-            WorktreeLifecycleState, invert_ended_at, redb as redb_state,
-            repository_active_source_tables,
+            WorktreeLifecycleState, redb as redb_state, repository_active_source_tables,
         },
         git_store::{
             BridgePublicationPhase, ObjectHashKind, ObliterationState, RedbGitStore, RefKey,
@@ -3824,7 +3820,7 @@ async fn quiesce_forward_repository_phase1_inner(
 }
 
 // ============================================================================
-// RB-10a: Forward Phase 1 3-Layout Detection & Streaming 61+25 Export to .tmp
+// RB-10a: Forward Phase 1 3-Layout Detection & Streaming 56+25 Export to .tmp
 // ============================================================================
 
 /// Maximum number of source SQLite rows fetched and committed in a single
@@ -3980,7 +3976,7 @@ pub const LEGACY_INLINE_CAPTURE_TABLES: [&str; 23] = [
 /// forward migration Phase 1 (`ADR-RB-07` #1, `RB-10a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyRepositoryLayout {
-    /// Unsplit repository: only `.libra/libra.db` exists (61 active repository
+    /// Unsplit repository: only `.libra/libra.db` exists (56 active repository
     /// tables + up to 23 inline `agent_*` capture tables); `.libra/private/capture.db`
     /// is absent.
     LayoutA,
@@ -3990,7 +3986,7 @@ pub enum LegacyRepositoryLayout {
     /// `capture_catalog_copy_receipt` (`id = 1`) plus 100% primary-key coverage
     /// of every inline capture table.
     LayoutB,
-    /// Detached dual-database repository: both `.libra/libra.db` (61 active
+    /// Detached dual-database repository: both `.libra/libra.db` (56 active
     /// repository tables, zero inline `agent_*` capture tables) and
     /// `.libra/private/capture.db` (25 capture tables) exist.
     LayoutC,
@@ -4048,7 +4044,7 @@ pub struct ForwardPhase1ExportReport {
     pub git_tmp_path: PathBuf,
     /// Staged temporary Capture redb path (`.libra/private/capture.gen-<id>.redb.tmp`).
     pub capture_tmp_path: PathBuf,
-    /// Exported row count for every one of the 61 active repository source tables.
+    /// Exported row count for every one of the 56 active repository source tables.
     pub git_table_counts: BTreeMap<&'static str, u64>,
     /// Exported row count for every one of the 25 capture catalog source tables.
     pub capture_table_counts: BTreeMap<&'static str, u64>,
@@ -4758,8 +4754,8 @@ async fn inspect_legacy_repository_layout_conns(
 }
 
 /// Repository tables created lazily on demand by `agent_bridge/publication.rs`
-/// (`GC-RB-02`: 61 active repository tables include 2 on-demand bridge publication tables).
-/// All other 59 active repository tables are created by repository schema initialization
+/// (`GC-RB-02`: 56 active repository tables include 2 on-demand bridge publication tables).
+/// All other 54 active repository tables are created by repository schema initialization
 /// and MUST exist in `libra.db` prior to forward Phase 1 export.
 const ON_DEMAND_REPOSITORY_SOURCE_TABLES: [&str; 2] =
     ["agent_bridge_publication", "agent_bridge_index_publication"];
@@ -4777,6 +4773,20 @@ async fn sqlite_list_user_tables_on_conn(
         let name: String = row.try_get(0).map_err(|err| {
             map_export_sqlite_err(role, "sqlite_master", "decode table name", &err)
         })?;
+        // Historical receipts still create these derived tables. Exclude them and
+        // the optional FTS5 shadow tables from the repository export inventory.
+        if role == DatabaseRole::Repository
+            && (matches!(
+                name.as_str(),
+                "memory_episode"
+                    | "memory_episode_evidence"
+                    | "memory_projection_state"
+                    | "memory_episode_path"
+                    | "memory_episode_search_doc"
+            ) || name.starts_with("memory_episode_fts"))
+        {
+            continue;
+        }
         tables.insert(name);
     }
     Ok(tables)
@@ -6790,7 +6800,7 @@ fn create_redb_tmp_database(
 }
 
 // ============================================================================
-// Initial Redb Schema Construction (61 Repository Tables + 25 Capture Tables)
+// Initial Redb Schema Construction (56 Repository Tables + 25 Capture Tables)
 // ============================================================================
 
 fn initialize_git_export_redb_schema(db: &RedbDatabase) -> StorageResult<()> {
@@ -6953,7 +6963,7 @@ fn initialize_git_export_redb_schema(db: &RedbDatabase) -> StorageResult<()> {
             .map_err(|e| map_redb_storage_err(e, "seed worktree_intent_journal sequence"))?;
     }
 
-    // 28 additional RB-05b source tables + MEMORY_BY_PATH secondary index
+    // 23 additional RB-05b source tables
     let _ = wtx
         .open_table(redb_state::AI_THREAD_TABLE)
         .map_err(|e| map_redb_table_err(e, "init ai_thread"))?;
@@ -7020,24 +7030,6 @@ fn initialize_git_export_redb_schema(db: &RedbDatabase) -> StorageResult<()> {
     let _ = wtx
         .open_table(redb_state::SOURCE_CALL_LOG_TABLE)
         .map_err(|e| map_redb_table_err(e, "init source_call_log"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_EPISODE_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init memory_episode"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_EPISODE_EVIDENCE_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init memory_episode_evidence"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_PROJECTION_STATE_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init memory_projection_state"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_EPISODE_PATH_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init memory_episode_path"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_BY_PATH_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init MEMORY_BY_PATH"))?;
-    let _ = wtx
-        .open_table(redb_state::MEMORY_EPISODE_SEARCH_DOC_TABLE)
-        .map_err(|e| map_redb_table_err(e, "init memory_episode_search_doc"))?;
     let _ = wtx
         .open_table(redb_state::AGENT_BRIDGE_INDEX_PUBLICATION_TABLE)
         .map_err(|e| map_redb_table_err(e, "init agent_bridge_index_publication"))?;
@@ -7617,7 +7609,7 @@ fn require_columns(
 }
 
 // ============================================================================
-// Export All 61 Active Repository Source Tables (libra.db -> git.gen-<id>.redb.tmp)
+// Export All 56 Active Repository Source Tables (libra.db -> git.gen-<id>.redb.tmp)
 // ============================================================================
 
 async fn export_repository_tables_to_redb(
@@ -8475,7 +8467,7 @@ async fn export_repository_tables_to_redb(
     // 12..32: 21 RB-05 GitStateStore tables
     export_rb05_state_tables_to_redb(conn, db, counts, max_batch_rows).await?;
 
-    // 33..61: 29 RB-05b AI / memory / governance / bridge tables
+    // 33..56: 24 RB-05b AI / governance / bridge tables
     export_rb05b_state_tables_to_redb(conn, db, counts, max_batch_rows).await?;
 
     Ok(())
@@ -11369,361 +11361,7 @@ async fn export_rb05b_state_tables_to_redb(
         counts.insert("source_call_log", n);
     }
 
-    // 55. memory_episode
-    {
-        let cols = require_sqlite_table_columns_on_conn(conn, r, "memory_episode").await?;
-        let n = {
-            require_columns(
-                &cols,
-                "memory_episode",
-                &[
-                    "episode_id",
-                    "repo_id",
-                    "source_kind",
-                    "source_key",
-                    "outcome",
-                    "actor",
-                    "started_at",
-                    "ended_at",
-                    "anchor_commit",
-                    "change_id",
-                    "title",
-                    "body",
-                    "content_digest",
-                    "producer",
-                    "rules_version",
-                ],
-            )?;
-            stream_sqlite_table_to_redb(
-                conn,
-                db,
-                StreamTableSpec {
-                    source_role: r,
-                    target_role: r,
-                    table: "memory_episode",
-                    select_cols: "episode_id, repo_id, source_kind, source_key, outcome, actor, started_at, ended_at, anchor_commit, change_id, title, body, content_digest, producer, rules_version",
-                    rowid_expr: "_rowid_",
-                },
-
-                |row| {
-                    let sk_s: String = col_get(row, 3, r, "memory_episode", "source_kind")?;
-                    let oc_s: String = col_get(row, 5, r, "memory_episode", "outcome")?;
-                    Ok(MemoryEpisodeRecord {
-                        episode_id: col_get(row, 1, r, "memory_episode", "episode_id")?,
-                        repo_id: col_get(row, 2, r, "memory_episode", "repo_id")?,
-                        source_kind: MemorySourceKind::parse(&sk_s)?,
-                        source_key: col_get(row, 4, r, "memory_episode", "source_key")?,
-                        outcome: MemoryOutcome::parse(&oc_s)?,
-                        actor: col_get(row, 6, r, "memory_episode", "actor")?,
-                        started_at: col_get(row, 7, r, "memory_episode", "started_at")?,
-                        ended_at: col_get(row, 8, r, "memory_episode", "ended_at")?,
-                        anchor_commit: col_get(row, 9, r, "memory_episode", "anchor_commit")?,
-                        change_id: col_get(row, 10, r, "memory_episode", "change_id")?,
-                        title: col_get(row, 11, r, "memory_episode", "title")?,
-                        body: col_get(row, 12, r, "memory_episode", "body")?,
-                        content_digest: col_get(row, 13, r, "memory_episode", "content_digest")?,
-                        producer: col_get(row, 14, r, "memory_episode", "producer")?,
-                        rules_version: col_get(row, 15, r, "memory_episode", "rules_version")?,
-                    })
-                },
-                |wtx, batch| {
-                    let mut tbl = wtx
-                        .open_table(redb_state::MEMORY_EPISODE_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open memory_episode"))?;
-                    for rec in batch {
-                        let bytes = encode_versioned(cv, rec)?;
-                        tbl.insert(rec.episode_id.as_str(), bytes.as_slice())
-                            .map_err(|e| map_redb_storage_err(e, "insert memory_episode"))?;
-                    }
-                    Ok(())
-                },
-                max_batch_rows,
-            )
-            .await?
-        };
-        counts.insert("memory_episode", n);
-    }
-
-    // 56. memory_episode_evidence
-    {
-        let cols = require_sqlite_table_columns_on_conn(conn, r, "memory_episode_evidence").await?;
-        let n = {
-            require_columns(
-                &cols,
-                "memory_episode_evidence",
-                &[
-                    "episode_id",
-                    "ordinal",
-                    "kind",
-                    "ref_id",
-                    "link_confidence",
-                    "resolution_status",
-                ],
-            )?;
-            stream_sqlite_table_to_redb(
-                conn,
-                db,
-                StreamTableSpec {
-                    source_role: r,
-                    target_role: r,
-                    table: "memory_episode_evidence",
-                    select_cols: "episode_id, ordinal, kind, ref_id, link_confidence, resolution_status",
-                    rowid_expr: "_rowid_",
-                },
-
-                |row| {
-                    let kind_s: String = col_get(row, 3, r, "memory_episode_evidence", "kind")?;
-                    let conf_s: String =
-                        col_get(row, 5, r, "memory_episode_evidence", "link_confidence")?;
-                    let res_s: String =
-                        col_get(row, 6, r, "memory_episode_evidence", "resolution_status")?;
-                    Ok(MemoryEpisodeEvidenceRecord {
-                        episode_id: col_get(row, 1, r, "memory_episode_evidence", "episode_id")?,
-                        ordinal: col_get(row, 2, r, "memory_episode_evidence", "ordinal")?,
-                        kind: MemoryEvidenceKind::parse(&kind_s)?,
-                        ref_id: col_get(row, 4, r, "memory_episode_evidence", "ref_id")?,
-                        link_confidence: MemoryLinkConfidence::parse(&conf_s)?,
-                        resolution_status: MemoryResolutionStatus::parse(&res_s)?,
-                    })
-                },
-                |wtx, batch| {
-                    let mut tbl = wtx
-                        .open_table(redb_state::MEMORY_EPISODE_EVIDENCE_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open memory_episode_evidence"))?;
-                    for rec in batch {
-                        let bytes = encode_versioned(cv, rec)?;
-                        tbl.insert((rec.episode_id.as_str(), rec.ordinal), bytes.as_slice())
-                            .map_err(|e| {
-                                map_redb_storage_err(e, "insert memory_episode_evidence")
-                            })?;
-                    }
-                    Ok(())
-                },
-                max_batch_rows,
-            )
-            .await?
-        };
-        counts.insert("memory_episode_evidence", n);
-    }
-
-    // 57. memory_projection_state
-    {
-        let cols = require_sqlite_table_columns_on_conn(conn, r, "memory_projection_state").await?;
-        let n = {
-            require_columns(
-                &cols,
-                "memory_projection_state",
-                &[
-                    "repo_id",
-                    "source_kind",
-                    "cursor_json",
-                    "fingerprint",
-                    "rules_version",
-                    "schema_version",
-                    "horizon_truncated",
-                    "revoked_count",
-                    "aged_out_count",
-                    "rebuilt_at",
-                ],
-            )?;
-            stream_sqlite_table_to_redb(
-                conn,
-                db,
-                StreamTableSpec {
-                    source_role: r,
-                    target_role: r,
-                    table: "memory_projection_state",
-                    select_cols: "repo_id, source_kind, cursor_json, fingerprint, rules_version, schema_version, horizon_truncated, revoked_count, aged_out_count, rebuilt_at",
-                    rowid_expr: "_rowid_",
-                },
-
-                |row| {
-                    let sk_s: String =
-                        col_get(row, 2, r, "memory_projection_state", "source_kind")?;
-                    let trunc: i64 =
-                        col_get(row, 7, r, "memory_projection_state", "horizon_truncated")?;
-                    Ok(MemoryProjectionStateRecord {
-                        repo_id: col_get(row, 1, r, "memory_projection_state", "repo_id")?,
-                        source_kind: MemorySourceKind::parse(&sk_s)?,
-                        cursor_json: col_get(row, 3, r, "memory_projection_state", "cursor_json")?,
-                        fingerprint: col_get(row, 4, r, "memory_projection_state", "fingerprint")?,
-                        rules_version: col_get(
-                            row,
-                            5,
-                            r,
-                            "memory_projection_state",
-                            "rules_version",
-                        )?,
-                        schema_version: col_get(
-                            row,
-                            6,
-                            r,
-                            "memory_projection_state",
-                            "schema_version",
-                        )?,
-                        horizon_truncated: trunc != 0,
-                        revoked_count: col_get(
-                            row,
-                            8,
-                            r,
-                            "memory_projection_state",
-                            "revoked_count",
-                        )?,
-                        aged_out_count: col_get(
-                            row,
-                            9,
-                            r,
-                            "memory_projection_state",
-                            "aged_out_count",
-                        )?,
-                        rebuilt_at: col_get(row, 10, r, "memory_projection_state", "rebuilt_at")?,
-                    })
-                },
-                |wtx, batch| {
-                    let mut tbl = wtx
-                        .open_table(redb_state::MEMORY_PROJECTION_STATE_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open memory_projection_state"))?;
-                    for rec in batch {
-                        let bytes = encode_versioned(cv, rec)?;
-                        tbl.insert(
-                            (rec.repo_id.as_str(), rec.source_kind.as_str()),
-                            bytes.as_slice(),
-                        )
-                        .map_err(|e| map_redb_storage_err(e, "insert memory_projection_state"))?;
-                    }
-                    Ok(())
-                },
-                max_batch_rows,
-            )
-            .await?
-        };
-        counts.insert("memory_projection_state", n);
-    }
-
-    // 58. memory_episode_path + MEMORY_BY_PATH
-    {
-        let cols = require_sqlite_table_columns_on_conn(conn, r, "memory_episode_path").await?;
-        let n = {
-            require_columns(
-                &cols,
-                "memory_episode_path",
-                &[
-                    "episode_id",
-                    "code_path",
-                    "change_kind",
-                    "blob_oid_at_end",
-                    "ended_at",
-                ],
-            )?;
-            stream_sqlite_table_to_redb(
-                conn,
-                db,
-                StreamTableSpec {
-                    source_role: r,
-                    target_role: r,
-                    table: "memory_episode_path",
-                    select_cols: "episode_id, code_path, change_kind, blob_oid_at_end, ended_at",
-                    rowid_expr: "_rowid_",
-                },
-                |row| {
-                    let ck_s: String = col_get(row, 3, r, "memory_episode_path", "change_kind")?;
-                    Ok(MemoryEpisodePathRecord {
-                        episode_id: col_get(row, 1, r, "memory_episode_path", "episode_id")?,
-                        code_path: col_get(row, 2, r, "memory_episode_path", "code_path")?,
-                        change_kind: MemoryPathChangeKind::parse(&ck_s)?,
-                        blob_oid_at_end: col_get(
-                            row,
-                            4,
-                            r,
-                            "memory_episode_path",
-                            "blob_oid_at_end",
-                        )?,
-                        ended_at: col_get(row, 5, r, "memory_episode_path", "ended_at")?,
-                    })
-                },
-                |wtx, batch| {
-                    let mut tbl = wtx
-                        .open_table(redb_state::MEMORY_EPISODE_PATH_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open memory_episode_path"))?;
-                    let mut idx = wtx
-                        .open_table(redb_state::MEMORY_BY_PATH_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open MEMORY_BY_PATH"))?;
-                    let marker = encode_versioned(cv, &MigUnitMarker)?;
-                    for rec in batch {
-                        let bytes = encode_versioned(cv, rec)?;
-                        tbl.insert(
-                            (rec.episode_id.as_str(), rec.code_path.as_slice()),
-                            bytes.as_slice(),
-                        )
-                        .map_err(|e| map_redb_storage_err(e, "insert memory_episode_path"))?;
-                        idx.insert(
-                            (
-                                rec.code_path.as_slice(),
-                                invert_ended_at(rec.ended_at),
-                                rec.episode_id.as_str(),
-                            ),
-                            marker.as_slice(),
-                        )
-                        .map_err(|e| map_redb_storage_err(e, "insert MEMORY_BY_PATH"))?;
-                    }
-                    Ok(())
-                },
-                max_batch_rows,
-            )
-            .await?
-        };
-        counts.insert("memory_episode_path", n);
-    }
-
-    // 59. memory_episode_search_doc
-    {
-        let cols =
-            require_sqlite_table_columns_on_conn(conn, r, "memory_episode_search_doc").await?;
-        let n = {
-            require_columns(
-                &cols,
-                "memory_episode_search_doc",
-                &["episode_id", "title", "body", "paths_text"],
-            )?;
-            stream_sqlite_table_to_redb(
-                conn,
-                db,
-                StreamTableSpec {
-                    source_role: r,
-                    target_role: r,
-                    table: "memory_episode_search_doc",
-                    select_cols: "episode_id, title, body, paths_text",
-                    rowid_expr: "rowid",
-                },
-                |row| {
-                    Ok(MemoryEpisodeSearchDocRecord {
-                        rowid: col_get(row, 0, r, "memory_episode_search_doc", "rowid")?,
-                        episode_id: col_get(row, 1, r, "memory_episode_search_doc", "episode_id")?,
-                        title: col_get(row, 2, r, "memory_episode_search_doc", "title")?,
-                        body: col_get(row, 3, r, "memory_episode_search_doc", "body")?,
-                        paths_text: col_get(row, 4, r, "memory_episode_search_doc", "paths_text")?,
-                    })
-                },
-                |wtx, batch| {
-                    let mut tbl = wtx
-                        .open_table(redb_state::MEMORY_EPISODE_SEARCH_DOC_TABLE)
-                        .map_err(|e| map_redb_table_err(e, "open memory_episode_search_doc"))?;
-                    for rec in batch {
-                        let bytes = encode_versioned(cv, rec)?;
-                        tbl.insert(rec.rowid, bytes.as_slice()).map_err(|e| {
-                            map_redb_storage_err(e, "insert memory_episode_search_doc")
-                        })?;
-                    }
-                    Ok(())
-                },
-                max_batch_rows,
-            )
-            .await?
-        };
-        counts.insert("memory_episode_search_doc", n);
-    }
-
-    // 60. agent_bridge_publication (shared with RedbGitStore)
+    // 55. agent_bridge_publication (shared with RedbGitStore)
     {
         let cols = sqlite_table_columns_on_conn(conn, r, "agent_bridge_publication").await?;
         let n = if cols.is_empty() {
@@ -11785,7 +11423,7 @@ async fn export_rb05b_state_tables_to_redb(
         counts.insert("agent_bridge_publication", n);
     }
 
-    // 61. agent_bridge_index_publication
+    // 56. agent_bridge_index_publication
     {
         let cols = sqlite_table_columns_on_conn(conn, r, "agent_bridge_index_publication").await?;
         let n = if cols.is_empty() {
@@ -19995,9 +19633,9 @@ impl StagedRedbTmp {
 ///   `guard.sqlite.capture`) `c_mig` connections, preserving SQLite's OS
 ///   `EXCLUSIVE` locks continuously.
 /// - **Read-only 3-layout detection & fail-closed Layout B guard:** classifies
-///   Layout A (unsplit `libra.db` 61+23), Layout B (dual DBs with inline tables
+///   Layout A (unsplit `libra.db` 56+23), Layout B (dual DBs with inline tables
 ///   verified against `capture_catalog_copy_receipt` + 100% PK coverage), and
-///   Layout C (detached `libra.db` 61 + `capture.db` 25) BEFORE creating any
+///   Layout C (detached `libra.db` 56 + `capture.db` 25) BEFORE creating any
 ///   `.tmp` file or staging directory.
 /// - **Strictly read-only spool & queue direct ingest:** consumes pending
 ///   `capture-spool/ready/` envelopes (`0-*` before `1-*`, monotonic session
@@ -20188,7 +19826,7 @@ async fn export_forward_phase1_to_redb_tmp_conns(
         {
             let git_db_ref = git_staged.db()?;
             initialize_git_export_redb_schema(git_db_ref)?;
-            // Step 3: Stream-export all 61 active repository tables from `libra.db`.
+            // Step 3: Stream-export all 56 active repository tables from `libra.db`.
             export_repository_tables_to_redb(git_conn, git_db_ref, &mut git_table_counts, telemetry)
                 .await?;
         }
@@ -25084,7 +24722,7 @@ pub fn capture_redb_path(common_storage: &Path, generation: u64) -> PathBuf {
 /// of staged `.tmp` redb files against locked SQLite `c_mig` sources (`RB-10j`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardPhase1VerificationReport {
-    /// Number of active repository tables verified (`== 61`).
+    /// Number of active repository tables verified (`== 56`).
     pub git_tables_verified: usize,
     /// Number of capture tables verified (`== 25`).
     pub capture_tables_verified: usize,
@@ -25263,8 +24901,8 @@ where
     Ok(len)
 }
 
-/// Compute a complete canonical SHA-256 over EVERY key and value in ALL 61 Git
-/// business tables, ALL 6 Git secondary indexes, ALL 3 Git sequence tables, and
+/// Compute a complete canonical SHA-256 over EVERY key and value in ALL 56 Git
+/// business tables, ALL 5 Git secondary indexes, ALL 3 Git sequence tables, and
 /// the exact table inventory count of a `git.gen-<id>.redb` read transaction
 /// (`ADR-RB-07` #1, `RB-10c`).
 fn compute_git_redb_full_content_sha256(rtx: &redb::ReadTransaction) -> StorageResult<String> {
@@ -25365,7 +25003,7 @@ fn compute_git_redb_full_content_sha256(rtx: &redb::ReadTransaction) -> StorageR
     h!("sparse_view_meta", redb_state::SPARSE_VIEW_META_TABLE);
     h!("git_state_sequences", redb_state::GIT_STATE_SEQ_TABLE);
 
-    // 28 RB-05b tables + MEMORY_BY_PATH index
+    // 23 RB-05b tables
     h!("ai_thread", redb_state::AI_THREAD_TABLE);
     h!(
         "ai_thread_participant",
@@ -25427,21 +25065,6 @@ fn compute_git_redb_full_content_sha256(rtx: &redb::ReadTransaction) -> StorageR
     h!("approved_permission", redb_state::APPROVED_PERMISSION_TABLE);
     h!("automation_log", redb_state::AUTOMATION_LOG_TABLE);
     h!("source_call_log", redb_state::SOURCE_CALL_LOG_TABLE);
-    h!("memory_episode", redb_state::MEMORY_EPISODE_TABLE);
-    h!(
-        "memory_episode_evidence",
-        redb_state::MEMORY_EPISODE_EVIDENCE_TABLE
-    );
-    h!(
-        "memory_projection_state",
-        redb_state::MEMORY_PROJECTION_STATE_TABLE
-    );
-    h!("memory_episode_path", redb_state::MEMORY_EPISODE_PATH_TABLE);
-    h!("memory_by_path", redb_state::MEMORY_BY_PATH_TABLE);
-    h!(
-        "memory_episode_search_doc",
-        redb_state::MEMORY_EPISODE_SEARCH_DOC_TABLE
-    );
     h!(
         "agent_bridge_index_publication",
         redb_state::AGENT_BRIDGE_INDEX_PUBLICATION_TABLE
@@ -25845,7 +25468,7 @@ fn open_redb_read_only_protected(
 ///
 /// Checks:
 /// - `META_SCHEMA` validity and non-tombstone state on both redb stores
-/// - Exact row counts across all 61 active repository tables + 6 Git secondary indexes
+/// - Exact row counts across all 56 active repository tables + 5 Git secondary indexes
 /// - Exact/bounded row counts across all 25 capture tables + 9 Capture secondary indexes
 ///   + `MIGRATED_SPOOL_RECEIPTS_TABLE`
 /// - First/middle/last sampled primary-key lookup + decoded field equality between
@@ -26008,8 +25631,8 @@ async fn verify_forward_redb_targets_core(
     };
 
     // ------------------------------------------------------------------
-    // Phase A: Verify `git.gen-<id>.redb[.tmp]` (all 61 active tables +
-    // 6 secondary indexes + sampled PK & field-level equality), then drop
+    // Phase A: Verify `git.gen-<id>.redb[.tmp]` (all 56 active tables +
+    // 5 secondary indexes + sampled PK & field-level equality), then drop
     // `git_db` BEFORE opening `capture.gen-<id>.redb[.tmp]` to keep peak
     // memory strictly bounded.
     // ------------------------------------------------------------------
@@ -26331,28 +25954,6 @@ async fn verify_forward_redb_targets_core(
         );
         let _ = check_git_table!("automation_log", redb_state::AUTOMATION_LOG_TABLE, false);
         let _ = check_git_table!("source_call_log", redb_state::SOURCE_CALL_LOG_TABLE, false);
-        let mem_ep_cnt =
-            check_git_table!("memory_episode", redb_state::MEMORY_EPISODE_TABLE, false);
-        let _ = check_git_table!(
-            "memory_episode_evidence",
-            redb_state::MEMORY_EPISODE_EVIDENCE_TABLE,
-            false
-        );
-        let _ = check_git_table!(
-            "memory_projection_state",
-            redb_state::MEMORY_PROJECTION_STATE_TABLE,
-            false
-        );
-        let mem_path_cnt = check_git_table!(
-            "memory_episode_path",
-            redb_state::MEMORY_EPISODE_PATH_TABLE,
-            false
-        );
-        let _ = check_git_table!(
-            "memory_episode_search_doc",
-            redb_state::MEMORY_EPISODE_SEARCH_DOC_TABLE,
-            false
-        );
         let _ = check_git_table!(
             "agent_bridge_index_publication",
             redb_state::AGENT_BRIDGE_INDEX_PUBLICATION_TABLE,
@@ -26367,7 +25968,7 @@ async fn verify_forward_redb_targets_core(
             });
         }
 
-        // Verify all 6 Git secondary index invariants.
+        // Verify all 5 Git secondary index invariants.
         let cfg_idx_len = git_rtx
             .open_table(redb_cfg::CONFIG_KV_BY_KEY_INDEX)
             .map_err(|e| map_redb_table_err(e, "verify config_kv_by_key"))?
@@ -26425,18 +26026,6 @@ async fn verify_forward_redb_targets_core(
             return Err(StorageBackendError::BackendInternal {
                 detail: format!(
                     "forward migration Phase 1 secondary index mismatch on change_revision_by_commit: {chg_commit_len} != {change_rev_cnt}"
-                ),
-            });
-        }
-        let mem_by_path_len = git_rtx
-            .open_table(redb_state::MEMORY_BY_PATH_TABLE)
-            .map_err(|e| map_redb_table_err(e, "verify MEMORY_BY_PATH"))?
-            .len()
-            .map_err(|e| map_redb_storage_err(e, "verify MEMORY_BY_PATH"))?;
-        if mem_by_path_len != mem_path_cnt {
-            return Err(StorageBackendError::BackendInternal {
-                detail: format!(
-                    "forward migration Phase 1 secondary index mismatch on MEMORY_BY_PATH: {mem_by_path_len} != {mem_path_cnt}"
                 ),
             });
         }
@@ -26973,72 +26562,6 @@ async fn verify_forward_redb_targets_core(
                     return Err(StorageBackendError::BackendInternal {
                         detail:
                             "forward migration Phase 1 sampled payload mismatch on change_identity"
-                                .to_string(),
-                    });
-                }
-                git_sampled_rows_verified += 1;
-            }
-        }
-        if mem_ep_cnt > 0 {
-            let tbl = git_rtx
-                .open_table(redb_state::MEMORY_EPISODE_TABLE)
-                .map_err(|e| map_redb_table_err(e, "sample memory_episode"))?;
-            for off in sample_offsets_for_count(mem_ep_cnt) {
-                let row = sea_orm::sqlx::query(
-                    "SELECT episode_id, repo_id, started_at, ended_at FROM memory_episode ORDER BY _rowid_ ASC LIMIT 1 OFFSET ?",
-                )
-                .bind(off as i64)
-                .fetch_one(&mut *git_conn)
-                .await
-                .map_err(|_| StorageBackendError::BackendInternal {
-                    detail: "forward migration Phase 1 failed sampling sqlite memory_episode"
-                        .to_string(),
-                })?;
-                let episode_id: String = col_get(
-                    &row,
-                    0,
-                    DatabaseRole::Repository,
-                    "memory_episode",
-                    "episode_id",
-                )?;
-                let repo_id: String = col_get(
-                    &row,
-                    1,
-                    DatabaseRole::Repository,
-                    "memory_episode",
-                    "repo_id",
-                )?;
-                let started_at: i64 = col_get(
-                    &row,
-                    2,
-                    DatabaseRole::Repository,
-                    "memory_episode",
-                    "started_at",
-                )?;
-                let ended_at: i64 = col_get(
-                    &row,
-                    3,
-                    DatabaseRole::Repository,
-                    "memory_episode",
-                    "ended_at",
-                )?;
-                let guard_val = tbl
-                    .get(episode_id.as_str())
-                    .map_err(|e| map_redb_storage_err(e, "sample memory_episode"))?
-                    .ok_or_else(|| StorageBackendError::BackendInternal {
-                        detail: "forward migration Phase 1 sampled PK mismatch on memory_episode"
-                            .to_string(),
-                    })?;
-                let decoded: MemoryEpisodeRecord =
-                    decode_versioned(guard_val.value(), redb_state::GIT_STATE_CODEC_VERSION)?;
-                if decoded.episode_id != episode_id
-                    || decoded.repo_id != repo_id
-                    || decoded.started_at != started_at
-                    || decoded.ended_at != ended_at
-                {
-                    return Err(StorageBackendError::BackendInternal {
-                        detail:
-                            "forward migration Phase 1 sampled payload mismatch on memory_episode"
                                 .to_string(),
                     });
                 }
@@ -36964,7 +36487,7 @@ impl StorageBackend for EphemeralParityFileBackend {
 /// `capture.gen-<generation>.redb` targets exist, are non-symlink regular files
 /// (never aliasing live SQLite inodes), pass descriptor-bound `META_SCHEMA`
 /// read validation, AND pass **100% complete cryptographic source-to-target
-/// parity** across EVERY key and value in ALL 61 Git tables, 6 secondary
+/// parity** across EVERY key and value in ALL 56 Git tables, 5 secondary
 /// indexes, and 3 sequence tables AND ALL 25 Capture tables, 9 secondary
 /// indexes, `MIGRATED_SPOOL_RECEIPTS_TABLE`, `CAPTURE_DEDUP_KEYS_TABLE`,
 /// `CAPTURE_SEQUENCES_TABLE`, and `QUEUE_HIGHWATER_{PRIORITY,NORMAL}_TABLE`
@@ -37153,7 +36676,7 @@ async fn verify_promoted_redb_targets_for_recovery(
                 )
             })?;
 
-        // Step V1: Full Git store parity (all 61 business tables + 6 secondary
+        // Step V1: Full Git store parity (all 56 business tables + 5 secondary
         // indexes + 3 sequence tables + table inventory count).
         {
             let actual_git_sha = {
@@ -43229,7 +42752,7 @@ pub struct ReversePhase1ExportReport {
     pub git_tmp_path: PathBuf,
     /// Staged capture SQLite path (`<common_storage>/private/capture.db.tmp`).
     pub capture_tmp_path: PathBuf,
-    /// Exact row count exported for every one of the 61 Git source tables.
+    /// Exact row count exported for every one of the 56 Git source tables.
     pub git_table_counts: BTreeMap<&'static str, u64>,
     /// Exact row count exported for every one of the 25 Capture source tables
     /// (prior to unreconciled intent replay and pending queue ingest).
@@ -43711,7 +43234,7 @@ async fn bootstrap_reverse_git_sqlite_tmp(
 
     let mut conn =
         open_reverse_sqlite_tmp_conn_async(&git_tmp, DatabaseRole::Repository, false).await?;
-    // Ensure lazy bridge publication tables exist before streaming tables 60 & 61.
+    // Ensure lazy bridge publication tables exist before streaming tables 55 & 56.
     for ddl in [
         "CREATE TABLE IF NOT EXISTS agent_bridge_publication (\
              operation_id TEXT PRIMARY KEY,\
@@ -43881,13 +43404,6 @@ define_redb_page_reader!(
     (String, i64),
     |k| (k.0.to_string(), k.1),
     |c| (c.0.as_str(), c.1)
-);
-define_redb_page_reader!(
-    read_redb_page_str_bytes,
-    (&'static str, &'static [u8]),
-    (String, Vec<u8>),
-    |k| (k.0.to_string(), k.1.to_vec()),
-    |c| (c.0.as_str(), c.1.as_slice())
 );
 define_redb_page_reader!(
     read_redb_page_str3,
@@ -44165,7 +43681,7 @@ fn decode_mig_ref_row(
     }
 }
 
-/// Export all 61 Repository source tables directly from the held uncommitted
+/// Export all 56 Repository source tables directly from the held uncommitted
 /// `&git_wtx` into `libra.db.tmp` (`RB-11i` AC1 & AC6).
 #[allow(clippy::too_many_lines)]
 async fn export_reverse_git_tables_to_sqlite(
@@ -44570,7 +44086,7 @@ async fn export_reverse_git_tables_to_sqlite(
     export_reverse_rb05_state_tables(git_wtx, &existing, conn, telemetry, &mut counts, cv_state)
         .await?;
 
-    // 33..61: RB-05b AI / memory / governance / bridge tables
+    // 33..56: RB-05b AI / governance / bridge tables
     export_reverse_rb05b_state_tables(git_wtx, &existing, conn, telemetry, &mut counts, cv_state)
         .await?;
 
@@ -45670,128 +45186,7 @@ async fn export_reverse_rb05b_state_tables(
         }
     );
 
-    // 55. memory_episode
-    stream_redb_to_sqlite!(
-        git_wtx,
-        existing,
-        conn,
-        r,
-        telemetry,
-        counts,
-        "memory_episode",
-        read_redb_page_str,
-        redb_state::MEMORY_EPISODE_TABLE,
-        |_k, raw, c| {
-            let rec: MemoryEpisodeRecord = decode_versioned(&raw, cv)?;
-            sea_orm::sqlx::query(
-                "INSERT INTO memory_episode (episode_id, repo_id, source_kind, source_key, outcome, actor, started_at, ended_at, anchor_commit, change_id, title, body, content_digest, producer, rules_version) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&rec.episode_id).bind(&rec.repo_id).bind(rec.source_kind.as_str())
-            .bind(&rec.source_key).bind(rec.outcome.as_str()).bind(&rec.actor)
-            .bind(rec.started_at).bind(rec.ended_at).bind(&rec.anchor_commit)
-            .bind(&rec.change_id).bind(&rec.title).bind(&rec.body)
-            .bind(&rec.content_digest).bind(&rec.producer).bind(rec.rules_version)
-            .execute(&mut *c).await.map_err(|e| map_reverse_sqlite_write_err(r, "memory_episode", e))?;
-        }
-    );
-
-    // 56. memory_episode_evidence
-    stream_redb_to_sqlite!(
-        git_wtx,
-        existing,
-        conn,
-        r,
-        telemetry,
-        counts,
-        "memory_episode_evidence",
-        read_redb_page_str_i64,
-        redb_state::MEMORY_EPISODE_EVIDENCE_TABLE,
-        |_k, raw, c| {
-            let rec: MemoryEpisodeEvidenceRecord = decode_versioned(&raw, cv)?;
-            sea_orm::sqlx::query(
-                "INSERT INTO memory_episode_evidence (episode_id, ordinal, kind, ref_id, link_confidence, resolution_status) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&rec.episode_id).bind(rec.ordinal).bind(rec.kind.as_str())
-            .bind(&rec.ref_id).bind(rec.link_confidence.as_str())
-            .bind(rec.resolution_status.as_str())
-            .execute(&mut *c).await.map_err(|e| map_reverse_sqlite_write_err(r, "memory_episode_evidence", e))?;
-        }
-    );
-
-    // 57. memory_projection_state
-    stream_redb_to_sqlite!(
-        git_wtx,
-        existing,
-        conn,
-        r,
-        telemetry,
-        counts,
-        "memory_projection_state",
-        read_redb_page_str2,
-        redb_state::MEMORY_PROJECTION_STATE_TABLE,
-        |_k, raw, c| {
-            let rec: MemoryProjectionStateRecord = decode_versioned(&raw, cv)?;
-            sea_orm::sqlx::query(
-                "INSERT INTO memory_projection_state (repo_id, source_kind, cursor_json, fingerprint, rules_version, schema_version, horizon_truncated, revoked_count, aged_out_count, rebuilt_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&rec.repo_id).bind(rec.source_kind.as_str()).bind(&rec.cursor_json)
-            .bind(&rec.fingerprint).bind(rec.rules_version).bind(rec.schema_version)
-            .bind(i64::from(rec.horizon_truncated)).bind(rec.revoked_count)
-            .bind(rec.aged_out_count).bind(rec.rebuilt_at)
-            .execute(&mut *c).await.map_err(|e| map_reverse_sqlite_write_err(r, "memory_projection_state", e))?;
-        }
-    );
-
-    // 58. memory_episode_path
-    stream_redb_to_sqlite!(
-        git_wtx,
-        existing,
-        conn,
-        r,
-        telemetry,
-        counts,
-        "memory_episode_path",
-        read_redb_page_str_bytes,
-        redb_state::MEMORY_EPISODE_PATH_TABLE,
-        |_k, raw, c| {
-            let rec: MemoryEpisodePathRecord = decode_versioned(&raw, cv)?;
-            sea_orm::sqlx::query(
-                "INSERT INTO memory_episode_path (episode_id, code_path, change_kind, blob_oid_at_end, ended_at) \
-                 VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(&rec.episode_id).bind(&rec.code_path).bind(rec.change_kind.as_str())
-            .bind(&rec.blob_oid_at_end).bind(rec.ended_at)
-            .execute(&mut *c).await.map_err(|e| map_reverse_sqlite_write_err(r, "memory_episode_path", e))?;
-        }
-    );
-
-    // 59. memory_episode_search_doc (FTS5 virtual table)
-    stream_redb_to_sqlite!(
-        git_wtx,
-        existing,
-        conn,
-        r,
-        telemetry,
-        counts,
-        "memory_episode_search_doc",
-        read_redb_page_i64,
-        redb_state::MEMORY_EPISODE_SEARCH_DOC_TABLE,
-        |_k, raw, c| {
-            let rec: MemoryEpisodeSearchDocRecord = decode_versioned(&raw, cv)?;
-            sea_orm::sqlx::query(
-                "INSERT INTO memory_episode_search_doc (rowid, episode_id, title, body, paths_text) \
-                 VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(rec.rowid).bind(&rec.episode_id).bind(&rec.title)
-            .bind(&rec.body).bind(&rec.paths_text)
-            .execute(&mut *c).await.map_err(|e| map_reverse_sqlite_write_err(r, "memory_episode_search_doc", e))?;
-        }
-    );
-
-    // 60. agent_bridge_publication
+    // 55. agent_bridge_publication
     stream_redb_to_sqlite!(
         git_wtx,
         existing,
@@ -45813,7 +45208,7 @@ async fn export_reverse_rb05b_state_tables(
         }
     );
 
-    // 61. agent_bridge_index_publication
+    // 56. agent_bridge_index_publication
     stream_redb_to_sqlite!(
         git_wtx,
         existing,
@@ -47526,7 +46921,7 @@ async fn export_reverse_phase1_to_sqlite_tmp_inner(
     let cap_wtx = guard.redb().capture_wtx();
     let existing_cap_tables = list_existing_redb_tables(cap_wtx)?;
 
-    // 1. Stream all 61 Git tables from held `git_wtx` -> `libra.db.tmp`.
+    // 1. Stream all 56 Git tables from held `git_wtx` -> `libra.db.tmp`.
     let git_table_counts =
         export_reverse_git_tables_to_sqlite(git_wtx, &mut git_conn, telemetry).await?;
 
@@ -48397,7 +47792,7 @@ fn create_reverse_phase1_backups_inner(
 
 /// Full orchestrated reverse migration Phase 1 (`RB-11q` + `RB-11i` + `RB-11p`):
 /// 1. Quiesce all 8 locks in strict `ADR-RB-07` #2 order (`migration.lock .. capture_wtx`).
-/// 2. Stream-export all 61 Git + 25 Capture tables, replay unreconciled
+/// 2. Stream-export all 56 Git + 25 Capture tables, replay unreconciled
 ///    `META_CROSS_STORE_INTENT`, ingest pending `capture-queue/{priority,normal}/`
 ///    read-only, and stamp `PRAGMA application_id = target_migration_tag`.
 /// 3. Verify `PRAGMA integrity_check == "ok"` + `fsync` on both `.tmp` targets.
@@ -56765,7 +56160,7 @@ mod tests {
     }
 
     // ========================================================================
-    // RB-10a Tests: Offline WAL Checkpoint Flush & 3-Layout 61+25 Export
+    // RB-10a Tests: Offline WAL Checkpoint Flush & 3-Layout 56+25 Export
     // ========================================================================
 
     async fn switch_fixture_db_to_delete_mode(path: &Path) {
@@ -56784,7 +56179,7 @@ mod tests {
         conn.close().await.expect("close fixture sqlite db");
     }
 
-    async fn populate_all_61_repository_tables(git_db: &Path) {
+    async fn populate_all_56_repository_tables(git_db: &Path) {
         use libra_core::storage::{
             SqliteGitStateStore, SqliteGitStore,
             config_store::{ConfigStore, MetadataStore},
@@ -56963,7 +56358,7 @@ mod tests {
         .await
         .expect("replace revision_ordinals");
 
-        // 60. agent_bridge_publication
+        // 55. agent_bridge_publication
         git.prepare_bridge_publication("op-bridge-1", oid_a)
             .await
             .expect("prepare bridge publication");
@@ -57496,72 +56891,7 @@ mod tests {
         .await
         .expect("append source_call_log");
 
-        // 55..59: 5 memory_* tables
-        st.upsert_memory_episode(&MemoryEpisodeRecord {
-            episode_id: "ep-1".to_string(),
-            repo_id: "repo-1".to_string(),
-            source_kind: MemorySourceKind::Commit,
-            source_key: oid_a.to_string(),
-            outcome: MemoryOutcome::Succeeded,
-            actor: Some("ada".to_string()),
-            started_at: 1_795_400_200,
-            ended_at: 1_795_400_210,
-            anchor_commit: Some(oid_a.to_string()),
-            change_id: Some("chg-1".to_string()),
-            title: "Initial Episode".to_string(),
-            body: "Episode body".to_string(),
-            content_digest: "sha256:ep1".to_string(),
-            producer: "indexer".to_string(),
-            rules_version: 1,
-        })
-        .await
-        .expect("upsert memory_episode");
-        st.replace_memory_episode_evidence(
-            "ep-1",
-            &[MemoryEpisodeEvidenceRecord {
-                episode_id: "ep-1".to_string(),
-                ordinal: 0,
-                kind: MemoryEvidenceKind::Commit,
-                ref_id: oid_a.to_string(),
-                link_confidence: MemoryLinkConfidence::Identity,
-                resolution_status: MemoryResolutionStatus::Resolved,
-            }],
-        )
-        .await
-        .expect("replace memory_episode_evidence");
-        st.upsert_memory_projection_state(&MemoryProjectionStateRecord {
-            repo_id: "repo-1".to_string(),
-            source_kind: MemorySourceKind::Commit,
-            cursor_json: "{\"tip\":1}".to_string(),
-            fingerprint: "fp-mem-1".to_string(),
-            rules_version: 1,
-            schema_version: 1,
-            horizon_truncated: false,
-            revoked_count: 0,
-            aged_out_count: 0,
-            rebuilt_at: 1_795_400_220,
-        })
-        .await
-        .expect("upsert memory_projection_state");
-        st.upsert_memory_episode_path(&MemoryEpisodePathRecord {
-            episode_id: "ep-1".to_string(),
-            code_path: b"src/storage/migrate.rs".to_vec(),
-            change_kind: MemoryPathChangeKind::Modified,
-            blob_oid_at_end: Some(oid_blob.to_string()),
-            ended_at: 1_795_400_210,
-        })
-        .await
-        .expect("upsert memory_episode_path");
-        st.upsert_memory_episode_search_doc(
-            "ep-1",
-            "Initial Episode",
-            "Episode body",
-            "src/storage/migrate.rs",
-        )
-        .await
-        .expect("upsert memory_episode_search_doc");
-
-        // 61. agent_bridge_index_publication
+        // 56. agent_bridge_index_publication
         st.prepare_bridge_index_publication("op-bridge-idx-1", "sha256:idx-digest")
             .await
             .expect("prepare bridge index publication");
@@ -57823,7 +57153,7 @@ mod tests {
         conn.close().await.expect("close capture population conn");
     }
 
-    async fn assert_all_61_repo_tables_in_redb(git_db: &Path, git_tmp_path: &Path) {
+    async fn assert_all_56_repo_tables_in_redb(git_db: &Path, git_tmp_path: &Path) {
         use libra_core::storage::{
             RedbGitStateStore, RedbGitStore, SqliteGitStateStore, SqliteGitStore,
             config_store::{ConfigStore, MetadataStore},
@@ -57908,7 +57238,7 @@ mod tests {
         drop(cfg);
         drop(sq_cfg);
 
-        // 5..11 + 60 GitStore — full record-for-record SQLite vs Redb comparison + all secondary indices
+        // 5..11 + 55 GitStore — full record-for-record SQLite vs Redb comparison + all secondary indices
         let sq_git = SqliteGitStore::open_read_only(git_db)
             .await
             .expect("open source git sqlite via SqliteGitStore::open_read_only");
@@ -58044,7 +57374,7 @@ mod tests {
         drop(git);
         drop(sq_git);
 
-        // 12..59 + 61 GitStateStore — full record-for-record SQLite vs Redb comparison + secondary indices
+        // 12..54 + 56 GitStateStore — full record-for-record SQLite vs Redb comparison + secondary indices
         let sq_st = SqliteGitStateStore::open_read_only(git_db)
             .await
             .expect("open source git sqlite via SqliteGitStateStore::open_read_only");
@@ -58414,51 +57744,6 @@ mod tests {
                 .list_source_call_logs(Some("sess-1"), None)
                 .await
                 .expect("sqlite source_call_log"),
-        );
-        assert_eq!(
-            st.get_memory_episode("ep-1")
-                .await
-                .expect("redb memory_episode"),
-            sq_st
-                .get_memory_episode("ep-1")
-                .await
-                .expect("sqlite memory_episode"),
-        );
-        assert_eq!(
-            st.list_memory_episode_evidence("ep-1")
-                .await
-                .expect("redb memory_episode_evidence"),
-            sq_st
-                .list_memory_episode_evidence("ep-1")
-                .await
-                .expect("sqlite memory_episode_evidence"),
-        );
-        assert_eq!(
-            st.get_memory_projection_state("repo-1", MemorySourceKind::Commit)
-                .await
-                .expect("redb memory_projection_state"),
-            sq_st
-                .get_memory_projection_state("repo-1", MemorySourceKind::Commit)
-                .await
-                .expect("sqlite memory_projection_state"),
-        );
-        assert_eq!(
-            st.query_memory_paths_by_path(b"src/storage/migrate.rs", None, None, None)
-                .await
-                .expect("redb MEMORY_BY_PATH"),
-            sq_st
-                .query_memory_paths_by_path(b"src/storage/migrate.rs", None, None, None)
-                .await
-                .expect("sqlite MEMORY_BY_PATH"),
-        );
-        assert_eq!(
-            st.get_memory_episode_search_doc("ep-1")
-                .await
-                .expect("redb memory_episode_search_doc"),
-            sq_st
-                .get_memory_episode_search_doc("ep-1")
-                .await
-                .expect("sqlite memory_episode_search_doc"),
         );
         assert_eq!(
             st.get_bridge_index_publication("op-bridge-idx-1")
@@ -59766,6 +59051,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forward_phase1_skips_populated_retired_memory_and_fts_tables() {
+        use libra_core::storage::{
+            manifest::INITIAL_STORAGE_GENERATION, opener::open_redb_read_only,
+        };
+        use redb::{ReadableDatabase as _, TableHandle as _};
+
+        let dir = tempdir().expect("legacy repository");
+        let storage = dir.path().join(".libra");
+        let git_db = git_sqlite_db_path(&storage);
+        populate_all_56_repository_tables(&git_db).await;
+        populate_capture_rows_via_sql(&git_db, 0, None).await;
+        let mut conn =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&git_db))
+                .await
+                .expect("open legacy repository");
+        conn.execute("
+            INSERT INTO memory_episode VALUES
+                ('ep', 'repo', 'commit', 'src', 'succeeded', NULL, 1, 2, NULL, NULL,
+                 'legacy', 'body', 'digest', 'derived-v1', 1);
+            INSERT INTO memory_episode_evidence VALUES ('ep', 0, 'commit', 'src', 'identity', 'resolved');
+            INSERT INTO memory_projection_state VALUES ('repo', 'commit', '{}', 'fp', 1, 1, 0, 0, 0, 2);
+            INSERT INTO memory_episode_path VALUES ('ep', X'61', 'added', NULL, 2);
+            INSERT INTO memory_episode_search_doc VALUES (1, 'ep', 'legacy', 'body', 'a');
+            CREATE VIRTUAL TABLE memory_episode_fts USING fts5(
+                title, body, paths_text, content='memory_episode_search_doc', content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2');
+            INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild');
+        ").await.expect("populate retired projection and index");
+        let hits: i64 = sea_orm::sqlx::query_scalar(
+            "SELECT count(*) FROM memory_episode_fts WHERE memory_episode_fts MATCH 'legacy'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("query legacy FTS5 index");
+        assert_eq!(hits, 1);
+        conn.close().await.expect("close legacy repository");
+        switch_fixture_db_to_delete_mode(&git_db).await;
+
+        let mut guard = quiesce_forward_repository_phase1(&storage)
+            .await
+            .expect("quiesce");
+        let report =
+            export_forward_phase1_to_redb_tmp(&mut guard, &storage, INITIAL_STORAGE_GENERATION)
+                .await
+                .expect("export legacy repository");
+        verify_forward_phase1_redb_tmp(&mut guard, &storage, &report)
+            .await
+            .expect("verify export");
+        guard.close().await.expect("release quiesce guard");
+        assert_eq!(
+            report.git_table_counts.len(),
+            REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT
+        );
+        let db = open_redb_read_only(&report.git_tmp_path, DatabaseRole::Repository)
+            .expect("open export");
+        let read = db.begin_read().expect("begin read");
+        for table in read.list_tables().expect("list exported tables") {
+            assert!(
+                !table.name().to_ascii_lowercase().starts_with("memory_"),
+                "unexpected retired table {}",
+                table.name()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn forward_phase1_all_three_legacy_layouts() {
         use libra_core::storage::{
             SqliteCaptureStore, manifest::INITIAL_STORAGE_GENERATION, opener::open_redb_read_only,
@@ -59773,14 +59124,14 @@ mod tests {
         use redb::{ReadableDatabase as _, TableHandle as _};
 
         // --------------------------------------------------------------------
-        // Layout A (AC3): Unsplit legacy repo (only `libra.db`, 61 + 23 tables)
+        // Layout A (AC3): Unsplit legacy repo (only `libra.db`, 56 + 23 tables)
         // --------------------------------------------------------------------
         {
             let dir = tempdir().expect("create Layout A repo dir");
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
 
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             advance_and_delete_repo_sequences(&git_db, 40, 600, 50, 60, false).await;
             advance_and_delete_capture_sequences(&git_db, 70, 80, false).await;
@@ -59828,7 +59179,7 @@ mod tests {
                 0
             );
 
-            assert_all_61_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
+            assert_all_56_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
             assert_all_capture_tables_in_redb(None, &report.capture_tmp_path, false, 1, None).await;
             assert_post_export_sequence_continuity(
                 &report.git_tmp_path,
@@ -59860,7 +59211,7 @@ mod tests {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
 
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 520, None).await;
             advance_and_delete_repo_sequences(&git_db, 41, 601, 51, 61, false).await;
             // Advance inline `libra.db` capture sequences HIGHER than `capture.db`
@@ -59915,7 +59266,7 @@ mod tests {
             assert_eq!(report.capture_table_counts["agent_session"], 2);
             assert_eq!(report.capture_table_counts["agent_session_commit"], 521);
 
-            assert_all_61_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
+            assert_all_56_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
             assert_all_capture_tables_in_redb(
                 Some(&cap_db),
                 &report.capture_tmp_path,
@@ -59949,7 +59300,7 @@ mod tests {
         }
 
         // --------------------------------------------------------------------
-        // Layout C (AC6): Detached dual DBs (61 active repo tables + retired
+        // Layout C (AC6): Detached dual DBs (56 active repo tables + retired
         // table ignored, zero inline capture tables + 25 capture.db tables)
         // --------------------------------------------------------------------
         {
@@ -59958,7 +59309,7 @@ mod tests {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
 
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             advance_and_delete_repo_sequences(&git_db, 42, 602, 52, 62, false).await;
             // Drop all 23 inline capture tables and add a retired table row to
             // verify retired tables are cleanly ignored.
@@ -60051,7 +59402,7 @@ mod tests {
                 );
             }
 
-            assert_all_61_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
+            assert_all_56_repo_tables_in_redb(&git_db, &report.git_tmp_path).await;
             assert_all_capture_tables_in_redb(
                 Some(&cap_db),
                 &report.capture_tmp_path,
@@ -60094,7 +59445,7 @@ mod tests {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
 
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             advance_and_delete_repo_sequences(&git_db, 91, 700, 93, 94, true).await;
             {
                 let mut conn = SqliteConnection::connect_with(
@@ -60167,7 +59518,7 @@ mod tests {
             let dir = tempdir().expect("create symbolic-ref fixture");
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             let mut conn =
                 SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&git_db))
                     .await
@@ -60225,7 +59576,7 @@ mod tests {
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             if is_layout_c {
                 let mut conn = SqliteConnection::connect_with(
                     &SqliteConnectOptions::new()
@@ -60313,7 +59664,7 @@ mod tests {
                 let dir = tempdir().expect("create perm test tempdir");
                 let storage = dir.path().join(".libra");
                 let git_db = git_sqlite_db_path(&storage);
-                populate_all_61_repository_tables(&git_db).await;
+                populate_all_56_repository_tables(&git_db).await;
                 switch_fixture_db_to_delete_mode(&git_db).await;
                 let target_dir = match sub_opt {
                     Some(sub) => {
@@ -60434,7 +59785,7 @@ mod tests {
             let storage = root.join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             {
                 let cap_store = SqliteCaptureStore::create(&cap_db)
@@ -60809,7 +60160,7 @@ mod tests {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
 
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -61760,7 +61111,7 @@ mod tests {
                 let storage = dir.path().join(".libra");
                 let git_db = git_sqlite_db_path(&storage);
                 let cap_db = capture_sqlite_db_path(&storage);
-                populate_all_61_repository_tables(&git_db).await;
+                populate_all_56_repository_tables(&git_db).await;
                 detach_inline_capture_tables(&git_db).await;
                 {
                     let _cap = SqliteCaptureStore::create(&cap_db)
@@ -62166,7 +61517,7 @@ mod tests {
             let dir = tempdir().expect("create fenced tombstone tempdir");
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
@@ -62243,7 +61594,7 @@ mod tests {
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -62761,9 +62112,9 @@ mod tests {
     #[tokio::test]
     async fn forward_phase1_streaming_batch_memory_budget() {
         use libra_core::storage::{
-            CaptureStore, ConfigStore, FRAME_FLAG_NONE, FRAME_FLAG_PRIORITY, GitStateStore,
-            RedbConfigStore, RedbGitStateStore, SqliteCaptureStore, append_postcard_frame,
-            init_capture_queue, manifest::INITIAL_STORAGE_GENERATION,
+            CaptureStore, ConfigStore, FRAME_FLAG_NONE, FRAME_FLAG_PRIORITY, RedbConfigStore,
+            SqliteCaptureStore, append_postcard_frame, init_capture_queue,
+            manifest::INITIAL_STORAGE_GENERATION,
         };
 
         // Isolated fresh child subprocess entry point: never allocated the
@@ -62870,7 +62221,7 @@ mod tests {
         let cap_db = capture_sqlite_db_path(&storage);
 
         // Build base Layout C schema + baseline rows.
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         {
             let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -62881,7 +62232,6 @@ mod tests {
 
         // Bulk-seed > 70 MiB of repository SQLite rows:
         // - `config_kv`: 220 wide rows * 256 KiB (~56.3 MiB) -> tests 4 MiB byte-bounded SQLite batching!
-        // - `memory_episode`: 1,600 rows * 8 KiB (~13.1 MiB) -> tests multi-batch streaming!
         // - `reflog`: 1,150 rows -> hits exact 500 rows/batch (`500, 500, 150`)!
         {
             let mut gconn =
@@ -62889,7 +62239,6 @@ mod tests {
                     .await
                     .expect("open git_db for bulk seed");
             let payload_256k = "W".repeat(256 * 1024);
-            let payload_8k = "X".repeat(8 * 1024);
             gconn
                 .execute("BEGIN IMMEDIATE")
                 .await
@@ -62922,21 +62271,6 @@ mod tests {
                 .expect("insert consecutive near-cap 3.5 MiB wide config_kv");
             }
             drop(payload_near_cap);
-            for i in 0..1_600usize {
-                sea_orm::sqlx::query(
-                    "INSERT INTO memory_episode (episode_id, repo_id, source_kind, source_key, outcome, actor, started_at, ended_at, anchor_commit, change_id, title, body, content_digest, producer, rules_version) VALUES (?, 'repo-1', 'commit', ?, 'succeeded', 'ada', ?, ?, NULL, NULL, ?, ?, ?, 'test', 1)",
-                )
-                .bind(format!("ep-bulk-{i:05}"))
-                .bind(format!("src-bulk-{i:05}"))
-                .bind(1_795_600_000i64 + i as i64)
-                .bind(1_795_600_001i64 + i as i64)
-                .bind(format!("Bulk Episode {i}"))
-                .bind(&payload_8k)
-                .bind(format!("sha256:bulk-{i:05}"))
-                .execute(&mut gconn)
-                .await
-                .expect("insert bulk memory_episode");
-            }
             for i in 0..1_150usize {
                 sea_orm::sqlx::query(
                     "INSERT INTO reflog (ref_name, old_oid, new_oid, committer_name, committer_email, timestamp, action, message) VALUES ('HEAD', '1111111111111111111111111111111111111111', '2222222222222222222222222222222222222222', 'Ada', 'ada@example.com', ?, 'commit', ?)",
@@ -63279,14 +62613,6 @@ mod tests {
                     .is_some_and(|e| e.value.len() == 3_584 * 1024)
             );
         }
-        let st = RedbGitStateStore::open_read_only(&git_tmp_path)
-            .expect("open large-repo git state store");
-        assert!(
-            st.get_memory_episode("ep-bulk-01599")
-                .await
-                .expect("read last bulk memory_episode")
-                .is_some_and(|ep| ep.body.len() == 8 * 1024)
-        );
         let cap = RedbCaptureStore::open_read_only(&capture_tmp_path)
             .await
             .expect("open large-repo capture store");
@@ -63410,7 +62736,7 @@ mod tests {
         let cap_db = capture_sqlite_db_path(&storage);
         fs::create_dir_all(storage.join(PRIVATE_SUBDIR)).expect("create private dir");
 
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         {
             let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -63927,7 +63253,7 @@ mod tests {
             let storage_a = dir_a.path().join(".libra");
             let git_db_a = git_sqlite_db_path(&storage_a);
             fs::create_dir_all(&storage_a).expect("create storage_a");
-            populate_all_61_repository_tables(&git_db_a).await;
+            populate_all_56_repository_tables(&git_db_a).await;
             populate_capture_rows_via_sql(&git_db_a, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db_a).await;
             init_redb_capture_spool_tombstones(&storage_a).expect("install 0400 spool tombstones");
@@ -63976,7 +63302,7 @@ mod tests {
             let git_db_s = git_sqlite_db_path(&storage_s);
             fs::create_dir_all(capture_spool_dir_path(&storage_s).join("quarantine"))
                 .expect("create spool quarantine");
-            populate_all_61_repository_tables(&git_db_s).await;
+            populate_all_56_repository_tables(&git_db_s).await;
             populate_capture_rows_via_sql(&git_db_s, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db_s).await;
             let secret_target = sym_dir.path().join("outside-secret.txt");
@@ -64013,7 +63339,7 @@ mod tests {
             let storage_r = dir_r.path().join(".libra");
             let git_db_r = git_sqlite_db_path(&storage_r);
             fs::create_dir_all(&storage_r).expect("create storage_r");
-            populate_all_61_repository_tables(&git_db_r).await;
+            populate_all_56_repository_tables(&git_db_r).await;
             populate_capture_rows_via_sql(&git_db_r, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db_r).await;
 
@@ -64145,7 +63471,7 @@ mod tests {
             let git_db_m = git_sqlite_db_path(&storage_m);
             let cap_db_m = capture_sqlite_db_path(&storage_m);
             fs::create_dir_all(storage_m.join(PRIVATE_SUBDIR)).expect("create private dir");
-            populate_all_61_repository_tables(&git_db_m).await;
+            populate_all_56_repository_tables(&git_db_m).await;
             detach_inline_capture_tables(&git_db_m).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db_m)
@@ -64558,7 +63884,7 @@ stderr:
         fs::create_dir_all(storage.join(PRIVATE_SUBDIR)).expect("create private dir");
 
         use libra_core::storage::SqliteCaptureStore;
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         {
             let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -64792,7 +64118,7 @@ stderr:
             let hl_git_db = git_sqlite_db_path(&hl_storage);
             let hl_cap_db = capture_sqlite_db_path(&hl_storage);
             fs::create_dir_all(hl_storage.join(PRIVATE_SUBDIR)).expect("create hl private dir");
-            populate_all_61_repository_tables(&hl_git_db).await;
+            populate_all_56_repository_tables(&hl_git_db).await;
             detach_inline_capture_tables(&hl_git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&hl_cap_db)
@@ -64850,7 +64176,7 @@ stderr:
             let hl_git_db = git_sqlite_db_path(&hl_storage);
             let hl_cap_db = capture_sqlite_db_path(&hl_storage);
             fs::create_dir_all(hl_storage.join(PRIVATE_SUBDIR)).expect("create hl private dir");
-            populate_all_61_repository_tables(&hl_git_db).await;
+            populate_all_56_repository_tables(&hl_git_db).await;
             detach_inline_capture_tables(&hl_git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&hl_cap_db)
@@ -64921,14 +64247,14 @@ stderr:
             map
         }
 
-        // Helper: build a full Layout C DELETE-mode repository with all 61 Git
+        // Helper: build a full Layout C DELETE-mode repository with all 56 Git
         // tables, all 25 Capture tables, real `capture-spool/{ready,quarantine}/`
         // files, and real `capture-queue/{priority,normal}/` frames.
         async fn build_full_layout_c_repo(storage: &Path) {
             let git_db = git_sqlite_db_path(storage);
             let cap_db = capture_sqlite_db_path(storage);
             fs::create_dir_all(storage.join(PRIVATE_SUBDIR)).expect("create private dir");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -66732,7 +66058,7 @@ stderr:
         let storage = dir.path().join(".libra");
         let git_db = git_sqlite_db_path(&storage);
         fs::create_dir_all(&storage).expect("create .libra");
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         switch_fixture_db_to_delete_mode(&git_db).await;
         let tree_before = snapshot_directory_tree(&storage);
 
@@ -66843,7 +66169,7 @@ stderr:
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -67237,7 +66563,7 @@ stderr:
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let prepared = prepare_forward_phase1(&storage, 1)
@@ -67280,7 +66606,7 @@ stderr:
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -67347,7 +66673,7 @@ stderr:
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let (cc_before, sv_before) = read_closed_sqlite_header_counters(&git_db);
@@ -67442,7 +66768,7 @@ stderr:
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
             let bytes_before = fs::read(&git_db).expect("snapshot git_db");
 
@@ -67476,7 +66802,7 @@ stderr:
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
             let bytes_before = fs::read(&git_db).expect("snapshot git_db");
 
@@ -67504,7 +66830,7 @@ stderr:
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let prev_sqlite_manifest = StorageFormatManifest {
@@ -67574,7 +66900,7 @@ stderr:
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -68802,7 +68128,7 @@ stderr:
         // databases in WAL mode so Phase 1 exercises the full WAL -> checkpoint
         // -> DELETE -> EXCLUSIVE quiescence path while external OS probes start
         // at each database's exact lock acquisition!
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         {
             let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -69347,7 +68673,7 @@ stderr:
         let git_db = git_sqlite_db_path(storage);
         let cap_db = capture_sqlite_db_path(storage);
         fs::create_dir_all(storage).expect("create .libra");
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         if drop_bridge_publication_tables {
             let mut conn = SqliteConnection::connect_with(
@@ -71555,7 +70881,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap = SqliteCaptureStore::create(&cap_db)
@@ -71924,7 +71250,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             // Create real spool layout via unmodified `spool::publish`.
@@ -72043,7 +71369,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let pre_body = build_spool_envelope_bytes(
@@ -72139,7 +71465,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let pre_body = build_spool_envelope_bytes(
@@ -72234,7 +71560,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap = SqliteCaptureStore::create(&cap_db)
@@ -72355,7 +71681,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let git_db = git_sqlite_db_path(&storage);
                 let cap_db = capture_sqlite_db_path(&storage);
                 fs::create_dir_all(&storage).expect("create .libra");
-                populate_all_61_repository_tables(&git_db).await;
+                populate_all_56_repository_tables(&git_db).await;
                 detach_inline_capture_tables(&git_db).await;
                 {
                     let _cap = SqliteCaptureStore::create(&cap_db)
@@ -72475,7 +71801,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let storage = dir.path().join(".libra");
                 let git_db = git_sqlite_db_path(&storage);
                 fs::create_dir_all(&storage).expect("create .libra");
-                populate_all_61_repository_tables(&git_db).await;
+                populate_all_56_repository_tables(&git_db).await;
                 switch_fixture_db_to_delete_mode(&git_db).await;
                 let git_bytes_before = fs::read(&git_db).expect("read libra.db before");
 
@@ -72515,7 +71841,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let storage = dir.path().join(".libra");
                 let git_db = git_sqlite_db_path(&storage);
                 fs::create_dir_all(&storage).expect("create .libra");
-                populate_all_61_repository_tables(&git_db).await;
+                populate_all_56_repository_tables(&git_db).await;
                 switch_fixture_db_to_delete_mode(&git_db).await;
 
                 let seed_body = build_spool_envelope_bytes(
@@ -72769,7 +72095,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let git_db = git_sqlite_db_path(&storage);
             let cap_db = capture_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create repo .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             detach_inline_capture_tables(&git_db).await;
             {
                 let _cap = SqliteCaptureStore::create(&cap_db)
@@ -72952,7 +72278,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join("repo/.libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create repo .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let missing_global_dir = dir.path().join("nonexistent-global");
@@ -73012,7 +72338,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join("repo/.libra");
             let git_db = git_sqlite_db_path(&storage);
             fs::create_dir_all(&storage).expect("create repo .libra");
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
             let locked_global_dir = dir.path().join("chmod0-global");
@@ -73111,7 +72437,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
         let git_db = git_sqlite_db_path(storage);
         let cap_db = capture_sqlite_db_path(storage);
         fs::create_dir_all(storage).expect("create .libra");
-        populate_all_61_repository_tables(&git_db).await;
+        populate_all_56_repository_tables(&git_db).await;
         detach_inline_capture_tables(&git_db).await;
         {
             let _cap_store = SqliteCaptureStore::create(&cap_db)
@@ -75062,7 +74388,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             fs::create_dir_all(&storage).expect("create .libra");
             let git_db = git_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
@@ -76124,7 +75450,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             fs::create_dir_all(&storage).expect("create .libra");
             let git_db = git_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
@@ -76436,7 +75762,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             let storage = dir.path().join(".libra");
             fs::create_dir_all(&storage).expect("create .libra");
             let git_db = git_sqlite_db_path(&storage);
-            populate_all_61_repository_tables(&git_db).await;
+            populate_all_56_repository_tables(&git_db).await;
             populate_capture_rows_via_sql(&git_db, 0, None).await;
             switch_fixture_db_to_delete_mode(&git_db).await;
 
@@ -78813,7 +78139,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     }
 
     /// `RB-11i` AC1, AC2, AC6: single-pass deadlock-free streaming export of
-    /// all 61+25 source tables + post-cutover commits, direct ascending replay
+    /// all 56+25 source tables + post-cutover commits, direct ascending replay
     /// of real half-committed `META_CROSS_STORE_INTENT` (`gen > cap_gen`) inside
     /// held `(git_wtx, cap_wtx)`, and `<= 500` rows/batch streaming cap.
     #[tokio::test]
@@ -78920,8 +78246,11 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             .await
             .expect("reverse Phase 1 export + intent replay must complete deadlock-free");
 
-        // AC1: all 61 Git tables + 25 Capture tables accounted for.
-        assert_eq!(export.git_table_counts.len(), 61);
+        // AC1: all 56 Git tables + 25 Capture tables accounted for.
+        assert_eq!(
+            export.git_table_counts.len(),
+            REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT
+        );
         assert_eq!(export.capture_table_counts.len(), 25);
         assert_eq!(export.git_table_counts.get("notes"), Some(&620));
 

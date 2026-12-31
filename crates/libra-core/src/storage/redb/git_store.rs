@@ -201,7 +201,7 @@ pub const REVISION_ORDINAL_META_TABLE: TableDefinition<'static, &str, &[u8]> =
 /// Cross-store monotonic generation ledger (`ADR-RB-06`, `RB-06b`).
 ///
 /// Created lazily inside the first cross-store write transaction so freshly
-/// created `git.redb` files keep exact 61-table repository manifest parity and
+/// created `git.redb` files keep exact 56-table repository manifest parity and
 /// pre-`RB-06b` stores open read-only with generation `0`.
 pub const META_GENERATION_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(META_GENERATION_TABLE_NAME);
@@ -215,7 +215,7 @@ pub const META_CROSS_STORE_INTENT_TABLE: TableDefinition<'static, u64, &[u8]> =
 /// Issue #556 / SY-01..SY-05).
 ///
 /// Created lazily on first symbolic reference write so freshly created
-/// `git.redb` files keep exact 61-table repository manifest parity and stores
+/// `git.redb` files keep exact 56-table repository manifest parity and stores
 /// without generic symbolic refs open cleanly with zero table creation.
 pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
     TableDefinition::new(SYMBOLIC_REFERENCE_TABLE_NAME);
@@ -224,7 +224,7 @@ pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]
 /// PseudoRefStoredRow`, Issue #541 / RBT-02).
 ///
 /// Created lazily on first pseudo-reference write so freshly created `git.redb`
-/// files keep exact 61-table repository manifest parity.
+/// files keep exact 56-table repository manifest parity.
 pub const PSEUDO_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
     TableDefinition::new(PSEUDO_REFERENCE_TABLE_NAME);
 
@@ -233,7 +233,7 @@ pub const PSEUDO_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> 
 ///
 /// Stored in its own lazy table so generic refs like `refs/foo` never collide with
 /// local branches literally named `refs/foo` (`refs/heads/refs/foo`) in `REFERENCE_TABLE`,
-/// while keeping exact 61-table repository manifest parity on freshly created stores.
+/// while keeping exact 56-table repository manifest parity on freshly created stores.
 pub const GENERIC_REFERENCE_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(GENERIC_REFERENCE_TABLE_NAME);
 
@@ -697,7 +697,33 @@ fn verify_required_tables_read(rtx: &ReadTransaction) -> StorageResult<bool> {
         .map_err(|err| map_redb_storage_err(err, "list redb git store tables"))?
         .map(|handle| handle.name().to_string())
         .collect();
-    classify_table_layout(&existing)
+    let extended = classify_table_layout(&existing)?;
+    let seq = rtx
+        .open_table(GIT_SEQ_TABLE)
+        .map_err(|e| map_redb_table_err(e, "verify v1 git sequences"))?;
+    verify_v1(&seq, &existing)?;
+    Ok(extended)
+}
+
+fn verify_v1(
+    seq: &impl ReadableTable<&'static str, &'static [u8]>,
+    existing: &[String],
+) -> StorageResult<()> {
+    if existing
+        .iter()
+        .any(|name| name == NAMESPACE_TABLE.name() || name == NAMESPACE_BY_ID.name())
+        || sequence_value(seq, BASE)?.is_some()
+        || sequence_value(seq, WATERMARK)?.is_some()
+    {
+        return Err(invalid_namespace_state());
+    }
+    Ok(())
+}
+
+fn begin_git_write(db: &Database, timeout: Duration) -> StorageResult<WriteTransaction> {
+    let tx = begin_checked_write_blocking(db, DatabaseRole::Repository, timeout)?;
+    verify_required_tables_write(&tx)?;
+    Ok(tx)
 }
 
 fn verify_required_tables_write(wtx: &WriteTransaction) -> StorageResult<()> {
@@ -711,6 +737,10 @@ fn verify_required_tables_write(wtx: &WriteTransaction) -> StorageResult<()> {
             detail: "redb git store requires RB-04b schema upgrade before write".to_string(),
         });
     }
+    let seq = wtx
+        .open_table(GIT_SEQ_TABLE)
+        .map_err(|e| map_redb_table_err(e, "verify v1 git sequences"))?;
+    verify_v1(&seq, &existing)?;
     Ok(())
 }
 
@@ -780,32 +810,60 @@ fn encode_ref_gen_seq_key(key: &RefKey) -> String {
     format!("{SEQ_KEY_REF_GEN_PREFIX}{tag}\0{p1}\0{p2}")
 }
 
+const BASE: &str = "ref_gen_base";
+const WATERMARK: &str = "namespace_seq";
+const NAMESPACE_BY_ID: TableDefinition<(&str, i64), &[u8]> =
+    TableDefinition::new("namespace_by_id");
+const NAMESPACE_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("namespace_reference");
+
+fn invalid_namespace_state() -> StorageBackendError {
+    StorageBackendError::BackendInternal {
+        detail: "Invalid repository namespace or generation state. Preserve the repository and verify the migration snapshot.".into(),
+    }
+}
+
+fn sequence_value(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> StorageResult<Option<u64>> {
+    table
+        .get(key)
+        .map_err(|e| map_redb_storage_err(e, "read git sequence"))?
+        .map(|v| decode_seq_value(v.value()))
+        .transpose()
+}
+
 fn read_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u64> {
-    let seq_table = wtx
-        .open_table(GIT_SEQ_TABLE)
-        .map_err(|err| map_redb_table_err(err, "open git_sequences table for ref_gen read"))?;
-    let seq_key = encode_ref_gen_seq_key(key);
-    match seq_table
-        .get(seq_key.as_str())
-        .map_err(|err| map_redb_storage_err(err, "read per-ref generation counter"))?
+    use crate::storage::meta;
+    let record = meta::ledger_in_write_tx(wtx, DatabaseRole::Repository)?;
+    let v2 = record.repository_version() == Some(meta::RepositoryMetaVersion::V2);
+    if !v2
+        || !cfg!(all(test, feature = "test-bridge-hooks"))
+        || std::env::var("LIBRA_TEST").as_deref() != Ok("1")
     {
-        Some(guard) => decode_seq_value(guard.value()),
-        None => Ok(0),
+        meta::validate_meta_schema(&record, DatabaseRole::Repository)?;
+    }
+    let seq = wtx
+        .open_table(GIT_SEQ_TABLE)
+        .map_err(|e| map_redb_table_err(e, "read git sequences"))?;
+    let base = match (v2, sequence_value(&seq, BASE)?) {
+        (false, None) => 0,
+        (true, Some(base)) => base,
+        _ => return Err(invalid_namespace_state()),
+    };
+    match sequence_value(&seq, &encode_ref_gen_seq_key(key))? {
+        None => Ok(base),
+        Some(value) if value > base => Ok(value),
+        _ => Err(invalid_namespace_state()),
     }
 }
 
 fn bump_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u64> {
+    let prev = read_ref_gen_in_wtx(wtx, key)?;
     let mut seq_table = wtx
         .open_table(GIT_SEQ_TABLE)
         .map_err(|err| map_redb_table_err(err, "open git_sequences table for ref_gen bump"))?;
     let seq_key = encode_ref_gen_seq_key(key);
-    let prev = match seq_table
-        .get(seq_key.as_str())
-        .map_err(|err| map_redb_storage_err(err, "read per-ref generation counter"))?
-    {
-        Some(guard) => decode_seq_value(guard.value())?,
-        None => 0,
-    };
     let next = prev
         .checked_add(1)
         .ok_or_else(|| StorageBackendError::BackendInternal {
@@ -1565,6 +1623,8 @@ enum RedbGitHandle {
 #[derive(Clone)]
 pub struct RedbGitStore {
     handle: RedbGitHandle,
+    #[cfg(all(test, feature = "test-bridge-hooks"))]
+    candidate_kind: Option<ObjectHashKind>,
     write_timeout: Duration,
 }
 
@@ -1695,6 +1755,8 @@ impl RedbGitStore {
         upgrade_rb04_tables_if_needed(&db, DEFAULT_GIT_WRITE_TIMEOUT)?;
         Ok(Self {
             handle: RedbGitHandle::ReadWrite(Arc::new(db)),
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            candidate_kind: None,
             write_timeout: DEFAULT_GIT_WRITE_TIMEOUT,
         })
     }
@@ -1712,6 +1774,8 @@ impl RedbGitStore {
         drop(rtx);
         Ok(Self {
             handle: RedbGitHandle::ReadOnly(Arc::new(db)),
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            candidate_kind: None,
             write_timeout: DEFAULT_GIT_WRITE_TIMEOUT,
         })
     }
@@ -1722,6 +1786,8 @@ impl RedbGitStore {
         upgrade_rb04_tables_if_needed(db.as_ref(), DEFAULT_GIT_WRITE_TIMEOUT)?;
         Ok(Self {
             handle: RedbGitHandle::ReadWrite(db),
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            candidate_kind: None,
             write_timeout: DEFAULT_GIT_WRITE_TIMEOUT,
         })
     }
@@ -1794,7 +1860,7 @@ impl RedbGitStore {
     /// Read the persisted cross-store `META_GENERATION` inside a read transaction.
     ///
     /// Returns `0` only when neither `meta_generation` nor `meta_cross_store_intent`
-    /// has been initialized yet (preserving fresh 61-table repository parity and
+    /// has been initialized yet (preserving fresh 56-table repository parity and
     /// pre-`RB-06b` read-only compatibility). Fails closed if `meta_generation`
     /// exists without its singleton entry or if `meta_cross_store_intent` exists
     /// without `meta_generation`.
@@ -2534,6 +2600,13 @@ impl RedbGitStore {
         T: Send + 'static,
         F: FnOnce(&ReadTransaction) -> StorageResult<T> + Send + 'static,
     {
+        #[cfg(all(test, feature = "test-bridge-hooks"))]
+        if self.candidate_kind.is_some() {
+            let db = self.writable_db()?;
+            return tokio::task::spawn_blocking(move || op(&candidate::snapshot(&db)?))
+                .await
+                .map_err(|_| invalid_namespace_state())?;
+        }
         let handle = self.handle.clone();
         tokio::task::spawn_blocking(move || {
             let rtx = match &handle {
@@ -2590,6 +2663,8 @@ impl RedbGitStore {
         };
         let worker_state = Arc::clone(&state);
 
+        #[cfg(all(test, feature = "test-bridge-hooks"))]
+        let isolated = self.candidate_kind.is_some();
         let result = tokio::task::spawn_blocking(move || {
             let is_cancelled = || -> bool {
                 worker_state
@@ -2602,14 +2677,20 @@ impl RedbGitStore {
                     detail: "redb git write cancelled before starting".to_string(),
                 });
             }
-            let wtx = begin_checked_write_blocking(&db, DatabaseRole::Repository, timeout)?;
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            let wtx = if isolated {
+                candidate::begin(&db, timeout)?
+            } else {
+                begin_git_write(&db, timeout)?
+            };
+            #[cfg(not(all(test, feature = "test-bridge-hooks")))]
+            let wtx = begin_git_write(&db, timeout)?;
             if is_cancelled() {
                 drop(wtx);
                 return Err(StorageBackendError::BackendInternal {
                     detail: "redb git write cancelled after acquiring write lock".to_string(),
                 });
             }
-            verify_required_tables_write(&wtx)?;
             let (should_commit, value) = op(&wtx)?;
             if !should_commit {
                 drop(wtx);
@@ -4754,6 +4835,18 @@ impl GitStore for RedbGitStore {
             for (idx, cmd) in commands_owned.iter().enumerate() {
                 let full_ref = cmd.target.full_ref_name();
 
+                #[cfg(all(test,feature="test-bridge-hooks"))]
+                let preview_owner = |destination: &str| -> StorageResult<()> {
+                    if let Some(symbolic) = super::proposed_owner(cmd) && destination.starts_with("refs/namespaces/") {
+                        let exists = if symbolic {
+                            read_symbolic_ref_in_opt_table(sym_table.as_ref(), destination, None)?
+                        } else {
+                            read_generic_ref_in_opt_table(generic_table.as_ref(), destination)?
+                        };
+                        candidate::preview(rtx, destination, exists.is_some())?;
+                    }
+                    Ok(())
+                };
                 if cmd.op.is_symref() {
                     if matches!(
                         cmd.op,
@@ -4792,6 +4885,10 @@ impl GitStore for RedbGitStore {
                             cmd.target.clone()
                         };
                     let eff_name = effective_target.full_ref_name();
+                    #[cfg(all(test,feature="test-bridge-hooks"))]
+                    if let Err(e) = preview_owner(&eff_name) {
+                        return Ok(Some((Some(idx), UpdateRefBatchRejection::Storage(e.to_string()))));
+                    }
                     let state = match read_ref_state_in_tables(
                         &ref_table,
                         sym_table.as_ref(),
@@ -4889,6 +4986,10 @@ impl GitStore for RedbGitStore {
                 };
 
                 let eff_full_ref = effective_target.full_ref_name();
+                #[cfg(all(test,feature="test-bridge-hooks"))]
+                if let Err(e) = preview_owner(&eff_full_ref) {
+                    return Ok(Some((Some(idx), UpdateRefBatchRejection::Storage(e.to_string()))));
+                }
                 if cmd.no_deref
                     && matches!(cmd.op, UpdateRefBatchOp::Create { .. })
                     && !matches!(
@@ -6260,6 +6361,13 @@ impl GitStore for RedbGitStore {
             drop(pseudo_table_opt);
             drop(generic_table_opt);
 
+            #[cfg(all(test,feature="test-bridge-hooks"))]
+            for (name,symbolic) in generic_ref_mutations.iter().filter(|(_,o)|o.is_some()).map(|(n,_)|(n,false))
+                .chain(symref_mutations.iter().filter(|(_,o,_)|o.is_some()).map(|(n,_,_)|(n,true))) {
+                if let Err(e)=candidate::check_new(wtx,name,symbolic) {
+                    return Ok((false,UpdateRefBatchOutcome::Rejected{failed_index:None,rejection:UpdateRefBatchRejection::Storage(e.to_string())}));
+                }
+            }
             // Phase 2a: Apply ALL deletions first so direct<->symbolic replacements
             // and parent/child swaps within a single batch never hit stale conflicts.
             for (key, new_target, changed) in &ref_mutations {
@@ -9659,6 +9767,8 @@ impl RedbGitStore {
         let target_owned = target.to_string();
         let wt_owned = worktree_id.map(ToOwned::to_owned);
         self.run_write_conditional(move |wtx| {
+            #[cfg(all(test, feature = "test-bridge-hooks"))]
+            candidate::check_new(wtx, &name_owned, true)?;
             let ref_table = wtx
                 .open_table(REFERENCE_TABLE)
                 .map_err(|err| map_redb_table_err(err, "open reference table for symref check"))?;
@@ -10366,6 +10476,1477 @@ mod sqr443_tests {
                 );
             }
             assert_eq!(snapshot(&store), before);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-bridge-hooks"))]
+pub(crate) use candidate::initialize_namespace_state;
+
+#[cfg(all(test, feature = "test-bridge-hooks"))]
+mod candidate {
+    use ::redb::{ReadableDatabase, ReadableTableMetadata};
+
+    use super::*;
+    use crate::storage::{
+        git_store::{NAME_OCCUPIED, NamespaceKey, QualifiedSource},
+        meta::{self, RepositoryMetaVersion},
+    };
+
+    fn isolated() -> StorageResult<()> {
+        if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
+            return Err(invalid_namespace_state());
+        }
+        Ok(())
+    }
+
+    fn storage(e: ::redb::StorageError) -> StorageBackendError {
+        map_redb_storage_err(e, "access namespace records")
+    }
+    fn table(e: ::redb::TableError) -> StorageBackendError {
+        map_redb_table_err(e, "open namespace storage")
+    }
+    fn occupied() -> StorageBackendError {
+        StorageBackendError::BackendInternal {
+            detail: NAME_OCCUPIED.into(),
+        }
+    }
+
+    fn set_seq(tx: &WriteTransaction, key: &str, last_id: u64) -> StorageResult<()> {
+        let bytes = encode_versioned(GIT_SEQ_CODEC_VERSION, &GitSequenceValue { last_id })?;
+        tx.open_table(GIT_SEQ_TABLE)
+            .map_err(table)?
+            .insert(key, bytes.as_slice())
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    pub(crate) fn initialize_namespace_state(
+        tx: &WriteTransaction,
+        base: u64,
+        seq: Option<i64>,
+    ) -> StorageResult<()> {
+        isolated()?;
+        if has_table_in_wtx(tx, NAMESPACE_TABLE.name())?
+            || has_table_in_wtx(tx, NAMESPACE_BY_ID.name())?
+            || !has_table_in_wtx(tx, GIT_SEQ_TABLE_NAME)?
+        {
+            return Err(invalid_namespace_state());
+        }
+        {
+            let t = tx.open_table(GIT_SEQ_TABLE).map_err(table)?;
+            verify_v1(&t, &[])?;
+            for row in t.iter().map_err(storage)? {
+                let (k, v) = row.map_err(storage)?;
+                if k.value().starts_with(SEQ_KEY_REF_GEN_PREFIX)
+                    && decode_seq_value(v.value())? <= base
+                {
+                    return Err(invalid_namespace_state());
+                }
+            }
+        }
+        let encoded = match seq {
+            None => 0,
+            Some(value) => u64::try_from(value)
+                .map_err(|_| invalid_namespace_state())?
+                .checked_add(1)
+                .ok_or_else(invalid_namespace_state)?,
+        };
+        if seq.is_some() {
+            tx.open_table(NAMESPACE_TABLE).map_err(table)?;
+            tx.open_table(NAMESPACE_BY_ID).map_err(table)?;
+        }
+        set_seq(tx, BASE, base)?;
+        set_seq(tx, WATERMARK, encoded)
+    }
+
+    fn validate(
+        record: meta::MetaSchemaRecord,
+        seq: &impl ReadableTable<&'static str, &'static [u8]>,
+        present: bool,
+    ) -> StorageResult<Option<i64>> {
+        if record.repository_version() != Some(RepositoryMetaVersion::V2) {
+            meta::validate_meta_schema(&record, DatabaseRole::Repository)?;
+            verify_v1(seq, &[])?;
+            if present {
+                return Err(invalid_namespace_state());
+            }
+            return Ok(None);
+        }
+        sequence_value(seq, BASE)?.ok_or_else(invalid_namespace_state)?;
+        match (sequence_value(seq, WATERMARK)?, present) {
+            (Some(0), false) => Ok(None),
+            (Some(n), true) if n > 0 => Ok(Some(
+                i64::try_from(n - 1).map_err(|_| invalid_namespace_state())?,
+            )),
+            _ => Err(invalid_namespace_state()),
+        }
+    }
+
+    fn state(tx: &WriteTransaction) -> StorageResult<Option<i64>> {
+        let record = meta::ledger_in_write_tx(tx, DatabaseRole::Repository)?;
+        let names: Vec<_> = tx
+            .list_tables()
+            .map_err(storage)?
+            .map(|h| h.name().to_string())
+            .collect();
+        if !classify_table_layout(&names)?
+            || names.iter().any(|n| n == NAMESPACE_TABLE.name())
+                != names.iter().any(|n| n == NAMESPACE_BY_ID.name())
+        {
+            return Err(invalid_namespace_state());
+        }
+        let high = validate(
+            record,
+            &tx.open_table(GIT_SEQ_TABLE).map_err(table)?,
+            names.iter().any(|n| n == NAMESPACE_TABLE.name()),
+        )?;
+        if let Some(high) = high {
+            let index = tx.open_table(NAMESPACE_BY_ID).map_err(table)?;
+            let count = tx
+                .open_table(NAMESPACE_TABLE)
+                .map_err(table)?
+                .len()
+                .map_err(storage)?;
+            // Each original key has a global ID entry and one scoped entry.
+            if count.checked_mul(2) != Some(index.len().map_err(storage)?) {
+                return Err(invalid_namespace_state());
+            }
+            let last = index
+                .range(("", i64::MIN)..=("", i64::MAX))
+                .map_err(storage)?
+                .next_back()
+                .transpose()
+                .map_err(storage)?;
+            match last {
+                Some((k, _)) if k.value().1 > 0 && k.value().1 <= high => (),
+                None if count == 0 => (),
+                _ => return Err(invalid_namespace_state()),
+            }
+        }
+        Ok(high)
+    }
+
+    pub(super) fn begin(db: &Database, timeout: Duration) -> StorageResult<WriteTransaction> {
+        isolated()?;
+        let tx = begin_write_bounded_blocking(db, DatabaseRole::Repository, timeout)?;
+        state(&tx)?;
+        Ok(tx)
+    }
+
+    pub(super) fn snapshot(db: &Database) -> StorageResult<ReadTransaction> {
+        isolated()?;
+        let tx = db.begin_read().map_err(|_| invalid_namespace_state())?;
+        let record = meta::ledger_in_read_tx(&tx, DatabaseRole::Repository)?;
+        let names: Vec<_> = tx
+            .list_tables()
+            .map_err(storage)?
+            .map(|h| h.name().to_string())
+            .collect();
+        if !classify_table_layout(&names)?
+            || names.iter().any(|n| n == NAMESPACE_TABLE.name())
+                != names.iter().any(|n| n == NAMESPACE_BY_ID.name())
+        {
+            return Err(invalid_namespace_state());
+        }
+        validate(
+            record,
+            &tx.open_table(GIT_SEQ_TABLE).map_err(table)?,
+            names.iter().any(|n| n == NAMESPACE_TABLE.name()),
+        )?;
+        Ok(tx)
+    }
+
+    fn append_field(bytes: &mut Vec<u8>, s: &str) -> StorageResult<()> {
+        let len = u32::try_from(s.len()).map_err(|_| invalid_namespace_state())?;
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn scope_prefix(scope: &str) -> StorageResult<Vec<u8>> {
+        let mut bytes = vec![1];
+        append_field(&mut bytes, scope)?;
+        Ok(bytes)
+    }
+
+    fn encode(key: &NamespaceKey) -> StorageResult<Vec<u8>> {
+        let (scope, inner) = key.components();
+        let mut bytes = scope_prefix(scope)?;
+        append_field(&mut bytes, inner)?;
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> StorageResult<NamespaceKey> {
+        fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
+            let (len, body) = rest.split_at_checked(4)?;
+            let (value, tail) =
+                body.split_at_checked(u32::from_be_bytes(len.try_into().ok()?) as usize)?;
+            *rest = tail;
+            std::str::from_utf8(value).ok()
+        }
+        let mut rest = bytes
+            .strip_prefix(&[1])
+            .ok_or_else(invalid_namespace_state)?;
+        let scope = field(&mut rest).ok_or_else(invalid_namespace_state)?;
+        let inner = field(&mut rest).ok_or_else(invalid_namespace_state)?;
+        if !rest.is_empty() {
+            return Err(invalid_namespace_state());
+        }
+        NamespaceKey::new(scope, inner)
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct Row {
+        id: i64,
+        oid: String,
+    }
+
+    fn row(bytes: &[u8], high: i64, kind: ObjectHashKind) -> StorageResult<Row> {
+        let r: Row = decode_versioned(bytes, 1)?;
+        if r.id < 1 || r.id > high {
+            return Err(invalid_namespace_state());
+        }
+        validate_oid_for_hash_kind(&r.oid, kind)?;
+        Ok(r)
+    }
+
+    fn get(
+        tx: &WriteTransaction,
+        key: &NamespaceKey,
+        high: Option<i64>,
+        kind: ObjectHashKind,
+    ) -> StorageResult<Option<Row>> {
+        let Some(high) = high else { return Ok(None) };
+        let t = tx.open_table(NAMESPACE_TABLE).map_err(table)?;
+        t.get(encode(key)?.as_slice())
+            .map_err(storage)?
+            .map(|v| row(v.value(), high, kind))
+            .transpose()
+    }
+
+    fn other(tx: &WriteTransaction, name: &str, symbolic: bool) -> StorageResult<Option<String>> {
+        if symbolic {
+            if !has_table_in_wtx(tx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                return Ok(None);
+            }
+            read_symbolic_ref_in_opt_table(
+                Some(&tx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(table)?),
+                name,
+                None,
+            )
+        } else {
+            if !has_table_in_wtx(tx, GENERIC_REFERENCE_TABLE_NAME)? {
+                return Ok(None);
+            }
+            read_generic_ref_in_opt_table(
+                Some(&tx.open_table(GENERIC_REFERENCE_TABLE).map_err(table)?),
+                name,
+            )
+        }
+    }
+
+    pub(super) fn check_new(
+        tx: &WriteTransaction,
+        name: &str,
+        symbolic: bool,
+    ) -> StorageResult<()> {
+        if !name.starts_with("refs/namespaces/")
+            || !has_table_in_wtx(tx, NAMESPACE_TABLE.name())?
+            || other(tx, name, symbolic)?.is_some()
+        {
+            return Ok(());
+        }
+        state(tx)?;
+        let rows = tx.open_table(NAMESPACE_TABLE).map_err(table)?;
+        for key in NamespaceKey::owners(name) {
+            if rows
+                .get(encode(&key)?.as_slice())
+                .map_err(storage)?
+                .is_some()
+            {
+                return Err(occupied());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn preview(tx: &ReadTransaction, name: &str, existing: bool) -> StorageResult<()> {
+        if existing {
+            return Ok(());
+        }
+        if let Some(t) = open_optional_read_table(tx, NAMESPACE_TABLE, "check namespace ownership")?
+        {
+            for key in NamespaceKey::owners(name) {
+                if t.get(encode(&key)?.as_slice()).map_err(storage)?.is_some() {
+                    return Err(occupied());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    enum Change<'a> {
+        Upsert(&'a str),
+        Cas(Option<&'a str>, Option<&'a str>),
+        Load(i64, &'a str),
+    }
+
+    // Empty scope is reserved for the global allocation order.
+    fn index_row(
+        tx: &WriteTransaction,
+        key: &NamespaceKey,
+        id: i64,
+        remove: bool,
+    ) -> StorageResult<()> {
+        let raw = encode(key)?;
+        let mut index = tx.open_table(NAMESPACE_BY_ID).map_err(table)?;
+        for scope in ["", key.components().0] {
+            let existing = index.get((scope, id)).map_err(storage)?;
+            if remove {
+                if existing.as_ref().map(|v| v.value()) != Some(raw.as_slice()) {
+                    return Err(invalid_namespace_state());
+                }
+            } else if existing.is_some() {
+                return Err(invalid_namespace_state());
+            }
+        }
+        for scope in ["", key.components().0] {
+            if remove {
+                index.remove((scope, id)).map_err(storage)?;
+            } else {
+                index.insert((scope, id), raw.as_slice()).map_err(storage)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mutate(
+        kind: ObjectHashKind,
+        tx: &WriteTransaction,
+        key: &NamespaceKey,
+        change: Change<'_>,
+    ) -> StorageResult<bool> {
+        isolated()?;
+        let high = state(tx)?;
+        let old = get(tx, key, high, kind)?;
+        let (target, allocate, import) = match change {
+            Change::Upsert(oid) => (Some(oid), true, None),
+            Change::Cas(expected, target) => {
+                let present = |oid: &&str| oid.bytes().any(|b| b != b'0');
+                let target = target.filter(present);
+                if let Some(oid) = target {
+                    validate_oid_for_hash_kind(oid, kind)?;
+                }
+                if old.as_ref().map(|r| r.oid.as_str()) != expected.filter(present) {
+                    return Ok(false);
+                }
+                (target, old.is_none(), None)
+            }
+            Change::Load(id, oid) => {
+                if id < 1 || Some(id) > high {
+                    return Err(invalid_namespace_state());
+                }
+                if let Some(r) = old {
+                    return if r.id == id && r.oid == oid {
+                        Ok(true)
+                    } else {
+                        Err(invalid_namespace_state())
+                    };
+                }
+                (Some(oid), false, Some(id))
+            }
+        };
+        let raw = encode(key)?;
+        let Some(oid) = target else {
+            if let Some(old) = old {
+                index_row(tx, key, old.id, true)?;
+                tx.open_table(NAMESPACE_TABLE)
+                    .map_err(table)?
+                    .remove(raw.as_slice())
+                    .map_err(storage)?;
+            }
+            return Ok(true);
+        };
+        validate_oid_for_hash_kind(oid, kind)?;
+        if old.is_none() {
+            let name = key.qualified();
+            if other(tx, &name, false)?.is_some() || other(tx, &name, true)?.is_some() {
+                return Err(occupied());
+            }
+            for split in NamespaceKey::owners(&name) {
+                if split != *key && get(tx, &split, high, kind)?.is_some() {
+                    return Err(occupied());
+                }
+            }
+        }
+        let mut id = old.as_ref().map(|r| r.id).or(import);
+        if allocate {
+            let next = high.unwrap_or_default().checked_add(1).ok_or_else(|| StorageBackendError::BackendInternal {
+                detail: "Namespace sequence exhausted. Preserve the repository and contact the owner.".into(),
+            })?;
+            if meta::ledger_in_write_tx(tx, DatabaseRole::Repository)?.repository_version()
+                == Some(RepositoryMetaVersion::V1)
+            {
+                meta::promote_repository_v2(tx, 0, Some(next))?;
+            } else {
+                set_seq(tx, WATERMARK, next as u64 + 1)?;
+            }
+            id.get_or_insert(next);
+        }
+        let id = id.ok_or_else(invalid_namespace_state)?;
+        if old.is_none() {
+            index_row(tx, key, id, false)?;
+        }
+        let bytes = encode_versioned(
+            1,
+            &Row {
+                id,
+                oid: oid.into(),
+            },
+        )?;
+        tx.open_table(NAMESPACE_TABLE)
+            .map_err(table)?
+            .insert(raw.as_slice(), bytes.as_slice())
+            .map_err(storage)?;
+        Ok(true)
+    }
+
+    fn namespace_high(tx: &ReadTransaction) -> StorageResult<i64> {
+        let seq = tx.open_table(GIT_SEQ_TABLE).map_err(table)?;
+        validate(
+            meta::ledger_in_read_tx(tx, DatabaseRole::Repository)?,
+            &seq,
+            true,
+        )?
+        .ok_or_else(invalid_namespace_state)
+    }
+
+    fn page(
+        kind: ObjectHashKind,
+        tx: &ReadTransaction,
+        scope: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<(NamespaceKey, Row)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(t) = open_optional_read_table(tx, NAMESPACE_TABLE, "read namespace page")? else {
+            return Ok(vec![]);
+        };
+        let high = namespace_high(tx)?;
+        let index = tx.open_table(NAMESPACE_BY_ID).map_err(table)?;
+        let scope = scope.unwrap_or_default();
+        let Some(start) = after.max(0).checked_add(1) else {
+            return Ok(vec![]);
+        };
+        let mut rows = Vec::new();
+        for entry in index
+            .range((scope, start)..=(scope, i64::MAX))
+            .map_err(storage)?
+            .take(limit)
+        {
+            let (cursor, raw) = entry.map_err(storage)?;
+            let key = decode(raw.value())?;
+            let value = t
+                .get(raw.value())
+                .map_err(storage)?
+                .ok_or_else(invalid_namespace_state)?;
+            let record = row(value.value(), high, kind)?;
+            if record.id != cursor.value().1 || (!scope.is_empty() && scope != key.components().0) {
+                return Err(invalid_namespace_state());
+            }
+            rows.push((key, record));
+        }
+        Ok(rows)
+    }
+
+    fn inventory(
+        kind: ObjectHashKind,
+        tx: &ReadTransaction,
+    ) -> StorageResult<Vec<QualifiedSource>> {
+        // A cursor scan cannot detect owners omitted from the index.
+        let mut by_id = BTreeMap::new();
+        if let Some(primary) =
+            open_optional_read_table(tx, NAMESPACE_TABLE, "inventory namespace owners")?
+        {
+            let high = namespace_high(tx)?;
+            let index = tx.open_table(NAMESPACE_BY_ID).map_err(table)?;
+            for entry in primary.iter().map_err(storage)? {
+                let (raw, value) = entry.map_err(storage)?;
+                let key = decode(raw.value())?;
+                let Row { id, oid } = row(value.value(), high, kind)?;
+                for scope in ["", key.components().0] {
+                    let mapped = index
+                        .get((scope, id))
+                        .map_err(storage)?
+                        .ok_or_else(invalid_namespace_state)?;
+                    if mapped.value() != raw.value() {
+                        return Err(invalid_namespace_state());
+                    }
+                }
+                if by_id
+                    .insert(id, QualifiedSource::Namespace(key, id, oid))
+                    .is_some()
+                {
+                    return Err(invalid_namespace_state());
+                }
+            }
+            if primary.len().map_err(storage)?.checked_mul(2) != Some(index.len().map_err(storage)?)
+            {
+                return Err(invalid_namespace_state());
+            }
+        }
+        let mut out = by_id.into_values().collect::<Vec<_>>();
+        if let Some(t) =
+            open_optional_read_table(tx, GENERIC_REFERENCE_TABLE, "inventory generic names")?
+        {
+            for e in t.iter().map_err(storage)? {
+                let (k, v) = e.map_err(storage)?;
+                out.push(QualifiedSource::Generic(
+                    k.value().into(),
+                    decode_generic_ref_row(v.value())?.target_oid,
+                ));
+            }
+        }
+        if let Some(t) =
+            open_optional_read_table(tx, SYMBOLIC_REFERENCE_TABLE, "inventory symbolic names")?
+        {
+            for e in t.iter().map_err(storage)? {
+                let (k, v) = e.map_err(storage)?;
+                let (name, scope) = k.value();
+                if scope.is_empty() && name.starts_with("refs/") {
+                    out.push(QualifiedSource::SharedSymbolic(
+                        name.into(),
+                        decode_symbolic_ref_row(v.value())?.target,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    use crate::storage::git_store::namespace_tests::{
+        alias_checks, assert_occupied, request, tag_create,
+    };
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn key() -> NamespaceKey {
+        NamespaceKey::new("a", "refs/heads/main").unwrap()
+    }
+    fn fresh(dir: &tempfile::TempDir) -> RedbGitStore {
+        isolated().unwrap();
+        let mut store = RedbGitStore::create(dir.path().join("git.redb")).unwrap();
+        store.candidate_kind = Some(ObjectHashKind::Sha1);
+        store
+    }
+    fn reopen(dir: &tempfile::TempDir) -> RedbGitStore {
+        reopen_with_kind(dir, ObjectHashKind::Sha1)
+    }
+    fn reopen_with_kind(dir: &tempfile::TempDir, kind: ObjectHashKind) -> RedbGitStore {
+        try_reopen(dir, kind).unwrap()
+    }
+    fn try_reopen(dir: &tempfile::TempDir, kind: ObjectHashKind) -> StorageResult<RedbGitStore> {
+        isolated()?;
+        let db = open_redb_writable(
+            dir.path().join("git.redb"),
+            DatabaseRole::Repository,
+            RedbRepairContext::Migrate,
+        )?;
+        inventory(kind, &snapshot(&db)?)?;
+        Ok(RedbGitStore {
+            handle: RedbGitHandle::ReadWrite(Arc::new(db)),
+            candidate_kind: Some(kind),
+            write_timeout: DEFAULT_GIT_WRITE_TIMEOUT,
+        })
+    }
+    fn tx(s: &RedbGitStore) -> WriteTransaction {
+        begin(&s.writable_db().unwrap(), DEFAULT_GIT_WRITE_TIMEOUT).unwrap()
+    }
+    fn read(s: &RedbGitStore) -> ReadTransaction {
+        snapshot(&s.writable_db().unwrap()).unwrap()
+    }
+    fn apply(s: &RedbGitStore, k: &NamespaceKey, c: Change<'_>) -> StorageResult<bool> {
+        apply_batch(s, [(k, c)])
+    }
+
+    fn apply_batch<'a>(
+        s: &RedbGitStore,
+        changes: impl IntoIterator<Item = (&'a NamespaceKey, Change<'a>)>,
+    ) -> StorageResult<bool> {
+        let kind = s.candidate_kind.ok_or_else(invalid_namespace_state)?;
+        let t = begin(s.writable_db()?.as_ref(), s.write_timeout)?;
+        for (key, change) in changes {
+            if !mutate(kind, &t, key, change)? {
+                return Ok(false);
+            }
+        }
+        t.commit()
+            .map_err(|e| map_redb_commit_err(e, "commit namespace batch"))?;
+        Ok(true)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum View {
+        Default(Vec<RefRecord>),
+        Namespaced(Vec<(NamespaceKey, Row)>),
+    }
+
+    // The empty scope uses the ordinary worktree view. Only None requests all namespaces.
+    async fn view(
+        s: &RedbGitStore,
+        scope: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> StorageResult<View> {
+        if scope == Some("") {
+            return s.list_refs(None).await.map(View::Default);
+        }
+        let kind = s.candidate_kind.ok_or_else(invalid_namespace_state)?;
+        page(
+            kind,
+            &snapshot(s.writable_db()?.as_ref())?,
+            scope,
+            after,
+            limit,
+        )
+        .map(View::Namespaced)
+    }
+
+    #[test]
+    fn sqr07_ref_gen_deleted_missing_overflow_and_corruption() {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh(&dir);
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/sqr07_ref_gen.json"
+        ))
+        .unwrap();
+        let t = tx(&store);
+        let keys = data["keys"].as_array().unwrap();
+        let branch = |v: &serde_json::Value| RefKey::LocalBranch {
+            name: v["branch"].as_str().unwrap().into(),
+        };
+        for v in keys {
+            if let Some(n) = v["stored"].as_u64() {
+                set_seq(&t, &encode_ref_gen_seq_key(&branch(v)), n).unwrap();
+            }
+        }
+        meta::promote_repository_v2(&t, data["baseline"].as_u64().unwrap(), None).unwrap();
+        t.commit().unwrap();
+        drop(store);
+        let store = reopen(&dir);
+        for v in keys {
+            let k = branch(v);
+            let t = tx(&store);
+            assert_eq!(read_ref_gen_in_wtx(&t, &k).unwrap(), v["read"]);
+            let result = bump_ref_gen_in_wtx(&t, &k);
+            assert_eq!(result.ok(), v["after"].as_u64());
+            if !v["after"].is_null() {
+                t.commit().unwrap();
+            } else {
+                drop(t);
+            }
+            assert_eq!(
+                read_ref_gen_in_wtx(&tx(&store), &k).unwrap(),
+                v["after"].as_u64().unwrap_or(u64::MAX)
+            );
+        }
+        for name in [BASE, WATERMARK] {
+            let t = tx(&store);
+            t.open_table(GIT_SEQ_TABLE).unwrap().remove(name).unwrap();
+            assert!(state(&t).is_err());
+            if name == BASE {
+                assert!(read_ref_gen_in_wtx(&t, &branch(&keys[0])).is_err());
+            }
+        }
+        let t = tx(&store);
+        set_seq(&t, BASE, 10).unwrap();
+        assert!(bump_ref_gen_in_wtx(&t, &branch(&keys[0])).is_err());
+    }
+
+    #[test]
+    fn sqr07_sequence_sources_and_next_page() {
+        if isolated().is_err() {
+            return;
+        }
+        let f: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/sqr07_namespace_sequence.json"
+        ))
+        .unwrap();
+        for v in f {
+            let dir = tempfile::tempdir().unwrap();
+            let store = fresh(&dir);
+            let high = v["seq"].as_str().map(|s| s.parse::<i64>().unwrap());
+            let t = tx(&store);
+            assert!(mutate(ObjectHashKind::Sha1, &t, &key(), Change::Cas(None, None)).unwrap());
+            if high.is_some() {
+                meta::promote_repository_v2(&t, 0, high).unwrap();
+            }
+            if v["id"] == "7" {
+                mutate(ObjectHashKind::Sha1, &t, &key(), Change::Load(7, A)).unwrap();
+            }
+            t.commit().unwrap();
+            drop(store);
+            let store = reopen(&dir);
+            let t = tx(&store);
+            assert_eq!(
+                meta::ledger_in_write_tx(&t, DatabaseRole::Repository)
+                    .unwrap()
+                    .format_version
+                    .to_string(),
+                v["version"]
+            );
+            assert_eq!(state(&t).unwrap(), high);
+            assert_eq!(
+                sequence_value(&t.open_table(GIT_SEQ_TABLE).unwrap(), WATERMARK).unwrap(),
+                v["encoded"].as_str().map(|s| s.parse().unwrap())
+            );
+            drop(t);
+            let next = NamespaceKey::new("b", "HEAD").unwrap();
+            let result = apply(&store, &next, Change::Cas(None, Some(B)));
+            if let Some(n) = v["next"].as_str() {
+                assert!(result.unwrap());
+                assert_eq!(
+                    page(
+                        ObjectHashKind::Sha1,
+                        &read(&store),
+                        Some("b"),
+                        high.unwrap_or_default(),
+                        1
+                    )
+                    .unwrap(),
+                    vec![(
+                        next,
+                        Row {
+                            id: n.parse().unwrap(),
+                            oid: B.into()
+                        }
+                    )]
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(state(&tx(&store)).unwrap(), high);
+            }
+        }
+    }
+
+    #[test]
+    fn sqr07_nested_collision_codec_and_paging() {
+        if isolated().is_err() {
+            return;
+        }
+        let keys = NamespaceKey::owners("refs/namespaces/a/refs/namespaces/b/refs/heads/main");
+        for i in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let s = fresh(&dir);
+            let k = &keys[i];
+            let mut bytes = encode(k).unwrap();
+            for n in 0..bytes.len() {
+                assert!(decode(&bytes[..n]).is_err());
+            }
+            assert_eq!(decode(&bytes).unwrap(), *k);
+            bytes.push(0);
+            assert!(decode(&bytes).is_err());
+            apply(&s, k, Change::Upsert(A)).unwrap();
+            let t = tx(&s);
+            mutate(ObjectHashKind::Sha1, &t, &key(), Change::Upsert(B)).unwrap();
+            assert!(mutate(ObjectHashKind::Sha1, &t, &keys[1 - i], Change::Upsert(A)).is_err());
+            drop(t);
+            drop(s);
+            let s = reopen(&dir);
+            assert_eq!(
+                inventory(ObjectHashKind::Sha1, &read(&s)).unwrap(),
+                vec![QualifiedSource::Namespace(k.clone(), 1, A.into())]
+            );
+            assert_eq!(state(&tx(&s)).unwrap(), Some(1));
+            for scope in ["z", "a", "z", "a"] {
+                let id = state(&tx(&s)).unwrap().unwrap();
+                apply(
+                    &s,
+                    &NamespaceKey::new(scope, &format!("refs/heads/x{id}")).unwrap(),
+                    Change::Upsert(A),
+                )
+                .unwrap();
+            }
+            let r = read(&s);
+            assert_eq!(
+                page(ObjectHashKind::Sha1, &r, Some("z"), 0, 1).unwrap()[0]
+                    .1
+                    .id,
+                2
+            );
+            assert_eq!(
+                page(ObjectHashKind::Sha1, &r, Some("z"), 2, 2).unwrap()[0]
+                    .1
+                    .id,
+                4
+            );
+            assert!(
+                page(ObjectHashKind::Sha1, &r, Some("z"), 4, 2)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                page(ObjectHashKind::Sha1, &r, None, 0, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn sqr325_sequence_prefixes_rollback_exhaustion() {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(&dir);
+        let t = tx(&s);
+        meta::promote_repository_v2(&t, 0, Some(20)).unwrap();
+        mutate(ObjectHashKind::Sha1, &t, &key(), Change::Load(7, A)).unwrap();
+        t.commit().unwrap();
+        let mut prefixes = Vec::new();
+        for change in [
+            None,
+            Some(Change::Upsert(A)),
+            Some(Change::Upsert(B)),
+            Some(Change::Cas(Some(B), Some(A))),
+            Some(Change::Cas(Some(B), Some(B))),
+        ] {
+            if let Some(c) = change {
+                assert_eq!(apply(&s, &key(), c).unwrap(), prefixes.len() != 4);
+            }
+            let t = tx(&s);
+            let h = state(&t).unwrap();
+            prefixes.push([
+                get(&t, &key(), h, ObjectHashKind::Sha1)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                h.unwrap(),
+            ]);
+        }
+        let t = tx(&s);
+        mutate(ObjectHashKind::Sha1, &t, &key(), Change::Upsert(B)).unwrap();
+        drop(t);
+        assert!(apply(&s, &key(), Change::Cas(Some(A), None)).unwrap());
+        drop(s);
+        let s = reopen(&dir);
+        assert!(
+            inventory(ObjectHashKind::Sha1, &read(&s))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state(&tx(&s)).unwrap(), Some(22));
+        apply(&s, &key(), Change::Upsert(A)).unwrap();
+        prefixes.push([
+            page(ObjectHashKind::Sha1, &read(&s), None, 22, 1).unwrap()[0]
+                .1
+                .id,
+            state(&tx(&s)).unwrap().unwrap(),
+        ]);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/sqr325_namespace.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::json!(prefixes), fixture["prefixes"]);
+        let t = tx(&s);
+        set_seq(&t, WATERMARK, i64::MAX as u64 + 1).unwrap();
+        t.commit().unwrap();
+        assert!(apply(&s, &key(), Change::Upsert(B)).is_err());
+        assert!(apply(&s, &key(), Change::Cas(Some(A), Some(B))).unwrap());
+    }
+
+    fn raw_state(s: &RedbGitStore) -> BTreeMap<String, Vec<Vec<u8>>> {
+        raw_db_state(&s.writable_db().unwrap())
+    }
+
+    fn raw_db_state(db: &Database) -> BTreeMap<String, Vec<Vec<u8>>> {
+        let t = db.begin_read().unwrap();
+        let mut out = BTreeMap::new();
+        macro_rules! capture {
+            ($($def:expr),*) => {
+                $(if let Some(rows) = open_optional_read_table(&t, $def, "snapshot").unwrap() {
+                    let data = rows.iter().unwrap().map(|item| {
+                        let (k, v) = item.unwrap();
+                        postcard::to_stdvec(&(k.value(), v.value())).unwrap()
+                    }).collect();
+                    out.insert($def.name().to_owned(), data);
+                })*
+            };
+        }
+        capture!(
+            REFERENCE_TABLE,
+            SYMBOLIC_REFERENCE_TABLE,
+            GENERIC_REFERENCE_TABLE,
+            PSEUDO_REFERENCE_TABLE,
+            REFLOG_TABLE,
+            REFLOG_BY_REF_INDEX,
+            GIT_SEQ_TABLE,
+            META_GENERATION_TABLE,
+            meta::META_SCHEMA_TABLE,
+            NAMESPACE_TABLE,
+            NAMESPACE_BY_ID
+        );
+        out
+    }
+
+    #[test]
+    fn sqr07_hash_kind_and_cas_absence() {
+        if isolated().is_err() {
+            return;
+        }
+        for kind in [ObjectHashKind::Sha1, ObjectHashKind::Sha256] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = fresh(&dir);
+            s.candidate_kind = Some(kind);
+            let oid = "a".repeat(kind.oid_hex_len());
+            let other = match kind {
+                ObjectHashKind::Sha1 => ObjectHashKind::Sha256,
+                ObjectHashKind::Sha256 => ObjectHashKind::Sha1,
+            };
+            let wrong = "b".repeat(other.oid_hex_len());
+            let zero = "0".repeat(kind.oid_hex_len());
+            let before = raw_state(&s);
+            assert!(apply(&s, &key(), Change::Upsert(&wrong)).is_err());
+            assert!(apply(&s, &key(), Change::Cas(None, Some(&wrong))).is_err());
+            assert!(apply(&s, &key(), Change::Cas(Some(""), Some(&zero))).unwrap());
+            assert_eq!(raw_state(&s), before);
+            for absent in ["", zero.as_str()] {
+                assert!(apply(&s, &key(), Change::Cas(Some(absent), Some(&oid))).unwrap());
+                drop(s);
+                s = reopen_with_kind(&dir, kind);
+                assert!(inventory(other, &read(&s)).is_err());
+                let before = raw_state(&s);
+                assert!(apply(&s, &key(), Change::Cas(Some(&oid), Some(&wrong))).is_err());
+                assert!(apply(&s, &key(), Change::Upsert(&wrong)).is_err());
+                assert_eq!(raw_state(&s), before);
+                assert_eq!(page(kind, &read(&s), None, 0, 1).unwrap()[0].1.oid, oid);
+                assert!(apply(&s, &key(), Change::Cas(Some(&oid), Some(absent))).unwrap());
+                assert!(page(kind, &read(&s), None, 0, 1).unwrap().is_empty());
+            }
+            assert_eq!(state(&tx(&s)).unwrap(), Some(2));
+        }
+    }
+
+    #[test]
+    fn sqr07_stale_watermark_unrelated_key() {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(&dir);
+        apply(&s, &key(), Change::Upsert(A)).unwrap();
+        apply(
+            &s,
+            &NamespaceKey::new("other", "HEAD").unwrap(),
+            Change::Upsert(A),
+        )
+        .unwrap();
+        let t = tx(&s);
+        set_seq(&t, WATERMARK, 2).unwrap();
+        t.commit().unwrap();
+        let before = raw_state(&s);
+        let new = NamespaceKey::new("third", "HEAD").unwrap();
+        assert!(apply(&s, &new, Change::Upsert(B)).is_err());
+        assert!(apply(&s, &new, Change::Cas(None, Some(B))).is_err());
+        assert_eq!(raw_state(&s), before);
+    }
+
+    enum IndexFault {
+        Missing(&'static str),
+        Misdirected,
+        Surplus,
+    }
+
+    fn assert_invalid_index(fault: IndexFault) {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(&dir);
+        let other = NamespaceKey::new("b", "HEAD").unwrap();
+        assert!(
+            apply_batch(
+                &s,
+                [(&other, Change::Upsert(B)), (&key(), Change::Upsert(A))]
+            )
+            .unwrap()
+        );
+        let kind = ObjectHashKind::Sha1;
+        assert_eq!(
+            inventory(kind, &read(&s)).unwrap(),
+            vec![
+                QualifiedSource::Namespace(other.clone(), 1, B.into()),
+                QualifiedSource::Namespace(key(), 2, A.into()),
+            ]
+        );
+        let mut valid = raw_state(&s);
+        let t = tx(&s);
+        {
+            let mut index = t.open_table(NAMESPACE_BY_ID).unwrap();
+            let wrong = encode(&other).unwrap();
+            match fault {
+                IndexFault::Missing(scope) => assert!(index.remove((scope, 2)).unwrap().is_some()),
+                IndexFault::Misdirected => {
+                    assert!(index.insert(("a", 2), wrong.as_slice()).unwrap().is_some())
+                }
+                IndexFault::Surplus => {
+                    assert!(index.insert(("b", 3), wrong.as_slice()).unwrap().is_none())
+                }
+            }
+        }
+        t.commit().unwrap();
+        let corrupted = raw_state(&s);
+        valid.insert(
+            NAMESPACE_BY_ID.name().into(),
+            corrupted[NAMESPACE_BY_ID.name()].clone(),
+        );
+        assert_eq!(valid, corrupted);
+        assert!(inventory(kind, &read(&s)).is_err());
+        drop(s);
+        assert!(try_reopen(&dir, kind).is_err());
+        let db = open_redb_writable(
+            dir.path().join("git.redb"),
+            DatabaseRole::Repository,
+            RedbRepairContext::Migrate,
+        )
+        .unwrap();
+        assert_eq!(raw_db_state(&db), corrupted);
+    }
+
+    #[test]
+    fn sqr07_missing_global_cursor() {
+        assert_invalid_index(IndexFault::Missing(""));
+    }
+
+    #[test]
+    fn sqr07_missing_scoped_cursor() {
+        assert_invalid_index(IndexFault::Missing("a"));
+    }
+
+    #[test]
+    fn sqr07_misdirected_scoped_cursor() {
+        assert_invalid_index(IndexFault::Misdirected);
+    }
+
+    #[test]
+    fn sqr07_surplus_cursor() {
+        assert_invalid_index(IndexFault::Surplus);
+    }
+
+    #[test]
+    fn sqr07_indexed_scope_pages() {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(&dir);
+        let keys = (0..256)
+            .rev()
+            .map(|i| {
+                NamespaceKey::new(
+                    if i % 2 == 1 { "a" } else { "ab" },
+                    &format!("refs/heads/{i}"),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        apply_batch(&s, keys.iter().map(|k| (k, Change::Upsert(A)))).unwrap();
+        apply(&s, &keys[16], Change::Cas(Some(A), None)).unwrap();
+        drop(s);
+        let path = dir.path().join("git.redb");
+        assert!(RedbGitStore::open_read_only(&path).is_err());
+        assert!(RedbGitStore::open_read_write(&path).is_err());
+        let s = reopen(&dir);
+        let t = read(&s);
+        let mut ids = vec![];
+        loop {
+            let rows = page(
+                ObjectHashKind::Sha1,
+                &t,
+                Some("a"),
+                ids.last().copied().unwrap_or(0),
+                11,
+            )
+            .unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            assert!(rows.len() <= 11);
+            for (k, r) in rows {
+                assert_eq!(k, keys[r.id as usize - 1]);
+                ids.push(r.id);
+            }
+        }
+        assert_eq!(
+            ids,
+            (1..256).step_by(2).filter(|i| *i != 17).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn sqr325_redb_effective_target() {
+        if isolated().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = fresh(&dir);
+        apply(&s, &key(), Change::Upsert(A)).unwrap();
+        alias_checks(&s, &key().qualified(), None).await;
+    }
+
+    #[tokio::test]
+    async fn sqr325_both_orders_batch_and_direct() {
+        if isolated().is_err() {
+            return;
+        }
+        for symbolic in [true, false] {
+            for first_ns in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut s = fresh(&dir);
+                let name = key().qualified();
+                let mut req = request(&name, symbolic);
+                if first_ns {
+                    apply(&s, &key(), Change::Upsert(A)).unwrap();
+                    req.commands.insert(0, tag_create());
+                    let before = raw_state(&s);
+                    assert_occupied(&s, &req, 1, None).await;
+                    drop(s);
+                    s = reopen(&dir);
+                    assert_eq!(raw_state(&s), before);
+                    req.commands.truncate(1);
+                    assert!(matches!(
+                        s.apply_update_ref_batch_atomic(&req).await.unwrap(),
+                        UpdateRefBatchOutcome::Applied(_)
+                    ));
+                    assert_eq!(s.list_all_reflogs().await.unwrap().len(), 1);
+                    assert_eq!(
+                        read_ref_gen_in_wtx(
+                            &tx(&s),
+                            &RefKey::Tag {
+                                name: "refs/tags/rollback".into()
+                            }
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    assert!(
+                        s.upsert_symbolic_ref(&name, "refs/heads/topic", None)
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    let outcome = s.apply_update_ref_batch_atomic(&req).await.unwrap();
+                    assert!(
+                        matches!(outcome, UpdateRefBatchOutcome::Applied(_)),
+                        "{outcome:?}"
+                    );
+                    assert!(apply(&s, &key(), Change::Upsert(A)).is_err());
+                    assert!(apply(&s, &key(), Change::Cas(None, Some(B))).is_err());
+                    assert_eq!(state(&tx(&s)).unwrap(), None);
+                }
+                drop(s);
+                let s = reopen(&dir);
+                let want = if first_ns {
+                    QualifiedSource::Namespace(key(), 1, A.into())
+                } else if symbolic {
+                    QualifiedSource::SharedSymbolic(name, "refs/heads/topic".into())
+                } else {
+                    QualifiedSource::Generic(name, A.into())
+                };
+                assert_eq!(
+                    inventory(ObjectHashKind::Sha1, &read(&s)).unwrap(),
+                    vec![want]
+                );
+            }
+        }
+    }
+    #[test]
+    fn sqr07_sqr325_stop_at_first_commit() {
+        if isolated().is_err() {
+            return;
+        }
+        const MODE: &str = "LIBRA_SQR07_STOP";
+        if let Ok(mode) = std::env::var(MODE) {
+            // The parent supplies an empty temporary working directory. Never open an existing file.
+            let store =
+                RedbGitStore::create(std::env::current_dir().unwrap().join("git.redb")).unwrap();
+            let t = tx(&store);
+            if mode.starts_with("history") {
+                meta::promote_repository_v2(&t, 0, Some(22)).unwrap();
+            } else {
+                mutate(ObjectHashKind::Sha1, &t, &key(), Change::Upsert(A)).unwrap();
+            }
+            if mode.ends_with("after") {
+                t.commit().unwrap();
+            }
+            // Exit without unwinding, including the still-live transaction in the before case.
+            std::process::exit(73);
+        }
+        for source in ["history", "insert"] {
+            for side in ["before", "after"] {
+                let d = tempfile::tempdir().unwrap();
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .current_dir(d.path())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(MODE, format!("{source}-{side}"))
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(73));
+                let s = reopen(&d);
+                let t = tx(&s);
+                let committed = side == "after";
+                let high = if source == "insert" { 1 } else { 22 };
+                assert_eq!(state(&t).unwrap(), committed.then_some(high));
+                assert_eq!(
+                    sequence_value(&t.open_table(GIT_SEQ_TABLE).unwrap(), BASE).unwrap(),
+                    committed.then_some(0)
+                );
+                assert_eq!(
+                    meta::ledger_in_write_tx(&t, DatabaseRole::Repository)
+                        .unwrap()
+                        .format_version,
+                    if committed { 2 } else { 1 }
+                );
+                let expected = if committed && source == "insert" {
+                    vec![QualifiedSource::Namespace(key(), 1, A.into())]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    inventory(ObjectHashKind::Sha1, &read(&s)).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqr325_serialized_contenders() {
+        if isolated().is_err() {
+            return;
+        }
+        for symbolic in [None, Some(false), Some(true)] {
+            let d = tempfile::tempdir().unwrap();
+            let s = fresh(&d);
+            let keys = NamespaceKey::owners("refs/namespaces/a/refs/namespaces/b/refs/heads/main");
+            let name = keys[0].qualified();
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let writer = |index: usize| {
+                let s = s.clone();
+                let k = keys[index].clone();
+                let gate = gate.clone();
+                tokio::task::spawn_blocking(move || {
+                    gate.wait();
+                    match apply(&s, &k, Change::Cas(None, Some(A))) {
+                        Ok(result) => result,
+                        Err(e) => {
+                            assert!(e.to_string().contains(NAME_OCCUPIED), "{e}");
+                            false
+                        }
+                    }
+                })
+            };
+            let first = writer(0);
+            let second = if let Some(sym) = symbolic {
+                let barrier = gate.clone();
+                tokio::task::spawn_blocking(move || barrier.wait())
+                    .await
+                    .unwrap();
+                matches!(
+                    s.apply_update_ref_batch_atomic(&request(&name, sym))
+                        .await
+                        .unwrap(),
+                    UpdateRefBatchOutcome::Applied(_)
+                )
+            } else {
+                writer(1).await.unwrap()
+            };
+            let won = first.await.unwrap();
+            assert_ne!(won, second);
+            drop(s);
+            let s = reopen(&d);
+            let expected = match (won, symbolic) {
+                (true, _) => QualifiedSource::Namespace(keys[0].clone(), 1, A.into()),
+                (_, None) => QualifiedSource::Namespace(keys[1].clone(), 1, A.into()),
+                (_, Some(true)) => QualifiedSource::SharedSymbolic(name, "refs/heads/topic".into()),
+                (_, Some(false)) => QualifiedSource::Generic(name, A.into()),
+            };
+            assert_eq!(
+                inventory(ObjectHashKind::Sha1, &read(&s)).unwrap(),
+                vec![expected]
+            );
+            assert_eq!(
+                state(&tx(&s)).unwrap(),
+                (won || symbolic.is_none()).then_some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn sqr07_broken_state_and_stale_batch_refused() {
+        if isolated().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let s = fresh(&d);
+        apply(&s, &key(), Change::Upsert(A)).unwrap();
+        let other = NamespaceKey::new("a/b", "HEAD").unwrap();
+        assert!(
+            !apply_batch(
+                &s,
+                [
+                    (&other, Change::Upsert(B)),
+                    (&key(), Change::Cas(Some(B), None))
+                ]
+            )
+            .unwrap()
+        );
+        let t = tx(&s);
+        assert!(mutate(ObjectHashKind::Sha1, &t, &other, Change::Load(1, B)).is_err());
+        assert_eq!(state(&t).unwrap(), Some(1));
+        drop(t);
+        assert_eq!(
+            inventory(ObjectHashKind::Sha1, &read(&s)).unwrap(),
+            vec![QualifiedSource::Namespace(key(), 1, A.into())]
+        );
+        for value in [0, 1, u64::MAX] {
+            let t = tx(&s);
+            set_seq(&t, WATERMARK, value).unwrap();
+            assert!(mutate(ObjectHashKind::Sha1, &t, &key(), Change::Upsert(B)).is_err());
+        }
+    }
+
+    #[test]
+    fn sqr325_three_way_raw_snapshot() {
+        if isolated().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let s = fresh(&d);
+        let name = "refs/namespaces/a/refs/namespaces/b/refs/heads/main";
+        let keys = NamespaceKey::owners(name);
+        let t = tx(&s);
+        meta::promote_repository_v2(&t, 0, Some(2)).unwrap();
+        // A legacy inventory must preserve all owners, even when they resolve to the same OID.
+        for (id, k) in [(1, &keys[0]), (2, &keys[1])] {
+            index_row(&t, k, id, false).unwrap();
+            let bytes = encode_versioned(1, &Row { id, oid: A.into() }).unwrap();
+            t.open_table(NAMESPACE_TABLE)
+                .unwrap()
+                .insert(encode(k).unwrap().as_slice(), bytes.as_slice())
+                .unwrap();
+        }
+        let bytes = encode_versioned(
+            GIT_GENERIC_REF_CODEC_VERSION,
+            &GenericRefStoredRow {
+                target_oid: A.into(),
+            },
+        )
+        .unwrap();
+        t.open_table(GENERIC_REFERENCE_TABLE)
+            .unwrap()
+            .insert(name, bytes.as_slice())
+            .unwrap();
+        t.commit().unwrap();
+        let r = read(&s);
+        assert!(apply(&s, &keys[0], Change::Cas(Some(A), None)).unwrap());
+        assert_eq!(
+            inventory(ObjectHashKind::Sha1, &r).unwrap(),
+            vec![
+                QualifiedSource::Namespace(keys[0].clone(), 1, A.into()),
+                QualifiedSource::Namespace(keys[1].clone(), 2, A.into()),
+                QualifiedSource::Generic(name.into(), A.into())
+            ]
+        );
+        assert_eq!(inventory(ObjectHashKind::Sha1, &read(&s)).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sqr07_default_and_qualified_views() {
+        if isolated().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let s = fresh(&d);
+        let branch = RefKey::LocalBranch {
+            name: "main".into(),
+        };
+        let target = RefTarget::Direct(B.into());
+        s.update_ref_cas(&branch, None, Some(&target), &[])
+            .await
+            .unwrap();
+        let before = s.list_refs(None).await.unwrap();
+        apply(&s, &key(), Change::Upsert(A)).unwrap();
+        assert_eq!(
+            view(&s, Some(""), 0, 100).await.unwrap(),
+            View::Default(before)
+        );
+        assert_eq!(s.get_ref(&branch).await.unwrap(), Some(target));
+        let t = tx(&s);
+        assert_eq!(read_ref_gen_in_wtx(&t, &branch).unwrap(), 1);
+        drop(t);
+        let View::Namespaced(all) = view(&s, None, 0, 100).await.unwrap() else {
+            panic!("expected all namespaces")
+        };
+        assert_eq!(
+            all.into_iter()
+                .map(|(k, _)| k.qualified())
+                .collect::<Vec<_>>(),
+            ["refs/namespaces/a/refs/heads/main"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod namespace_boundary {
+    use super::*;
+    use crate::storage::{git_store::namespace_tests::request, meta};
+
+    #[test]
+    fn sqr07_ref_gen_v1_and_v2_fence() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("git.redb");
+        let s = RedbGitStore::create(&path).unwrap();
+        let k = RefKey::LocalBranch {
+            name: "main".into(),
+        };
+        let t = s.begin_checked_write_tx().unwrap();
+        assert_eq!(read_ref_gen_in_wtx(&t, &k).unwrap(), 0);
+        assert_eq!(bump_ref_gen_in_wtx(&t, &k).unwrap(), 1);
+        let mut record = meta::verify_meta_schema_write(&t, DatabaseRole::Repository).unwrap();
+        record.format_version = 2;
+        record.min_reader_version = 2;
+        let bytes = encode_versioned(meta::META_SCHEMA_CODEC_VERSION, &record).unwrap();
+        t.open_table(meta::META_SCHEMA_TABLE)
+            .unwrap()
+            .insert(meta::META_SCHEMA_SINGLETON_KEY, bytes.as_slice())
+            .unwrap();
+        t.commit().unwrap();
+        assert!(s.begin_checked_read_tx().is_err());
+        assert!(s.begin_checked_write_tx().is_err());
+        drop(s);
+        assert!(RedbGitStore::open_read_write(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn sqr325_v1_generic_and_shared_are_legal() {
+        for sym in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let s = RedbGitStore::create(d.path().join("git.redb")).unwrap();
+            let req = request("refs/namespaces/a/refs/heads/main", sym);
+            let outcome = s.apply_update_ref_batch_atomic(&req).await.unwrap();
+            assert!(
+                matches!(outcome, UpdateRefBatchOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            let t = s.begin_checked_write_tx().unwrap();
+            assert!(!has_table_in_wtx(&t, NAMESPACE_TABLE.name()).unwrap());
         }
     }
 }

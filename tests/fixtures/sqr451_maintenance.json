@@ -1,0 +1,339 @@
+{
+  "schema": "libra-sqr451-maintenance/1",
+  "card": "SQR-451",
+  "synthetic": true,
+  "note": "Frozen per-phase bindings, states, trigger observation interval and interruption/retry scenarios for the maintenance scheduled tasks registered before the swap (SQR-451). Synthetic and offline: no real account, scheduler registry, plist/cron fragment or receipt is represented. Real host stores and four-platform packages stay deferred to DEP-SQR-04/DEP-SQR-05/DEP-SQR-10.",
+  "receipt_key_prefix": "sqr451",
+  "phases": [
+    "round-1",
+    "round-2"
+  ],
+  "receipt_policy": {
+    "max_validity_seconds": 2592000,
+    "require_expiry": true
+  },
+  "tasks": [
+    {
+      "id": "task-a",
+      "account": "acct-1",
+      "repo": "repo-main",
+      "directory": "/w/repo-main/sub-a",
+      "scheduler": "launchd",
+      "expected_program": "libra-old",
+      "new_program": "libra-new",
+      "state_before": "registered",
+      "state_after": "rebound",
+      "should_trigger": true,
+      "expected_invocations": 1,
+      "file_loaded": true
+    },
+    {
+      "id": "task-b",
+      "account": "acct-1",
+      "repo": "repo-main",
+      "directory": "/w/repo-main/sub-b",
+      "scheduler": "cron",
+      "expected_program": "libra-old",
+      "new_program": null,
+      "state_before": "registered",
+      "state_after": "retired",
+      "should_trigger": false,
+      "expected_invocations": 0,
+      "file_loaded": true
+    },
+    {
+      "id": "task-c",
+      "account": "acct-1",
+      "repo": "repo-main",
+      "directory": "/w/repo-main/sub-a",
+      "scheduler": "launchd",
+      "expected_program": "libra-old",
+      "new_program": null,
+      "state_before": "registered",
+      "state_after": "absent",
+      "should_trigger": false,
+      "expected_invocations": 0,
+      "file_loaded": false
+    },
+    {
+      "id": "task-d",
+      "account": "acct-2",
+      "repo": "repo-linked",
+      "directory": "/w/repo-linked",
+      "scheduler": "systemd",
+      "expected_program": "libra-old",
+      "new_program": "libra-new",
+      "state_before": "registered",
+      "state_after": "rebound",
+      "should_trigger": true,
+      "expected_invocations": 1,
+      "file_loaded": true
+    }
+  ],
+  "settings_approvals": [
+    {
+      "task": "task-a",
+      "field": "program",
+      "from": "libra-old",
+      "to": "libra-new",
+      "order": 1,
+      "approval_id": "APR-SET-1"
+    },
+    {
+      "task": "task-a",
+      "field": "working-directory",
+      "from": "/w/repo-main/sub-a",
+      "to": "/w/repo-main/sub-a",
+      "order": 2,
+      "approval_id": "APR-SET-2"
+    },
+    {
+      "task": "task-b",
+      "field": "enabled",
+      "from": "true",
+      "to": "false",
+      "order": 3,
+      "approval_id": "APR-SET-3"
+    },
+    {
+      "task": "task-d",
+      "field": "program",
+      "from": "libra-old",
+      "to": "libra-new",
+      "order": 4,
+      "approval_id": "APR-SET-4"
+    }
+  ],
+  "trigger_observation": {
+    "start": "2026-12-29T18:00:00Z",
+    "require_after_rebind": true
+  },
+  "recovery_table": {
+    "task-a": "rebound",
+    "task-b": "retired",
+    "task-c": "absent",
+    "task-d": "rebound"
+  },
+  "recovery_scenarios": {
+    "task-a": {
+      "interrupt_kind": "swap-interrupted",
+      "min_retries": 1,
+      "max_retries": 3,
+      "registration_id": "reg-task-a",
+      "interrupted_attempt": 1,
+      "expected_interrupt_evidence": "controlled://sqr451/interrupt/task-a",
+      "expected_replay_evidence": "controlled://sqr451/replay/task-a"
+    },
+    "task-b": {
+      "interrupt_kind": "swap-interrupted",
+      "min_retries": 1,
+      "max_retries": 3,
+      "registration_id": "reg-task-b",
+      "interrupted_attempt": 1,
+      "expected_interrupt_evidence": "controlled://sqr451/interrupt/task-b",
+      "expected_replay_evidence": "controlled://sqr451/replay/task-b"
+    },
+    "task-c": {
+      "interrupt_kind": "swap-interrupted",
+      "min_retries": 1,
+      "max_retries": 3,
+      "registration_id": "reg-task-c",
+      "interrupted_attempt": 1,
+      "expected_interrupt_evidence": "controlled://sqr451/interrupt/task-c",
+      "expected_replay_evidence": "controlled://sqr451/replay/task-c"
+    },
+    "task-d": {
+      "interrupt_kind": "swap-interrupted",
+      "min_retries": 1,
+      "max_retries": 3,
+      "registration_id": "reg-task-d",
+      "interrupted_attempt": 1,
+      "expected_interrupt_evidence": "controlled://sqr451/interrupt/task-d",
+      "expected_replay_evidence": "controlled://sqr451/replay/task-d"
+    }
+  },
+  "readonly_targets": [
+    "repo",
+    "config",
+    "scheduler-registry"
+  ],
+  "required_credentials": [
+    "maintenance-task-ledger",
+    "scheduler-registry"
+  ],
+  "receipt_subjects": {
+    "inventory": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-c",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "quiesce": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-c",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "readonly": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-c",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "trigger": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-c",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "recover": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-c",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ],
+    "settings": [
+      {
+        "id": "task-a",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-b",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      },
+      {
+        "id": "task-d",
+        "phases": [
+          "round-1",
+          "round-2"
+        ]
+      }
+    ]
+  }
+}
