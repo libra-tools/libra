@@ -32,24 +32,85 @@ record_free_kib() {
   read_free_kib "$CARGO_TARGET_DIR" >> "$samples" || echo unknown >> "$samples"
 }
 
+read_volume_id_bounded() {
+  local timeout_ds=${LIBRA_CI_STAT_TIMEOUT_DECISECONDS:-${LIBRA_CI_DF_TIMEOUT_DECISECONDS:-50}}
+  local elapsed=0 probe_status=0 value=''
+  volume=unknown
+  if (( ${signal_status:-0} != 0 )); then return 1; fi
+  if [[ ! $timeout_ds =~ ^([1-9][0-9]{0,5})$ ]]; then timeout_ds=50; fi
+  probe_out=$(mktemp "${RUNNER_TEMP:?RUNNER_TEMP must be set}/libra-disk-probe.XXXXXXXX")
+  if (( ${signal_status:-0} != 0 )); then
+    rm -f -- "$probe_out"
+    probe_out=''
+    return 1
+  fi
+  set -m
+  (
+    "${LIBRA_CI_STAT_CMD:-stat}" -c %d -- "$CARGO_TARGET_DIR" > "$probe_out" 2>/dev/null
+  ) &
+  probe_pid=$!
+  set +m
+  if (( ${signal_status:-0} != 0 )); then
+    terminate_step_group "$probe_pid" 0
+    probe_pid=''
+    rm -f -- "$probe_out"
+    probe_out=''
+    return 1
+  fi
+  while (( elapsed < timeout_ds * 2 )); do
+    if (( ${signal_status:-0} != 0 )); then
+      terminate_step_group "$probe_pid" 0
+      probe_pid=''
+      rm -f -- "$probe_out"
+      probe_out=''
+      return 1
+    fi
+    if is_zombie_or_gone "$probe_pid"; then
+      wait "$probe_pid" || probe_status=$?
+      if kill -0 -- "-$probe_pid" 2>/dev/null; then terminate_step_group "$probe_pid" 0; fi
+      probe_pid=''
+      if (( ${signal_status:-0} != 0 )); then
+        rm -f -- "$probe_out"
+        probe_out=''
+        return 1
+      fi
+      if (( probe_status == 0 )) && [[ -s $probe_out ]] && IFS= read -r value < "$probe_out" && [[ -n $value ]]; then
+        volume=$value
+      fi
+      rm -f -- "$probe_out"
+      probe_out=''
+      return 0
+    fi
+    sleep 0.05
+    ((elapsed += 1))
+  done
+  terminate_step_group "$probe_pid" 0
+  probe_pid=''
+  rm -f -- "$probe_out"
+  probe_out=''
+  return 1
+}
+
 finalize_sampling() {
-  local run_final_probe=${1:-false} volume
+  local run_final_probe=${1:-false} volume=unknown
   if [[ ${finalized:-false} == true ]]; then return 0; fi
   finalized=true
   if [[ -n ${probe_pid:-} ]]; then
-    terminate_step_group "$probe_pid" 0
+    terminate_step_group "$probe_pid" 0 2
     probe_pid=''
   fi
   if [[ -n ${sampler:-} ]]; then
     kill -TERM -- "-$sampler" 2>/dev/null || kill -TERM "$sampler" 2>/dev/null || true
-    terminate_step_group "$sampler" 5
+    terminate_step_group "$sampler" 2 2
     sampler=''
   fi
   if [[ -n ${samples:-} && -f $samples ]]; then
     if [[ $run_final_probe == true ]] && (( ${signal_status:-0} == 0 )); then
       probe_free_kib_bounded || true
     fi
-    volume=$(stat -c %d -- "$CARGO_TARGET_DIR" 2>/dev/null) || volume=unknown
+    if (( ${signal_status:-0} == 0 )); then
+      read_volume_id_bounded || true
+    fi
     printf 'cargo_target_disk runner=%q volume=%q target=%q ' "${RUNNER_NAME:-unknown}" "$volume" "$CARGO_TARGET_DIR"
     awk '$0 == "unknown" {missing = 1; next}
          !count++ || $1 < min {min = $1}
@@ -63,16 +124,21 @@ finalize_sampling() {
   if [[ -n ${samples:-} ]]; then rm -f -- "$samples"; samples=''; fi
 }
 
+terminate_child_once() {
+  if [[ ${child_terminated:-false} == true ]]; then return 0; fi
+  child_terminated=true
+  if [[ -n ${child:-} ]] && kill -0 -- "-$child" 2>/dev/null; then
+    if [[ ${signal_sent_to_child:-false} == false ]]; then
+      forward_step_signal "$step_signal" "$signal_status"
+    fi
+    terminate_step_group "$child" "${grace_ds:-15}" 4
+  fi
+}
+
 finish_sampling() {
   finalize_sampling false
   if (( ${signal_status:-0} != 0 )); then
-    if [[ -n ${child:-} ]] && kill -0 -- "-$child" 2>/dev/null; then
-      if [[ ${signal_sent_to_child:-false} == false ]]; then
-        forward_step_signal "$step_signal" "$signal_status"
-      fi
-      terminate_step_group "$child" "${grace_ds:-15}"
-      wait "$child" 2>/dev/null || true
-    fi
+    terminate_child_once
     exit "$signal_status"
   fi
 }
@@ -96,7 +162,8 @@ reap_if_zombie() {
 }
 
 terminate_step_group() {
-  local pgid=$1 grace_ds=$2 elapsed=0
+  local pgid=$1 grace_ds=$2 kill_wait_ds=${3:-4} elapsed=0
+  local kill_ticks=$(( kill_wait_ds * 2 ))
   while (( elapsed < grace_ds )); do
     reap_if_zombie "$pgid"
     kill -0 -- "-$pgid" 2>/dev/null || return 0
@@ -107,14 +174,14 @@ terminate_step_group() {
   if kill -0 -- "-$pgid" 2>/dev/null; then
     kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
   fi
-  wait "$pgid" 2>/dev/null || true
   elapsed=0
-  while (( elapsed < 50 )); do
+  while (( elapsed < kill_ticks )); do
     reap_if_zombie "$pgid"
     kill -0 -- "-$pgid" 2>/dev/null || return 0
     sleep 0.05
     ((elapsed += 1))
   done
+  reap_if_zombie "$pgid"
 }
 
 probe_free_kib_bounded() {
@@ -207,6 +274,7 @@ sample_disk() {
   step_signal=''
   signal_status=0
   signal_sent_to_child=false
+  child_terminated=false
   finalized=false
   if [[ ! $grace_ds =~ ^(0|[1-9][0-9]{0,5})$ ]]; then grace_ds=15; fi
   parent=${target%/*}
@@ -260,12 +328,8 @@ sample_disk() {
 
   while :; do
     if (( signal_status != 0 )); then
-      if [[ $signal_sent_to_child == false ]]; then
-        forward_step_signal "$step_signal" "$signal_status"
-      fi
-      terminate_step_group "$child" "$grace_ds"
-      wait "$child" 2>/dev/null || true
       finalize_sampling false
+      terminate_child_once
       exit "$signal_status"
     fi
     if is_zombie_or_gone "$child"; then
@@ -277,13 +341,7 @@ sample_disk() {
   done
   finalize_sampling true
   if (( signal_status != 0 )); then
-    if [[ -n ${child:-} ]] && kill -0 -- "-$child" 2>/dev/null; then
-      if [[ $signal_sent_to_child == false ]]; then
-        forward_step_signal "$step_signal" "$signal_status"
-      fi
-      terminate_step_group "$child" "$grace_ds"
-      wait "$child" 2>/dev/null || true
-    fi
+    terminate_child_once
     status=$signal_status
   fi
   exit "$status"
@@ -400,12 +458,19 @@ main() {
   local ref=${GITHUB_REF:-}
   if [[ $ref == refs/* ]] && git check-ref-format "$ref"; then
     case ${GITHUB_EVENT_NAME:-} in
-      push|schedule)
-        if [[ $ref == refs/heads/main || $ref == refs/heads/release/* ]]; then trust=p; fi ;;
+      push|schedule|workflow_dispatch)
+        if [[ $ref == refs/heads/main || $ref == refs/heads/release/* ]]; then
+          # Protected main/release builds share the self-hosted runner OS
+          # account with PR jobs today; keep them ephemeral (no cross-job
+          # target reuse) until a dedicated write-isolated runner pool exists.
+          ephemeral
+          return
+        fi
+        if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && $ref == refs/heads/* ]]; then
+          trust=i
+        fi ;;
       pull_request)
         if [[ ${LIBRA_IS_FORK_PR:-} == false && $ref =~ ^refs/pull/[1-9][0-9]*/merge$ ]]; then trust=i; fi ;;
-      workflow_dispatch)
-        if [[ $ref == refs/heads/* && $ref != refs/heads/main && $ref != refs/heads/release/* ]]; then trust=i; fi ;;
     esac
   fi
   if [[ $trust == ephemeral ]]; then

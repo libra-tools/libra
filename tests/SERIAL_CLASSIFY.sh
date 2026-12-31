@@ -120,21 +120,11 @@ FN   = re.compile(r'^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)')
 _RX_CACHE = {}
 
 
-def _rx(pat, flags=0):
-    key = (pat, flags)
-    r = _RX_CACHE.get(key)
+def _rx(pat):
+    r = _RX_CACHE.get(pat)
     if r is None:
-        r = _RX_CACHE[key] = re.compile(pat, flags)
+        r = _RX_CACHE[pat] = re.compile(pat)
     return r
-_IDENT_RX = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-_IMPL_KW_RX = re.compile(r'\bimpl\b')
-_TRAIT_KW_RX = re.compile(r'\btrait\b')
-_IMPL_GEN_RX = re.compile(r'^\s*<[^<>]*>')
-_IMPL_FOR_RX = re.compile(r'\bfor\s+([A-Za-z_][A-Za-z0-9_]*)')
-_IMPL_TYPE_RX = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*)')
-_DECL_KW_RX = re.compile(r'\b(?:impl|struct|enum|trait|union|mod)\b')
-_DOT_CALL_RX = re.compile(r'\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(')
-_USE_START_RX = re.compile(r'\s*(?:pub\s*(?:\([^)]*\)\s*)?)?use\b')
 FN_INLINE = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)')
 RAW_STR = re.compile(r'(?:[bc]?r)(#*)"')
 CHAR_LIT = re.compile(r"'(?:\\(?:[nrt0\\'\"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\})|[^\\'])'")
@@ -708,7 +698,7 @@ for path, code in FILES:
     mods_here = set()
     mod_paths_here = {}
     for i, line in enumerate(code):
-        for m in FN_INLINE.finditer(line):
+        for m in re.finditer(FN_INLINE, line):
             nm = m.group(1)
             closed, text = delimit(code, i, m.start())
             entry = text if closed else AMBIGUOUS
@@ -719,7 +709,7 @@ for path, code in FILES:
             # base type = last ident of the PATH part before any generics —
             # `Polluter<T>` aliases Polluter, never the parameter T (Codex R9)
             base = am.group(2).split('<')[0]
-            targets = _IDENT_RX.findall(base)
+            targets = re.findall(r'[A-Za-z_][A-Za-z0-9_]*', base)
             targets = [t for t in targets if t not in ('std', 'core', 'alloc')]
             if targets:
                 aliases[am.group(1)] = targets[-1]
@@ -1015,13 +1005,13 @@ def _impl_owner_map(code_lines):
     pending = None
     for i, line in enumerate(code_lines):
         owner[i] = stack[-1][0] if stack else None
-        mi = _IMPL_KW_RX.search(line)
+        mi = re.search(r'\bimpl\b', line)
         if mi:
-            tail = _IMPL_GEN_RX.sub('', line[mi.end():])
-            fm = _IMPL_FOR_RX.search(tail)
-            tm = fm or _IMPL_TYPE_RX.match(tail)
+            tail = re.sub(r'^\s*<[^<>]*>', '', line[mi.end():])
+            fm = _rx(r'\bfor\s+([A-Za-z_][A-Za-z0-9_]*)').search(tail)
+            tm = fm or re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)', tail)
             pending = tm.group(1) if tm else '?'
-        elif _TRAIT_KW_RX.search(line):
+        elif re.search(r'\btrait\b', line):
             pending = '?'
         for ch in line:
             if ch == '{':
@@ -1125,22 +1115,16 @@ for _dp, _dl, _dc in DYNAMIC_ENV_MUTATION:
 for _dp, _dl, _own, _field in _pass_b:
     _dcode = _FILEMAP[_dp]
     _bad = False
-    _field_esc = re.escape(_field)
-    _own_esc = re.escape(_own)
-    _field_assign_rx = _rx(r'\.\s*' + _field_esc + r'\s*=(?!=)')
-    _own_ctor_rx = _rx(r'(?<![A-Za-z0-9_])(' + _own_esc + r'|Self)\s*\{')
-    _field_bind_rx = _rx(
-        r'(?:\{|,)\s*' + _field_esc
-        + r'\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*)\s*)?(?:,|\})'
-    )
     for _p2, _c2 in FILES:
         for _ln2, _bl2 in enumerate(_c2):
-            if _field_assign_rx.search(_bl2):
+            if _rx(r'\.\s*' + re.escape(_field) + r'\s*=(?!=)').search(_bl2):
                 _untraceable(_p2, _ln2, 'field .%s is reassigned' % _field)
                 _bad = True
-            for _cm in _own_ctor_rx.finditer(_bl2):
+            for _cm in _rx(r'(?<![A-Za-z0-9_])(' + re.escape(_own)
+                    + r'|Self)\s*\{').finditer(_bl2):
                 head = _bl2[:_cm.start()]
-                if _DECL_KW_RX.search(head) or head.rstrip().endswith('->'):
+                if re.search(r'\b(?:impl|struct|enum|trait|union|mod)\b',
+                             head) or head.rstrip().endswith('->'):
                     continue           # declaration or return-type brace
                 if _cm.group(1) == 'Self' and _owner_at(_p2, _ln2) != _own:
                     continue           # Self of an unrelated impl
@@ -1157,7 +1141,9 @@ for _dp, _dl, _own, _field in _pass_b:
                     continue
                 _closed, _body = delimit(_c2, _ln2, _cm.end() - 1)
                 _params = _fn_params(_c2, _gl, _g)
-                _fb = _field_bind_rx.search(_body or '')
+                _fb = _rx(r'(?:\{|,)\s*' + re.escape(_field)
+                                + r'\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*)\s*)?'
+                                + r'(?:,|\})').search(_body or '')
                 if (not _closed or _params is None or '..' in (_body or '')
                         or not _fb
                         or (_fb.group(1) is not None
@@ -1559,10 +1545,11 @@ def _chain_ok(expr):
             k += 1
             continue
         if ch == '.' and depth == 0:
-            mm = _DOT_CALL_RX.match(expr, k)
+            mm = re.match(r'\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(',
+                          expr[k:])
             if mm:
                 m = mm.group(1)
-                astart = mm.end()
+                astart = k + mm.end()
                 d2 = 1
                 k2 = astart
                 while k2 < L and d2 > 0:
@@ -1916,14 +1903,11 @@ def _struct_field_expr(expr, field):
     parts = _split_args_text(inner)
     if parts is None:
         parts = [p for p in inner.split(',')]
-    _field_esc = re.escape(field)
-    _field_val_rx = _rx(r'\s*' + _field_esc + r'\s*:\s*(.+)$', re.S)
-    _field_short_rx = _rx(r'\s*' + _field_esc + r'\s*')
     for pt in parts:
-        pm = _field_val_rx.match(pt)
+        pm = _rx(r'(?s)\s*' + re.escape(field) + r'\s*:\s*(.+)$').match(pt)
         if pm:
             return pm.group(1)
-        if _field_short_rx.fullmatch(pt):
+        if re.fullmatch(r'\s*' + re.escape(field) + r'\s*', pt):
             return field                    # shorthand: chase the local
     return None
 
@@ -2450,13 +2434,12 @@ for _p2, _c2 in FILES:
                         continue
                     _okD = True
                     _sawD = False
-                    _ownD_ctor_rx = _rx(
-                        r'(?<![A-Za-z0-9_])(?:' + re.escape(_ownD) + r'|Self)\s*\{'
-                    )
                     for _lnC, _blC in enumerate(_c2):
-                        for _cmC in _ownD_ctor_rx.finditer(_blC):
+                        for _cmC in _rx(r'(?<![A-Za-z0-9_])(?:'
+                                + re.escape(_ownD) + r'|Self)\s*\{').finditer(_blC):
                             headC = _blC[:_cmC.start()]
-                            if _DECL_KW_RX.search(headC) \
+                            if re.search(r'\b(?:impl|struct|enum|trait'
+                                         r'|union|mod)\b', headC) \
                                     or headC.rstrip().endswith('->'):
                                 continue
                             _clC, _txC = delimit(_c2, _lnC,
@@ -2618,24 +2601,25 @@ for _round in range(12):
             _offs = [0]
             for _l9 in _c2:
                 _offs.append(_offs[-1] + len(_l9) + 1)
-            _us = set()
-            _lu = 0
-            while _lu < len(_c2):
-                if _USE_START_RX.match(_c2[_lu]):
-                    _le = _lu
-                    while _le < len(_c2) and ';' not in _c2[_le]:
-                        _le += 1
-                    _us.update(range(_lu, _le + 1))
-                    _lu = _le + 1
-                    continue
-                _lu += 1
-            _joined_cache[_p2] = (_jt, _offs, _us)
-        _jt, _offs, _use_span = _joined_cache[_p2]
+            _joined_cache[_p2] = (_jt, _offs)
+        _jt, _offs = _joined_cache[_p2]
 
         def _lineof(_pos9):
             import bisect as _bis
             return _bis.bisect_right(_offs, _pos9) - 1
         _closure2 = set(mod_closure(_p2))
+        _use_span = set()
+        _lu = 0
+        while _lu < len(_c2):
+            if re.match(r'\s*(?:pub\s*(?:\([^)]*\)\s*)?)?use\b',
+                        _c2[_lu]):
+                _le = _lu
+                while _le < len(_c2) and ';' not in _c2[_le]:
+                    _le += 1
+                _use_span.update(range(_lu, _le + 1))
+                _lu = _le + 1
+                continue
+            _lu += 1
 
         def _resolves_to_obligated(_pref7, _ofn7):
             """Does this call site actually reach an obligated def? A

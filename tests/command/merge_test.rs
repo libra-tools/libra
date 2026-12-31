@@ -93,7 +93,7 @@ fn merge_driver_repo_for_path(
     attribute: Option<&str>,
     default_driver: Option<&str>,
 ) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let file_path = root.join(file);
     if let Some(parent) = file_path.parent() {
@@ -290,7 +290,7 @@ fn merge_driver_dispatches_builtin_attributes_and_defaults() {
 
 #[test]
 fn merge_driver_union_binary_input_keeps_ours_without_markers() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     std::fs::write(root.join("driver.bin"), b"base\0bytes").unwrap();
     std::fs::write(root.join(".gitattributes"), "*.bin merge=union\n").unwrap();
@@ -441,7 +441,7 @@ fn merge_ext_driver_accepts_an_empty_percent_a_result() {
 #[cfg(unix)]
 #[test]
 fn merge_ext_driver_result_survives_an_independent_add_add_mode_conflict() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     std::fs::write(root.join(".gitattributes"), "*.txt merge=custom\n")
         .expect("write external-driver attributes");
@@ -692,7 +692,7 @@ fn merge_ext_driver_reports_an_unavailable_shell_without_leaking_the_command() {
 #[cfg(unix)]
 #[test]
 fn merge_ext_driver_uses_recursive_and_top_level_labels_without_strategy_override() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     std::fs::write(root.join("p.txt"), "0\n").expect("write root");
     assert_cli_success(&run_libra_command(&["add", "p.txt"], root), "add root");
@@ -808,7 +808,7 @@ fn merge_ext_driver_caches_the_rename_conflict_replay() {
 
 #[test]
 fn test_merge_cli_missing_branch_returns_error_1() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["merge", "no-such"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -820,7 +820,7 @@ fn test_merge_cli_missing_branch_returns_error_1() {
 
 #[test]
 fn test_merge_json_fast_forward_outputs_summary() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -861,7 +861,7 @@ fn test_merge_json_fast_forward_outputs_summary() {
 
 #[test]
 fn test_merge_json_already_up_to_date_outputs_summary() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -884,7 +884,7 @@ fn test_merge_json_already_up_to_date_outputs_summary() {
 
 #[test]
 fn test_merge_machine_outputs_single_json_line() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -909,7 +909,7 @@ fn test_merge_machine_outputs_single_json_line() {
 
 #[test]
 fn test_merge_machine_fast_forward_outputs_single_json_line() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -955,7 +955,7 @@ fn test_merge_machine_fast_forward_outputs_single_json_line() {
 #[tokio::test]
 /// Test fast-forward merge of local branches
 async fn test_merge_fast_forward() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -996,7 +996,7 @@ async fn test_merge_fast_forward() {
 #[serial(cwd)]
 /// Test merging a remote branch
 async fn test_merge_remote_branch() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -1043,7 +1043,7 @@ async fn test_merge_remote_branch() {
 #[serial(cwd)]
 /// Test JSON output when merging a remote branch reference.
 async fn test_merge_json_remote_branch_outputs_summary() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -1097,7 +1097,7 @@ async fn test_merge_json_remote_branch_outputs_summary() {
 #[serial(cwd)]
 /// Test merging diverged branches with non-overlapping changes.
 async fn test_merge_diverged_branch_creates_two_parent_commit() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     let output = run_libra_command(&["branch", "branch1"], temp_path);
@@ -1168,7 +1168,7 @@ async fn test_merge_diverged_branch_creates_two_parent_commit() {
 
 #[test]
 fn merge_octopus_creates_a_multi_parent_commit_in_command_line_order() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
     let alpha = create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
@@ -1190,7 +1190,7 @@ fn merge_octopus_creates_a_multi_parent_commit_in_command_line_order() {
 
 #[test]
 fn merge_octopus_verifies_every_target_before_mutation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "vault.signing", "true"], root),
@@ -1236,7 +1236,7 @@ fn merge_octopus_verifies_every_target_before_mutation() {
 
 #[test]
 fn merge_octopus_uses_the_hypothetical_merged_heads_as_each_rounds_base() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
 
@@ -1317,7 +1317,7 @@ fn merge_octopus_uses_the_hypothetical_merged_heads_as_each_rounds_base() {
 
 #[test]
 fn merge_octopus_rejects_heads_without_one_global_common_ancestor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
     let index_before = run_libra_command(&["ls-files", "-s"], root).stdout;
@@ -1406,7 +1406,7 @@ fn merge_octopus_rejects_heads_without_one_global_common_ancestor() {
 
 #[test]
 fn merge_octopus_ours_strategy_records_all_parents_and_keeps_head_tree() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
     let alpha = create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
@@ -1424,7 +1424,7 @@ fn merge_octopus_ours_strategy_records_all_parents_and_keeps_head_tree() {
 
 #[test]
 fn merge_octopus_conflict_is_atomic() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     commit_file(root, "shared.txt", "base\n", "octopus base");
     create_branch_commit(root, "alpha", "shared.txt", "alpha\n");
@@ -1460,7 +1460,7 @@ fn merge_octopus_conflict_is_atomic() {
 
 #[test]
 fn merge_octopus_dry_run_reports_conflict_without_writes() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     commit_file(root, "shared.txt", "base\n", "octopus base");
     create_branch_commit(root, "alpha", "shared.txt", "alpha\n");
@@ -1488,7 +1488,7 @@ fn merge_octopus_dry_run_reports_conflict_without_writes() {
 
 #[test]
 fn merge_octopus_autostash_restores_local_changes_after_success() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     commit_file(root, "local.txt", "base\n", "local base");
     create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
@@ -1511,7 +1511,7 @@ fn merge_octopus_autostash_restores_local_changes_after_success() {
 
 #[test]
 fn merge_octopus_autostash_restores_local_changes_after_preflight_failure() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     commit_file(root, "local.txt", "base\n", "local base");
     create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
@@ -1551,7 +1551,7 @@ fn merge_octopus_autostash_restores_local_changes_after_preflight_failure() {
 
 #[test]
 fn merge_octopus_drops_redundant_heads_but_never_fast_forwards() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
     assert_cli_success(
@@ -1619,7 +1619,7 @@ fn merge_octopus_drops_redundant_heads_but_never_fast_forwards() {
 
 #[test]
 fn merge_octopus_reports_already_up_to_date_when_every_head_is_reachable() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "old-a"], root), "old-a");
     assert_cli_success(&run_libra_command(&["branch", "old-b"], root), "old-b");
@@ -1638,7 +1638,7 @@ fn merge_octopus_reports_already_up_to_date_when_every_head_is_reachable() {
 
 #[test]
 fn merge_octopus_ff_only_refuses_without_mutation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
     create_branch_commit(root, "beta", "beta.txt", "beta\n");
@@ -1659,7 +1659,7 @@ fn merge_octopus_ff_only_refuses_without_mutation() {
 
 #[test]
 fn merge_octopus_no_commit_records_all_targets_and_abort_restores() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let alpha = create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
     let beta = create_branch_commit(root, "beta", "beta.txt", "beta\n");
@@ -1692,7 +1692,7 @@ fn merge_octopus_no_commit_records_all_targets_and_abort_restores() {
 
 #[test]
 fn merge_octopus_no_commit_continues_with_every_parent() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let original = head_commit(root);
     let alpha = create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
@@ -1714,7 +1714,7 @@ fn merge_octopus_no_commit_continues_with_every_parent() {
 
 #[test]
 fn test_merge_custom_message_via_dash_m() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
 
     assert!(
@@ -1745,7 +1745,7 @@ fn test_merge_custom_message_via_dash_m() {
 
 #[test]
 fn test_merge_squash_stages_without_committing() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert!(
@@ -1797,7 +1797,7 @@ fn test_merge_squash_stages_without_committing() {
 
 #[test]
 fn test_merge_no_commit_then_continue() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert!(
@@ -1849,7 +1849,7 @@ fn test_merge_no_commit_then_continue() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_merge_same_file_non_overlapping_edits_merges_without_conflict() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     commit_file(
@@ -1913,7 +1913,7 @@ async fn test_merge_same_file_non_overlapping_edits_merges_without_conflict() {
 
 #[test]
 fn test_merge_diverged_nested_directory_file_survives_three_way() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -1948,7 +1948,7 @@ fn test_merge_diverged_nested_directory_file_survives_three_way() {
 #[test]
 /// Test JSON envelope for a clean three-way merge.
 fn test_merge_json_diverged_branch_outputs_three_way_summary() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     let output = run_libra_command(&["branch", "branch1"], temp_path);
@@ -2002,7 +2002,7 @@ fn test_merge_json_diverged_branch_outputs_three_way_summary() {
 
 #[test]
 fn test_merge_conflict_writes_markers_status_hints_and_abort_restores() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2069,7 +2069,7 @@ fn test_merge_conflict_writes_markers_status_hints_and_abort_restores() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_merge_continue_after_resolving_conflict_creates_two_parent_commit() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2133,7 +2133,7 @@ async fn test_merge_continue_after_resolving_conflict_creates_two_parent_commit(
 
 #[test]
 fn test_merge_continue_refuses_unstaged_resolution_edits() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2180,7 +2180,7 @@ fn test_merge_continue_refuses_unstaged_resolution_edits() {
 
 #[test]
 fn test_merge_dirty_worktree_refuses_before_state() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2224,7 +2224,7 @@ fn test_merge_dirty_worktree_refuses_before_state() {
 
 #[test]
 fn test_merge_untracked_overwrite_refuses_before_head_update() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2302,7 +2302,7 @@ fn test_merge_help_lists_examples_banner() {
 
 #[test]
 fn test_merge_no_edit_accepts_default_message() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -2337,7 +2337,7 @@ fn test_merge_no_stat_short_n_and_long_are_accepted() {
     // `-n`/`--no-stat` suppress Git's post-merge diffstat. Libra's merge never
     // prints a diffstat, so both are accepted no-ops that produce a normal merge.
     for flag in ["-n", "--no-stat"] {
-        let temp_repo = fixture_cache::committed_repo();
+        let temp_repo = create_committed_repo_via_cli();
         let temp_path = temp_repo.path();
         assert_cli_success(
             &run_libra_command(&["branch", "feature"], temp_path),
@@ -2378,7 +2378,7 @@ fn test_merge_no_stat_short_n_and_long_are_accepted() {
 fn test_merge_no_progress_is_accepted_noop() {
     // `--no-progress` suppresses a progress meter. Libra's merge never renders
     // one, so it is an accepted no-op that produces a normal merge.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], temp_path),
@@ -2411,7 +2411,7 @@ fn test_merge_no_verify_signatures_is_accepted_noop() {
     // `--no-verify-signatures` skips GPG signature verification of the merged
     // commits. Libra's merge never verifies signatures, so it is an accepted
     // no-op that produces a normal merge.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], temp_path),
@@ -2443,7 +2443,7 @@ fn test_merge_no_verify_signatures_is_accepted_noop() {
 fn test_merge_no_rerere_autoupdate_is_accepted_noop() {
     // `--no-rerere-autoupdate` skips updating the rerere index. Libra has no
     // rerere, so it is an accepted no-op that produces a normal merge.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], temp_path),
@@ -2475,7 +2475,7 @@ fn test_merge_no_rerere_autoupdate_is_accepted_noop() {
 fn test_merge_no_gpg_sign_is_accepted_noop() {
     // `--no-gpg-sign` skips signing the merge commit. It still produces a normal
     // merge when no signing policy would otherwise apply.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], temp_path),
@@ -2508,7 +2508,7 @@ fn test_merge_stat_prints_diffstat_for_three_way() {
     // `--stat` prints a diffstat of what the merge brought in. Three-way setup:
     // feature.txt on `feature`, main.txt on `main`, so merging `feature` adds
     // feature.txt relative to the pre-merge main tip.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -2546,7 +2546,7 @@ fn test_merge_stat_prints_diffstat_for_three_way() {
 fn test_merge_stat_prints_diffstat_for_fast_forward() {
     // Fast-forward: `main` is strictly behind `feature`, so merging fast-forwards
     // and `--stat` reports the files feature added.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -2579,7 +2579,7 @@ fn test_merge_stat_prints_diffstat_for_fast_forward() {
 fn test_merge_stat_no_stat_toggle_last_wins() {
     // `--stat`/`--no-stat` is a last-one-wins toggle.
     let make = || -> tempfile::TempDir {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         assert_cli_success(
             &run_libra_command(&["branch", "feature"], p),
@@ -2624,7 +2624,7 @@ fn test_merge_stat_suppressed_in_json_machine_and_quiet_modes() {
     // `--stat` must never corrupt structured (`--json`/`--machine`) output or
     // break `--quiet` silence: the diffstat is human-only.
     let setup = || -> tempfile::TempDir {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         assert_cli_success(
             &run_libra_command(&["branch", "feature"], p),
@@ -2681,7 +2681,7 @@ fn test_merge_stat_suppressed_in_json_machine_and_quiet_modes() {
 fn test_merge_verify_signatures_accepts_signed_rejects_unsigned() {
     // `merge --verify-signatures` validates the merged tip's PGP signature
     // against the local vault key, aborting if it is unsigned (or invalid).
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // dev: a branch whose tip is a SIGNED commit (vault PGP signing on; `libra
@@ -2825,7 +2825,7 @@ fn test_merge_verify_signatures_accepts_signed_rejects_unsigned() {
 /// presentation (which enclosed every line of each side).
 #[test]
 fn test_merge_conflict_is_line_level() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
 
     commit_file(p, "shared.txt", "top\nl1\nl2\nl3\nbottom\n", "base shared");
@@ -2968,7 +2968,7 @@ fn test_merge_conflict_style_invalid_rejected() {
 /// documented exception because their synthetic ancestor can contain markers.
 #[test]
 fn merge_conflict_refine_invalid_style_does_not_block_clean_merge() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "base.txt", "base\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3000,7 +3000,7 @@ fn merge_conflict_refine_invalid_style_does_not_block_clean_merge() {
 /// conflict. The old direct-diffy presentation kept `SAME` inside the block.
 #[test]
 fn merge_conflict_refine_adopts_same_change_outside_markers() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "shared.txt", "top\nbase-a\nbase-b\nbottom\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3032,7 +3032,7 @@ fn merge_conflict_refine_adopts_same_change_outside_markers() {
 /// and suffix of the two postimages outside the conflict markers.
 #[test]
 fn merge_conflict_refine_zdiff3_trims_common_edges() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "shared.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3078,7 +3078,7 @@ fn merge_conflict_refine_zdiff3_trims_common_edges() {
 /// uses CRLF as well. Content and marker lines are checked as bytes.
 #[test]
 fn merge_conflict_refine_crlf_markers_follow_input() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "shared.txt", "top\r\nBASE\r\nbottom\r\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3124,7 +3124,7 @@ fn create_diverged_whitespace_repo(
     theirs: &str,
     attribute: Option<&str>,
 ) -> tempfile::TempDir {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     let explicit = attribute.is_some_and(|value| {
         !value
@@ -3485,7 +3485,7 @@ fn merge_x_whitespace_validates_renormalize_only_when_consumed() {
     let explicit = run_libra_command(&["merge", "-X", "renormalize", "feature"], p);
     assert_cli_success(&explicit, "explicit option overrides invalid config");
 
-    let fast_forward = fixture_cache::committed_repo();
+    let fast_forward = create_committed_repo_via_cli();
     let p = fast_forward.path();
     commit_file(p, "f.txt", "base\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3547,7 +3547,7 @@ fn count_loose_objects(p: &Path) -> usize {
 
 #[test]
 fn test_merge_dry_run_fast_forward_writes_nothing() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
     assert_cli_success(&run_libra_command(&["checkout", "feature"], p), "co feat");
@@ -3606,7 +3606,7 @@ fn latest_operation_status(repo: &Path) -> String {
 
 #[test]
 fn test_merge_dry_run_already_up_to_date() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
     let out = run_libra_command(&["--json", "merge", "--dry-run", "feature"], p);
@@ -3622,7 +3622,7 @@ fn test_merge_dry_run_clean_three_way_writes_no_objects() {
     // Divergent but non-overlapping edits: a clean three-way preview. The
     // auto-merged blob must be computed in memory only — the object store,
     // HEAD, index, worktree, and merge state all stay untouched.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "shared.txt", "top\nl1\nl2\nl3\nbottom\n", "base shared");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -3694,7 +3694,7 @@ fn test_merge_dry_run_conflict_exits_1_and_writes_nothing() {
 #[test]
 fn test_merge_json_schema_freeze_no_dry_run_fields_on_real_merge() {
     // A REAL merge's JSON must not grow the dry_run/would_conflict keys.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
     let out = run_libra_command(&["--json", "merge", "feature"], p);
@@ -3706,7 +3706,7 @@ fn test_merge_json_schema_freeze_no_dry_run_fields_on_real_merge() {
 
 #[test]
 fn test_merge_dry_run_clap_exclusions() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     for argv in [
         &["merge", "--dry-run", "--continue"][..],
@@ -3766,7 +3766,7 @@ fn test_merge_restart_regenerates_fresh_conflict() {
 
 #[test]
 fn test_merge_restart_without_merge_in_progress_errors() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     let out = run_libra_command(&["merge", "--restart"], p);
     assert_eq!(out.status.code(), Some(128), "no merge in progress");
@@ -3782,7 +3782,7 @@ fn test_merge_restart_refuses_staged_no_commit_merge() {
     // `--no-commit` persists MergeState with NO conflicts; --restart must
     // refuse (it would discard the staged result and could fast-forward),
     // leaving the staged merge fully intact.
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "shared.txt", "top\nl1\nl2\nl3\nbottom\n", "base shared");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -4049,7 +4049,7 @@ fn merge_strategy_unknown_name_lists_supported_values() {
 /// octopus, and reports that backend additively without changing `strategy`.
 #[test]
 fn merge_strategy_default_multi_head_remains_octopus() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
     create_branch_commit(root, "beta", "beta.txt", "beta\n");
@@ -4059,7 +4059,7 @@ fn merge_strategy_default_multi_head_remains_octopus() {
     assert_eq!(json["data"]["strategy"], "octopus");
     assert_eq!(json["data"]["selected_strategy"], "octopus");
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     create_branch_commit(root, "alpha", "alpha.txt", "alpha\n");
     create_branch_commit(root, "beta", "beta.txt", "beta\n");
@@ -4086,7 +4086,7 @@ fn merge_strategy_default_multi_head_remains_octopus() {
 #[test]
 fn multi_head_non_octopus_strategy_attempt_and_fallback() {
     let setup = || {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let root = repo.path();
         commit_file(root, "file", "base\n", "c0");
         create_branch_commit(root, "c2", "f2", "2\n");
@@ -4587,7 +4587,7 @@ async fn test_merge_commit_carries_configured_identity() {
         ("no-ff", vec!["--no-ff"]),
         ("ours-strategy", vec!["-s", "ours"]),
     ] {
-        let temp_repo = fixture_cache::committed_repo();
+        let temp_repo = create_committed_repo_via_cli();
         let temp_path = temp_repo.path();
 
         assert_cli_success(
@@ -4640,7 +4640,7 @@ async fn test_merge_commit_carries_configured_identity() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_merge_continue_accepts_message_override_and_configured_identity() {
-    let temp_repo = fixture_cache::committed_repo();
+    let temp_repo = create_committed_repo_via_cli();
     let temp_path = temp_repo.path();
 
     assert_cli_success(
@@ -4736,7 +4736,7 @@ fn create_gitlink_repo(feature_gitlink: &str) -> tempfile::TempDir {
 /// the merge stops on a real content conflict while the submodule pointer stays
 /// untouched.
 fn create_gitlink_repo_with(feature_gitlink: &str, conflicting: bool) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(
@@ -5143,7 +5143,7 @@ fn merge_gitlink_hard_reset_restores_a_tree_carrying_a_pointer() {
 /// branch is an ancestor of `feature` — the shape `rebase` fast-forwards and
 /// `cherry-pick --ff` fast-forwards, neither of which arbitrates anything.
 fn create_gitlink_fast_forward_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(
@@ -5414,7 +5414,7 @@ fn merge_gitlink_pull_rebase_refuses_before_its_autostash() {
 /// `main` has no submodule; `feature` is a direct child that ADDS `vendor` at
 /// [`GITLINK_BASE`]. HEAD stays on `main`, so the merge fast-forwards.
 fn create_gitlink_adding_fast_forward_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base = head_commit(p);
 
@@ -6083,7 +6083,7 @@ fn merge_crisscross_conflict_records_no_virtual_base_in_the_state() {
 /// records its real base and merges exactly as before.
 #[test]
 fn merge_crisscross_single_base_merge_is_unchanged() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "shared.txt", "base\n", "shared base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -6107,7 +6107,7 @@ fn merge_crisscross_single_base_merge_is_unchanged() {
 /// is still zero, not something the fold is asked to build.
 #[test]
 fn merge_crisscross_unrelated_histories_keep_the_empty_base() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["checkout", "--orphan", "imported"], p),
@@ -6405,7 +6405,7 @@ fn merge_crisscross_dry_run_previews_without_writing_objects() {
 /// ones do, and relative to `c` the `f`/`g` ones do. Only the folded ancestor
 /// (`f=1, g=1, h=1`) explains both sides.
 fn create_three_base_crisscross_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     for file in ["f.txt", "g.txt", "h.txt"] {
         std::fs::write(p.join(file), "0\n").expect("write root file");
@@ -6515,7 +6515,7 @@ fn merge_crisscross_three_merge_bases_fold_into_one_ancestor() {
 /// file — and the nested ones carry Git's temporary-branch labels.
 #[test]
 fn merge_crisscross_nested_conflict_markers_are_wider_than_the_outer_ones() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "merge.conflictStyle", "diff3"], p),
@@ -6630,7 +6630,7 @@ fn merge_crisscross_dry_run_leaves_a_stale_autostash_sidecar_untouched() {
 #[test]
 fn merge_crisscross_more_bases_than_the_width_ceiling_is_refused_before_loading() {
     const WIDTH: usize = 33;
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let names: Vec<String> = (1..=WIDTH).map(|i| format!("a{i:02}")).collect();
     for name in &names {
@@ -6717,7 +6717,7 @@ fn merge_crisscross_more_bases_than_the_width_ceiling_is_refused_before_loading(
 #[test]
 fn merge_tree_walk_flat_switch_matches_the_incremental_default() {
     let run = |flat: bool| -> (String, serde_json::Value) {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         std::fs::create_dir_all(p.join("deep/er/dir")).expect("dirs");
         std::fs::write(p.join("deep/er/dir/leaf.txt"), "0\n").expect("leaf");
@@ -6771,7 +6771,7 @@ fn merge_tree_walk_flat_switch_matches_the_incremental_default() {
 /// theirs changed is opened once per side per differing level.
 #[test]
 fn merge_tree_walk_default_is_incremental_and_reads_only_changed_paths() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     for dir in ["shared/a/b/c", "moved/x/y"] {
         std::fs::create_dir_all(p.join(dir)).expect("dirs");
@@ -6835,7 +6835,7 @@ fn merge_tree_walk_default_is_incremental_and_reads_only_changed_paths() {
     );
 
     // The same repository shape under the flat switch records the flat walk.
-    let repo2 = fixture_cache::committed_repo();
+    let repo2 = create_committed_repo_via_cli();
     let q = repo2.path();
     std::fs::write(q.join("a.txt"), "0\n").expect("a");
     assert_cli_success(&run_libra_command(&["add", "a.txt"], q), "add");
@@ -6872,7 +6872,7 @@ fn merge_tree_walk_default_is_incremental_and_reads_only_changed_paths() {
 /// check says it does — refused before HEAD, index or worktree change.
 #[test]
 fn merge_tree_walk_refuses_untracked_ancestor_of_an_adopted_subtree() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("top.txt"), "0\n").expect("top");
     assert_cli_success(&run_libra_command(&["add", "top.txt"], p), "add");
@@ -6931,7 +6931,7 @@ fn merge_tree_walk_refuses_untracked_ancestor_of_an_adopted_subtree() {
 #[test]
 fn merge_tree_walk_rechecks_hook_created_files_under_adopted_subtrees() {
     use std::os::unix::fs::PermissionsExt;
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("top.txt"), "0\n").expect("top");
     assert_cli_success(&run_libra_command(&["add", "top.txt"], p), "add");
@@ -6993,7 +6993,7 @@ fn merge_tree_walk_rechecks_hook_created_files_under_adopted_subtrees() {
 /// unopened-tree invariant on `incremental_merge_trees`.)
 #[test]
 fn merge_tree_walk_refuses_an_added_subtree_with_a_missing_nested_tree() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("top.txt"), "0\n").expect("top");
     assert_cli_success(&run_libra_command(&["add", "top.txt"], p), "add");
@@ -7066,7 +7066,7 @@ fn merge_tree_walk_refuses_an_added_subtree_with_a_missing_nested_tree() {
 #[test]
 fn merge_tree_walk_root_tree_replacement_is_honoured_identically_by_both_walks() {
     let run = |flat: bool| -> (String, serde_json::Value, String) {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         std::fs::write(p.join("a.txt"), "0\n").expect("a");
         std::fs::write(p.join("b.txt"), "0\n").expect("b");
@@ -7144,7 +7144,7 @@ fn merge_tree_walk_root_tree_replacement_is_honoured_identically_by_both_walks()
 /// working tree untouched, exactly as the flattening path's up-front read did.
 #[test]
 fn merge_tree_walk_missing_shared_tree_fails_before_head_moves() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::create_dir_all(p.join("shared/a/b")).expect("dirs");
     std::fs::write(p.join("shared/a/b/leaf.txt"), "0\n").expect("shared leaf");
@@ -7212,7 +7212,7 @@ fn merge_tree_walk_missing_shared_tree_fails_before_head_moves() {
 #[test]
 fn merge_tree_walk_conflict_stages_follow_the_replaced_root_on_both_walks() {
     let run = |flat: bool| -> String {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         std::fs::write(p.join("a.txt"), "0\n").expect("a");
         assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
@@ -7283,7 +7283,7 @@ fn merge_tree_walk_conflict_stages_follow_the_replaced_root_on_both_walks() {
 /// on ours — the shape the incremental walk prunes past. `feature` (theirs) is
 /// the base tree plus `side.txt`, with the gitlink set to `feature_gitlink`.
 fn create_nested_gitlink_repo(feature_gitlink: &str) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("top.txt"), "0\n").expect("top");
     std::fs::create_dir_all(p.join("deps")).expect("deps");
@@ -7459,7 +7459,7 @@ fn merge_gitlink_nested_identical_pointer_inside_a_pruned_subtree_passes_through
 /// instead of reporting a clean preview for a merge that cannot complete.
 #[test]
 fn merge_tree_walk_dry_run_matches_the_real_verdict_on_a_missing_shared_tree() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::create_dir_all(p.join("shared/a/b")).expect("dirs");
     std::fs::write(p.join("shared/a/b/leaf.txt"), "0\n").expect("shared leaf");
@@ -7516,7 +7516,7 @@ fn merge_mode_scenario(
     flat: bool,
     theirs_entries: &[(&str, &str)],
 ) -> (tempfile::TempDir, String, String) {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("top.txt"), "0\n").expect("top");
     std::fs::write(p.join("tool.sh"), "#!/bin/sh\necho hi\n").expect("tool");
@@ -7703,7 +7703,7 @@ fn merge_tree_walk_preserves_an_added_executable_on_both_walks() {
 /// the real merge fails before HEAD moves.
 #[test]
 fn merge_tree_walk_dry_run_follows_nested_replacements_like_the_checkout() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::create_dir_all(p.join("shared/a")).expect("dirs");
     std::fs::write(p.join("shared/a/leaf.txt"), "0\n").expect("leaf");
@@ -7765,7 +7765,7 @@ fn merge_tree_walk_dry_run_follows_nested_replacements_like_the_checkout() {
 /// would never follow.
 #[test]
 fn merge_tree_walk_conflicted_dry_run_matches_the_real_conflict_path_under_a_dangling_replace() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::create_dir_all(p.join("shared/a")).expect("dirs");
     std::fs::write(p.join("shared/a/leaf.txt"), "0\n").expect("leaf");
@@ -7847,7 +7847,7 @@ fn merge_tree_walk_conflicted_dry_run_matches_the_real_conflict_path_under_a_dan
 /// (pre-existing, registered in the dev doc), so every switch between the two
 /// sides goes through the `root` branch, which tracks neither.
 fn create_df_conflict_repo(dir_on_theirs: bool, file_in_base: bool) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "other.txt", "0\n", "root");
     assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -8143,7 +8143,7 @@ fn merge_df_conflict_added_file_is_moved_with_only_its_own_stage() {
 /// history (`Merge made by the 'ort' strategy`, `delete mode 100644 foo`).
 #[test]
 fn merge_df_unchanged_file_replaced_by_a_directory_merges_cleanly() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "other.txt", "0\n", "root");
     assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -8177,7 +8177,7 @@ fn merge_df_unchanged_file_replaced_by_a_directory_merges_cleanly() {
 /// theirs adds file `foo` — a plain one-sided add, no conflict.
 #[test]
 fn merge_df_conflict_is_not_raised_when_the_directory_merges_to_nothing() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::create_dir_all(p.join("foo")).expect("dir");
     std::fs::write(p.join("foo/bar.txt"), "x\n").expect("bar");
@@ -8222,7 +8222,7 @@ fn merge_df_conflict_is_not_raised_when_the_directory_merges_to_nothing() {
 /// than left to block the write.
 #[test]
 fn merge_df_conflict_occupied_name_and_nested_directory_restart_and_abort() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "other.txt", "0\n", "root");
     assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -8363,7 +8363,7 @@ fn merge_df_conflict_empty_subtree_follows_gits_base_presence_rule() {
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
         // (1) the base tracks the file: no relocation.
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "foo", "base file\n", "base with file foo");
@@ -8395,7 +8395,7 @@ fn merge_df_conflict_empty_subtree_follows_gits_base_presence_rule() {
         );
 
         // (2) the base has nothing at `foo`: Git relocates the added file.
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         let theirs = craft_commit_with_empty_dir(p, &head_commit(p), false, Some("bar"));
@@ -8434,7 +8434,7 @@ fn merge_df_conflict_deleted_input_path_still_occupies_its_name() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -8576,7 +8576,7 @@ fn merge_refuses_to_write_through_an_ignored_symlinked_directory() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -8713,7 +8713,7 @@ fn merge_add_add_conflict_over_an_empty_base_directory_has_no_stage_1() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         let base = craft_commit_with_empty_dir(p, &head_commit(p), false, None);
@@ -8753,7 +8753,7 @@ fn merge_empty_directory_turning_into_a_file_counts_one_change() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         let base = craft_commit_with_empty_dir(p, &head_commit(p), false, None);
@@ -8798,7 +8798,7 @@ fn merge_df_conflict_tracked_symlink_gives_way_to_a_directory() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -8862,7 +8862,7 @@ fn merge_refuses_to_unlink_a_tracked_file_through_an_ignored_symlinked_directory
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         std::fs::write(p.join("other.txt"), "0\n").expect("other");
         std::fs::create_dir_all(p.join("gone")).expect("dir");
@@ -8929,7 +8929,7 @@ fn merge_refuses_a_hook_planted_ignored_symlink_before_head_moves() {
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
         for hook_name in ["pre-merge-commit", "commit-msg"] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             commit_file(p, "top.txt", "0\n", "root");
             assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -9003,7 +9003,7 @@ fn merge_dangling_tracked_symlink_gives_way_to_a_directory_cleanly() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         // The hub must predate both shapes: `checkout` cannot flip a path
@@ -9098,7 +9098,7 @@ fn merge_refuses_to_replace_a_directory_holding_ignored_content() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -9198,7 +9198,7 @@ fn merge_df_conflict_moves_a_non_utf8_symlink_over_an_empty_directory() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -9302,7 +9302,7 @@ fn merge_df_conflict_abort_removes_a_moved_dangling_symlink() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -9368,7 +9368,7 @@ fn merge_df_conflict_abort_removes_a_moved_dangling_symlink() {
 #[cfg(unix)]
 #[test]
 fn merge_replaces_the_directory_entry_of_a_rewritten_file() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "tracked.txt", "base\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -9397,7 +9397,7 @@ fn merge_replaces_the_directory_entry_of_a_rewritten_file() {
 /// corruption instead of panicking, and refuse before HEAD moves.
 #[test]
 fn merge_flat_walk_reports_a_missing_nested_tree_instead_of_panicking() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "top.txt", "0\n", "root");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -9455,7 +9455,7 @@ fn merge_preserves_symlinks_and_executable_bits_when_it_writes() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "target.txt", "target\n", "root");
         std::fs::write(p.join("tool.sh"), "#!/bin/sh\necho ours\n").expect("tool");
@@ -9566,7 +9566,7 @@ fn merge_keeps_only_the_file_when_an_empty_subtree_is_not_in_the_way() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         let root = head_commit(p);
@@ -9625,7 +9625,7 @@ fn merge_replaces_an_ignored_file_standing_where_a_directory_must_go() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         std::fs::write(p.join(".libraignore"), "foo\n").expect("ignore");
@@ -9695,7 +9695,7 @@ fn merge_replaces_an_ignored_file_standing_where_a_directory_must_go() {
 /// (optionally editing it), theirs edits it in place. Returns the repo on
 /// `main` with `feature` ready to merge.
 fn create_rename_repo(our_edit: Option<&str>, their_edit: &str) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
     commit_file(p, "old.txt", base, "base tracks old.txt");
@@ -9811,7 +9811,7 @@ fn merge_rename_conflict_is_presented_at_the_new_path() {
 /// merged blob and markers are pinned by `merge_rename_conflict_1to2_*`.
 #[test]
 fn merge_divergent_renames_conflict_as_rename_rename() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n";
     commit_file(p, "old.txt", base, "base tracks old.txt");
@@ -9854,7 +9854,7 @@ fn merge_divergent_renames_conflict_as_rename_rename() {
 /// The notices are human output only: `--json` keeps stdout machine-clean.
 #[test]
 fn merge_rename_notices_stay_out_of_json_output() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n";
     commit_file(p, "old.txt", base, "base");
@@ -9922,7 +9922,7 @@ fn merge_rename_into_an_adopted_subtree_is_detected_on_both_walks() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n";
         commit_file(p, "old.txt", base, "base tracks old.txt");
@@ -9975,7 +9975,7 @@ fn merge_rename_into_an_adopted_subtree_is_detected_on_both_walks() {
 /// and `--json` stays machine-clean.
 #[test]
 fn merge_rename_limit_reports_a_notice_and_still_merges() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     // One exact rename plus two inexact candidates per side, so that after the
     // exact stage each side is still over a limit of 1.
@@ -10048,7 +10048,7 @@ fn merge_rename_limit_reports_a_notice_and_still_merges() {
     );
 
     // The same shape under `--json`: nothing but the envelope on stdout.
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "exact.txt", "exactly the same\n", "base");
     for index in 0..2 {
@@ -10157,7 +10157,7 @@ fn merge_rename_files_changed_agrees_across_walks_in_both_directions() {
                 create_rename_repo(None, their_edit)
             } else {
                 // Mirror image: theirs renames, ours edits in place.
-                let repo = fixture_cache::committed_repo();
+                let repo = create_committed_repo_via_cli();
                 let p = repo.path();
                 let base = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
                 commit_file(p, "old.txt", base, "base");
@@ -10212,7 +10212,7 @@ fn merge_rename_with_mode_change_merges_cleanly_and_keeps_the_mode() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
         assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10260,7 +10260,7 @@ fn merge_rename_into_a_directory_falls_back_to_the_df_collision() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -10318,7 +10318,7 @@ fn merge_rename_into_a_subdirectory_of_its_own_path_merges_cleanly() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -10376,7 +10376,7 @@ fn merge_rename_onto_a_path_the_other_side_added_keeps_both_sides() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
         assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10432,7 +10432,7 @@ fn merge_rename_into_a_carried_subtree_writes_one_tree_entry() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base file");
         commit_file(
@@ -10504,7 +10504,7 @@ fn merge_rename_destination_with_an_empty_directory_still_uses_the_rename() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
@@ -10631,7 +10631,7 @@ fn merge_rename_onto_an_empty_marker_inside_a_subtree_is_detected() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base file");
@@ -10755,7 +10755,7 @@ fn merge_rename_onto_a_path_with_a_conflict_beneath_is_declined() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -10836,7 +10836,7 @@ fn merge_rejects_rename_config_before_folding_a_virtual_ancestor() {
 /// untouched while the failed Operation remains auditable.
 #[test]
 fn merge_rejects_rename_config_before_autostash_touches_the_repository() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f.txt", "a\nb\nc\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10878,7 +10878,7 @@ fn merge_rejects_rename_config_before_autostash_touches_the_repository() {
 /// its sidecar — a mutation that ran before the config was validated.
 #[test]
 fn merge_rejects_rename_config_before_recovering_a_stale_autostash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f.txt", "a\nb\nc\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10930,7 +10930,7 @@ fn merge_rejects_rename_config_before_recovering_a_stale_autostash() {
 #[test]
 fn merge_squash_over_a_fast_forwardable_history_ignores_the_rename_config() {
     for flag in ["--squash", "--no-commit"] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "f.txt", "a\n", "base");
         assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10948,7 +10948,7 @@ fn merge_squash_over_a_fast_forwardable_history_ignores_the_rename_config() {
     }
 
     // `--no-ff` on the same history IS a real merge, and Git fails there.
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f.txt", "a\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -10974,7 +10974,7 @@ fn merge_squash_over_a_fast_forwardable_history_ignores_the_rename_config() {
 /// real three-way merge reaches the rename machinery.
 #[test]
 fn merge_ignores_an_invalid_rename_config_on_a_fast_forward() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f.txt", "a\nb\nc\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "feature");
@@ -11011,7 +11011,7 @@ fn merge_rename_onto_an_emptied_directory_the_base_had_is_used() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "old", "a\nb\nc\nd\ne\nf\ng\nh\n", "base file");
@@ -11134,7 +11134,7 @@ fn merge_rename_destination_is_not_re_settled_as_a_collision() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -11311,7 +11311,7 @@ fn merge_incoming_rename_files_changed_matches_git_across_modes() {
             };
 
             // Preview.
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             build(p);
             let preview = run_libra_command_with_stdin_and_env(
@@ -11328,7 +11328,7 @@ fn merge_incoming_rename_files_changed_matches_git_across_modes() {
             );
 
             // `--no-commit`, then `--continue`: the same number, twice.
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             build(p);
             let staged = run_libra_command_with_stdin_and_env(
@@ -11391,7 +11391,7 @@ fn merge_files_changed_pairs_an_emptied_rename_when_reporting() {
             assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
         };
 
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         build(p);
         let preview = run_libra_command_with_stdin_and_env(
@@ -11407,7 +11407,7 @@ fn merge_files_changed_pairs_an_emptied_rename_when_reporting() {
             "walk {env:?}: the preview counts the rename once, as git does"
         );
 
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         build(p);
         assert_cli_success(
@@ -11433,7 +11433,7 @@ fn merge_files_changed_pairs_an_emptied_rename_when_reporting() {
 /// falls back to the plain number.
 #[test]
 fn merge_continue_survives_an_unusable_rename_config() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "old", "a\nb\nc\n", "base");
     commit_file(p, "f.txt", "x\n", "base f");
@@ -11474,7 +11474,7 @@ fn merge_rename_under_an_empty_base_directory_is_declined() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "old", "a\nb\nc\nd\ne\nf\ng\nh\n", "base old");
@@ -11622,7 +11622,7 @@ fn merge_three_renames_emptying_one_directory_all_apply() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -11717,7 +11717,7 @@ fn merge_a_blocked_rename_keeps_its_source_occupied() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -11837,7 +11837,7 @@ fn merge_collision_consumed_source_is_not_restored_as_a_df_conflict() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -11944,7 +11944,7 @@ fn merge_two_renames_that_free_each_other_both_apply() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -12019,7 +12019,7 @@ fn merge_rename_onto_a_nested_empty_directory_is_declined() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
@@ -12141,7 +12141,7 @@ fn merge_rename_onto_a_nested_empty_directory_is_declined() {
 /// and theirs merging both and editing line 7, Git keeps the revert.
 #[test]
 fn merge_criss_cross_fold_detects_renames_and_keeps_a_revert() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let original: String = (1..=8).map(|n| format!("line{n}\n")).collect();
     let b_edit = original.replace("line2", "B edit");
@@ -12218,7 +12218,7 @@ fn merge_does_not_pair_empty_blobs_as_renames() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "other");
         std::fs::write(p.join("old"), "").expect("empty old");
@@ -12269,7 +12269,7 @@ fn merge_dry_run_reports_rename_decisions() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "other");
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
@@ -12329,7 +12329,7 @@ fn a_refused_merge_prints_no_rename_notice() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "other");
         commit_file(p, "old.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
@@ -12390,7 +12390,7 @@ fn strategy_option_never_resolves_a_modify_delete() {
             // Both directions: whichever side holds the edit, that edit must
             // survive — as content, not merely as a stage number.
             for ours_deletes in [true, false] {
-                let repo = fixture_cache::committed_repo();
+                let repo = create_committed_repo_via_cli();
                 let p = repo.path();
                 commit_file(p, "other.txt", "o\n", "other");
                 commit_file(p, "f.txt", "a\nb\nc\n", "base");
@@ -12474,7 +12474,7 @@ fn strategy_option_keeps_a_modify_delete_under_a_relocated_directory() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -12546,7 +12546,7 @@ fn merge_rename_whose_source_both_sides_deleted_conflicts_as_rename_delete() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let body: String = (0..40).map(|n| format!("src line {n}\n")).collect();
         std::fs::create_dir_all(p.join("sub")).expect("sub");
@@ -12623,7 +12623,7 @@ fn merge_rename_onto_a_directory_the_merge_deletes_is_used() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -12692,7 +12692,7 @@ fn merge_rename_whose_source_became_a_symlink_keeps_the_content() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "o\n", "other");
         commit_file(p, "old", "a\nb\nc\nd\ne\nf\ng\nh\n", "base");
@@ -12785,7 +12785,7 @@ fn merge_rename_that_empties_a_directory_leaves_no_df_conflict() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "z\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -12865,7 +12865,7 @@ fn merge_rename_onto_a_path_only_the_base_occupied_is_used() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -13053,7 +13053,7 @@ fn merge_dry_run_reports_content_conflict_kind() {
 /// survives as a one-sided add instead of being "deleted by theirs".
 #[test]
 fn merge_crisscross_df_collision_inside_the_fold_moves_the_file_like_git() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "base.txt", "root\n", "root");
     // Codex R3: names only the ROOT had — deleted by both folded sides — still
@@ -13238,7 +13238,7 @@ fn merge_crisscross_df_collision_inside_the_fold_moves_the_file_like_git() {
 /// Build the 1to2 fixture: `old` on the base, renamed to `a` by ours and to
 /// `b` by theirs, each side editing the line it is given.
 fn rename_1to2_repo(ours_line: usize, theirs_line: usize) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
     commit_file(p, "old", &base, "base");
@@ -13409,7 +13409,7 @@ fn merge_rename_conflict_rename_delete_reports_git_wording_both_directions() {
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
         for ours_renames in [true, false] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
             commit_file(p, "old", &base, "base");
@@ -13492,7 +13492,7 @@ fn merge_rename_conflict_rename_add_carries_the_rename_merge_into_its_stage() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
         commit_file(p, "old", &base, "base");
@@ -13568,7 +13568,7 @@ fn merge_rename_conflict_collision_announces_when_the_rename_merge_is_dirty() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
         commit_file(p, "old", &base, "base");
@@ -13627,7 +13627,7 @@ fn merge_rename_conflict_2to1_merges_each_source_into_its_own_stage() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let body = |tag: &str| -> String { (1..=8).map(|n| format!("{tag}{n}\n")).collect() };
         let edited = |tag: &str, text: &str| -> String {
@@ -13717,7 +13717,7 @@ fn merge_rename_conflict_1to1_merges_cleanly_with_the_base_carried_over() {
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
         for same_line in [false, true] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
             commit_file(p, "old", &base, "base");
@@ -14072,7 +14072,7 @@ fn merge_rename_conflict_collision_nests_the_rename_merge_markers() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
         commit_file(p, "old", &base, "base");
@@ -14195,7 +14195,7 @@ fn merge_rename_conflict_strategy_option_settles_the_rename_content_merge() {
             ("ours", "5088f08d9902bc42a1cbf78a7a40e4362f8c4e5f"),
             ("theirs", "0deff81a0a4001538d3f973b2cf8cf012b591f1c"),
         ] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
             commit_file(p, "old", &base, "base");
@@ -14262,7 +14262,7 @@ fn merge_rename_conflict_inside_the_fold_agrees_across_both_walks() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "other.txt", "0\n", "root");
         assert_cli_success(&run_libra_command(&["branch", "root"], p), "root hub");
@@ -14412,7 +14412,7 @@ fn rename_conflict_shapes() -> Vec<(&'static str, Box<dyn Fn() -> tempfile::Temp
 
 /// base `old`; one side renames it to `new` (pure rename), the other deletes it.
 fn rename_delete_repo(ours_renames: bool) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
     commit_file(p, "old", &base, "base");
@@ -14443,7 +14443,7 @@ fn rename_delete_repo(ours_renames: bool) -> tempfile::TempDir {
 
 /// base `old`; ours renames it to `new`, theirs independently ADDS `new`.
 fn rename_add_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
     commit_file(p, "old", &base, "base");
@@ -14462,7 +14462,7 @@ fn rename_add_repo() -> tempfile::TempDir {
 
 /// base `old`; BOTH sides rename it to `new`, each editing the given line.
 fn rename_1to1_repo(ours_line: usize, theirs_line: usize) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base: String = (1..=8).map(|n| format!("l{n}\n")).collect();
     commit_file(p, "old", &base, "base");
@@ -14616,7 +14616,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
 
     // L7: add/add uses the same user spelling.
     {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         assert_cli_success(&run_libra_command(&["branch", "side"], p), "L7 branch");
         assert_cli_success(&run_libra_command(&["checkout", "side"], p), "L7 side");
@@ -14742,7 +14742,7 @@ fn test_merge_fast_forward_preserves_executable_bit() {
 /// renders the merge result), while `--no-stat` still suppresses it.
 #[test]
 fn merge_verbose_prints_the_diffstat() {
-    let repo = super::fixture_cache::committed_repo();
+    let repo = super::create_committed_repo_via_cli();
     let root = repo.path();
     // A fast-forwardable side branch adding one file.
     super::assert_cli_success(
@@ -15033,7 +15033,7 @@ fn ff_flags_last_one_wins() {
 
 #[test]
 fn no_commit_fast_forwards() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     create_branch_commit(root, "feature", "feature.txt", "feature\n");
     let feature = run_libra_command(&["rev-parse", "feature"], root);
@@ -15084,7 +15084,7 @@ fn squash_no_ff_rejected_and_ff_only_allowed() {
         vec!["merge", "--squash", "--no-ff", "feature"],
         vec!["merge", "--no-ff", "--squash", "feature"],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let root = repo.path();
         create_branch_commit(root, "feature", "feature.txt", "feature\n");
         let before = head_commit(root);
@@ -15099,7 +15099,7 @@ fn squash_no_ff_rejected_and_ff_only_allowed() {
         assert_eq!(head_commit(root), before);
     }
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     create_branch_commit(root, "feature", "feature.txt", "feature\n");
     assert_cli_success(
@@ -15115,7 +15115,7 @@ fn squash_no_ff_rejected_and_ff_only_allowed() {
     );
     assert_eq!(head_commit(root), before);
 
-    let squash_repo = fixture_cache::committed_repo();
+    let squash_repo = create_committed_repo_via_cli();
     let root = squash_repo.path();
     create_branch_commit(root, "feature", "feature.txt", "feature\n");
     let before = head_commit(root);
@@ -15129,7 +15129,7 @@ fn squash_no_ff_rejected_and_ff_only_allowed() {
 #[test]
 fn merge_autostash_rev_parse_pseudo_ref() {
     use std::fs;
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let head = run_libra_command(&["rev-parse", "HEAD"], root);
     let oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
@@ -15211,7 +15211,7 @@ fn merge_autostash_abort_and_ff_squash() {
     assert!(!p.join(".libra/merge-autostash.json").exists());
     assert_eq!(stash_list_len(p), 0);
 
-    let ff_repo = fixture_cache::committed_repo();
+    let ff_repo = create_committed_repo_via_cli();
     let p = ff_repo.path();
     std::fs::write(p.join("base.txt"), "local dirty\n").unwrap();
     assert_cli_success(&run_libra_command(&["branch", "feature"], p), "branch");
@@ -15230,7 +15230,7 @@ fn merge_autostash_abort_and_ff_squash() {
 }
 
 fn create_overlap_autostash_conflict_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(
         p,
@@ -15300,7 +15300,7 @@ fn merge_autostash_apply_conflict_stored() {
 }
 
 fn create_signed_tip_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "vault.signing", "true"], p),
@@ -15530,7 +15530,7 @@ fn merge_rename_add_collision_emits_add_add_and_auto_merging() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base_a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
         commit_file(p, "a", base_a, "O");
@@ -15579,7 +15579,7 @@ fn merge_rename_add_collision_emits_add_add_and_auto_merging() {
 
         // Also verify clean three-way merge emits `Auto-merging <path>` on stdout,
         // while `--quiet` and `--json` stay clean.
-        let clean_repo = fixture_cache::committed_repo();
+        let clean_repo = create_committed_repo_via_cli();
         let cp = clean_repo.path();
         commit_file(cp, "shared.txt", base_a, "base");
         assert_cli_success(&run_libra_command(&["branch", "side"], cp), "branch side");
@@ -15596,7 +15596,7 @@ fn merge_rename_add_collision_emits_add_add_and_auto_merging() {
             "walk {env:?}: expected clean Auto-merging before strategy line:\n{clean_stdout}"
         );
 
-        let json_repo = fixture_cache::committed_repo();
+        let json_repo = create_committed_repo_via_cli();
         let jp = json_repo.path();
         commit_file(jp, "shared.txt", base_a, "base");
         assert_cli_success(&run_libra_command(&["branch", "side"], jp), "branch side");
@@ -15724,7 +15724,7 @@ fn dirty_worktree_overlap_only() {
 }
 
 fn create_resolve_fixture() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "base a");
     commit_file(p, "f", "f0\n", "base f");
@@ -15796,7 +15796,7 @@ fn resolve_trivial_in_index_diagnostics() {
 
 #[test]
 fn octopus_explicit_strategy_selection() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "base a");
     commit_file(p, "f", "f0\n", "base f");
@@ -15817,7 +15817,7 @@ fn octopus_explicit_strategy_selection() {
     assert_eq!(commit_parents(p).len(), 3);
     assert!(p.join("b1").exists() && p.join("b2").exists());
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "base a");
     commit_file(p, "f", "f0\n", "base f");
@@ -15834,7 +15834,7 @@ fn octopus_explicit_strategy_selection() {
     assert_eq!(commit_parents(p).len(), 2);
     assert!(p.join("b1").exists());
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f", "f0\n", "base f");
     assert_cli_success(&run_libra_command(&["branch", "bad"], p), "branch bad");
@@ -15862,7 +15862,7 @@ fn octopus_explicit_strategy_selection() {
     );
     assert!(!p.join(".libra/merge-state.json").exists());
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "ff"], p), "branch ff");
     assert_cli_success(&run_libra_command(&["checkout", "ff"], p), "co ff");
@@ -15879,7 +15879,7 @@ fn octopus_explicit_strategy_selection() {
 
 #[test]
 fn dirty_staged_refusal_and_conflict_abort() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "foo", "foo\n", "initial foo");
     commit_file(p, "bar", "bar\n", "initial bar");
@@ -15922,7 +15922,7 @@ fn dirty_staged_refusal_and_conflict_abort() {
 
 #[test]
 fn rename_1to2_binary_side_blobs() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join(".gitattributes"), "* binary\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", ".gitattributes"], p), "attr");
@@ -15983,7 +15983,7 @@ fn rename_1to2_binary_side_blobs() {
 
 #[test]
 fn rename_delete_keeps_plain_content() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     for (dir, content) in [("one", "stuff\n"), ("two", "other\n")] {
         std::fs::create_dir_all(p.join(dir)).unwrap();
@@ -16348,7 +16348,7 @@ fn octopus_message_matches_fmt_merge_msg() {
         (vec!["b1", "b2"], "Merge branches 'b1' and 'b2'"),
         (vec!["b1", "b2", "b3"], "Merge branches 'b1', 'b2' and 'b3'"),
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "a", "a0\n", "base");
         for branch in ["b1", "b2", "b3"] {
@@ -16367,7 +16367,7 @@ fn octopus_message_matches_fmt_merge_msg() {
         assert_eq!(String::from_utf8_lossy(&subject.stdout).trim(), expected);
     }
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "base");
     for branch in ["b1", "b2"] {
@@ -16389,7 +16389,7 @@ fn octopus_message_matches_fmt_merge_msg() {
         "Merge branches 'b1' and 'b2' into other"
     );
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "base");
     for branch in ["b1", "b2"] {
@@ -16437,7 +16437,7 @@ fn merge_autostash_clean_three_way_squash() {
 #[cfg(unix)]
 #[test]
 fn strategy_name_whitelist_and_not_found() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     for bad in ["a/b", "a\\b", ".", "..", "", "é", "a b", "a@b"] {
         let out = run_libra_command(&["merge", "-s", bad, "HEAD"], p);
@@ -16474,7 +16474,7 @@ fn external_strategy_chain_fallback() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let make_diverged = || {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "c0.c", "c0\n", "c0");
         assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
@@ -16583,7 +16583,7 @@ fn external_strategy_chain_fallback() {
 }
 
 fn refusal_fixture(diverged: bool) -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f", "base\n", "B f");
     commit_file(p, "a", "a0\n", "B a");
@@ -16620,7 +16620,7 @@ fn refusal_exit_codes_ff_1_three_way_2() {
 
 #[test]
 fn strategy_chain_fallback() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "a", "a0\n", "B a");
     commit_file(p, "f", "f0\n", "B f");
@@ -16639,7 +16639,7 @@ fn strategy_chain_fallback() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("No merge strategy handled the merge."));
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "base", "base\n", "B");
     assert_cli_success(&run_libra_command(&["branch", "b1"], p), "b1");
@@ -16655,7 +16655,7 @@ fn strategy_chain_fallback() {
 
 #[test]
 fn conflict_markers_carry_path_labels() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
     commit_file(p, "original_file", &base, "base");
@@ -16693,7 +16693,7 @@ fn conflict_markers_carry_path_labels() {
         "{body}"
     );
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "p", "x\n", "p base");
     assert_cli_success(&run_libra_command(&["branch", "side"], p), "side");
@@ -16710,7 +16710,7 @@ fn conflict_markers_carry_path_labels() {
 
 #[test]
 fn squash_msg_body_and_conflicts() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f", "base\n", "B");
     assert_cli_success(&run_libra_command(&["branch", "topic"], p), "topic");
@@ -16746,7 +16746,7 @@ fn squash_msg_body_and_conflicts() {
     );
     assert!(!p.join(".libra/SQUASH_MSG").exists());
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "f", "base\n", "B");
     assert_cli_success(&run_libra_command(&["branch", "topic"], p), "topic2");
@@ -16774,7 +16774,7 @@ fn squash_msg_body_and_conflicts() {
 #[test]
 fn external_strategy_execution_contract() {
     use std::os::unix::fs::PermissionsExt as _;
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "c0.c", "c0\n", "c0");
     assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
@@ -16833,7 +16833,7 @@ fn external_strategy_execution_contract() {
 #[test]
 fn external_strategy_json_output_isolated() {
     use std::os::unix::fs::PermissionsExt as _;
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "c0.c", "c0\n", "c0");
     assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
@@ -16876,7 +16876,7 @@ fn external_strategy_json_output_isolated() {
 fn external_strategy_exit_codes() {
     use std::os::unix::fs::PermissionsExt as _;
     let make_repo = || {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "c0.c", "c0\n", "c0");
         assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
@@ -16941,7 +16941,7 @@ fn external_strategy_exit_codes() {
 
 #[test]
 fn rename_rename_df_conflict_materializes() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "original", "stuff\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "first-rename"], p), "first");
@@ -17321,7 +17321,7 @@ fn vault_signing_failure_leaves_commit_count_unchanged() {
 // ============================================================================
 
 fn init_ff_able_merge_repo() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "left"], p),
@@ -17426,7 +17426,7 @@ fn merge_options_squash_keeps_head() {
 
 #[test]
 fn merge_options_log_limits_shortlog() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["switch", "-c", "left"], p),
@@ -19690,7 +19690,7 @@ fn unrelated_index_changes_staged_refusal_t6424_11_and_12() {
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
         for staged_body in ["staged unrelated\n", "e-version\n"] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             commit_file(p, "subdir/a", "base-a\n", "base a");
             commit_file(p, "b", "base-b\n", "base b");
@@ -19874,7 +19874,7 @@ fn recursive_df_conflict_and_modify_delete() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base_lines: String = (1..=10).map(|n| format!("{n}\n")).collect();
         commit_file(p, "sub/file", &base_lines, "base sub/file");
@@ -20022,7 +20022,7 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
         // 1. Forward rename (TC-1908) & reverse rename (TC-1909) under merge, diff3, zdiff3.
         for style in ["merge", "diff3", "zdiff3"] {
             for reverse in [false, true] {
-                let repo = fixture_cache::committed_repo();
+                let repo = create_committed_repo_via_cli();
                 let p = repo.path();
                 let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
                 commit_file(p, "original_file", &base, "base");
@@ -20103,7 +20103,7 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
 
         // 2. rename/rename(1to1) (`SameDestination`) under diff3 & zdiff3.
         for style in ["diff3", "zdiff3"] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
             commit_file(p, "old", &base, "base");
@@ -20153,7 +20153,7 @@ fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
 
         // 3. Same-path conflicts remain bare under merge, diff3, zdiff3.
         for style in ["merge", "diff3", "zdiff3"] {
-            let repo = fixture_cache::committed_repo();
+            let repo = create_committed_repo_via_cli();
             let p = repo.path();
             commit_file(p, "same", "1\n2\n3\n", "base");
             let base_abbrev = merge_base_abbrev7(p, "HEAD", "HEAD");
@@ -20195,7 +20195,7 @@ fn nested_multiway_conflict_preserves_ours_and_markers() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let seq_lines = |start: usize, end: usize| -> String {
             (start..=end).map(|n| format!("{n}\n")).collect()
@@ -20294,7 +20294,7 @@ fn nested_rename_2to1_conflict_outer_marker_width() {
         &[][..],
         &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
     ] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
         commit_file(p, "one", base, "O one");
@@ -21078,7 +21078,7 @@ fn merge_prepare_commit_msg_runs_before_editor_and_supports_git_hooks_t7505() {
 fn merge_default_upstream_unborn_and_born_branches_initial_pull() {
     // 1. Unborn orphan branch tracking local upstream (`.`, `refs/heads/main`).
     for extra in [&[][..], &["--ff-only"][..]] {
-        let repo = fixture_cache::committed_repo();
+        let repo = create_committed_repo_via_cli();
         let p = repo.path();
         commit_file(p, "hello.txt", "hello world\n", "init");
         let main_oid = head_commit(p);
@@ -21127,12 +21127,12 @@ fn merge_default_upstream_unborn_and_born_branches_initial_pull() {
     }
 
     // 2. Unborn orphan branch tracking remote-tracking `origin/main` + born branch merge.
-    let remote_repo = fixture_cache::committed_repo();
+    let remote_repo = create_committed_repo_via_cli();
     let rp = remote_repo.path();
     commit_file(rp, "remote.txt", "v1\n", "remote v1");
     let remote_v1 = head_commit(rp);
 
-    let local_repo = fixture_cache::committed_repo();
+    let local_repo = create_committed_repo_via_cli();
     let lp = local_repo.path();
     assert_cli_success(
         &run_libra_command(
@@ -21200,7 +21200,7 @@ fn merge_default_upstream_unborn_and_born_branches_initial_pull() {
     );
 
     // 3. Branch without upstream (born and unborn) and detached HEAD still fail cleanly.
-    let no_up = fixture_cache::committed_repo();
+    let no_up = create_committed_repo_via_cli();
     let np = no_up.path();
     let before = head_commit(np);
     let fail_born = run_libra_command(&["merge"], np);
@@ -21474,7 +21474,7 @@ fn rename_directory_conflict_newfile_head() {
 /// merging `FETCH_HEAD` containing only `not-for-merge` entries fails cleanly.
 #[test]
 fn fetch_head_multi_entry_octopus_merge_t6433() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "base.txt", "base\n", "base");
     let base_oid = head_commit(p);
@@ -21763,7 +21763,7 @@ fn merge_preserves_mtime_across_conflicts_dirty_and_strategies() {
 fn custom_merge_strategy_t7606_theirs_updates_index_and_worktree() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "c0.c", "c0\n", "c0");
     assert_cli_success(&run_libra_command(&["branch", "c2"], p), "branch c2");
@@ -21854,7 +21854,7 @@ fn custom_merge_strategy_options_and_multi_head() {
     );
 
     // 1. Multi-head external strategy creates a 3-parent commit `(HEAD, c2, c3)`.
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     commit_file(p, "base.txt", "base\n", "base");
     assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
@@ -21892,7 +21892,7 @@ fn custom_merge_strategy_options_and_multi_head() {
 
     // 2. `--no-commit` and `--squash` with external strategy.
     for (flag, expect_merge_state) in [("--no-commit", true), ("--squash", false)] {
-        let r2 = fixture_cache::committed_repo();
+        let r2 = create_committed_repo_via_cli();
         let p2 = r2.path();
         commit_file(p2, "base.txt", "base\n", "base");
         assert_cli_success(&run_libra_command(&["branch", "side"], p2), "side");

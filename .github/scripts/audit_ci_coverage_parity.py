@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from textwrap import dedent
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/base.yml"
@@ -30,33 +31,22 @@ MATRICES = {"compat-offline-core": SQLITE, "compat-redb-queue": REDB}
 SHARDS = tuple(range(1, 13))
 SHARD_EXPRESSION = "${{ matrix.shard }}"
 FIRST_SHARD = "matrix.shard == 1"
-SMOKE_JOB = "compat-redb-smoke"
-TEST_JOBS = {*MATRICES, "compat-sqlite-gates", "compat-redb-gates", SMOKE_JOB}
+TEST_JOBS = {*MATRICES, "compat-sqlite-gates", "compat-redb-gates"}
 RUNNERS = {job: "[self-hosted, Linux, X64]" for job in TEST_JOBS | {"format", "clippy"}}
 RUNNERS["windows-clippy"] = "[self-hosted, Windows, X64]"
-MODES = {SMOKE_JOB: "pr-fast", "compat-redb-queue": "full", "compat-redb-gates": "full"}
 LANES = {
     "clippy": "clippy", "windows-clippy": "wc", "compat-offline-core": "sqlite", "compat-sqlite-gates": "sg",
-    SMOKE_JOB: "redb", "compat-redb-queue": "redb", "compat-redb-gates": "rg",
+    "compat-redb-queue": "redb", "compat-redb-gates": "rg",
 }
 SAMPLER_SHELL = 'bash .github/scripts/setup-cargo-target-dir.sh sample "{0}"'
 TRIGGERS = """  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main, 'release/**']
-  schedule:
-    - cron: '0 19 * * *'
-  workflow_dispatch:
-    inputs:
-      matrix_mode:
-        type: choice
-        options: [full, pr-fast]
-        default: full""".splitlines()
+  workflow_dispatch:""".splitlines()
 CONCURRENCY = """  group: >-
     ${{ (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number))
       || (github.event_name == 'push' && format('ci-push-{0}', github.ref))
-      || (github.event_name == 'schedule' && format('ci-nightly-{0}', github.ref))
-      || format('ci-dispatch-{0}-{1}', inputs.matrix_mode || 'full', github.ref) }}
+      || format('ci-dispatch-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}""".splitlines()
 REDUNDANCY_RUN = r'''if [ ! -d third-party/rust/crates ]; then
   echo "✅ No third-party/rust/crates directory to check"
@@ -73,14 +63,12 @@ else
   echo "✅ All good"
   exit 0
 fi'''
-PR_CHECKOUT_WITH = {"fetch-depth": "${{ github.event_name == 'pull_request' && '0' || '1' }}"}
 CLIPPY_QUALITY = {
     "Run cargo clippy": "cargo clippy --all-targets --all-features -- -D warnings",
     "Check Rustdoc intra-doc links": 'RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features',
 }
 QUALITY_STEPS = {
     "format": {
-        "Plan test matrix": "python3 .github/scripts/plan_ci_matrix.py",
         "Run rustfmt": "rustup run nightly cargo fmt --all --check",
         "Run redundancy check": REDUNDANCY_RUN,
         "Test CI helpers": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py'",
@@ -94,52 +82,13 @@ QUALITY_STEPS = {
     },
     "windows-clippy": CLIPPY_QUALITY,
 }
-GATE_NAME = "${{ needs.format.outputs.gate_name || 'ci-gate' }}"
-GATE_STEP = "Require the planned CI jobs to succeed"
-GATE_ENV = {
-    "FORMAT_RESULT": "${{ needs.format.result }}",
-    "MATRIX_MODE": "${{ needs.format.outputs.matrix_mode }}",
-    "GATE_NAME": "${{ needs.format.outputs.gate_name }}",
-    "DISPATCH_MODE": "${{ inputs.matrix_mode || 'full' }}",
-    "CI_JOB_RESULTS": "${{ toJSON(needs) }}",
-}
-FORMAT_OUTPUTS = ["    outputs:"] + [f"      {key}: ${{{{ steps.plan.outputs.{key} }}}}"
-                                     for key in ("matrix_mode", "matrix_reason", "gate_name")]
-GATE_RUN = r'''fail() { echo "::error::$*"; exit 1; }
-[[ $FORMAT_RESULT == success ]] || fail 'Matrix planner job failed'
-[[ $MATRIX_MODE == full || $MATRIX_MODE == pr-fast ]] || fail 'Invalid matrix mode'
-expected_diag=false
-if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $DISPATCH_MODE == pr-fast &&
-      $GITHUB_REF == refs/heads/ci/backend-agnostic-optimization ]]; then
-  expected_diag=true
-fi
-if [[ $expected_diag == true ]]; then
-  [[ $GATE_NAME == ci-diag-gate && $MATRIX_MODE == pr-fast ]] || fail 'Invalid diagnostic gate or mode'
-else
-  [[ $GATE_NAME == ci-gate ]] || fail 'Invalid merge gate name'
-fi
-if [[ $GITHUB_REF == refs/heads/main || $GITHUB_REF == refs/heads/release/* ]]; then
-  [[ $MATRIX_MODE == full ]] || fail 'Protected refs require the full matrix'
-fi
-case $GITHUB_EVENT_NAME in
-  push|schedule) [[ $MATRIX_MODE == full ]] || fail 'Event requires the full matrix' ;;
-  workflow_dispatch) [[ $expected_diag == true || $MATRIX_MODE == full ]] || fail 'Dispatch requires the full matrix' ;;
-  pull_request) ;;
-  *) fail 'Unsupported event' ;;
-esac
-jq -e --arg mode "$MATRIX_MODE" '
-  . as $jobs | length == 8 and
-  all(["format", "clippy", "windows-clippy", "compat-offline-core", "compat-sqlite-gates"][];
-      $jobs[.].result == "success") and
-  (if $mode == "full" then
-    .["compat-redb-queue"].result == "success" and
-    .["compat-redb-gates"].result == "success" and
-    .["compat-redb-smoke"].result == "skipped"
-  else
-    .["compat-redb-queue"].result == "skipped" and
-    .["compat-redb-gates"].result == "skipped" and
-    .["compat-redb-smoke"].result == "success"
-  end)' <<< "$CI_JOB_RESULTS"'''
+GATE_NAME = "ci-gate"
+GATE_STEP = "Require all CI jobs to succeed"
+GATE_ENV = {"CI_JOB_RESULTS": "${{ toJSON(needs) }}"}
+GATE_RUN = r'''jq -e '
+  . as $jobs | length == 7 and
+  all(["format", "clippy", "windows-clippy", "compat-offline-core", "compat-sqlite-gates", "compat-redb-queue", "compat-redb-gates"][];
+      $jobs[.].result == "success")' <<< "$CI_JOB_RESULTS"'''
 LIVE_SECRET_NAMES = (
     "LIBRA_TEST_GITHUB_TOKEN",
     "LIBRA_TEST_GITHUB_NAMESPACE",
@@ -222,12 +171,6 @@ def required_recipes() -> dict[tuple[str, ...], Recipe]:
     add(redb_gates, f"cargo nextest run --no-tests=fail --no-default-features --features {REDB},keyring --test auth_keyring_backend",
         gate_env(redb_home, "redb-keyring"), umask=True)
     add(redb_gates, f"{dual_nextest},keyring --test auth_keyring_backend", gate_env(redb_home, "dual-keyring"), umask=True)
-
-    redb_flags = f"--no-default-features --features {REDB}"
-    smoke_run = f"cargo nextest run --no-tests=fail {redb_flags}"
-    add(SMOKE_JOB, f"cargo check {redb_flags} --lib --bins", redb_home, umask=True)
-    add(SMOKE_JOB, f"{smoke_run} -p libra-core --lib -E 'test(/^storage::/)' {RETRY}", redb_home, umask=True)
-    add(SMOKE_JOB, f"{smoke_run} --test storage_core_suite {RETRY}", redb_home, umask=True)
     return recipes
 
 
@@ -251,14 +194,15 @@ def matrix_shards(job: str, body: list[str]) -> tuple[int, ...]:
     return SHARDS
 
 
-def list_recipes(jobs: dict[str, list[str]]) -> list[Recipe]:
+def list_recipes(jobs: dict[str, list[str]], *, for_baseline: bool = False) -> list[Recipe]:
     recipes = []
     for job, body in jobs.items():
+        if for_baseline and job == "compat-redb-smoke":
+            continue
         shards = matrix_shards(job, body) if job in MATRICES and "    strategy:" in body else ()
         for step in workflow.steps(body):
             commands = [sub for sub, args in workflow.cargo_commands(step.run.replace(SHARD_EXPRESSION, "1"))
-                        if sub == "test" or (sub == "nextest" and args[:1] == ["run"])
-                        or (job == SMOKE_JOB and sub == "check")]
+                        if sub == "test" or (sub == "nextest" and args[:1] == ["run"])]
             if not commands:
                 if "LIBRA_TEST" in step.env:
                     raise ValueError(f"{job}: LIBRA_TEST=1 must be scoped to the upgrade step, found in {step.name!r}")
@@ -276,7 +220,7 @@ def list_recipes(jobs: dict[str, list[str]]) -> list[Recipe]:
                 if line == "umask 0022":
                     umask = True
                     continue
-                prefixes = ("cargo test ", "cargo nextest run ") + (("cargo check ",) if job == SMOKE_JOB else ())
+                prefixes = ("cargo test ", "cargo nextest run ")
                 if not line.startswith(prefixes):
                     raise ValueError(f"{job}: expected a standalone test command, found {line!r}")
                 for shard in ((1,) if pinned else shards or (None,)):
@@ -310,14 +254,12 @@ def needs(body: list[str]) -> list[str]:
 def check_gate(jobs: dict[str, list[str]]) -> list[str]:
     errors = []
     if set(jobs) != RUNNERS.keys() | {"ci-gate"}:
-        errors.append("expected exactly eight self-hosted job definitions and ci-gate")
+        errors.append("expected exactly seven self-hosted job definitions and ci-gate")
     for job, runner in RUNNERS.items():
         body = jobs.get(job, [])
-        fields = workflow.fields([line for line in body if line not in FORMAT_OUTPUTS] if job == "format" else body, 4)
-        mode = MODES.get(job)
-        condition = f"needs.format.outputs.matrix_mode == '{mode}'" if mode else ""
-        if fields.get("runs-on") != runner or not workflow.active(fields, condition) or "defaults" in fields:
-            errors.append(f"{job}: expected {condition or 'an unconditional job'} on {runner}")
+        fields = workflow.fields(body, 4)
+        if fields.get("runs-on") != runner or not workflow.active(fields) or "defaults" in fields:
+            errors.append(f"{job}: expected an unconditional job on {runner}")
         expected_needs = ["format"] if job in TEST_JOBS else []
         if needs(body) != expected_needs:
             errors.append(f"{job}: expected needs {expected_needs}")
@@ -326,20 +268,6 @@ def check_gate(jobs: dict[str, list[str]]) -> list[str]:
         except ValueError as error:
             errors.append(str(error))
         steps = workflow.steps(body)
-        if job == "format":
-            checkout = [(i, step) for i, step in enumerate(steps) if step.name == "Checkout repository"]
-            if (len(checkout) != 1 or not workflow.active(checkout[0][1].keys)
-                    or checkout[0][1].keys.get("uses") != "actions/checkout@v5"
-                    or checkout[0][1].inputs != PR_CHECKOUT_WITH):
-                errors.append("format: Checkout repository must fetch full PR history via actions/checkout@v5")
-            planner = workflow.required_step(steps, "Plan test matrix")
-            planner_indices = [i for i, step in enumerate(steps) if step.name == "Plan test matrix"]
-            if (not all(line in body for line in FORMAT_OUTPUTS) or not planner or planner.keys.get("id") != "plan"
-                    or planner.env != {"DISPATCH_MODE": GATE_ENV["DISPATCH_MODE"]}):
-                errors.append("format must publish the matrix planner outputs")
-            if (len(checkout) == 1 and len(planner_indices) == 1
-                    and not (checkout[0][0] < planner_indices[0])):
-                errors.append("format: Checkout repository must precede Plan test matrix")
         for name, command in QUALITY_STEPS.get(job, {}).items():
             step = workflow.required_step(steps, name)
             if not step or step.keys.get("shell", "bash") != "bash" or dedent(step.run).strip() != command:
@@ -365,14 +293,14 @@ def check_gate(jobs: dict[str, list[str]]) -> list[str]:
     if (fields.get("name") != GATE_NAME or fields.get("runs-on") != "ubuntu-latest"
             or not workflow.active(fields, "always()")
             or Counter(needs(gate)) != Counter(RUNNERS.keys())):
-        errors.append("ci-gate must always run on ubuntu-latest with the planner name and all eight job dependencies")
+        errors.append("ci-gate must always run on ubuntu-latest with all seven job dependencies")
     steps = workflow.steps(gate)
     step = workflow.required_step(steps, GATE_STEP)
     if (len(steps) != 1 or not step or "defaults" in fields
             or any(line.startswith("      matrix:") for line in gate)
             or step.keys.get("shell", "bash") != "bash"
             or step.env != GATE_ENV or dedent(step.run).strip() != GATE_RUN):
-        errors.append("ci-gate must enforce the case-sensitive event, ref, planner output and job-result contract")
+        errors.append("ci-gate must require all seven job results to be success")
     return errors
 
 
@@ -381,11 +309,9 @@ def partition_selection(argv: tuple[str, ...]) -> tuple[str, ...]:
     return argv[:index] + argv[index + 2:]
 
 
-def baseline_signatures(recipes: list[Recipe], include_smoke: bool) -> Counter:
+def baseline_signatures(recipes: list[Recipe]) -> Counter:
     signatures = Counter()
     for recipe in recipes:
-        if recipe.job == SMOKE_JOB and not include_smoke:
-            continue
         env = tuple(sorted((name, value) for name, value in recipe.env.items() if name != "CARGO_TARGET_DIR"))
         if "--partition" in recipe.argv:
             signatures[(partition_selection(recipe.argv), env, recipe.umask)] = 1
@@ -419,9 +345,8 @@ def check_recipes(active: list[Recipe], baseline: list[Recipe] | None) -> list[s
     for argv in actual.keys() - expected.keys():
         errors.append(f"unexpected test recipe: {shlex.join(argv)}")
     if baseline is not None:
-        include_smoke = any(recipe.job == SMOKE_JOB for recipe in baseline)
-        original = baseline_signatures(baseline, include_smoke)
-        current = baseline_signatures(active, include_smoke)
+        original = baseline_signatures(baseline)
+        current = baseline_signatures(active)
         for label, difference in (("removed or changed", original - current), ("added or changed", current - original)):
             errors.extend(f"{label} since baseline (recipe, environment or umask): {shlex.join(argv)}"
                           for argv, _, _ in difference)
@@ -451,24 +376,97 @@ def audit(text: str, baseline: str | None = None) -> list[str]:
             errors.append(f"base.yml must run without {description}")
     if not re.search(r"^defaults:\n  run:\n(?:    #[^\n]*\n)*    shell: bash$", text, re.M):
         errors.append("base.yml must use bash as the workflow default shell")
-    triggers = [line for line in top_level_block(lines, "on") if not line.startswith("        description: ")]
+    triggers = top_level_block(lines, "on")
     if triggers != TRIGGERS:
-        errors.append("base.yml triggers must match the PR, protected push, nightly and dispatch contract without merge_group")
+        errors.append("base.yml triggers must match the PR, protected push, and dispatch contract without merge_group")
     if top_level_block(lines, "concurrency") != CONCURRENCY:
-        errors.append("base.yml concurrency must isolate PR, push, nightly and dispatch and cancel only PR runs")
+        errors.append("base.yml concurrency must isolate PR, push, and dispatch and cancel only PR runs")
     if re.search(r"^ {2,6}['\"]?LIBRA_TEST['\"]?\s*:", text, re.M):
         errors.append("LIBRA_TEST=1 must be scoped to the upgrade step")
     jobs = workflow.jobs(text)
     try:
         recipes = list_recipes(jobs)
-        original = list_recipes(workflow.jobs(baseline)) if baseline is not None else None
+        original = list_recipes(workflow.jobs(baseline), for_baseline=True) if baseline is not None else None
     except ValueError as error:
         return [*errors, str(error)]
     return errors + check_gate(jobs) + check_recipes(recipes, original)
 
 
+_termination_exit: int | None = None
+_defer_termination = False
+
+
+def process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def terminate_process_group(process: subprocess.Popen) -> None:
+    global _defer_termination
+    prev_defer = _defer_termination
+    _defer_termination = True
+    try:
+        pgid = process.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            process.poll()
+            return
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            process.poll()
+            if not process_group_alive(pgid):
+                return
+            time.sleep(0.05)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            process.poll()
+            if not process_group_alive(pgid):
+                return
+            time.sleep(0.05)
+        process.poll()
+    finally:
+        _defer_termination = prev_defer
+
+
 def run_list(argv: list[str], tree: Path, env: dict[str, str]) -> str:
-    return subprocess.check_output(argv, cwd=tree, env=env, text=True)
+    global _defer_termination
+    process = None
+    prev_defer = _defer_termination
+    _defer_termination = True
+    try:
+        if _termination_exit is not None:
+            raise SystemExit(_termination_exit)
+        process = subprocess.Popen(
+            argv,
+            cwd=tree,
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        _defer_termination = prev_defer
+        if _termination_exit is not None:
+            raise SystemExit(_termination_exit)
+        stdout, _ = process.communicate()
+    except BaseException:
+        if process is not None:
+            terminate_process_group(process)
+            if process.stdout is not None:
+                process.stdout.close()
+        raise
+    finally:
+        _defer_termination = prev_defer
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, argv, output=stdout)
+    return stdout
 
 
 def test_ids(recipe: Recipe, tree: Path, target: Path) -> set[tuple[str, str]]:
@@ -571,17 +569,10 @@ def verify_test_ids(ref: str, active: list[Recipe], baseline: list[Recipe]) -> N
             baseline_unions[features] = original
 
         for recipe in active:
-            if "--partition" in recipe.argv or recipe.argv[1] == "check":
+            if "--partition" in recipe.argv:
                 continue
             print(f"Comparing test IDs for {shlex.join(recipe.argv)}", flush=True)
             current = test_ids(recipe, ROOT, candidate_target)
-            if recipe.job == SMOKE_JOB:
-                extra = current - baseline_unions[REDB]
-                if extra:
-                    raise ValueError(f"{recipe.job}: IDs absent from the baseline Redb suite: {sorted(extra)}")
-                if recipe.argv not in by_command:
-                    print(f"  {len(current)} smoke IDs covered by the baseline Redb suite", flush=True)
-                    continue
             original = test_ids(by_command[recipe.argv], baseline_tree, baseline_target)
             compare_ids(f"{recipe.job}: {shlex.join(recipe.argv)}", original, current)
             print(f"  {len(current)} matching IDs", flush=True)
@@ -604,9 +595,13 @@ def main() -> int:
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
-        print(f"CI coverage parity: {len(required_recipes())} expanded recipes and strict two-mode gate verified", flush=True)
+        print(f"CI coverage parity: {len(required_recipes())} expanded recipes and strict ci-gate verified", flush=True)
         if args.verify_test_ids:
-            verify_test_ids(ref, list_recipes(workflow.jobs(text)), list_recipes(workflow.jobs(baseline)))
+            verify_test_ids(
+                ref,
+                list_recipes(workflow.jobs(text)),
+                list_recipes(workflow.jobs(baseline), for_baseline=True),
+            )
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"CI coverage parity failed: {error}", file=sys.stderr)
         return 1
@@ -614,8 +609,14 @@ def main() -> int:
 
 
 def exit_on_termination(signum, _frame):
+    global _termination_exit
+    if _termination_exit is not None:
+        return
+    _termination_exit = 128 + signum
+    if _defer_termination:
+        return
     # Unwind the temporary archive and build directories if the run is stopped.
-    raise SystemExit(128 + signum)
+    raise SystemExit(_termination_exit)
 
 
 if __name__ == "__main__":

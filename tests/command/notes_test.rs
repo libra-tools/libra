@@ -22,7 +22,7 @@ use super::*;
 
 #[test]
 fn basic_add_with_message() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "add", "-m", "Reviewed-by: Alice"], repo.path());
     assert_cli_success(&output, "notes add -m");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -34,7 +34,7 @@ fn basic_add_with_message() {
 
 #[test]
 fn basic_add_json_output() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &["--json", "notes", "add", "-m", "Reviewed-by: Alice"],
         repo.path(),
@@ -56,7 +56,7 @@ fn basic_add_json_output() {
 
 #[test]
 fn basic_add_with_file() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     std::fs::write(repo.path().join("msg.txt"), "note from file\n").unwrap();
     let output = run_libra_command(&["notes", "add", "-F", "msg.txt"], repo.path());
     assert_cli_success(&output, "notes add -F");
@@ -69,7 +69,7 @@ fn basic_add_with_file() {
 
 #[test]
 fn basic_add_with_stdin() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command_with_stdin(
         &["notes", "add", "-F", "-"],
         repo.path(),
@@ -85,7 +85,7 @@ fn basic_add_with_stdin() {
 
 #[test]
 fn basic_add_with_multiple_messages() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &["notes", "add", "-m", "Line 1", "-m", "Line 2"],
         repo.path(),
@@ -100,7 +100,7 @@ fn basic_add_with_multiple_messages() {
 
 #[test]
 fn basic_add_force_overwrite() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "First note"], repo.path());
     run_libra_command(&["notes", "add", "-m", "Second note", "-f"], repo.path());
 
@@ -115,7 +115,7 @@ fn basic_add_force_overwrite() {
 
 #[test]
 fn basic_add_to_specific_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     // Add a note to the initial commit by hash
     let log_output = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&log_output, "rev-parse to get commit hash");
@@ -140,7 +140,7 @@ fn basic_add_to_specific_object() {
 
 #[test]
 fn basic_list_all() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Test note"], repo.path());
     let output = run_libra_command(&["notes", "list"], repo.path());
     assert_cli_success(&output, "notes list");
@@ -150,7 +150,7 @@ fn basic_list_all() {
 
 #[test]
 fn basic_list_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "list"], repo.path());
     assert_cli_success(&output, "notes list empty");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -162,7 +162,7 @@ fn basic_list_empty() {
 
 #[test]
 fn basic_list_json() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "JSON note"], repo.path());
     let output = run_libra_command(&["--json", "notes", "list"], repo.path());
     assert_cli_success(&output, "notes list --json");
@@ -185,7 +185,7 @@ fn basic_list_json() {
 
 #[test]
 fn basic_list_json_empty_returns_empty_array() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--json", "notes", "list"], repo.path());
     assert_cli_success(&output, "notes list --json empty");
     let json = parse_json_stdout(&output);
@@ -199,7 +199,7 @@ fn basic_list_json_empty_returns_empty_array() {
 
 #[test]
 fn basic_list_by_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Note for HEAD"], repo.path());
     let output = run_libra_command(&["notes", "list", "HEAD"], repo.path());
     assert_cli_success(&output, "notes list HEAD");
@@ -209,7 +209,7 @@ fn basic_list_by_object() {
 
 #[test]
 fn basic_list_json_by_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "JSON filtered note"], repo.path());
     let output = run_libra_command(&["--json", "notes", "list", "HEAD"], repo.path());
     assert_cli_success(&output, "notes list HEAD --json");
@@ -225,7 +225,7 @@ fn basic_list_json_by_object() {
 
 #[test]
 fn basic_show() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Show this note"], repo.path());
     let output = run_libra_command(&["notes", "show"], repo.path());
     assert_cli_success(&output, "notes show");
@@ -235,7 +235,7 @@ fn basic_show() {
 
 #[test]
 fn basic_show_multiline() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(
         &["notes", "add", "-m", "Line 1\nLine 2\nLine 3"],
         repo.path(),
@@ -249,7 +249,7 @@ fn basic_show_multiline() {
 
 #[test]
 fn basic_show_json() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "JSON show test"], repo.path());
     let output = run_libra_command(&["--json", "notes", "show"], repo.path());
     assert_cli_success(&output, "notes show --json");
@@ -269,7 +269,7 @@ fn basic_show_json() {
 
 #[test]
 fn basic_show_specific_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Note on HEAD"], repo.path());
     let output = run_libra_command(&["notes", "show", "HEAD"], repo.path());
     assert_cli_success(&output, "notes show HEAD");
@@ -281,7 +281,7 @@ fn basic_show_specific_object() {
 
 #[test]
 fn basic_remove_single() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "To be removed"], repo.path());
     let output = run_libra_command(&["notes", "remove", "HEAD"], repo.path());
     assert_cli_success(&output, "notes remove HEAD");
@@ -301,7 +301,7 @@ fn basic_remove_single() {
 
 #[test]
 fn basic_remove_default_head() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Note on HEAD"], repo.path());
     let output = run_libra_command(&["notes", "remove"], repo.path());
     assert_cli_success(&output, "notes remove default");
@@ -314,7 +314,7 @@ fn basic_remove_default_head() {
 
 #[test]
 fn basic_remove_json() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "JSON remove test"], repo.path());
     let output = run_libra_command(&["--json", "notes", "remove", "HEAD"], repo.path());
     assert_cli_success(&output, "notes remove --json");
@@ -339,7 +339,7 @@ fn basic_remove_json() {
 
 #[test]
 fn basic_custom_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &[
             "notes",
@@ -379,7 +379,7 @@ fn basic_custom_ref() {
 
 #[test]
 fn basic_custom_ref_show_and_remove() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let ref_arg = "--ref";
     let ref_val = "refs/notes/audit";
 
@@ -408,7 +408,7 @@ fn basic_custom_ref_show_and_remove() {
 
 #[test]
 fn basic_quiet_suppresses_stdout() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &["--quiet", "notes", "add", "-m", "Quiet note"],
         repo.path(),
@@ -424,7 +424,7 @@ fn basic_quiet_suppresses_stdout() {
 
 #[test]
 fn basic_default_subcommand_is_list() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Default list test"], repo.path());
     let output = run_libra_command(&["notes"], repo.path());
     assert_cli_success(&output, "notes without subcommand");
@@ -434,7 +434,7 @@ fn basic_default_subcommand_is_list() {
 
 #[test]
 fn basic_default_subcommand_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes"], repo.path());
     assert_cli_success(&output, "notes without subcommand (empty)");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -452,7 +452,7 @@ fn basic_default_subcommand_empty() {
 
 #[test]
 fn boundary_add_empty_message() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "add", "-m", ""], repo.path());
     assert!(!output.status.success(), "empty message should be rejected");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -464,7 +464,7 @@ fn boundary_add_empty_message() {
 
 #[test]
 fn boundary_add_unicode_content() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let unicode_msg = "审查通过 ✅ — 日本語テスト — 한글 테스트 — émoji 🚀";
     run_libra_command(&["notes", "add", "-m", unicode_msg], repo.path());
     let output = run_libra_command(&["notes", "show"], repo.path());
@@ -479,7 +479,7 @@ fn boundary_add_unicode_content() {
 
 #[test]
 fn boundary_add_very_long_message() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let long_msg = "A".repeat(10_000);
     let output = run_libra_command(&["notes", "add", "-m", &long_msg], repo.path());
     assert_cli_success(&output, "notes add long message");
@@ -498,7 +498,7 @@ fn boundary_add_very_long_message() {
 
 #[test]
 fn boundary_add_special_chars() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let special = "backslash: \\ \ttab\x1bescape\nnewline\rreturn";
     run_libra_command(&["notes", "add", "-m", special], repo.path());
     let output = run_libra_command(&["notes", "show"], repo.path());
@@ -512,7 +512,7 @@ fn boundary_add_special_chars() {
 
 #[test]
 fn boundary_add_combined_message_and_file() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     std::fs::write(repo.path().join("extra.txt"), "from file\n").unwrap();
 
     let output = run_libra_command(
@@ -539,7 +539,7 @@ fn boundary_add_combined_message_and_file() {
 
 #[test]
 fn boundary_multiple_notes_same_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Create a second commit
     std::fs::write(repo.path().join("f2.txt"), "content2\n").unwrap();
@@ -568,7 +568,7 @@ fn boundary_multiple_notes_same_ref() {
 
 #[test]
 fn boundary_remove_multiple_objects() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     std::fs::write(repo.path().join("f2.txt"), "content2\n").unwrap();
     run_libra_command(&["add", "f2.txt"], repo.path());
@@ -601,7 +601,7 @@ fn boundary_remove_multiple_objects() {
 
 #[test]
 fn boundary_remove_atomic_on_mixed_valid_invalid() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Add a note to HEAD
     run_libra_command(&["notes", "add", "-m", "Keep me"], repo.path());
@@ -629,7 +629,7 @@ fn boundary_remove_atomic_on_mixed_valid_invalid() {
 
 #[test]
 fn boundary_cross_ref_isolation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Add notes in two different refs for the same object
     run_libra_command(
@@ -690,7 +690,7 @@ fn boundary_cross_ref_isolation() {
 
 #[test]
 fn boundary_force_update_preserves_object_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let first = run_libra_command(&["--json", "notes", "add", "-m", "First"], repo.path());
     assert_cli_success(&first, "first add");
@@ -731,7 +731,7 @@ fn boundary_force_update_preserves_object_hash() {
 
 #[test]
 fn boundary_json_list_multiple_entries() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Add 3 notes (all on same object — they're 3 rows with different refs)
     run_libra_command(
@@ -763,7 +763,7 @@ fn boundary_json_list_multiple_entries() {
 
 #[test]
 fn boundary_ref_exact_prefix() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     // "refs/notes/" is a valid prefix but short; it should be accepted
     let output = run_libra_command(
         &["notes", "--ref", "refs/notes/", "add", "-m", "At root"],
@@ -783,7 +783,7 @@ fn boundary_ref_exact_prefix() {
 
 #[test]
 fn error_add_without_message_falls_back_to_editor_then_no_editor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     // No -m/-F: `notes add` now opens an editor. The test environment has no
     // GIT_EDITOR/EDITOR and a non-terminal stdin, so it fails with a clear
     // "no editor configured" error (exit 128) rather than the old usage error.
@@ -799,7 +799,7 @@ fn error_add_without_message_falls_back_to_editor_then_no_editor() {
 
 #[test]
 fn error_add_json_without_message() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--json", "notes", "add"], repo.path());
     let report: serde_json::Value =
         serde_json::from_slice(&output.stderr).expect("expected stderr JSON");
@@ -815,7 +815,7 @@ fn error_add_json_without_message() {
 
 #[test]
 fn error_add_nonexistent_file() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "add", "-F", "no_such_file.txt"], repo.path());
 
     assert!(
@@ -831,7 +831,7 @@ fn error_add_nonexistent_file() {
 
 #[test]
 fn error_add_invalid_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &[
             "notes",
@@ -859,7 +859,7 @@ fn error_add_invalid_object() {
 
 #[test]
 fn error_add_json_invalid_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &[
             "--json",
@@ -883,7 +883,7 @@ fn error_add_json_invalid_object() {
 
 #[test]
 fn error_add_duplicate_without_force() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Note 1"], repo.path());
 
     let output = run_libra_command(&["notes", "add", "-m", "Note 2"], repo.path());
@@ -905,7 +905,7 @@ fn error_add_duplicate_without_force() {
 
 #[test]
 fn error_add_json_duplicate_without_force() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     run_libra_command(&["notes", "add", "-m", "Note 1"], repo.path());
 
     let output = run_libra_command(&["--json", "notes", "add", "-m", "Note 2"], repo.path());
@@ -1006,7 +1006,7 @@ fn error_add_outside_repo() {
 
 #[test]
 fn error_add_invalid_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command_with_env(
         &["notes", "add", "-m", "Test"],
         repo.path(),
@@ -1038,7 +1038,7 @@ fn error_add_invalid_ref() {
 
 #[test]
 fn error_list_invalid_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command_with_env(
         &["notes", "list"],
         repo.path(),
@@ -1056,7 +1056,7 @@ fn error_list_invalid_ref() {
 
 #[test]
 fn error_show_invalid_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command_with_env(
         &["notes", "show"],
         repo.path(),
@@ -1070,7 +1070,7 @@ fn error_show_invalid_ref() {
 
 #[test]
 fn error_remove_invalid_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command_with_env(
         &["notes", "remove", "HEAD"],
         repo.path(),
@@ -1086,7 +1086,7 @@ fn error_remove_invalid_ref() {
 
 #[test]
 fn error_show_not_found() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "show"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -1105,7 +1105,7 @@ fn error_show_not_found() {
 
 #[test]
 fn error_show_json_not_found() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--json", "notes", "show"], repo.path());
     let report: serde_json::Value =
         serde_json::from_slice(&output.stderr).expect("expected stderr JSON");
@@ -1117,7 +1117,7 @@ fn error_show_json_not_found() {
 
 #[test]
 fn error_remove_not_found() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "remove", "HEAD"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -1131,7 +1131,7 @@ fn error_remove_not_found() {
 
 #[test]
 fn error_remove_json_not_found() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--json", "notes", "remove", "HEAD"], repo.path());
     let report: serde_json::Value =
         serde_json::from_slice(&output.stderr).expect("expected stderr JSON");
@@ -1143,7 +1143,7 @@ fn error_remove_json_not_found() {
 
 #[test]
 fn boundary_list_by_object_returns_null_hash_when_no_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Create a second commit that has no note
     std::fs::write(repo.path().join("new.txt"), "new content\n").unwrap();
@@ -1168,7 +1168,7 @@ fn boundary_list_by_object_returns_null_hash_when_no_note() {
 
 #[test]
 fn boundary_list_by_object_prints_none_when_no_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "list", "HEAD"], repo.path());
     assert_cli_success(&output, "list HEAD with no note (human)");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1180,7 +1180,7 @@ fn boundary_list_by_object_prints_none_when_no_note() {
 
 #[test]
 fn error_show_invalid_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "show", "this-ref-does-not-exist"], repo.path());
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -1190,7 +1190,7 @@ fn error_show_invalid_object() {
 
 #[test]
 fn error_remove_with_invalid_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["notes", "remove", "nonexistent-ref-9999"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -1220,7 +1220,7 @@ fn error_json_add_unborn_head() {
 
 #[test]
 fn error_json_show_not_found_on_clean_repo() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--json", "notes", "show"], repo.path());
     let report: serde_json::Value =
         serde_json::from_slice(&output.stderr).expect("expected stderr JSON");
@@ -1249,7 +1249,7 @@ fn error_json_show_not_found_on_clean_repo() {
 
 #[test]
 fn notes_append_concatenates_to_existing_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(
@@ -1280,7 +1280,7 @@ fn notes_append_concatenates_to_existing_note() {
 
 #[test]
 fn notes_append_creates_note_when_absent() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // No prior note: append behaves like add.
@@ -1298,7 +1298,7 @@ fn notes_append_creates_note_when_absent() {
 
 #[test]
 fn notes_copy_duplicates_note_to_another_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     // Two commits so we have two distinct objects.
     std::fs::write(p.join("f.txt"), "1\n").unwrap();
@@ -1345,7 +1345,7 @@ fn notes_copy_duplicates_note_to_another_object() {
 
 #[test]
 fn notes_copy_fails_when_source_has_no_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("f.txt"), "1\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f");
@@ -1370,7 +1370,7 @@ fn notes_copy_fails_when_source_has_no_note() {
 
 #[test]
 fn notes_edit_sets_and_replaces_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // edit creates a note when absent...
@@ -1411,7 +1411,7 @@ fn test_notes_merge_strategies_copy_and_manual_conflict() {
     // `notes merge <other-ref>` is a 2-way merge of the flat notes rows: copy
     // objects annotated only in <other>, skip identical notes, and resolve a
     // differing note per --strategy (manual aborts).
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // A second commit so we have two distinct annotatable objects (HEAD, HEAD~1).
@@ -1548,7 +1548,7 @@ fn test_notes_merge_strategies_copy_and_manual_conflict() {
 
 #[test]
 fn test_notes_merge_ours_cat_sort_uniq_and_manual_code() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // --strategy=ours keeps the current note on conflict.
@@ -1661,7 +1661,7 @@ fn test_notes_merge_ours_cat_sort_uniq_and_manual_code() {
 
 #[test]
 fn get_ref_prints_active_notes_ref() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let default = run_libra_command(&["notes", "get-ref"], p);
@@ -1683,7 +1683,7 @@ fn get_ref_prints_active_notes_ref() {
 fn prune_removes_notes_for_missing_objects_only() {
     use super::loose_object_path;
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // A note on HEAD (its object stays reachable) and a note on a second commit
@@ -1741,7 +1741,7 @@ fn prune_removes_notes_for_missing_objects_only() {
 fn prune_aborts_on_unreadable_object_and_keeps_note() {
     use super::loose_object_path;
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "keep"], p),
@@ -1794,7 +1794,7 @@ fn write_note_editor(dir: &std::path::Path, name: &str, body: &str) -> String {
 #[cfg(unix)]
 #[test]
 fn add_without_message_composes_via_editor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let editor = write_note_editor(p, "compose.sh", "from editor\n# kept hash line\n");
     let out = run_libra_command_with_stdin_and_env(
@@ -1817,7 +1817,7 @@ fn add_without_message_composes_via_editor() {
 #[cfg(unix)]
 #[test]
 fn edit_without_message_prefills_existing_note_in_editor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "original note"], p),
@@ -1855,7 +1855,7 @@ fn edit_without_message_prefills_existing_note_in_editor() {
 #[cfg(unix)]
 #[test]
 fn append_without_message_composes_via_editor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "first line"], p),
@@ -1880,7 +1880,7 @@ fn append_without_message_composes_via_editor() {
 #[cfg(unix)]
 #[test]
 fn add_force_without_message_prefills_existing_note() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["notes", "add", "-m", "preexisting"], p),
@@ -1926,7 +1926,7 @@ fn add_force_without_message_prefills_existing_note() {
 #[cfg(unix)]
 #[test]
 fn add_with_empty_editor_buffer_aborts() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let blank = write_note_editor(p, "blank.sh", "   \n\n");
     let out = run_libra_command_with_stdin_and_env(
@@ -1947,7 +1947,7 @@ fn add_with_empty_editor_buffer_aborts() {
 #[test]
 #[serial(cwd)]
 fn test_notes_blob_reuse_and_list_output() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let blob_path = p.join("blob.txt");
     fs::write(&blob_path, "blob note").unwrap();
@@ -3137,7 +3137,7 @@ fn notes_default_ref_follows_env() {
 /// `notes --ref=other get-ref`, `notes merge other`, and `notes prune -n`.
 #[test]
 fn test_notes_merge_prune_get_ref_regression() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -3201,7 +3201,7 @@ fn test_notes_merge_prune_get_ref_regression() {
 
 #[test]
 fn csn14_ref_expansion_tc2062() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -3262,7 +3262,7 @@ fn csn14_ref_expansion_tc2062() {
 
 #[test]
 fn csn14_for_each_ref_notes_visibility_and_verify_notes_xyz() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -3335,7 +3335,7 @@ fn csn14_for_each_ref_notes_visibility_and_verify_notes_xyz() {
 
 #[test]
 fn csn14_treeish_and_reflog_notes_resolution_tc2059() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // Build history on refs/notes/commits: v1 -> v2 -> removed (empty tree commit).
@@ -3400,7 +3400,7 @@ fn csn14_treeish_and_reflog_notes_resolution_tc2059() {
 
 #[test]
 fn csn14_binary_notes_reuse_copy_show_tc2063() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -3466,7 +3466,7 @@ fn csn14_binary_notes_reuse_copy_show_tc2063() {
 
 #[test]
 fn csn14_update_ref_syncs_notes_namespace() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(
@@ -3513,7 +3513,7 @@ fn csn14_notes_object_persistence_failure_preserves_sync() {
         return;
     }
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(

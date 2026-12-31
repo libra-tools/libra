@@ -5,7 +5,6 @@
 //! a fresh identity or a fresh filesystem timestamp.
 
 use std::{
-    cell::Cell,
     env,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
@@ -112,40 +111,16 @@ fn trace(event: &str, fixture: &str, error: Option<&io::Error>) {
     }
 }
 
-thread_local! {
-    static IN_FIXTURE_BUILD: Cell<bool> = const { Cell::new(false) };
-}
-
-struct FixtureBuildGuard {
-    previous: bool,
-}
-
-impl FixtureBuildGuard {
-    fn enter() -> Self {
-        let previous = IN_FIXTURE_BUILD.with(|flag| flag.replace(true));
-        Self { previous }
-    }
-}
-
-impl Drop for FixtureBuildGuard {
-    fn drop(&mut self) {
-        IN_FIXTURE_BUILD.with(|flag| flag.set(self.previous));
-    }
-}
-
 /// `sources` contains compile-time bytes of the builder family and every
-/// fixture input it reads. Nested `fixture_cache` calls inside an active
-/// builder automatically bypass the cache via `IN_FIXTURE_BUILD` so stripe
-/// locks cannot deadlock.
+/// fixture input it reads. A derived builder can call its parent's fresh
+/// builder to avoid taking a second cache lock during publication.
 pub(super) fn fixture(
     name: &str,
     sources: &[&[u8]],
     storage: impl Into<FixtureStorage>,
     build: impl Fn() -> TempDir,
 ) -> TempDir {
-    if is_true(env::var_os("LIBRA_TEST_DISABLE_FIXTURE_CACHE").as_deref())
-        || IN_FIXTURE_BUILD.with(Cell::get)
-    {
+    if is_true(env::var_os("LIBRA_TEST_DISABLE_FIXTURE_CACHE").as_deref()) {
         return build();
     }
     let result = match &*CACHE {
@@ -392,10 +367,7 @@ impl Cache {
                 remove_entry(&item.path())?;
             }
         }
-        let repo = {
-            let _guard = FixtureBuildGuard::enter();
-            build()
-        };
+        let repo = build();
         match self.publish(&entry, &key, &stage_prefix, storage, repo.path()) {
             Ok(()) => trace("built", name, None),
             Err(error) => trace("unpublished", name, Some(&error)),

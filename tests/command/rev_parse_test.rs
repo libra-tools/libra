@@ -29,7 +29,7 @@ fn assert_show_toplevel_stdout_eq(output: &std::process::Output, expected: &std:
 
 #[test]
 fn test_rev_parse_head_resolves_commit() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&output, "rev-parse HEAD");
@@ -42,7 +42,7 @@ fn test_rev_parse_head_resolves_commit() {
 
 #[test]
 fn test_rev_parse_head_resolves_multi_hop_symbolic_branch_chain() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let expected = run_libra_command(&["rev-parse", "--verify", "HEAD"], repo.path());
     assert_cli_success(&expected, "rev-parse HEAD before adding symbolic hops");
     let expected = String::from_utf8_lossy(&expected.stdout).trim().to_string();
@@ -71,7 +71,7 @@ fn test_rev_parse_head_resolves_multi_hop_symbolic_branch_chain() {
 
 #[test]
 fn test_rev_parse_short_head_returns_non_ambiguous_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let full = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&full, "rev-parse HEAD (full)");
@@ -95,7 +95,7 @@ fn test_rev_parse_short_head_returns_non_ambiguous_hash() {
 
 /// Create a repo with two commits so the object database has several objects.
 fn repo_with_two_commits() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     fs::write(repo.path().join("second.txt"), "second\n").expect("write second file");
     let add = run_libra_command(&["add", "second.txt"], repo.path());
     assert_cli_success(&add, "add second file");
@@ -182,7 +182,7 @@ fn test_short_oid_after_repack_sha256() {
 /// same diagnostic family. Exit code 129 + LBR-CLI-003 per ADR-MX-02.
 #[test]
 fn test_ambiguous_short_oid_hint_matrix() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let fixture = create_ambiguous_prefix_fixture(repo.path());
     let prefix = fixture.prefix.clone();
 
@@ -607,7 +607,7 @@ fn test_rev_parse_show_toplevel_rejects_spec() {
 
 #[test]
 fn test_rev_parse_invalid_target_returns_cli_error_code() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["rev-parse", "badref"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
@@ -619,7 +619,7 @@ fn test_rev_parse_invalid_target_returns_cli_error_code() {
 
 #[test]
 fn test_rev_parse_verify_resolves_single_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let verify = run_libra_command(&["rev-parse", "--verify", "HEAD"], repo.path());
     assert_cli_success(&verify, "rev-parse --verify HEAD");
     let plain = run_libra_command(&["rev-parse", "HEAD"], repo.path());
@@ -632,7 +632,7 @@ fn test_rev_parse_verify_resolves_single_object() {
 
 #[test]
 fn test_rev_parse_verify_unresolvable_exits_128() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(
         &["rev-parse", "--verify", "definitely-not-a-ref"],
         repo.path(),
@@ -647,7 +647,7 @@ fn test_rev_parse_verify_unresolvable_exits_128() {
 
 #[test]
 fn test_rev_parse_verify_quiet_unresolvable_exits_1_silently() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["--quiet", "rev-parse", "--verify", "nope"], repo.path());
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -663,7 +663,7 @@ fn test_rev_parse_verify_quiet_unresolvable_exits_1_silently() {
 
 #[test]
 fn test_rev_parse_default_used_when_no_spec() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let with_default = run_libra_command(&["rev-parse", "--default", "HEAD"], repo.path());
     assert_cli_success(&with_default, "rev-parse --default HEAD");
     let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
@@ -677,7 +677,7 @@ fn test_rev_parse_default_used_when_no_spec() {
 /// Bare `rev-parse` prints nothing and exits 0, matching Git (#1054).
 #[test]
 fn test_rev_parse_no_args_prints_nothing() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["rev-parse"], repo.path());
     assert_cli_success(&output, "rev-parse (no args)");
@@ -700,7 +700,7 @@ fn test_rev_parse_no_args_prints_nothing() {
 
 #[test]
 fn test_rev_parse_is_inside_work_tree_true() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["rev-parse", "--is-inside-work-tree"], repo.path());
     assert_cli_success(&output, "rev-parse --is-inside-work-tree");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
@@ -708,7 +708,7 @@ fn test_rev_parse_is_inside_work_tree_true() {
 
 #[test]
 fn test_rev_parse_git_dir_points_at_libra_dir() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["rev-parse", "--git-dir"], repo.path());
     assert_cli_success(&output, "rev-parse --git-dir");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -720,7 +720,7 @@ fn test_rev_parse_git_dir_points_at_libra_dir() {
 
 #[test]
 fn test_rev_parse_keeps_tag_object_and_supports_typed_tree_peel() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let tag_id = create_non_commit_tag_object(repo.path());
 
     let output = run_libra_command(&["rev-parse", tag_id.as_str()], repo.path());
@@ -737,7 +737,7 @@ fn test_rev_parse_keeps_tag_object_and_supports_typed_tree_peel() {
 
 #[test]
 fn test_rev_parse_json_returns_envelope() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["--json", "rev-parse", "HEAD"], repo.path());
     assert_cli_success(&output, "json rev-parse HEAD");
@@ -752,7 +752,7 @@ fn test_rev_parse_json_returns_envelope() {
 
 #[test]
 fn test_rev_parse_machine_returns_single_json_line() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["--machine", "rev-parse", "HEAD"], repo.path());
     assert_cli_success(&output, "machine rev-parse HEAD");
@@ -804,7 +804,7 @@ fn test_rev_parse_help_lists_examples_banner() {
 
 #[test]
 fn test_rev_parse_show_prefix_at_root() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["rev-parse", "--show-prefix"], repo.path());
     assert_cli_success(&output, "rev-parse --show-prefix");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -817,7 +817,7 @@ fn test_rev_parse_show_prefix_at_root() {
 
 #[test]
 fn test_rev_parse_show_prefix_in_subdir() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let subdir = repo.path().join("src");
     std::fs::create_dir_all(&subdir).expect("create subdir");
     let output = run_libra_command(&["rev-parse", "--show-prefix"], &subdir);
@@ -842,7 +842,7 @@ fn test_rev_parse_show_prefix_in_subdir() {
 
 #[test]
 fn test_rev_parse_show_cdup_at_root() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["rev-parse", "--show-cdup"], repo.path());
     assert_cli_success(&output, "rev-parse --show-cdup");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -851,7 +851,7 @@ fn test_rev_parse_show_cdup_at_root() {
 
 #[test]
 fn test_rev_parse_show_cdup_in_subdir() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let subdir = repo.path().join("a").join("b");
     std::fs::create_dir_all(&subdir).expect("create subdir");
     let output = run_libra_command(&["rev-parse", "--show-cdup"], &subdir);
@@ -877,7 +877,7 @@ fn test_rev_parse_show_cdup_in_subdir() {
 #[cfg(windows)]
 #[test]
 fn test_rev_parse_show_prefix_and_cdup_normalize_case_alias_cwd() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let actual = repo.path().join("CaseDir").join("SubDir");
     std::fs::create_dir_all(&actual).expect("create mixed-case subdir");
     let alias = repo.path().join("casedir").join("subdir");
@@ -901,7 +901,7 @@ fn test_rev_parse_show_prefix_and_cdup_normalize_case_alias_cwd() {
 
 #[test]
 fn test_rev_parse_short_with_length() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let output = run_libra_command(&["rev-parse", "--short=8", "HEAD"], repo.path());
     assert_cli_success(&output, "rev-parse --short=8 HEAD");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -910,7 +910,7 @@ fn test_rev_parse_short_with_length() {
 
 #[test]
 fn test_rev_parse_is_inside_git_dir() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // From the worktree root: not inside the .libra directory.
     let out = run_libra_command(&["rev-parse", "--is-inside-git-dir"], repo.path());
@@ -926,7 +926,7 @@ fn test_rev_parse_is_inside_git_dir() {
 
 #[test]
 fn test_rev_parse_absolute_git_dir_is_canonical_absolute() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let out = run_libra_command(&["rev-parse", "--absolute-git-dir"], p);
@@ -954,7 +954,7 @@ fn test_rev_parse_absolute_git_dir_is_canonical_absolute() {
 
 #[test]
 fn test_rev_parse_sq_single_quotes_resolved_object() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let plain = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&plain, "rev-parse HEAD");
@@ -981,7 +981,7 @@ fn test_rev_parse_symbolic_full_name() {
     // `--symbolic-full-name` resolves a spec to its full ref name (refs/heads,
     // refs/tags, or HEAD's branch), prints nothing for a valid non-ref object, and
     // fails with exit 128 for an unresolvable name — matching git rev-parse.
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head_branch = String::from_utf8_lossy(
         &run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], p).stdout,
@@ -1076,7 +1076,7 @@ fn test_rev_parse_symbolic_echoes_resolvable_specs_verbatim() {
     // `--symbolic` prints a resolvable spec "as close to the original input as
     // possible" — i.e. verbatim — rather than expanding a ref to its full name
     // (the way `--symbolic-full-name` does). An unresolvable name fails (exit 128).
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head_branch = String::from_utf8_lossy(
         &run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], p).stdout,
@@ -1218,7 +1218,7 @@ async fn test_rev_parse_symbolic_full_name_remote_tracking_ref() {
 
 #[test]
 fn test_rev_parse_multiple_specs_resolve_each() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1240,7 +1240,7 @@ fn test_rev_parse_multiple_specs_resolve_each() {
 
 #[test]
 fn test_rev_parse_output_filter_modes() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1317,7 +1317,7 @@ fn test_rev_parse_output_filter_modes() {
 
 #[test]
 fn test_rev_parse_json_single_object_multi_array_and_filter() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1361,7 +1361,7 @@ fn test_rev_parse_json_single_object_multi_array_and_filter() {
 
 #[test]
 fn test_rev_parse_dashdash_separator() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1428,7 +1428,7 @@ fn test_rev_parse_dashdash_separator() {
 
 #[test]
 fn test_rev_parse_verify_requires_single_revision() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1499,7 +1499,7 @@ fn test_rev_parse_verify_requires_single_revision() {
 
 #[test]
 fn test_rev_parse_short_and_query_with_dashdash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(
         &run_libra_command(&["branch", "feature"], p),
@@ -1546,7 +1546,7 @@ fn test_rev_parse_short_and_query_with_dashdash() {
 
 #[test]
 fn test_rev_parse_default_with_dashdash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let sha = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -1607,7 +1607,7 @@ fn assert_invalid_index_spec(repo: &std::path::Path, spec: &str, explanation: &s
 
 #[test]
 fn test_rev_parse_index_path_matrix() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // I1: `:foo` returns the INDEX blob even when the worktree moved on.
@@ -1731,7 +1731,7 @@ fn test_rev_parse_index_path_matrix() {
 
 #[test]
 fn test_cat_file_and_show_accept_index_path() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     fs::write(p.join("tracked.txt"), "index content\n").expect("restage tracked.txt");
     let add = run_libra_command(&["add", "tracked.txt"], p);
@@ -2817,7 +2817,7 @@ fn rev_parse_show_object_format_modes() {
 
 #[test]
 fn triple_dot_merge_base() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let base = run_libra_command(&["rev-parse", "HEAD"], p);
     let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
@@ -2859,7 +2859,7 @@ fn triple_dot_merge_base() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
 
     // Criss-cross: A=[X,Y], B=[Y,X], so both X and Y are best merge bases.
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "x"], p), "branch x");
     assert_cli_success(&run_libra_command(&["branch", "y"], p), "branch y");
@@ -2983,14 +2983,14 @@ fn assert_git_path_rejected(cwd: &Path, args: &[&str], also_check_json: bool) {
 
 #[test]
 fn rev_parse_issue1053_root_exit() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
     assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef at root");
 }
 
 #[test]
 fn rev_parse_issue1053_root_absolute() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize repo");
     let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
     assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef");
@@ -3005,7 +3005,7 @@ fn rev_parse_issue1053_root_absolute() {
 
 #[test]
 fn rev_parse_issue1053_root_relative() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
     assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef");
     assert_eq!(
@@ -3016,7 +3016,7 @@ fn rev_parse_issue1053_root_relative() {
 
 #[test]
 fn rev_parse_issue1053_subdir_path() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let sub = repo.path().join("sub");
     fs::create_dir_all(&sub).expect("create subdir");
     let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], &sub);
@@ -3029,7 +3029,7 @@ fn rev_parse_issue1053_subdir_path() {
 
 #[test]
 fn rev_parse_issue1053_no_creation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let target = repo.path().join(".libra/objects/de/adbeef00");
     assert!(!target.exists());
     let out = run_libra_command(
@@ -3045,7 +3045,7 @@ fn rev_parse_issue1053_no_creation() {
 
 #[test]
 fn rev_parse_issue1053_linked_objects() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let wt_parent = tempdir().unwrap();
     let wt_dir = wt_parent.path().join("linked-wt");
     assert_cli_success(
@@ -3079,7 +3079,7 @@ fn rev_parse_issue1053_linked_objects() {
 
 #[test]
 fn rev_parse_issue1053_linked_index() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let wt_parent = tempdir().unwrap();
     let wt_dir = wt_parent.path().join("linked-wt");
     assert_cli_success(
@@ -3121,7 +3121,7 @@ fn rev_parse_issue1053_linked_index() {
 
 #[test]
 fn rev_parse_issue1053_linked_hooks() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let wt_parent = tempdir().unwrap();
     let wt_dir = wt_parent.path().join("linked-wt");
     assert_cli_success(
@@ -3155,7 +3155,7 @@ fn rev_parse_issue1053_linked_hooks() {
 
 #[test]
 fn rev_parse_issue1053_index_path() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize repo");
     let out = run_libra_command(&["rev-parse", "--git-path", "index"], repo.path());
     assert_cli_success(&out, "main worktree --git-path index");
@@ -3180,7 +3180,7 @@ fn rev_parse_issue1053_index_missing() {
 
 #[test]
 fn rev_parse_issue1053_objects_alone() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-path", "objects"], repo.path());
     assert_cli_success(&out, "--git-path objects");
     assert_eq!(String::from_utf8_lossy(&out.stdout), ".libra/objects\n");
@@ -3188,7 +3188,7 @@ fn rev_parse_issue1053_objects_alone() {
 
 #[test]
 fn rev_parse_issue1053_hooks_alone() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-path", "hooks"], repo.path());
     assert_cli_success(&out, "--git-path hooks");
     assert_eq!(String::from_utf8_lossy(&out.stdout), ".libra/hooks\n");
@@ -3196,7 +3196,7 @@ fn rev_parse_issue1053_hooks_alone() {
 
 #[test]
 fn rev_parse_issue1053_absolute_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "/objects/ab"],
@@ -3206,7 +3206,7 @@ fn rev_parse_issue1053_absolute_rejected() {
 
 #[test]
 fn rev_parse_issue1053_parent_escape_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "objects/../libra.db"],
@@ -3216,7 +3216,7 @@ fn rev_parse_issue1053_parent_escape_rejected() {
 
 #[test]
 fn rev_parse_issue1053_parent_reentry_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "hooks/../objects/x"],
@@ -3226,7 +3226,7 @@ fn rev_parse_issue1053_parent_reentry_rejected() {
 
 #[test]
 fn rev_parse_issue1053_nested_parent_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "objects/ab/../../HEAD"],
@@ -3236,19 +3236,19 @@ fn rev_parse_issue1053_nested_parent_rejected() {
 
 #[test]
 fn rev_parse_issue1053_head_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "HEAD"], true);
 }
 
 #[test]
 fn rev_parse_issue1053_config_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "config"], false);
 }
 
 #[test]
 fn rev_parse_issue1053_refs_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "refs/heads/main"],
@@ -3258,25 +3258,25 @@ fn rev_parse_issue1053_refs_rejected() {
 
 #[test]
 fn rev_parse_issue1053_index_child_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "index/x"], false);
 }
 
 #[test]
 fn rev_parse_issue1053_dot_only_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "."], false);
 }
 
 #[test]
 fn rev_parse_issue1053_empty_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", ""], false);
 }
 
 #[test]
 fn rev_parse_issue1053_with_spec_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", "objects", "HEAD"],
@@ -3286,7 +3286,7 @@ fn rev_parse_issue1053_with_spec_rejected() {
 
 #[test]
 fn rev_parse_issue1053_dot_segment() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let base = run_libra_command(&["rev-parse", "--git-path", "objects/ab"], repo.path());
     let dot = run_libra_command(&["rev-parse", "--git-path", "./objects/ab"], repo.path());
     assert_cli_success(&base, "--git-path objects/ab");
@@ -3296,7 +3296,7 @@ fn rev_parse_issue1053_dot_segment() {
 
 #[test]
 fn rev_parse_issue1053_double_slash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let base = run_libra_command(&["rev-parse", "--git-path", "objects/ab"], repo.path());
     let dbl = run_libra_command(&["rev-parse", "--git-path", "objects//ab"], repo.path());
     let trail = run_libra_command(&["rev-parse", "--git-path", "objects/ab/"], repo.path());
@@ -3322,7 +3322,7 @@ fn rev_parse_issue1053_bare_repo_objects() {
 
 #[test]
 fn rev_parse_issue1053_head_spec_unchanged() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&out, "rev-parse HEAD");
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3332,7 +3332,7 @@ fn rev_parse_issue1053_head_spec_unchanged() {
 
 #[test]
 fn rev_parse_issue1053_git_dir_unchanged() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-dir"], repo.path());
     assert_cli_success(&out, "rev-parse --git-dir");
     let expected = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize .libra");
@@ -3343,7 +3343,7 @@ fn rev_parse_issue1053_git_dir_unchanged() {
 
 #[test]
 fn rev_parse_issue1053_json() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let text = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
     assert_cli_success(&text, "text --git-path");
     let text_val = String::from_utf8_lossy(&text.stdout).trim().to_string();
@@ -3374,7 +3374,7 @@ fn rev_parse_issue1053_json() {
 
 #[test]
 fn rev_parse_issue1053_backslash_rejected() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_git_path_rejected(
         repo.path(),
         &["rev-parse", "--git-path", r"objects/ab\..\..\libra.db"],
@@ -3388,7 +3388,7 @@ fn rev_parse_issue1053_backslash_rejected() {
 
 #[test]
 fn rev_parse_issue1054_bare_stdout() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse"], repo.path());
     assert_cli_success(&out, "bare rev-parse");
     assert!(
@@ -3400,14 +3400,14 @@ fn rev_parse_issue1054_bare_stdout() {
 
 #[test]
 fn rev_parse_issue1054_bare_exit() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse"], repo.path());
     assert_eq!(out.status.code(), Some(0));
 }
 
 #[test]
 fn rev_parse_issue1054_explicit_head() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert_cli_success(&out, "rev-parse HEAD");
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3417,7 +3417,7 @@ fn rev_parse_issue1054_explicit_head() {
 
 #[test]
 fn rev_parse_issue1054_git_dir() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--git-dir"], repo.path());
     assert_cli_success(&out, "rev-parse --git-dir");
     let expected = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize .libra");
@@ -3428,7 +3428,7 @@ fn rev_parse_issue1054_git_dir() {
 
 #[test]
 fn rev_parse_issue1054_toplevel() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--show-toplevel"], repo.path());
     assert_cli_success(&out, "rev-parse --show-toplevel");
     let expected = fs::canonicalize(repo.path()).expect("canonicalize repo");
@@ -3439,7 +3439,7 @@ fn rev_parse_issue1054_toplevel() {
 
 #[test]
 fn rev_parse_issue1054_inside_worktree() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--is-inside-work-tree"], repo.path());
     assert_cli_success(&out, "rev-parse --is-inside-work-tree");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
@@ -3447,7 +3447,7 @@ fn rev_parse_issue1054_inside_worktree() {
 
 #[test]
 fn rev_parse_issue1054_verify_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--verify"], repo.path());
     assert_eq!(
         out.status.code(),
@@ -3471,7 +3471,7 @@ fn rev_parse_issue1054_verify_empty() {
 
 #[test]
 fn rev_parse_issue1054_short_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--short"], repo.path());
     assert_eq!(
         out.status.code(),
@@ -3495,7 +3495,7 @@ fn rev_parse_issue1054_short_empty() {
 
 #[test]
 fn rev_parse_issue1054_default_head() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     let def = run_libra_command(&["rev-parse", "--default", "HEAD"], repo.path());
     assert_cli_success(&head, "rev-parse HEAD");
@@ -3505,7 +3505,7 @@ fn rev_parse_issue1054_default_head() {
 
 #[test]
 fn rev_parse_issue1054_dashdash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--", "path"], repo.path());
     assert_cli_success(&out, "rev-parse -- path");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "--\npath\n");
@@ -3513,7 +3513,7 @@ fn rev_parse_issue1054_dashdash() {
 
 #[test]
 fn rev_parse_issue1054_json_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let json_out = run_libra_command(&["--json", "rev-parse"], repo.path());
     assert_cli_success(&json_out, "--json rev-parse");
     let json = parse_json_stdout(&json_out);
@@ -3531,7 +3531,7 @@ fn rev_parse_issue1054_json_empty() {
 
 #[test]
 fn rev_parse_issue1054_abbrev_ref_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--abbrev-ref"], repo.path());
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
@@ -3539,7 +3539,7 @@ fn rev_parse_issue1054_abbrev_ref_empty() {
 
 #[test]
 fn rev_parse_issue1054_symbolic_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--symbolic"], repo.path());
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
@@ -3547,7 +3547,7 @@ fn rev_parse_issue1054_symbolic_empty() {
 
 #[test]
 fn rev_parse_issue1054_sq_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--sq"], repo.path());
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
@@ -3555,7 +3555,7 @@ fn rev_parse_issue1054_sq_empty() {
 
 #[test]
 fn rev_parse_issue1054_symbolic_full_name_empty() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["rev-parse", "--symbolic-full-name"], repo.path());
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
@@ -3980,7 +3980,7 @@ fn upstream_revision() {
 
     // AC5 & AC6: fresh repo with `main` having no upstream configured exits 128
     // and reports `no upstream configured for branch 'main'`.
-    let no_up = fixture_cache::committed_repo();
+    let no_up = create_committed_repo_via_cli();
     let ac56 = run_libra_command(&["rev-parse", "@{upstream}"], no_up.path());
     assert_eq!(
         ac56.status.code(),
@@ -4135,7 +4135,7 @@ fn upstream_detached_head() {
 
 #[test]
 fn previous_branch_nth_revision() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
@@ -4240,7 +4240,7 @@ fn previous_branch_nth_revision() {
 
 #[test]
 fn cf03_rev_parse_relative_tree_path() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let root = repo.path();
     fs::write(root.join("first.t"), "first\n").expect("write first.t");
     fs::create_dir_all(root.join("sub")).expect("create sub");
@@ -4983,7 +4983,7 @@ fn push_simple_and_tracking() {
     // destination through the fetch refspec (`refs/remotes/o2/main`), with
     // `refs/remotes/origin/main` absent.
     {
-        let origin = fixture_cache::committed_repo();
+        let origin = create_committed_repo_via_cli();
         let op = origin.path();
         std::fs::write(op.join("origin-o2.txt"), "o2\n").expect("write origin-o2.txt");
         assert_cli_success(&run_libra_command(&["add", "origin-o2.txt"], op), "add");
@@ -4992,7 +4992,7 @@ fn push_simple_and_tracking() {
             "commit",
         );
 
-        let local = fixture_cache::committed_repo();
+        let local = create_committed_repo_via_cli();
         let lp = local.path();
         assert_cli_success(
             &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
@@ -5200,7 +5200,7 @@ fn push_detached_head() {
 
 #[test]
 fn plm10_show_ref_format_and_object_format_from_subdir_and_dash_c() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let sub = p.join("nested").join("dir");
     std::fs::create_dir_all(&sub).expect("mkdir nested/dir");
@@ -5267,7 +5267,7 @@ fn plm10_show_ref_format_and_object_format_from_subdir_and_dash_c() {
 
 #[test]
 fn plm10_tc3457_tc3458_all_exclude_branches_tags_remotes_glob_and_not() {
-    let origin = fixture_cache::committed_repo();
+    let origin = create_committed_repo_via_cli();
     let op = origin.path();
     std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
     assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
@@ -5276,7 +5276,7 @@ fn plm10_tc3457_tc3458_all_exclude_branches_tags_remotes_glob_and_not() {
         "commit remote",
     );
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5415,7 +5415,7 @@ fn plm10_tc3457_tc3458_all_exclude_branches_tags_remotes_glob_and_not() {
 
 #[test]
 fn plm10_exclude_hidden_sections_negation_and_validation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5530,7 +5530,7 @@ fn plm10_exclude_hidden_sections_negation_and_validation() {
 
 #[test]
 fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
-    let origin = fixture_cache::committed_repo();
+    let origin = create_committed_repo_via_cli();
     let op = origin.path();
     std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
     assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
@@ -5542,7 +5542,7 @@ fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
         .trim()
         .to_string();
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5687,7 +5687,7 @@ fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
 
 #[test]
 fn plm04_short_repeatable_clamp_invalid_and_core_abbrev() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5790,7 +5790,7 @@ fn plm04_short_repeatable_clamp_invalid_and_core_abbrev() {
 
 #[test]
 fn plm04_abbrev_ref_oid_and_tag_and_sq_trailing_space() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5832,7 +5832,7 @@ fn plm04_abbrev_ref_oid_and_tag_and_sq_trailing_space() {
 
 #[test]
 fn plm04_tc3170_gitlink_null_sha1_rejected_and_colon_submodule_resolves() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
         .trim()
@@ -5877,7 +5877,7 @@ fn plm04_tc3170_gitlink_null_sha1_rejected_and_colon_submodule_resolves() {
 
 #[test]
 fn plm04_corrupt_pack_index_propagates_through_rev_parse_short_prefix() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     let pack_dir = p.join(".libra/objects/pack");
     std::fs::create_dir_all(&pack_dir).unwrap();

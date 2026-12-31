@@ -476,37 +476,3 @@ fn shared_base_fixtures_preserve_isolation_and_backend() {
         assert!(!copy_b.path().join("extra.txt").exists());
     }
 }
-
-#[test]
-fn nested_fixture_calls_bypass_cache_without_deadlocking_and_reset_on_panic() {
-    let (_parent, cache) = test_cache();
-    let backend = StorageBackendKind::Sqlite;
-    let key = fixture_key("outer-nested-test", &[], backend, blake3::hash(b"nested"));
-    let repo = cache
-        .materialize("outer-nested-test", &key, backend, || {
-            assert!(IN_FIXTURE_BUILD.with(Cell::get));
-            // Calling `fixture()` inside an active build must bypass locks and run the inner builder.
-            fixture("inner-nested-test", &[], backend, skeleton)
-        })
-        .unwrap();
-    assert!(!IN_FIXTURE_BUILD.with(Cell::get));
-    assert!(repo.path().join(".libra/libra.db").exists());
-
-    let panic_key = fixture_key(
-        "outer-panic-test",
-        &[],
-        backend,
-        blake3::hash(b"nested-panic"),
-    );
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = cache.materialize("outer-panic-test", &panic_key, backend, || {
-            assert!(IN_FIXTURE_BUILD.with(Cell::get));
-            panic!("simulated builder panic");
-        });
-    }));
-    assert!(panicked.is_err());
-    assert!(
-        !IN_FIXTURE_BUILD.with(Cell::get),
-        "FixtureBuildGuard must clear IN_FIXTURE_BUILD on unwind"
-    );
-}

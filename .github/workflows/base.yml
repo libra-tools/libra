@@ -1,19 +1,9 @@
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     # Release candidates must finish even while main continues advancing.
     branches: [main, 'release/**']
-  # Live tests use repository secrets. Keep merge-queue events outside this workflow.
-  schedule:
-    - cron: '0 19 * * *'
   workflow_dispatch:
-    inputs:
-      matrix_mode:
-        description: Test matrix
-        type: choice
-        options: [full, pr-fast]
-        default: full
 
 permissions:
   contents: read
@@ -24,8 +14,7 @@ concurrency:
   group: >-
     ${{ (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number))
       || (github.event_name == 'push' && format('ci-push-{0}', github.ref))
-      || (github.event_name == 'schedule' && format('ci-nightly-{0}', github.ref))
-      || format('ci-dispatch-{0}-{1}', inputs.matrix_mode || 'full', github.ref) }}
+      || format('ci-dispatch-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -44,10 +33,6 @@ jobs:
     name: compat-rustfmt
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
-    outputs:
-      matrix_mode: ${{ steps.plan.outputs.matrix_mode }}
-      matrix_reason: ${{ steps.plan.outputs.matrix_reason }}
-      gate_name: ${{ steps.plan.outputs.gate_name }}
 
     env:
       CARGO_TERM_COLOR: always
@@ -55,14 +40,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-
-      - name: Plan test matrix
-        id: plan
-        env:
-          DISPATCH_MODE: ${{ inputs.matrix_mode || 'full' }}
-        run: python3 .github/scripts/plan_ci_matrix.py
 
       - name: Ensure Rust toolchain is available
         shell: bash
@@ -451,88 +428,9 @@ jobs:
         if: always()
         run: bash .github/scripts/setup-cargo-target-dir.sh post sg
 
-  compat-redb-smoke:
-    name: compat-redb-smoke
-    needs: [format]
-    if: needs.format.outputs.matrix_mode == 'pr-fast'
-
-    runs-on: [self-hosted, Linux, X64]
-
-    timeout-minutes: 360
-
-    env:
-      CARGO_TERM_COLOR: always
-      RUSTUP_TOOLCHAIN: stable
-      CARGO_HTTP_MULTIPLEXING: "false"
-      CARGO_NET_RETRY: "10"
-      CARGO_HTTP_TIMEOUT: "120"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
-      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
-      RUST_TEST_THREADS: ${{ vars.LIBRA_RUST_TEST_THREADS || '8' }}
-      TOKIO_WORKER_THREADS: "4"
-      RAYON_NUM_THREADS: "4"
-      RUST_MIN_STACK: "16777216"
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Ensure ripgrep is available
-        shell: bash
-        run: bash .github/scripts/ensure-ripgrep.sh
-
-      - name: Ensure Rust toolchain is available
-        shell: bash
-        run: bash .github/scripts/ensure-rust-toolchain.sh
-
-      - name: Prepare isolated test home
-        shell: bash
-        run: bash .github/scripts/prepare-test-home.sh libra-redb-ci-home libra-redb-ci-scratch
-
-      - name: Tune runner concurrency
-        run: bash .github/scripts/tune-runner-concurrency.sh
-
-      - name: Prepare Cargo target
-        run: bash .github/scripts/setup-cargo-target-dir.sh prepare redb
-
-      - name: Install cargo-nextest (pinned 0.9.143)
-        run: |
-          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
-            echo "cargo-nextest 0.9.143 already installed"
-          else
-            env -u CARGO_TARGET_DIR cargo install cargo-nextest --version 0.9.143 --locked --force
-          fi
-          cargo nextest --version
-
-      - name: Run pure Redb smoke checks
-        env:
-          HOME: ${{ runner.temp }}/libra-redb-ci-home
-          USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
-          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-redb-ci-home/.config
-        run: |
-          set -euo pipefail
-          umask 0022
-          cargo check --no-default-features --features storage-redb,storage-queue --lib --bins
-          cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue -p libra-core --lib -E 'test(/^storage::/)' --no-fail-fast --retries 2
-          cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --test storage_core_suite --no-fail-fast --retries 2
-
-      - name: Clean up CI scratch
-        if: always()
-        shell: bash
-        run: |
-          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
-            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
-          fi
-
-      - name: Maintain Cargo target
-        if: always()
-        run: bash .github/scripts/setup-cargo-target-dir.sh post redb
-
   compat-redb-queue:
     name: compat-redb-queue (${{ matrix.shard }}/12)
     needs: [format]
-    if: needs.format.outputs.matrix_mode == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -624,7 +522,6 @@ jobs:
   compat-redb-gates:
     name: compat-redb-gates
     needs: [format]
-    if: needs.format.outputs.matrix_mode == 'full'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
@@ -723,51 +620,16 @@ jobs:
         run: bash .github/scripts/setup-cargo-target-dir.sh post rg
 
   ci-gate:
-    name: ${{ needs.format.outputs.gate_name || 'ci-gate' }}
+    name: ci-gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [format, clippy, windows-clippy, compat-offline-core, compat-sqlite-gates, compat-redb-smoke, compat-redb-queue, compat-redb-gates]
+    needs: [format, clippy, windows-clippy, compat-offline-core, compat-sqlite-gates, compat-redb-queue, compat-redb-gates]
     steps:
-      - name: Require the planned CI jobs to succeed
+      - name: Require all CI jobs to succeed
         env:
-          FORMAT_RESULT: ${{ needs.format.result }}
-          MATRIX_MODE: ${{ needs.format.outputs.matrix_mode }}
-          GATE_NAME: ${{ needs.format.outputs.gate_name }}
-          DISPATCH_MODE: ${{ inputs.matrix_mode || 'full' }}
           CI_JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
-          fail() { echo "::error::$*"; exit 1; }
-          [[ $FORMAT_RESULT == success ]] || fail 'Matrix planner job failed'
-          [[ $MATRIX_MODE == full || $MATRIX_MODE == pr-fast ]] || fail 'Invalid matrix mode'
-          expected_diag=false
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $DISPATCH_MODE == pr-fast &&
-                $GITHUB_REF == refs/heads/ci/backend-agnostic-optimization ]]; then
-            expected_diag=true
-          fi
-          if [[ $expected_diag == true ]]; then
-            [[ $GATE_NAME == ci-diag-gate && $MATRIX_MODE == pr-fast ]] || fail 'Invalid diagnostic gate or mode'
-          else
-            [[ $GATE_NAME == ci-gate ]] || fail 'Invalid merge gate name'
-          fi
-          if [[ $GITHUB_REF == refs/heads/main || $GITHUB_REF == refs/heads/release/* ]]; then
-            [[ $MATRIX_MODE == full ]] || fail 'Protected refs require the full matrix'
-          fi
-          case $GITHUB_EVENT_NAME in
-            push|schedule) [[ $MATRIX_MODE == full ]] || fail 'Event requires the full matrix' ;;
-            workflow_dispatch) [[ $expected_diag == true || $MATRIX_MODE == full ]] || fail 'Dispatch requires the full matrix' ;;
-            pull_request) ;;
-            *) fail 'Unsupported event' ;;
-          esac
-          jq -e --arg mode "$MATRIX_MODE" '
-            . as $jobs | length == 8 and
-            all(["format", "clippy", "windows-clippy", "compat-offline-core", "compat-sqlite-gates"][];
-                $jobs[.].result == "success") and
-            (if $mode == "full" then
-              .["compat-redb-queue"].result == "success" and
-              .["compat-redb-gates"].result == "success" and
-              .["compat-redb-smoke"].result == "skipped"
-            else
-              .["compat-redb-queue"].result == "skipped" and
-              .["compat-redb-gates"].result == "skipped" and
-              .["compat-redb-smoke"].result == "success"
-            end)' <<< "$CI_JOB_RESULTS"
+          jq -e '
+            . as $jobs | length == 7 and
+            all(["format", "clippy", "windows-clippy", "compat-offline-core", "compat-sqlite-gates", "compat-redb-queue", "compat-redb-gates"][];
+                $jobs[.].result == "success")' <<< "$CI_JOB_RESULTS"

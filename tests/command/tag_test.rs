@@ -44,7 +44,7 @@ async fn setup_user_identity() {
 
 #[test]
 fn test_tag_json_create_output_keeps_lightweight_message_null() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["--json", "tag", "v1.0"], repo.path());
     assert!(
@@ -66,7 +66,7 @@ fn test_tag_json_create_output_keeps_lightweight_message_null() {
 
 #[test]
 fn test_tag_json_list_keeps_lightweight_message_null() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let create_lightweight = run_libra_command(&["tag", "v1.0"], repo.path());
     assert_cli_success(&create_lightweight, "tag v1.0");
@@ -99,7 +99,7 @@ fn test_tag_json_list_keeps_lightweight_message_null() {
 
 #[test]
 fn test_tag_list_filters_by_glob_pattern() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_cli_success(
         &run_libra_command(&["tag", "v1.0"], repo.path()),
         "tag v1.0",
@@ -130,7 +130,7 @@ fn test_tag_list_filters_by_glob_pattern() {
 
 #[test]
 fn test_tag_contains_filter() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     std::fs::write(p.join("a.txt"), "1\n").unwrap();
@@ -174,7 +174,7 @@ fn test_tag_contains_filter() {
 
 #[test]
 fn test_tag_sign_embeds_pgp_signature() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let out = run_libra_command(&["tag", "-s", "-m", "signed release", "v1.0"], repo.path());
     assert_cli_success(&out, "tag -s -m 'signed release' v1.0");
@@ -196,7 +196,7 @@ fn test_tag_sign_embeds_pgp_signature() {
 
 #[test]
 fn test_tag_verify_accepts_own_signature() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_cli_success(
         &run_libra_command(&["tag", "-s", "-m", "signed release", "v1.0"], repo.path()),
         "tag -s -m signed v1.0",
@@ -213,7 +213,7 @@ fn test_tag_verify_accepts_own_signature() {
 
 #[test]
 fn test_tag_verify_accepts_imported_key_signature() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Import a protected secret key. `import-gpg-key` stores the rebuilt
     // unprotected certificate and flips `vault.gpg.source` to `imported`, which
@@ -277,7 +277,7 @@ fn test_tag_verify_accepts_imported_key_signature() {
 
 #[test]
 fn test_tag_verify_rejects_unsigned_tag() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_cli_success(
         &run_libra_command(&["tag", "-m", "plain annotated", "v1.0"], repo.path()),
         "tag -m plain v1.0",
@@ -301,7 +301,7 @@ fn test_tag_verify_rejects_unsigned_tag() {
 
 #[test]
 fn test_tag_create_outputs_concise_confirmation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["tag", "v1.0"], repo.path());
     assert_cli_success(&output, "tag v1.0");
@@ -315,7 +315,7 @@ fn test_tag_create_outputs_concise_confirmation() {
 
 #[test]
 fn test_annotated_tag_create_outputs_concise_confirmation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["tag", "-m", "Release v1.1", "v1.1"], repo.path());
     assert_cli_success(&output, "tag -m Release v1.1 v1.1");
@@ -329,7 +329,7 @@ fn test_annotated_tag_create_outputs_concise_confirmation() {
 
 #[test]
 fn test_tag_json_delete_output_includes_deleted_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let create_output = run_libra_command(&["tag", "v1.0"], repo.path());
     assert_cli_success(&create_output, "tag v1.0");
@@ -359,7 +359,7 @@ fn test_tag_json_delete_output_includes_deleted_hash() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_tag_json_delete_missing_target_emits_null_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     insert_broken_tag_ref("missing-target", None).await;
 
@@ -385,7 +385,7 @@ async fn test_tag_json_delete_missing_target_emits_null_hash() {
 
 #[test]
 fn test_tag_missing_name_action_flags_return_usage_errors() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let cases = [
         (vec!["tag", "-f"], "tag name is required for --force"),
         (
@@ -428,7 +428,7 @@ fn test_tag_missing_name_usage_outranks_repo_not_found_outside_repo() {
 
 #[test]
 fn test_tag_json_missing_name_action_flags_return_usage_errors() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let cases = [
         (
             vec!["--json", "tag", "-f"],
@@ -463,7 +463,7 @@ fn test_tag_json_missing_name_action_flags_return_usage_errors() {
 
 #[test]
 fn test_tag_quiet_delete_suppresses_stdout() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let create_output = run_libra_command(&["tag", "v1.0"], repo.path());
     assert_cli_success(&create_output, "tag v1.0");
@@ -489,7 +489,7 @@ fn test_tag_quiet_delete_suppresses_stdout() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_tag_delete_allows_invalid_target_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     insert_broken_tag_ref("broken", Some("not-a-valid-object-id")).await;
 
@@ -518,7 +518,7 @@ async fn test_tag_delete_allows_invalid_target_hash() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_tag_json_delete_allows_invalid_target_hash() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     insert_broken_tag_ref("broken-json", Some("not-a-valid-object-id")).await;
 
@@ -717,7 +717,7 @@ async fn setup_repo_with_commit_with(
 
 #[test]
 fn test_tag_cli_duplicate_tag_returns_conflict_exit_code_without_stdout() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["tag", "v1"], repo.path());
     assert_cli_success(&output, "failed to create initial tag");
@@ -766,7 +766,7 @@ fn nested_tag_advice(name: &str, target: &str, show_disable: bool) -> String {
 
 #[test]
 fn tag_nested_advice_default_matches_git() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     create_annotated_target(repo.path());
 
     let output = create_nested_tag_via_cli(repo.path(), "nested");
@@ -784,7 +784,7 @@ fn tag_nested_advice_default_matches_git() {
 
 #[test]
 fn tag_nested_advice_persistent_true_and_false() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     create_annotated_target(repo.path());
 
     let configured = run_libra_command(&["config", "set", "advice.nestedTag", "true"], repo.path());
@@ -808,7 +808,7 @@ fn tag_nested_advice_persistent_true_and_false() {
 
 #[test]
 fn tag_nested_advice_cli_config_and_precedence() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     create_annotated_target(repo.path());
 
     let cli_true = run_libra_command(
@@ -885,7 +885,7 @@ fn tag_nested_advice_cli_config_and_precedence() {
 
 #[test]
 fn tag_nested_advice_silent_targets_json_quiet_and_failure() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     let non_tag = run_libra_command(
         &["tag", "-m", "non-tag target", "non_tag", "HEAD"],
@@ -994,7 +994,7 @@ fn test_tag_cli_unborn_head_returns_repo_state_error() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_tag_cli_corrupt_head_storage_returns_repo_corrupt() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     Branch::update_branch("main", "not-a-valid-hash", None)
         .await
@@ -1549,7 +1549,7 @@ fn tag_list_names(output: &std::process::Output) -> HashSet<String> {
 /// so both surface when the second commit is requested.
 #[test]
 fn test_tag_points_at_filters_to_matching_commit() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // The base commit already exists; tag it lightweight.
     let base = tag_rev_parse(repo.path(), "HEAD");
@@ -1597,7 +1597,7 @@ fn test_tag_points_at_filters_to_matching_commit() {
 /// message (matching Git's `git tag --points-at`) rather than a raw resolver error.
 #[test]
 fn test_tag_points_at_invalid_object_errors() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["tag", "--points-at", "definitely-not-a-ref"], repo.path());
     assert!(
         !out.status.success(),
@@ -1612,7 +1612,7 @@ fn test_tag_points_at_invalid_object_errors() {
 
 #[test]
 fn test_tag_sort_by_refname() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     assert_cli_success(
         &run_libra_command(&["tag", "v3.0"], repo.path()),
         "tag v3.0",
@@ -1641,7 +1641,7 @@ fn test_tag_sort_by_refname() {
 
 #[test]
 fn test_tag_sort_invalid_key_errors() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["tag", "--sort=bogus"], repo.path());
     assert!(
         !out.status.success(),
@@ -1656,7 +1656,7 @@ fn test_tag_sort_invalid_key_errors() {
 
 #[test]
 fn test_tag_merged_filters_reachable_tags() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
 
     // Tag the current HEAD
     assert_cli_success(
@@ -1708,7 +1708,7 @@ fn test_tag_merged_filters_reachable_tags() {
 
 #[test]
 fn test_tag_dash_f_reads_message_from_file_and_stdin() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // `-F <file>` creates an annotated tag carrying the file's content.
@@ -1743,7 +1743,7 @@ fn test_tag_dash_f_reads_message_from_file_and_stdin() {
 
 #[test]
 fn test_tag_dash_f_read_error_and_create_only_validation() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // A missing `-F` file fails with the stable read-error code and creates no tag.
@@ -1817,7 +1817,7 @@ async fn test_tag_create_only_validation_blocks_programmatic_entry() {
 
 #[test]
 fn tag_column_lays_out_in_column_major_order() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     for t in ["v1", "v2", "v3", "v4"] {
         assert_cli_success(&run_libra_command(&["tag", t], p), t);
@@ -1909,7 +1909,7 @@ fn tag_column_lays_out_in_column_major_order() {
 
 #[test]
 fn tag_no_sign_countermands_sign() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     // `--no-sign` alone creates an unsigned tag (the default).
     let out = run_libra_command(&["tag", "--no-sign", "v-nosign"], p);
@@ -1930,7 +1930,7 @@ fn tag_no_sign_countermands_sign() {
 
 #[test]
 fn tag_no_column_countermands_column() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     run_libra_command(&["tag", "v1aaaa"], p);
     run_libra_command(&["tag", "v2bbbb"], p);
@@ -1960,7 +1960,7 @@ fn tag_no_column_countermands_column() {
 #[cfg(unix)]
 #[test]
 fn tag_edit_composes_seeds_and_aborts_via_editor() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // Write a scripted editor that overwrites the buffer ($1) with `body`.
@@ -2035,7 +2035,7 @@ fn tag_edit_composes_seeds_and_aborts_via_editor() {
 /// so no scripted editor is needed.
 #[test]
 fn tag_edit_rejected_outside_create_mode() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // Bare `-e` with no name must not silently fall into list mode.
@@ -2073,7 +2073,7 @@ fn tag_edit_rejected_outside_create_mode() {
 #[cfg(unix)]
 #[test]
 fn test_tag_annotate_flag_matrix() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let object_type = |name: &str| -> String {
@@ -2234,7 +2234,7 @@ fn tag_column_lines(p: &std::path::Path, spec: &str, columns: &str) -> Vec<Strin
 
 #[test]
 fn tag_column_dense_row_and_boundaries_match_git() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     // Widest name is "longtag-xyz" (11) → column width 13.
     for t in [
@@ -2319,7 +2319,7 @@ fn tag_column_dense_row_and_boundaries_match_git() {
 
 #[test]
 fn tag_column_unknown_option_is_usage_error() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let out = run_libra_command(&["tag", "-l", "--column=always,bogus"], repo.path());
     assert_eq!(
         out.status.code(),
@@ -2330,7 +2330,7 @@ fn tag_column_unknown_option_is_usage_error() {
 
 #[test]
 fn tag_column_uses_display_width_for_cjk() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     // Wide CJK names: "中文" is 2 chars / display width 4; "条目目录" is 4 chars /
     // display width 8. Column width is the widest DISPLAY width + 2 = 10.
@@ -2359,7 +2359,7 @@ fn tag_column_uses_display_width_for_cjk() {
 /// rejects it with LBR-CLI-002 before the operation boundary.
 #[test]
 fn tag_validate_cli_args_stable_code_unchanged_under_read_only() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let cases = [
         (
             vec!["tag", "--column=bogus"],
@@ -2461,7 +2461,7 @@ fn inject_tag_ref(repo: &Path, name: &str, target: &str) {
 }
 
 fn tag_chain_fixture(broken_outer: bool) -> TagChainFixture {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let path = repo.path();
     let a = tag_rev_parse(path, "HEAD");
     assert_cli_success(&run_libra_command(&["tag", "old"], path), "tag old");
@@ -2923,7 +2923,7 @@ struct TagTargetFixture {
 }
 
 fn tag_target_fixture() -> TagTargetFixture {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
     assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
     assert_cli_success(&run_libra_command(&["switch", "side"], p), "switch side");
@@ -6461,7 +6461,7 @@ fn tag533_fver() -> tempfile::TempDir {
 }
 
 fn build_tag533_fver() -> tempfile::TempDir {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     for name in [
         "v1.001", "v1.01", "v1.010", "v1.09", "v1.0", "v1.0-rc1", "v1.0.0", "v1.0a", "v1.1",
         "v1.9", "v1.10",
@@ -9268,7 +9268,7 @@ fn tg15_redb_multi_tag_delete_removes_refs_and_reflogs_atomically() {
 #[test]
 fn tc2987_signed_tag_under_storage_busy_never_reports_storage_type() {
     // Part 1: 2s busy lock is waited out and `tag -s -F` succeeds.
-    let repo1 = fixture_cache::committed_repo();
+    let repo1 = create_committed_repo_via_cli();
     let sigmsg1 = repo1.path().join("sigmsgfile");
     fs::write(&sigmsg1, "Signed tag message from file\n").expect("write sigmsgfile");
     let ok_out = run_libra_command_with_env(
@@ -9301,7 +9301,7 @@ fn tc2987_signed_tag_under_storage_busy_never_reports_storage_type() {
 
     // Part 2: 6.5s busy lock exceeds the 5s busy budget -> fails closed naming the busy
     // repository database / pending object-index repair queue and NEVER LIBRA_STORAGE_TYPE.
-    let repo2 = fixture_cache::committed_repo();
+    let repo2 = create_committed_repo_via_cli();
     let sigmsg2 = repo2.path().join("sigmsgfile");
     fs::write(&sigmsg2, "Signed tag message from file\n").expect("write sigmsgfile");
     let fail_out = run_libra_command_with_env(
@@ -9342,7 +9342,7 @@ fn tc2987_signed_tag_under_storage_busy_never_reports_storage_type() {
 /// `libra tag --list --format=...`.
 #[test]
 fn rbt01_tag_trailers_and_tag_atoms_tc2853_tc2932() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     fs::write(p.join("note.txt"), "hello\n").expect("write note");
@@ -9431,7 +9431,7 @@ fn rbt01_tag_trailers_and_tag_atoms_tc2853_tc2932() {
 /// are detected and rejected with exit 128 (`fatal: commit ancestry contains a cycle`).
 #[test]
 fn rbt01_tag_ancestry_cycle_detection_tc2863() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let first = libra_stdout(&["rev-parse", "HEAD"], p).trim().to_string();
@@ -9490,7 +9490,7 @@ fn rbt01_tag_ancestry_cycle_detection_tc2863() {
 fn rbt01_tag_df_conflict_and_preserve_editmsg_tc2919() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let editor = p.join("fake-editor.sh");
@@ -9586,7 +9586,7 @@ fn rbt01_tag_df_conflict_and_preserve_editmsg_tc2919() {
 /// annotated tags) and `libra tag --list --sort=version:tag vsample-*` succeeds.
 #[test]
 fn rbt01_pack_refs_and_version_sort_tc2906() {
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     assert_cli_success(
@@ -9635,7 +9635,7 @@ fn rbt01_pack_refs_and_version_sort_tc2906() {
 fn rbt01_tag_external_gpg_interop_tc2945_tc2955_tc2964() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let gpghome = p.join("gpghome");
@@ -9756,7 +9756,7 @@ fn rbt01_tag_real_gpg_sign_and_verify() {
         return;
     }
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     // Short /tmp path for gpg-agent socket compatibility.
@@ -9853,7 +9853,7 @@ fn rbt01_tag_ssh_signing_and_verification() {
         return;
     }
 
-    let repo = fixture_cache::committed_repo();
+    let repo = create_committed_repo_via_cli();
     let p = repo.path();
 
     let key_path = p.join("test_ed25519");
