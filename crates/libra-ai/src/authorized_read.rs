@@ -86,18 +86,6 @@ pub fn read_strictly_bounded<R: Read>(reader: &mut R, cap: u64) -> StrictBounded
         };
     };
     let mut bytes = Vec::new();
-    if let Err(error) = bytes.try_reserve_exact(capacity) {
-        return StrictBoundedRead::Failed {
-            bytes_read: 0,
-            error: std::io::Error::other(format!("allocate bounded read buffer: {error}")),
-        };
-    }
-    if bytes.capacity() > capacity {
-        return StrictBoundedRead::Failed {
-            bytes_read: 0,
-            error: std::io::Error::other("bounded read allocation exceeded its content cap"),
-        };
-    }
 
     let mut chunk = [0_u8; 8192];
     loop {
@@ -124,6 +112,15 @@ pub fn read_strictly_bounded<R: Read>(reader: &mut R, cap: u64) -> StrictBounded
         }
 
         let read_len = remaining.min(chunk.len());
+        // Reserve only the next chunk, never the whole cap: a 1 GiB capture
+        // bound is a limit, not a 1 GiB allocation to make up front. `cap`
+        // still bounds the total bytes read below.
+        if let Err(error) = bytes.try_reserve_exact(read_len) {
+            return StrictBoundedRead::Failed {
+                bytes_read: bytes.len() as u64,
+                error: std::io::Error::other(format!("grow bounded read buffer: {error}")),
+            };
+        }
         match reader.read(&mut chunk[..read_len]) {
             Ok(0) => return StrictBoundedRead::Complete(bytes),
             Ok(read) => bytes.extend_from_slice(&chunk[..read]),
@@ -149,14 +146,6 @@ where
     let capacity = usize::try_from(cap)
         .map_err(|_| std::io::Error::other("bounded helper response cap exceeds address space"))?;
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| std::io::Error::other("allocate bounded helper response"))?;
-    if bytes.capacity() > capacity {
-        return Err(std::io::Error::other(
-            "allocate bounded helper response exceeded its frame cap",
-        ));
-    }
 
     let mut chunk = [0_u8; 8192];
     loop {
@@ -172,6 +161,11 @@ where
         }
 
         let read_len = remaining.min(chunk.len());
+        // Grow per chunk rather than reserving the whole frame cap, so a
+        // 1 GiB cap does not become a 1 GiB up-front allocation.
+        bytes
+            .try_reserve_exact(read_len)
+            .map_err(|_| std::io::Error::other("grow bounded helper response"))?;
         let read = reader.read(&mut chunk[..read_len]).await?;
         if read == 0 {
             return Ok(bytes);

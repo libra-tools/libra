@@ -870,6 +870,49 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
+    fn pi_session_source_rejects_body_beyond_total_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = PiEnvGuard::clear(home.path());
+        let session_dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only env mutation guarded by #[serial(env)].
+        unsafe { std::env::set_var("PI_CODING_AGENT_SESSION_DIR", session_dir.path()) };
+        let cwd = Path::new("/tmp/repo-pi");
+        let sid = "019d0000-0000-7000-8000-000000000005";
+
+        let header = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/repo-pi\"}}\n"
+        );
+        let thinking = format!(
+            "{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{}\",\"thinkingSignature\":\"reasoning_content\"}}]}}}}\n",
+            "t".repeat(17 * 1024 * 1024)
+        );
+        let payload = format!("{header}{thinking}");
+        assert!(payload.len() > 16 * 1024 * 1024);
+        std::fs::write(
+            session_dir
+                .path()
+                .join(format!("2026-01-01T00-00-00Z_{sid}.jsonl")),
+            &payload,
+        )
+        .unwrap();
+
+        let ctrl = pi_source_control_for_test(
+            session_dir.path(),
+            sid,
+            cwd,
+            PiDiscoveryLimits::default(),
+            30_000,
+        );
+        // The header line is short enough to read, but the body exceeds the
+        // 16 MiB total cap, so the source is refused as oversize.
+        let cap = PiDiscoveryLimits::default().max_total_bytes;
+        let (status, _) = select_pi_session_source_for_test(&ctrl, cap);
+        assert_eq!(status, pi_source_status::OVERSIZE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
     fn pi_session_source_rejects_oversize_header_line() {
         let home = tempfile::tempdir().unwrap();
         let _guard = PiEnvGuard::clear(home.path());

@@ -91,8 +91,13 @@ impl ObservedAgent for PiObservedAgent {
 pub const PI_DISCOVERY_MAX_ENTRIES: usize = 4096;
 /// Default bound on the bytes read from one session file's header line.
 pub const PI_DISCOVERY_MAX_HEADER_BYTES: u64 = 64 * 1024;
-/// Default bound on the bytes one discovery walk reads in total.
-pub const PI_DISCOVERY_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Default bound on the bytes one discovery walk reads in total. This is the
+/// *capture* bound for the stored session body, not a processing bound:
+/// normalization, coverage and thinking projection keep their own smaller
+/// limits, so an oversized session is still captured and exported even when a
+/// later projection declines it. The bounded reader reserves address space up
+/// to this cap but only commits the bytes actually read.
+pub const PI_DISCOVERY_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Bounds for one discovery walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
