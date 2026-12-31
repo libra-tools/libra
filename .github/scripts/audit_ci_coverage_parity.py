@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import os
@@ -421,10 +422,8 @@ def terminate_process_group(process: subprocess.Popen) -> None:
             if not process_group_alive(pgid):
                 return
             time.sleep(0.05)
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             process.poll()
