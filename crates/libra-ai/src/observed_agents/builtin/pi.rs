@@ -1,5 +1,6 @@
 //! Pi coding agent adapter (plan-20260911). Audited source: `earendil-works/pi`
-//! `v1.10.0` (installed managed release; predecessor pin `v1.4.0` `4a08025`).
+//! `v1.12.0` (installed managed release; predecessor pin `v1.4.0` `4a08025`).
+//! Re-audit record: `docs/development/tracing/pi-1.12.0-audit.md`.
 //!
 //! PI-01 registered the identity; PI-02 adds restricted provider-root
 //! discovery of session files; PI-15 keeps the discovered sessions of one
@@ -91,13 +92,8 @@ impl ObservedAgent for PiObservedAgent {
 pub const PI_DISCOVERY_MAX_ENTRIES: usize = 4096;
 /// Default bound on the bytes read from one session file's header line.
 pub const PI_DISCOVERY_MAX_HEADER_BYTES: u64 = 64 * 1024;
-/// Default bound on the bytes one discovery walk reads in total. This is the
-/// *capture* bound for the stored session body, not a processing bound:
-/// normalization, coverage and thinking projection keep their own smaller
-/// limits, so an oversized session is still captured and exported even when a
-/// later projection declines it. The bounded reader reserves address space up
-/// to this cap but only commits the bytes actually read.
-pub const PI_DISCOVERY_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default bound on the bytes one discovery walk reads in total.
+pub const PI_DISCOVERY_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Bounds for one discovery walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
