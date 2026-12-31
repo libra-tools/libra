@@ -140,10 +140,22 @@ probe_free_kib_bounded() {
     return 1
   fi
   while (( elapsed < timeout_ds * 2 )); do
+    if (( signal_status != 0 )); then
+      terminate_step_group "$probe_pid" 0
+      probe_pid=''
+      rm -f -- "$probe_out"
+      probe_out=''
+      return 1
+    fi
     if is_zombie_or_gone "$probe_pid"; then
       wait "$probe_pid" || probe_status=$?
       if kill -0 -- "-$probe_pid" 2>/dev/null; then terminate_step_group "$probe_pid" 0; fi
       probe_pid=''
+      if (( signal_status != 0 )); then
+        rm -f -- "$probe_out"
+        probe_out=''
+        return 1
+      fi
       if (( probe_status == 0 )) && [[ -s $probe_out ]] && IFS= read -r value < "$probe_out" &&
          [[ $value =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
         printf '%s\n' "$value" >> "$samples"
@@ -154,13 +166,6 @@ probe_free_kib_bounded() {
       probe_out=''
       return 0
     fi
-    if (( signal_status != 0 )); then
-      terminate_step_group "$probe_pid" 0
-      probe_pid=''
-      rm -f -- "$probe_out"
-      probe_out=''
-      return 1
-    fi
     sleep 0.05
     ((elapsed += 1))
   done
@@ -168,6 +173,7 @@ probe_free_kib_bounded() {
   probe_pid=''
   rm -f -- "$probe_out"
   probe_out=''
+  if (( signal_status != 0 )); then return 1; fi
   echo unknown >> "$samples"
   return 0
 }
