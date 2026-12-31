@@ -1874,6 +1874,42 @@ impl std::fmt::Display for PiWorkerError {
 /// projection reads, every turn and entry the coverage records come from,
 /// every record whose thinking may be carried, and once more after the frame
 /// is built, so no frame is returned after it.
+/// The thinking blocks of a Pi frame as JSON: per block, the key of the turn
+/// that holds it and its `thinking`, `thinkingSignature`, and `redacted`
+/// fields exactly as the redacted session wrote them (absent fields stay
+/// absent). Nothing is interpreted or joined to the answer. This is the one
+/// shape shared by the historical import's `redaction_report.pi_retained`
+/// and the `agent checkpoint export --thinking` projection.
+pub fn pi_retained_thinking_blocks_json(
+    thinking: &[PiRetainedThinking],
+) -> Result<serde_json::Value, serde_json::Error> {
+    let raw = |value: &Option<PiRawJson>| {
+        value
+            .as_ref()
+            .map(|value| serde_json::from_str::<serde_json::Value>(value.get()))
+            .transpose()
+    };
+    let mut blocks = Vec::with_capacity(thinking.len());
+    for block in thinking {
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "turn_key".to_string(),
+            serde_json::json!(block.turn_key.as_deref()),
+        );
+        for (name, value) in [
+            ("thinking", raw(&block.thinking)?),
+            ("thinkingSignature", raw(&block.thinking_signature)?),
+            ("redacted", raw(&block.redacted)?),
+        ] {
+            if let Some(value) = value {
+                entry.insert(name.to_string(), value);
+            }
+        }
+        blocks.push(serde_json::Value::Object(entry));
+    }
+    Ok(serde_json::Value::Array(blocks))
+}
+
 pub fn pi_worker_frame_authorized(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,

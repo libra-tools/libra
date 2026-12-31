@@ -524,6 +524,14 @@ pub struct CheckpointExportArgs {
     #[arg(long, value_name = "SHA256")]
     pub reasoning_artifact: Option<String>,
 
+    /// Export the Pi thinking blocks projected from the stored redacted
+    /// transcript instead of the transcript bytes. This reads the same
+    /// capture-time redacted bytes as the default export, so it needs no raw
+    /// authorization and writes no audit row. Pi checkpoints only; cannot be
+    /// combined with --raw or --reasoning-artifact.
+    #[arg(long)]
+    pub thinking: bool,
+
     /// Write the export to this file instead of stdout.
     #[arg(long, short = 'o', value_name = "PATH")]
     pub output_path: Option<String>,

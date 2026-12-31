@@ -939,32 +939,8 @@ fn json_unix_seconds(value: Option<&serde_json::Value>) -> Option<i64> {
 fn pi_retained_thinking_json(
     thinking: &[super::observed_agents::builtin::pi::PiRetainedThinking],
 ) -> Result<serde_json::Value> {
-    let raw = |value: &Option<super::observed_agents::builtin::pi::PiRawJson>| {
-        value
-            .as_ref()
-            .map(|value| serde_json::from_str::<serde_json::Value>(value.get()))
-            .transpose()
-            .map_err(|_| ImportError::SourceAuthorization)
-    };
-    let mut blocks = Vec::with_capacity(thinking.len());
-    for block in thinking {
-        let mut entry = serde_json::Map::new();
-        entry.insert(
-            "turn_key".to_string(),
-            serde_json::json!(block.turn_key.as_deref()),
-        );
-        for (name, value) in [
-            ("thinking", raw(&block.thinking)?),
-            ("thinkingSignature", raw(&block.thinking_signature)?),
-            ("redacted", raw(&block.redacted)?),
-        ] {
-            if let Some(value) = value {
-                entry.insert(name.to_string(), value);
-            }
-        }
-        blocks.push(serde_json::Value::Object(entry));
-    }
-    Ok(serde_json::Value::Array(blocks))
+    super::observed_agents::builtin::pi::pi_retained_thinking_blocks_json(thinking)
+        .map_err(|_| ImportError::SourceAuthorization.into())
 }
 
 /// A Pi session's facts. The header, the file's first line, is the record:
