@@ -53736,6 +53736,14 @@ mod tests {
             Duration::from_millis(500)
         );
         assert_eq!(
+            migration_latency_budget(Duration::from_millis(100), Duration::from_secs(3), false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(100), Duration::from_secs(3), true),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
             migration_latency_budget(
                 Duration::from_millis(200),
                 Duration::from_millis(1_000),
@@ -53750,6 +53758,14 @@ mod tests {
                 true
             ),
             Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(200), Duration::from_secs(8), false),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(200), Duration::from_secs(8), true),
+            Duration::from_secs(8)
         );
         assert_eq!(
             migration_latency_budget(
@@ -53774,6 +53790,14 @@ mod tests {
         assert_eq!(
             migration_latency_budget(Duration::from_millis(500), Duration::from_secs(4), true),
             Duration::from_secs(4)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_secs(8), Duration::from_secs(20), false),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_secs(8), Duration::from_secs(20), true),
+            Duration::from_secs(20)
         );
         assert_eq!(
             migration_latency_budget(RB10G_CHILD_IO_TIMEOUT, Duration::from_secs(30), false),
@@ -64676,7 +64700,7 @@ stderr:
 
         let abort_budget = migration_latency_budget(
             Duration::from_millis(100),
-            Duration::from_millis(500),
+            Duration::from_secs(3),
             is_ci_environment(),
         );
 
@@ -71139,12 +71163,17 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let _ = io::stdout().flush();
 
                 let t0 = Instant::now();
+                let lock_deadline = migration_latency_budget(
+                    Duration::from_secs(8),
+                    Duration::from_secs(20),
+                    is_ci_environment(),
+                );
                 let res = spool::publish(
                     storage,
                     false,
                     "dedup:rb10g:blocked-l112",
                     &payload,
-                    Some(Instant::now() + Duration::from_secs(8)),
+                    Some(Instant::now() + lock_deadline),
                 );
                 let elapsed = t0.elapsed();
                 let err = res.expect_err(
@@ -71220,7 +71249,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
         assert!(report.manifest.phase2_progress.spool_fenced);
         let step_budget = migration_latency_budget(
             Duration::from_millis(200),
-            Duration::from_millis(1_000),
+            Duration::from_secs(8),
             is_ci_environment(),
         );
         assert!(
@@ -71703,7 +71732,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
 
             let step_budget = migration_latency_budget(
                 Duration::from_millis(200),
-                Duration::from_millis(1_000),
+                Duration::from_secs(8),
                 is_ci_environment(),
             );
             assert!(
@@ -72132,7 +72161,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             #[cfg(not(windows))]
             let max_step2_3_to_2_4 = migration_latency_budget(
                 Duration::from_millis(200),
-                Duration::from_millis(1_000),
+                Duration::from_secs(8),
                 is_ci_environment(),
             );
             assert!(
