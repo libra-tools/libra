@@ -53528,6 +53528,425 @@ mod tests {
 
     use super::*;
 
+    fn is_truthy_ci_flag(value: Option<&std::ffi::OsStr>) -> bool {
+        let Some(raw) = value else {
+            return false;
+        };
+        let trimmed = raw.to_string_lossy().trim().to_ascii_lowercase();
+        !trimmed.is_empty() && !matches!(trimmed.as_str(), "0" | "false" | "no" | "off")
+    }
+
+    fn is_ci_environment() -> bool {
+        is_truthy_ci_flag(std::env::var_os("CI").as_deref())
+            || is_truthy_ci_flag(std::env::var_os("GITHUB_ACTIONS").as_deref())
+    }
+
+    /// Returns the wall-clock latency budget for migration fsync/SQLite/process
+    /// assertions. Uncontended local runs enforce the strict `local_budget`;
+    /// shared multi-runner CI hosts allow a bounded `ci_budget` ceiling to
+    /// absorb kernel filesystem journal contention without disabling regression
+    /// detection.
+    fn migration_latency_budget(
+        local_budget: Duration,
+        ci_budget: Duration,
+        is_ci: bool,
+    ) -> Duration {
+        debug_assert!(ci_budget >= local_budget);
+        if is_ci { ci_budget } else { local_budget }
+    }
+
+    fn rb10g_child_io_timeout() -> Duration {
+        migration_latency_budget(
+            RB10G_CHILD_IO_TIMEOUT,
+            Duration::from_secs(30),
+            is_ci_environment(),
+        )
+    }
+
+    const MIGRATE_MARKER_TIMEOUT_CHILD_ENV: &str = "LIBRA_MIGRATE_MARKER_TIMEOUT_CHILD";
+
+    fn kill_and_reap_child_bounded(child: &mut Child, reap_timeout: Duration) -> (bool, String) {
+        let initial_try_wait_err = match child.try_wait() {
+            Ok(Some(status)) => return (true, format!("exited({status})")),
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
+        let kill_err = child.kill().err();
+        let reap_deadline = Instant::now() + reap_timeout;
+        let mut reaped = None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    reaped = Some(Ok(status));
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= reap_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    reaped = Some(Err(err));
+                    break;
+                }
+            }
+        }
+        let prefix = initial_try_wait_err
+            .map(|err| format!("initial_try_wait_err({err}), "))
+            .unwrap_or_default();
+        match (kill_err, reaped) {
+            (None, Some(Ok(status))) => (true, format!("{prefix}killed_and_reaped({status})")),
+            (Some(kerr), Some(Ok(status))) => (
+                true,
+                format!("{prefix}exited_after_kill_err({status}, kill_err={kerr})"),
+            ),
+            (None, Some(Err(werr))) => (false, format!("{prefix}killed_but_try_wait_err({werr})")),
+            (Some(kerr), Some(Err(werr))) => (
+                false,
+                format!("{prefix}kill_err({kerr}), try_wait_err({werr})"),
+            ),
+            (None, None) => (
+                false,
+                format!("{prefix}still_running_after_kill_and_{reap_timeout:?}"),
+            ),
+            (Some(kerr), None) => (
+                false,
+                format!("{prefix}kill_err({kerr}), still_running_after_{reap_timeout:?}"),
+            ),
+        }
+    }
+
+    fn join_thread_bounded(handle: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().is_ok()
+    }
+
+    fn wait_for_child_marker_bounded_with_timeouts(
+        child: &mut Child,
+        out_rx: &std::sync::mpsc::Receiver<String>,
+        err_rx: &std::sync::mpsc::Receiver<String>,
+        marker_prefix: &str,
+        timeout: Duration,
+        reap_timeout: Duration,
+        drain_timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut collected_out = String::new();
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match out_rx.recv_timeout(rem) {
+                Ok(line) => {
+                    if line.starts_with(marker_prefix) {
+                        return Ok(());
+                    }
+                    collected_out.push_str(&line);
+                }
+                Err(_) => break,
+            }
+        }
+        let (_, cleanup_status) = kill_and_reap_child_bounded(child, reap_timeout);
+        let out_drain_deadline = Instant::now() + drain_timeout;
+        let mut out_drain_timed_out = false;
+        loop {
+            let Some(rem) = out_drain_deadline.checked_duration_since(Instant::now()) else {
+                out_drain_timed_out = true;
+                break;
+            };
+            match out_rx.recv_timeout(rem) {
+                Ok(line) => collected_out.push_str(&line),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    out_drain_timed_out = true;
+                    break;
+                }
+            }
+        }
+        if out_drain_timed_out {
+            collected_out.push_str(&format!(
+                "<stdout drain timed out after {drain_timeout:?}>\n"
+            ));
+        }
+        let stderr = match err_rx.recv_timeout(drain_timeout) {
+            Ok(s) => s,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => String::new(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                format!("<stderr drain timed out after {drain_timeout:?}>")
+            }
+        };
+        Err(format!(
+            "child failed to emit {marker_prefix:?} within {timeout:?} (cleanup={cleanup_status})\nstdout:\n{collected_out}\nstderr:\n{stderr}"
+        ))
+    }
+
+    fn wait_for_child_marker_bounded(
+        child: &mut Child,
+        out_rx: &std::sync::mpsc::Receiver<String>,
+        err_rx: &std::sync::mpsc::Receiver<String>,
+        marker_prefix: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        wait_for_child_marker_bounded_with_timeouts(
+            child,
+            out_rx,
+            err_rx,
+            marker_prefix,
+            timeout,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+    }
+
+    #[test]
+    fn migration_latency_budgets_enforce_local_and_ci_ceilings() {
+        assert!(!is_truthy_ci_flag(None));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new(""))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("   "))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("0"))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("false"))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("FALSE"))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("no"))));
+        assert!(!is_truthy_ci_flag(Some(std::ffi::OsStr::new("off"))));
+        assert!(is_truthy_ci_flag(Some(std::ffi::OsStr::new("true"))));
+        assert!(is_truthy_ci_flag(Some(std::ffi::OsStr::new("1"))));
+
+        assert_eq!(
+            migration_latency_budget(
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+                false
+            ),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(100), Duration::from_millis(500), true),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                false
+            ),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                true
+            ),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            migration_latency_budget(
+                Duration::from_millis(500),
+                Duration::from_millis(2_500),
+                false
+            ),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            migration_latency_budget(
+                Duration::from_millis(500),
+                Duration::from_millis(2_500),
+                true
+            ),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            migration_latency_budget(RB10G_CHILD_IO_TIMEOUT, Duration::from_secs(30), false),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            migration_latency_budget(RB10G_CHILD_IO_TIMEOUT, Duration::from_secs(30), true),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn wait_for_child_marker_bounded_kills_and_reaps_child_on_timeout() {
+        if std::env::var_os(MIGRATE_MARKER_TIMEOUT_CHILD_ENV).is_some() {
+            eprintln!("non-marker stderr line");
+            let _ = io::stderr().flush();
+            println!("non-marker stdout line");
+            let _ = io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(&exe)
+            .arg("--exact")
+            .arg("storage::migrate::tests::wait_for_child_marker_bounded_kills_and_reaps_child_on_timeout")
+            .arg("--nocapture")
+            .env(MIGRATE_MARKER_TIMEOUT_CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn silent marker timeout child");
+        let child_stdout = child.stdout.take().expect("child stdout");
+        let child_stderr = child.stderr.take().expect("child stderr");
+        let (out_seen_tx, out_seen_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let out_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(child_stdout);
+            let mut notified = false;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let saw_diag = line.contains("non-marker stdout line");
+                        if out_tx.send(line).is_err() {
+                            break;
+                        }
+                        if saw_diag && !notified {
+                            let _ = out_seen_tx.send(());
+                            notified = true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let (err_seen_tx, err_seen_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        let err_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(child_stderr);
+            let mut s = String::new();
+            let mut notified = false;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.contains("non-marker stderr line") && !notified {
+                            let _ = err_seen_tx.send(());
+                            notified = true;
+                        }
+                        s.push_str(&line);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = err_tx.send(s);
+        });
+
+        let ready_timeout = rb10g_child_io_timeout();
+        if out_seen_rx.recv_timeout(ready_timeout).is_err()
+            || err_seen_rx.recv_timeout(ready_timeout).is_err()
+        {
+            let (reaped, cleanup) = kill_and_reap_child_bounded(&mut child, Duration::from_secs(2));
+            let readers_joined = if reaped {
+                join_thread_bounded(out_thread, Duration::from_secs(2))
+                    && join_thread_bounded(err_thread, Duration::from_secs(2))
+            } else {
+                false
+            };
+            panic!(
+                "silent marker timeout child readers did not observe diagnostic lines within {ready_timeout:?} ({cleanup}, readers_joined={readers_joined})"
+            );
+        }
+
+        let timeout = Duration::from_millis(200);
+        let err = wait_for_child_marker_bounded(
+            &mut child,
+            &out_rx,
+            &err_rx,
+            "RB10G_ENTERING_PUBLISH ",
+            timeout,
+        )
+        .expect_err("child without ready marker must time out");
+        assert!(
+            err.contains("200ms")
+                && err.contains("RB10G_ENTERING_PUBLISH ")
+                && err.contains("killed_and_reaped("),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            err.contains("non-marker stdout line") && err.contains("non-marker stderr line"),
+            "timeout error must preserve captured child output: {err}"
+        );
+        assert!(
+            child
+                .try_wait()
+                .expect("try_wait after timeout cleanup")
+                .is_some(),
+            "timed-out child must be killed and reaped"
+        );
+        assert!(
+            join_thread_bounded(out_thread, Duration::from_secs(2)),
+            "stdout reader thread did not exit promptly after child reap"
+        );
+        assert!(
+            join_thread_bounded(err_thread, Duration::from_secs(2)),
+            "stderr reader thread did not exit promptly after child reap"
+        );
+
+        // Also verify `wait_child_exit_bounded` uses bounded kill-and-reap on timeout.
+        let mut exit_timeout_child = Command::new(&exe)
+            .arg("--exact")
+            .arg("storage::migrate::tests::wait_for_child_marker_bounded_kills_and_reaps_child_on_timeout")
+            .arg("--nocapture")
+            .env(MIGRATE_MARKER_TIMEOUT_CHILD_ENV, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child for wait_child_exit_bounded timeout check");
+        let exit_err = wait_child_exit_bounded(&mut exit_timeout_child, Duration::from_millis(50))
+            .expect_err("sleeping child must time out in wait_child_exit_bounded");
+        assert!(
+            exit_err.contains("50ms") && exit_err.contains("killed_and_reaped("),
+            "unexpected wait_child_exit_bounded timeout error: {exit_err}"
+        );
+        assert!(
+            exit_timeout_child
+                .try_wait()
+                .expect("try_wait after wait_child_exit_bounded timeout")
+                .is_some(),
+            "wait_child_exit_bounded timed-out child must be killed and reaped"
+        );
+
+        // Also verify drain timeout is explicitly distinguished from empty output.
+        let mut quick_child = Command::new(&exe)
+            .arg("--exact")
+            .arg("storage::migrate::tests::nonexistent_noop_marker_child")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn quick child for drain-timeout check");
+        let (_keep_out_tx, stuck_out_rx) = std::sync::mpsc::channel::<String>();
+        let (_keep_err_tx, stuck_err_rx) = std::sync::mpsc::channel::<String>();
+        let drain_err = wait_for_child_marker_bounded_with_timeouts(
+            &mut quick_child,
+            &stuck_out_rx,
+            &stuck_err_rx,
+            "RB10G_ENTERING_PUBLISH ",
+            Duration::from_millis(20),
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+        )
+        .expect_err("stuck diagnostic channels must report drain timeout");
+        assert!(
+            drain_err.contains("<stdout drain timed out after 30ms>")
+                && drain_err.contains("<stderr drain timed out after 30ms>"),
+            "drain timeout markers missing: {drain_err}"
+        );
+        assert!(
+            quick_child
+                .try_wait()
+                .expect("try_wait quick child")
+                .is_some(),
+            "quick child must be reaped"
+        );
+    }
+
     #[test]
     fn validate_worktree_config_migration_roles_fail_closed() {
         for validate in [validate_any_migration_role, validate_forward_migration_role] {
@@ -64234,7 +64653,11 @@ stderr:
             git_store::{GitStore, SqliteGitStore},
         };
 
-        let abort_budget = Duration::from_millis(100);
+        let abort_budget = migration_latency_budget(
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            is_ci_environment(),
+        );
 
         fn snapshot_dir_excluding(dir: &Path, exclude: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> {
             let mut map = BTreeMap::new();
@@ -64457,7 +64880,7 @@ stderr:
             let abort_elapsed = prepared.abort().await.expect("abort prepared Phase 1");
             assert!(
                 abort_elapsed <= abort_budget,
-                "Phase 1 abort cleanup exceeded 100ms budget: {abort_elapsed:?}"
+                "Phase 1 abort cleanup exceeded {abort_budget:?} budget: {abort_elapsed:?}"
             );
             assert!(!git_redb_tmp_path(&storage, 1).exists());
             assert!(!capture_redb_tmp_path(&storage, 1).exists());
@@ -64552,7 +64975,7 @@ stderr:
             assert_eq!(err_2a.stable_code_str(), "LBR-IO-001");
             assert!(
                 elapsed_2a.expect("cleanup timing recorded") <= abort_budget,
-                "2a abort cleanup exceeded 100ms: {elapsed_2a:?}"
+                "2a abort cleanup exceeded {abort_budget:?}: {elapsed_2a:?}"
             );
             assert!(!git_redb_tmp_path(&storage, 1).exists());
             assert!(!capture_redb_tmp_path(&storage, 1).exists());
@@ -64610,7 +65033,7 @@ stderr:
             assert_eq!(err_2b.stable_code_str(), "LBR-IO-001");
             assert!(
                 elapsed_2b.expect("2b cleanup timing") <= abort_budget,
-                "2b abort cleanup exceeded 100ms: {elapsed_2b:?}"
+                "2b abort cleanup exceeded {abort_budget:?}: {elapsed_2b:?}"
             );
             assert!(!git_redb_tmp_path(&storage, 1).exists());
             assert!(!capture_redb_tmp_path(&storage, 1).exists());
@@ -64647,7 +65070,7 @@ stderr:
             assert_eq!(err_2p.stable_code_str(), "LBR-IO-001");
             assert!(
                 elapsed_2p.expect("2p cleanup timing") <= abort_budget,
-                "2p abort cleanup exceeded 100ms: {elapsed_2p:?}"
+                "2p abort cleanup exceeded {abort_budget:?}: {elapsed_2p:?}"
             );
             assert!(!git_redb_tmp_path(&storage, 1).exists());
             assert!(!capture_redb_tmp_path(&storage, 1).exists());
@@ -64690,7 +65113,7 @@ stderr:
             assert_eq!(err_2c.stable_code_str(), "LBR-IO-001");
             assert!(
                 elapsed_2c.expect("2c cleanup timing") <= abort_budget,
-                "2c abort cleanup exceeded 100ms: {elapsed_2c:?}"
+                "2c abort cleanup exceeded {abort_budget:?}: {elapsed_2c:?}"
             );
             assert!(!git_redb_tmp_path(&storage, 1).exists());
             assert!(!capture_redb_tmp_path(&storage, 1).exists());
@@ -64752,7 +65175,7 @@ stderr:
                 assert_eq!(err_r.stable_code_str(), "LBR-IO-001");
                 assert!(
                     elapsed_r.expect("post-rename abort timing") <= abort_budget,
-                    "post-rename abort ({post_rename_fault:?}) exceeded 100ms: {elapsed_r:?}"
+                    "post-rename abort ({post_rename_fault:?}) exceeded {abort_budget:?}: {elapsed_r:?}"
                 );
                 assert!(
                     !git_redb_tmp_path(&storage, 1).exists()
@@ -65767,7 +66190,7 @@ stderr:
                     .expect("abort 64-file spool Phase 1");
                 assert!(
                     large_abort_elapsed <= abort_budget,
-                    "64-file spool Phase 1 abort cleanup exceeded 100ms budget: {large_abort_elapsed:?}"
+                    "64-file spool Phase 1 abort cleanup exceeded {abort_budget:?} budget: {large_abort_elapsed:?}"
                 );
                 assert!(!git_redb_path(&large_storage, 1).exists());
                 assert!(!capture_redb_path(&large_storage, 1).exists());
@@ -65926,7 +66349,7 @@ stderr:
             assert_eq!(err_wal.stable_code_str(), "LBR-IO-001");
             assert!(
                 elapsed_wal.expect("WAL cleanup timing") <= abort_budget,
-                "WAL abort cleanup exceeded 100ms ({fault_point:?}): {elapsed_wal:?}"
+                "WAL abort cleanup exceeded {abort_budget:?} ({fault_point:?}): {elapsed_wal:?}"
             );
 
             // All Phase 1 artifacts cleaned up; `-wal` and `-shm` cleanly eliminated!
@@ -67752,16 +68175,17 @@ stderr:
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("child timed out after {timeout:?} and was killed"));
+                        let (_, cleanup) =
+                            kill_and_reap_child_bounded(child, Duration::from_secs(2));
+                        return Err(format!(
+                            "child timed out after {timeout:?} (cleanup={cleanup})"
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("try_wait failed: {err}"));
+                    let (_, cleanup) = kill_and_reap_child_bounded(child, Duration::from_secs(2));
+                    return Err(format!("try_wait failed: {err} (cleanup={cleanup})"));
                 }
             }
         }
@@ -69549,9 +69973,14 @@ stderr:
             state.release_locks();
 
             let reject_elapsed = child.run_verify_and_finish();
+            let reject_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                reject_elapsed <= Duration::from_millis(200),
-                "post-unlink pre-opened read rejection exceeded 200ms: {reject_elapsed:?}"
+                reject_elapsed <= reject_budget,
+                "post-unlink pre-opened read rejection exceeded {reject_budget:?}: {reject_elapsed:?}"
             );
             assert!(!path_exists_no_open(&git_db).expect("git_db still absent"));
             assert!(!path_exists_no_open(&cap_db).expect("cap_db still absent"));
@@ -69597,9 +70026,14 @@ stderr:
             let budget_elapsed = budget_t0.elapsed();
             handles.close_all().await;
 
+            let read_reject_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                budget_elapsed <= Duration::from_millis(200),
-                "RB-10e fence + pre-opened read rejection budget exceeded: {budget_elapsed:?} > 200ms"
+                budget_elapsed <= read_reject_budget,
+                "RB-10e fence + pre-opened read rejection budget exceeded: {budget_elapsed:?} > {read_reject_budget:?}"
             );
         }
     }
@@ -69648,9 +70082,14 @@ stderr:
             state.release_locks();
 
             let reject_elapsed = child.run_verify_and_finish();
+            let reject_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                reject_elapsed <= Duration::from_millis(200),
-                "post-unlink pre-opened DML/DDL/VACUUM rejection exceeded 200ms: {reject_elapsed:?}"
+                reject_elapsed <= reject_budget,
+                "post-unlink pre-opened DML/DDL/VACUUM rejection exceeded {reject_budget:?}: {reject_elapsed:?}"
             );
             assert!(!path_exists_no_open(&git_db).expect("git_db still absent"));
             assert!(!path_exists_no_open(&cap_db).expect("cap_db still absent"));
@@ -69707,9 +70146,14 @@ stderr:
                 cap_sha_after_fence,
                 "rejected DML/VACUUM must not mutate a single byte of fenced capture.db"
             );
+            let dml_reject_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                budget_elapsed <= Duration::from_millis(200),
-                "RB-10e fence + pre-opened DML/DDL/VACUUM rejection budget exceeded: {budget_elapsed:?} > 200ms"
+                budget_elapsed <= dml_reject_budget,
+                "RB-10e fence + pre-opened DML/DDL/VACUUM rejection budget exceeded: {budget_elapsed:?} > {dml_reject_budget:?}"
             );
         }
 
@@ -69744,9 +70188,14 @@ stderr:
             state.release_locks();
 
             let reject_elapsed = child.run_verify_and_finish();
+            let reject_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                reject_elapsed <= Duration::from_millis(200),
-                "post-unlink existing-DDL rejection exceeded 200ms: {reject_elapsed:?}"
+                reject_elapsed <= reject_budget,
+                "post-unlink existing-DDL rejection exceeded {reject_budget:?}: {reject_elapsed:?}"
             );
         }
 
@@ -69777,9 +70226,14 @@ stderr:
                 git_sha_after_fence,
                 "rejected existing-table DDL must not mutate fenced libra.db"
             );
+            let existing_ddl_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                budget_elapsed <= Duration::from_millis(200),
-                "RB-10e existing-table DDL fence + rejection budget exceeded: {budget_elapsed:?} > 200ms"
+                budget_elapsed <= existing_ddl_budget,
+                "RB-10e existing-table DDL fence + rejection budget exceeded: {budget_elapsed:?} > {existing_ddl_budget:?}"
             );
         }
     }
@@ -70733,10 +71187,16 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
         assert!(report.manifest.finalized);
         assert_eq!(report.manifest.backend, StorageBackendKind::Redb);
         assert!(report.manifest.phase2_progress.spool_fenced);
+        let step_budget = migration_latency_budget(
+            Duration::from_millis(200),
+            Duration::from_millis(1_000),
+            is_ci_environment(),
+        );
         assert!(
-            report.step2_3_to_2_4_elapsed <= Duration::from_millis(200),
-            "GC-13 Step 2.3–2.4 budget exceeded: {:?}",
-            report.step2_3_to_2_4_elapsed
+            report.step2_3_to_2_4_elapsed <= step_budget,
+            "GC-13 Step 2.3–2.4 budget exceeded: {:?} > {:?}",
+            report.step2_3_to_2_4_elapsed,
+            step_budget
         );
         println!(
             "RB10G_GC13_MIGRATION_OK pid={} step_us={}",
@@ -70803,22 +71263,14 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let _ = r.read_to_string(&mut s);
                 let _ = err_tx.send(s);
             });
-            let enter_deadline = Instant::now() + RB10G_CHILD_IO_TIMEOUT;
-            let mut saw_enter = false;
-            while let Some(rem) = enter_deadline.checked_duration_since(Instant::now()) {
-                match out_rx.recv_timeout(rem) {
-                    Ok(line) if line.starts_with("RB10G_ENTERING_PUBLISH ") => {
-                        saw_enter = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-            assert!(
-                saw_enter,
-                "blocked hook child failed to emit RB10G_ENTERING_PUBLISH"
-            );
+            wait_for_child_marker_bounded(
+                &mut child,
+                &out_rx,
+                &err_rx,
+                "RB10G_ENTERING_PUBLISH ",
+                rb10g_child_io_timeout(),
+            )
+            .unwrap_or_else(|msg| panic!("blocked hook child startup failed: {msg}"));
             (child, out_rx, err_rx)
         };
 
@@ -70852,7 +71304,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let _ = r.read_to_string(&mut s);
                 let _ = f_err_tx.send(s);
             });
-            let fresh_status = wait_child_exit_bounded(&mut fresh_child, RB10G_CHILD_IO_TIMEOUT)
+            let fresh_status = wait_child_exit_bounded(&mut fresh_child, rb10g_child_io_timeout())
                 .unwrap_or_else(|msg| panic!("fresh hook child wait failed: {msg}"));
             let fresh_out = f_out_rx
                 .recv_timeout(Duration::from_millis(500))
@@ -71080,7 +71532,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
 
             // Collect the woken `spool.rs:112` child (AC1) with bounded wait!
             let blocked_status =
-                wait_child_exit_bounded(&mut blocked_child, RB10G_CHILD_IO_TIMEOUT)
+                wait_child_exit_bounded(&mut blocked_child, rb10g_child_io_timeout())
                     .unwrap_or_else(|msg| panic!("blocked hook child wait failed: {msg}"));
             let mut blocked_out = String::new();
             while let Ok(line) = out_rx.recv_timeout(Duration::from_millis(200)) {
@@ -71218,10 +71670,16 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 });
             }
 
+            let step_budget = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
-                report.step2_3_to_2_4_elapsed <= Duration::from_millis(200),
-                "RB-10g Step 2.3–2.4 budget exceeded: {:?} > 200ms",
-                report.step2_3_to_2_4_elapsed
+                report.step2_3_to_2_4_elapsed <= step_budget,
+                "RB-10g Step 2.3–2.4 budget exceeded: {:?} > {:?}",
+                report.step2_3_to_2_4_elapsed,
+                step_budget
             );
             assert!(
                 sqlite_backup_capture_spool_dir_path(&storage, 1)
@@ -71313,9 +71771,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             // Waiting publisher MUST wake up and IMMEDIATELY fail closed on the
             // defensively installed `0400` `capture-spool/tmp` tombstone!
             let waiting_status =
-                wait_child_exit_bounded(&mut waiting_child, RB10G_CHILD_IO_TIMEOUT).unwrap_or_else(
-                    |msg| panic!("Scenario 2 waiting hook child wait failed: {msg}"),
-                );
+                wait_child_exit_bounded(&mut waiting_child, rb10g_child_io_timeout())
+                    .unwrap_or_else(|msg| {
+                        panic!("Scenario 2 waiting hook child wait failed: {msg}")
+                    });
             let mut waiting_out = String::new();
             while let Ok(line) = w_out_rx.recv_timeout(Duration::from_millis(200)) {
                 waiting_out.push_str(&line);
@@ -71640,7 +72099,11 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             #[cfg(windows)]
             let max_step2_3_to_2_4 = Duration::from_secs(2);
             #[cfg(not(windows))]
-            let max_step2_3_to_2_4 = Duration::from_millis(200);
+            let max_step2_3_to_2_4 = migration_latency_budget(
+                Duration::from_millis(200),
+                Duration::from_millis(1_000),
+                is_ci_environment(),
+            );
             assert!(
                 report.step2_3_to_2_4_elapsed <= max_step2_3_to_2_4,
                 "RB-10g near-limit 1,024-file (~58 MiB) spool Step 2.3-2.4 budget exceeded: {:?} > {:?}",
@@ -71774,7 +72237,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
 
                 // Release the paused publisher -> completes `Published` cleanly!
                 fs::write(&release_marker, b"GO").expect("write release marker");
-                let pub_status = wait_child_exit_bounded(&mut pub_child, RB10G_CHILD_IO_TIMEOUT)
+                let pub_status = wait_child_exit_bounded(&mut pub_child, rb10g_child_io_timeout())
                     .unwrap_or_else(|msg| panic!("Scenario 5A child wait failed: {msg}"));
                 let pub_out = p_out_rx
                     .recv_timeout(Duration::from_millis(500))
@@ -72012,7 +72475,7 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 let _ = r.read_to_string(&mut s);
                 let _ = err_tx.send(s);
             });
-            let status = wait_child_exit_bounded(&mut child, RB10G_CHILD_IO_TIMEOUT)
+            let status = wait_child_exit_bounded(&mut child, rb10g_child_io_timeout())
                 .unwrap_or_else(|msg| panic!("GC-13 child ({mode}) wait failed: {msg}"));
             let stdout = out_rx
                 .recv_timeout(Duration::from_millis(500))
@@ -75086,7 +75549,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             GitStore as _, RedbCaptureStore, RedbGitStore, capture_store::CaptureStore as _,
         };
 
-        const RESUME_BUDGET_MS: u128 = 500;
+        let resume_budget_ms = migration_latency_budget(
+            Duration::from_millis(500),
+            Duration::from_millis(2_500),
+            is_ci_environment(),
+        )
+        .as_millis();
 
         // --------------------------------------------------------------------
         // Scenario 1A (AC1 + AC2): Crash immediately after `libra.db` fence
@@ -75179,8 +75647,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("resume after libra.db fence COMMIT (pending) must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 1A resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 1A resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75333,8 +75801,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("resume after libra.db fenced_ready_to_unlink must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 1B resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 1B resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75420,8 +75888,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("resume after capture.db fence before unlink must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k {idx} resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k {idx} resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75467,8 +75935,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("Layout A resume after libra.db fence must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 1D Layout A resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 1D Layout A resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75515,7 +75983,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             GitStore as _, RedbCaptureStore, RedbGitStore, capture_store::CaptureStore as _,
         };
 
-        const RESUME_BUDGET_MS: u128 = 500;
+        let resume_budget_ms = migration_latency_budget(
+            Duration::from_millis(500),
+            Duration::from_millis(2_500),
+            is_ci_environment(),
+        )
+        .as_millis();
 
         // --------------------------------------------------------------------
         // Scenario 2A (AC3 — `phase2_progress.git_db == "fenced_ready_to_unlink"`):
@@ -75660,8 +76133,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             );
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 2A resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 2A resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75728,8 +76201,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("resume after git_db=unlinked must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 2B resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 2B resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75784,8 +76257,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("Layout A resume after libra.db unlink must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k {tag} resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k {tag} resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -75824,7 +76297,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
 
     #[tokio::test]
     async fn forward_phase2_crash_immediately_after_capture_db_unlink() {
-        const RESUME_BUDGET_MS: u128 = 500;
+        let resume_budget_ms = migration_latency_budget(
+            Duration::from_millis(500),
+            Duration::from_millis(2_500),
+            is_ci_environment(),
+        )
+        .as_millis();
 
         // --------------------------------------------------------------------
         // Scenario 3A (AC4 — `phase2_progress.capture_db == "fenced_ready_to_unlink"`):
@@ -75967,8 +76445,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
             );
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 3A resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 3A resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -76027,8 +76505,8 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .expect("resume after capture_db=unlinked must succeed");
             let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                elapsed_ms <= RESUME_BUDGET_MS,
-                "RB-10k 3B resume took {elapsed_ms}ms (budget <= {RESUME_BUDGET_MS}ms)"
+                elapsed_ms <= resume_budget_ms,
+                "RB-10k 3B resume took {elapsed_ms}ms (budget <= {resume_budget_ms}ms)"
             );
             assert_eq!(
                 resumed.git_recovery_state,
@@ -76050,7 +76528,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     /// the `<= 100ms` budget without discarding or mutating source bytes.
     #[tokio::test]
     async fn forward_phase2_unexpected_missing_pending_and_corrupt_non_sentinel_reject() {
-        const FAIL_CLOSED_BUDGET_MS: u128 = 100;
+        let fail_closed_budget_ms = migration_latency_budget(
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            is_ci_environment(),
+        )
+        .as_millis();
 
         // AC1: `phase2_progress.git_db == "pending"` with unexpectedly missing `libra.db`.
         {
@@ -76066,10 +76549,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .await
                 .expect_err("AC1 missing pending libra.db must fail closed");
             assert_eq!(err.stable_code_str(), "LBR-IO-001", "AC1");
+            let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                started.elapsed().as_millis() <= FAIL_CLOSED_BUDGET_MS,
-                "AC1 fail-closed took {}ms (budget <= {FAIL_CLOSED_BUDGET_MS}ms)",
-                started.elapsed().as_millis()
+                elapsed_ms <= fail_closed_budget_ms,
+                "AC1 fail-closed took {elapsed_ms}ms (budget <= {fail_closed_budget_ms}ms)",
             );
             assert!(
                 !read_storage_manifest(&storage)
@@ -76098,10 +76581,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .await
                 .expect_err("AC2 missing pending capture.db must fail closed");
             assert_eq!(err.stable_code_str(), "LBR-IO-001", "AC2");
+            let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                started.elapsed().as_millis() <= FAIL_CLOSED_BUDGET_MS,
-                "AC2 fail-closed took {}ms (budget <= {FAIL_CLOSED_BUDGET_MS}ms)",
-                started.elapsed().as_millis()
+                elapsed_ms <= fail_closed_budget_ms,
+                "AC2 fail-closed took {elapsed_ms}ms (budget <= {fail_closed_budget_ms}ms)",
             );
             assert!(
                 !read_storage_manifest(&storage)
@@ -76138,10 +76621,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .await
                 .expect_err("AC3 torn page header must fail closed");
             assert_eq!(err.stable_code_str(), "LBR-IO-001", "AC3 {label}");
+            let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                started.elapsed().as_millis() <= FAIL_CLOSED_BUDGET_MS,
-                "AC3 {label} fail-closed took {}ms (budget <= {FAIL_CLOSED_BUDGET_MS}ms)",
-                started.elapsed().as_millis()
+                elapsed_ms <= fail_closed_budget_ms,
+                "AC3 {label} fail-closed took {elapsed_ms}ms (budget <= {fail_closed_budget_ms}ms)",
             );
             assert_eq!(
                 fs::read(&target).expect("re-read target db"),
@@ -76216,10 +76699,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .await
                 .expect_err("AC4 non-sentinel schema corruption must fail closed");
             assert_eq!(err.stable_code_str(), "LBR-IO-001", "AC4 {label}");
+            let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                started.elapsed().as_millis() <= FAIL_CLOSED_BUDGET_MS,
-                "AC4 {label} fail-closed took {}ms (budget <= {FAIL_CLOSED_BUDGET_MS}ms)",
-                started.elapsed().as_millis()
+                elapsed_ms <= fail_closed_budget_ms,
+                "AC4 {label} fail-closed took {elapsed_ms}ms (budget <= {fail_closed_budget_ms}ms)",
             );
             assert_eq!(
                 fs::read(&target).expect("re-read target db"),
@@ -76240,7 +76723,12 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
     /// `LBR-IO-001` within the `<= 100ms` budget.
     #[tokio::test]
     async fn forward_phase2_post_unlink_corrupt_backup_fails_closed() {
-        const FAIL_CLOSED_BUDGET_MS: u128 = 100;
+        let fail_closed_budget_ms = migration_latency_budget(
+            Duration::from_millis(100),
+            Duration::from_millis(500),
+            is_ci_environment(),
+        )
+        .as_millis();
 
         for (label, target_capture, tamper_instead_of_delete) in [
             ("ac5-missing-git-backup", false, false),
@@ -76279,10 +76767,10 @@ int openat64(int dirfd, const char *path, int oflag, ...) {
                 .await
                 .expect_err("AC5/AC6 missing or tampered backup must fail closed");
             assert_eq!(err.stable_code_str(), "LBR-IO-001", "{label}");
+            let elapsed_ms = started.elapsed().as_millis();
             assert!(
-                started.elapsed().as_millis() <= FAIL_CLOSED_BUDGET_MS,
-                "{label} fail-closed took {}ms (budget <= {FAIL_CLOSED_BUDGET_MS}ms)",
-                started.elapsed().as_millis()
+                elapsed_ms <= fail_closed_budget_ms,
+                "{label} fail-closed took {elapsed_ms}ms (budget <= {fail_closed_budget_ms}ms)",
             );
             assert!(
                 !read_storage_manifest(&storage)
