@@ -14,7 +14,7 @@
 
 use std::{fs, io::Write};
 
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, NaiveDate};
 use libra::{
     command::{
         add::{self, AddArgs},
@@ -1244,8 +1244,15 @@ fn test_blame_date_formats_matrix() {
     let short = run(&["blame", "--date=short", "tracked.txt"]);
     assert!(short.contains(" 1) "), "{short}");
     assert!(!short.contains(':'), "short date has no time: {short}");
+    // Use the same commit's ISO date instead of the wall clock to avoid a
+    // year-boundary race between fixture creation and these assertions.
+    let expected_year = iso
+        .split_whitespace()
+        .find_map(|field| NaiveDate::parse_from_str(field, "%Y-%m-%d").ok())
+        .expect("ISO blame output should contain an author date")
+        .year();
     let format = run(&["blame", "--date=format:%Y", "tracked.txt"]);
-    assert!(format.contains(" 2026 "), "{format}");
+    assert!(format.contains(&format!(" {expected_year} ")), "{format}");
     let relative = run(&["blame", "--date=relative", "tracked.txt"]);
     assert!(relative.contains(" ago"), "{relative}");
 }
