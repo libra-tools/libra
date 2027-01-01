@@ -53716,6 +53716,14 @@ mod tests {
         assert!(is_truthy_ci_flag(Some(std::ffi::OsStr::new("1"))));
 
         assert_eq!(
+            migration_latency_budget(Duration::from_millis(50), Duration::from_secs(1), false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(50), Duration::from_secs(1), true),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
             migration_latency_budget(
                 Duration::from_millis(100),
                 Duration::from_millis(500),
@@ -53758,6 +53766,14 @@ mod tests {
                 true
             ),
             Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(500), Duration::from_secs(4), false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            migration_latency_budget(Duration::from_millis(500), Duration::from_secs(4), true),
+            Duration::from_secs(4)
         );
         assert_eq!(
             migration_latency_budget(RB10G_CHILD_IO_TIMEOUT, Duration::from_secs(30), false),
@@ -55175,9 +55191,14 @@ mod tests {
                     "offline WAL quiescence via direct PRAGMA journal_mode = DELETE must succeed",
                 );
             let elapsed = started.elapsed();
+            let offline_wal_budget = migration_latency_budget(
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+                is_ci_environment(),
+            );
             assert!(
-                elapsed <= Duration::from_millis(50),
-                "RB-10m offline WAL quiescence exceeded 50ms budget: {elapsed:?}"
+                elapsed <= offline_wal_budget,
+                "RB-10m offline WAL quiescence exceeded {offline_wal_budget:?} budget: {elapsed:?}"
             );
             assert_eq!(quiesced.git.journal_mode(), "delete");
             assert!(
@@ -66996,9 +67017,14 @@ stderr:
                 .await
                 .expect("Phase 2 Step 2.1–2.2b must succeed on Layout A");
 
+            let cutover_budget = migration_latency_budget(
+                Duration::from_millis(500),
+                Duration::from_secs(4),
+                is_ci_environment(),
+            );
             assert!(
-                state.elapsed <= Duration::from_millis(500),
-                "Phase 2 cutover exceeded 500ms SSD budget: {:?}",
+                state.elapsed <= cutover_budget,
+                "Phase 2 cutover exceeded {cutover_budget:?} SSD budget: {:?}",
                 state.elapsed
             );
             assert_eq!(
@@ -67069,9 +67095,14 @@ stderr:
             let state = execute_forward_phase2_fence_and_unlink(prepared)
                 .await
                 .expect("Phase 2 cutover with 64 spool files must succeed");
+            let cutover_budget = migration_latency_budget(
+                Duration::from_millis(500),
+                Duration::from_secs(4),
+                is_ci_environment(),
+            );
             assert!(
-                state.elapsed <= Duration::from_millis(500),
-                "Phase 2 cutover with 64 spool files exceeded 500ms SSD budget: {:?}",
+                state.elapsed <= cutover_budget,
+                "Phase 2 cutover with 64 spool files exceeded {cutover_budget:?} SSD budget: {:?}",
                 state.elapsed
             );
             assert_eq!(
