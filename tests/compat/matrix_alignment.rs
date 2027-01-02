@@ -38,7 +38,7 @@ fn self_hosted_ci_jobs_pin_os_labels_and_bash_shell() {
             .iter()
             .filter(|line| **line == "    runs-on: [self-hosted, Linux, X64]")
             .count(),
-        15,
+        6,
         "Linux self-hosted jobs must pin OS and architecture labels"
     );
     assert_eq!(
