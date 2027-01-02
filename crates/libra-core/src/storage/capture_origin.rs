@@ -375,8 +375,14 @@ impl FileDigest {
 }
 
 /// Original storage class and full value of one `main.sqlite_sequence` row.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SequenceValue {
+    /// No sqlite_sequence row.
+    Absent,
+    /// Raw IEEE-754 bits.
+    Real(u64),
+    /// Unmodified bytes.
+    Blob(Vec<u8>),
     /// Stored as an SQLite integer, full width.
     Integer(i64),
     /// Stored as text. Never usable as an allocation watermark.
@@ -389,6 +395,9 @@ impl SequenceValue {
     /// Stable storage-class label.
     pub fn storage_class(&self) -> &'static str {
         match self {
+            Self::Absent => "absent",
+            Self::Real(_) => "real",
+            Self::Blob(_) => "blob",
             Self::Integer(_) => "integer",
             Self::Text(_) => "text",
             Self::Null => "null",
@@ -399,12 +408,15 @@ impl SequenceValue {
     pub fn as_integer(&self) -> Option<i64> {
         match self {
             Self::Integer(value) => Some(*value),
-            Self::Text(_) | Self::Null => None,
+            _ => None,
         }
     }
 
     fn canonical_fields(&self) -> Vec<String> {
         match self {
+            Self::Real(bits) => vec!["real".into(), bits.to_string()],
+            Self::Blob(bytes) => vec!["blob".into(), hex::encode(bytes)],
+            Self::Absent => vec!["absent".into(), String::new()],
             Self::Integer(value) => vec!["integer".to_string(), value.to_string()],
             Self::Text(text) => vec!["text".to_string(), text.clone()],
             Self::Null => vec!["null".to_string(), String::new()],
@@ -4559,7 +4571,7 @@ fn check_detach_origin(
 
 /// Canonical inline catalog projection of one registered generation: the
 /// inline catalog tables, both tombstone kinds, and the consumption watermark.
-fn inline_catalog_projection(role: &RoleSnapshot) -> String {
+pub fn inline_catalog_projection(role: &RoleSnapshot) -> String {
     let inline_tables = inline_capture_catalog_tables();
     let mut tables: Vec<&TableSnapshot> = role
         .tables
@@ -7634,6 +7646,1715 @@ pub fn recheck_handover_receipt(
 }
 
 // ============================================================================
+// ============================================================================
+// SQR-105 connection admission
+//
+// Ordinary opens check local file identity but never contact the witness.
+// Isolated guards add generation, lane and sidecar checks.
+// ============================================================================
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Whether any isolated admission guard is installed in this process.
+static ADMISSION_GUARDS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// External witness calls made by the connection layer. Ordinary lanes never
+/// increment this.
+static CONNECTION_WITNESS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// How a caller is asking to borrow a database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenLane {
+    /// Ordinary repository or capture connection. No external witness.
+    Ordinary,
+    /// Controlled capture connection. Witness verification is required.
+    Controlled,
+    /// Configuration or another role that is not a capture subject.
+    Unrelated,
+}
+
+/// What the cache should do with a pooled connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheDecision {
+    /// The pooled connection still names the current file generation.
+    Proceed,
+    /// The file was replaced, or its identity cannot be shown. Do not lend it.
+    EvictStale,
+}
+
+/// Identity of one opened database file. Content hashes are not identity:
+/// a legitimate write keeps the same device and inode, and a replacement does
+/// not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenedIdentity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PoolIdentity {
+    dev: u64,
+    ino: u64,
+    pub(crate) generation: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AdmissionGuard {
+    canonical: String,
+    inode: Option<OpenedIdentity>,
+    peer: Option<(std::path::PathBuf, Option<OpenedIdentity>)>,
+    unsafe_at_install: bool,
+    generation: u64,
+    leases: std::sync::Arc<AtomicU64>,
+    commit: std::sync::Arc<tokio::sync::Mutex<()>>,
+    expected_role: Option<DatabaseRole>,
+}
+impl AdmissionGuard {
+    pub(crate) fn owns(&self, id: PoolIdentity) -> bool {
+        self.generation == id.generation
+    }
+    pub(crate) fn matches(&self, path: &std::path::Path, file: Option<&OpenedIdentity>) -> bool {
+        path == std::path::Path::new(&self.canonical)
+            || (self.inode.is_some() && file == self.inode.as_ref())
+    }
+    fn fence(&self, live: &PoolRegistry) {
+        for b in live.values().filter_map(std::sync::Weak::upgrade) {
+            if self.matches(&b.canonical, b.file.get()) {
+                b.close_pool();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GuardState {
+    pin: std::sync::Arc<AdmissionGuard>,
+    lane: OpenLane,
+    mixed_layout: bool,
+    hot_journal_blocked: bool,
+    track_identity: bool,
+    canonical: String,
+    published: Option<PoolIdentity>,
+    generation: u64,
+    revoked: bool,
+    admission_open: bool,
+    open_attempts: u64,
+    physical_connects: u64,
+    old_pool_lends: u64,
+    deliveries: u64,
+    bypass_accepts: u64,
+    blocked: u64,
+}
+
+fn admission_state() -> &'static std::sync::Mutex<BTreeMap<String, GuardState>> {
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<BTreeMap<String, GuardState>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn lock_admission() -> std::sync::MutexGuard<'static, BTreeMap<String, GuardState>> {
+    admission_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn activation_epoch() -> u64 {
+    ACTIVATION_EPOCH.load(Ordering::Acquire)
+}
+pub(crate) fn publication(
+    epoch: u64,
+    path: &std::path::Path,
+    token: Option<PoolIdentity>,
+) -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
+    let canonical = path.canonicalize()?;
+    let actual = read_opened_identity(path)?;
+    let guard = serial();
+    if epoch != activation_epoch() {
+        let map = lock_admission();
+        let active = map
+            .values()
+            .find(|g| g.lane != OpenLane::Unrelated && g.pin.matches(&canonical, Some(&actual)));
+        if match (active, token) {
+            (None, None) => true,
+            (Some(g), Some(t)) => {
+                !g.revoked
+                    && g.admission_open
+                    && g.published == Some(t)
+                    && identity_matches(&t, actual)
+            }
+            _ => false,
+        } {
+            return Ok(guard);
+        }
+
+        return Err(std::io::Error::other(
+            "admission changed during cache acquisition",
+        ));
+    }
+    Ok(guard)
+}
+fn physical_role(path: &std::path::Path) -> Option<DatabaseRole> {
+    match path.file_name()?.to_str()? {
+        "capture.db" | "legacy-capture.db" => Some(DatabaseRole::Capture),
+        "libra.db" => Some(DatabaseRole::Repository),
+        _ => None,
+    }
+}
+fn state_serial() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &GATE
+}
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    state_serial().lock().unwrap_or_else(|e| e.into_inner())
+}
+fn admission_key(path: &std::path::Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .into_owned()
+}
+fn canonical_key(path: &std::path::Path) -> std::io::Result<String> {
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| std::io::Error::other("missing parent"))?;
+            parent.canonicalize()?.join(
+                path.file_name()
+                    .ok_or_else(|| std::io::Error::other("missing file name"))?,
+            )
+        }
+        Err(e) => return Err(e),
+    };
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| std::io::Error::other("ambiguous database path"))
+}
+fn resolve_key(path: &std::path::Path) -> std::io::Result<String> {
+    let key = admission_key(path);
+    let canonical = canonical_key(path)?;
+    let inode = read_opened_identity(path).ok();
+    let map = lock_admission();
+    if let Some(g) = map.get(&key) {
+        if g.canonical != canonical {
+            return Err(std::io::Error::other("database canonical path changed"));
+        }
+        return Ok(key);
+    }
+    Ok(map
+        .iter()
+        .find(|(_, g)| g.canonical == canonical || (inode.is_some() && inode == g.pin.inode))
+        .map_or(key, |(k, _)| k.clone()))
+}
+
+fn refresh_guard_flag(map: &BTreeMap<String, GuardState>) {
+    ADMISSION_GUARDS_ACTIVE.store(!map.is_empty(), Ordering::Release);
+}
+
+fn admission_wake() -> &'static std::sync::Condvar {
+    use std::sync::{Condvar, OnceLock};
+    static WAKE: OnceLock<Condvar> = OnceLock::new();
+    WAKE.get_or_init(Condvar::new)
+}
+
+/// `true` when an isolated test has installed at least one guard.
+///
+/// This is the only check on the ordinary unguarded path.
+pub fn admission_guards_active() -> bool {
+    ADMISSION_GUARDS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// External witness calls performed by connection admission.
+pub fn connection_witness_calls() -> u64 {
+    CONNECTION_WITNESS_CALLS.load(Ordering::Acquire)
+}
+
+/// Forget every isolated guard. Tests call this from a drop guard.
+pub fn clear_admission_guards() {
+    let _gate = serial();
+    let mut map = lock_admission();
+    let live = live_pools().lock().unwrap_or_else(|e| e.into_inner());
+    for g in map.values() {
+        g.pin.fence(&live);
+    }
+    ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    map.clear();
+    refresh_guard_flag(&map);
+    drop(map);
+    admission_wake().notify_all();
+}
+
+fn observed_file(path: &std::path::Path) -> std::io::Result<Option<OpenedIdentity>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) => read_opened_identity(path).map(Some),
+    }
+}
+fn classify(path: &std::path::Path) -> std::io::Result<(Option<DatabaseRole>, bool)> {
+    use crate::internal::db::{migration, schema};
+    let named = physical_role(path);
+    if !path.try_exists()? || !sqlite_main_header(path)? {
+        return Ok((named, false));
+    }
+    let inv = super::capture_witness::inventory(path)?;
+    let tables = inv.tables;
+    let repo = ["reference", "object_index", "reflog"]
+        .iter()
+        .any(|n| tables.contains(*n));
+    let catalog =
+        tables.contains("agent_session") || tables.contains("capture_catalog_copy_receipt");
+    let mut capture = false;
+    let mut config = false;
+    let mut repository = false;
+    let migrations = migration::repository_migrations();
+    for (version, name) in inv.receipts {
+        match (version, name.as_str()) {
+            (schema::CAPTURE_SCHEMA_VERSION, schema::CAPTURE_SCHEMA_NAME) => capture = true,
+            (2026090601, "configuration_base") => config = true,
+            (v, n) if migrations.iter().any(|m| m.version == v && m.name == n) => repository = true,
+            _ => {
+                return Err(std::io::Error::other(
+                    "unknown schema version or migration name",
+                ));
+            }
+        }
+    }
+    if tables.contains("configuration_schema_versions")
+        || config
+        || (tables.contains("config_kv") && !repo)
+        || (capture && (repo || repository || !catalog))
+        || (repository && !repo)
+        || (repo && tables.contains("capture_catalog_copy_receipt"))
+    {
+        return Err(std::io::Error::other(
+            "configuration or contradictory database receipts",
+        ));
+    }
+    let role = if repo {
+        Some(DatabaseRole::Repository)
+    } else if catalog {
+        Some(DatabaseRole::Capture)
+    } else {
+        None
+    };
+    if role.is_some() && named.is_some() && named != role {
+        return Err(std::io::Error::other(
+            "physical database role contradicts filename",
+        ));
+    }
+    Ok((
+        role.or(named),
+        inline_capture_catalog_tables()
+            .iter()
+            .any(|n| tables.contains(*n)),
+    ))
+}
+
+static INSTALLING: std::sync::Mutex<BTreeMap<String, Option<OpenedIdentity>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+pub(crate) struct Installing(String);
+impl Installing {
+    fn check(path: &str, file: Option<OpenedIdentity>, reserve: bool) -> std::io::Result<()> {
+        let mut pending = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains_key(path) || (file.is_some() && pending.values().any(|id| *id == file))
+        {
+            return Err(std::io::Error::other("guard installation in progress"));
+        }
+        if reserve {
+            pending.insert(path.to_owned(), file);
+        }
+        Ok(())
+    }
+}
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+#[cfg(test)]
+static INVENTORY_WAIT: sqr105::Probe = std::sync::Mutex::new(None);
+/// Install an isolated guard for `path`.
+///
+/// `mixed_layout` refuses a capture open before any connection.
+/// `hot_journal_blocked` refuses while a real SQLite hot journal or WAL exists.
+/// `track_identity` records the opened file's device and inode so a same-path
+/// replacement cannot lend the previous pool.
+pub fn install_admission_guard(
+    path: &std::path::Path,
+    lane: OpenLane,
+    mixed_layout: bool,
+    hot_journal_blocked: bool,
+    track_identity: bool,
+) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = resolve_key(path)?;
+    let canonical = canonical_key(path)?;
+    let inode = observed_file(path)?;
+    let name = std::path::Path::new(&canonical);
+    let named = physical_role(name);
+    if lane == OpenLane::Unrelated && named.is_some() {
+        return Err(std::io::Error::other(
+            "repository and capture require a guarded database lane",
+        ));
+    }
+    let _gate = serial();
+    let initial = lock_admission()
+        .get(&key)
+        .map(|g| (g.generation, g.revoked, g.admission_open));
+    Installing::check(&canonical, inode, true)?;
+    let _reservation = Installing(canonical.clone());
+    let matching = || {
+        live_pools()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|b| b.canonical == name || (inode.is_some() && b.file.get() == inode.as_ref()))
+            .collect::<Vec<_>>()
+    };
+    let check_openings = |borrowers: &[SharedBorrower], publishing: bool| {
+        for b in borrowers {
+            let busy = b.vfs_in_flight.load(Ordering::Acquire) > 0
+                || b.opening.load(Ordering::Acquire)
+                || b.reconnecting.load(Ordering::Acquire) > 0;
+            #[cfg(test)]
+            if publishing {
+                probe_publication(&b.path);
+            }
+            let _ = publishing;
+            if busy
+                || b.pool
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|p| {
+                        p.size() as usize > p.num_idle()
+                            && !b.idle_checkout_active.load(Ordering::Acquire)
+                    })
+            {
+                return Err(std::io::Error::other(
+                    "physical open in progress; retry admission",
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_openings(&matching(), false)?;
+    drop(_gate);
+    let is_capture = named == Some(DatabaseRole::Capture);
+    let peer = if lane == OpenLane::Ordinary {
+        let other = if is_capture {
+            name.parent()
+                .filter(|p| p.ends_with("private"))
+                .and_then(|p| p.parent())
+                .map(|p| p.join("libra.db"))
+        } else {
+            name.parent().map(|p| p.join("private/capture.db"))
+        };
+        other
+            .map(|p| observed_file(&p).map(|id| (p, id)))
+            .transpose()?
+    } else {
+        None
+    };
+    let unsafe_pair = || {
+        hot_journal_blocked
+            && (sidecar_present(path)
+                || sidecar_present(name)
+                || peer.as_ref().is_some_and(|(p, _)| sidecar_present(p)))
+    };
+    let unsafe_at_install = unsafe_pair();
+    let mut expected_role = named;
+    if lane == OpenLane::Ordinary && !unsafe_at_install {
+        #[cfg(test)]
+        {
+            sqr105::pause(&INVENTORY_WAIT, path);
+        }
+        let (role, inline) = classify(name)?;
+        expected_role = role;
+        let observed = if let Some((p, Some(_))) = &peer {
+            let (_, other_inline) = classify(p)?;
+            if is_capture {
+                inode.is_some() && other_inline
+            } else {
+                inline
+            }
+        } else {
+            false
+        };
+        if mixed_layout != observed && inode.is_some() && sqlite_main_header(path)? {
+            return Err(std::io::Error::other(
+                "layout classification disagrees with SQLite inventory",
+            ));
+        }
+    }
+    let current_key = resolve_key(path)?;
+    let current_canonical = canonical_key(path)?;
+    let unsafe_now = unsafe_pair();
+    let peer_changed = peer
+        .as_ref()
+        .is_some_and(|(p, id)| observed_file(p).ok() != Some(*id));
+    let current_file = observed_file(path)?;
+    let _gate = serial();
+    if current_key != key
+        || lock_admission().iter().any(|(k, g)| {
+            (k != &key || g.canonical != canonical)
+                && (g.canonical == canonical || (inode.is_some() && inode == g.pin.inode))
+        })
+        || current_canonical != canonical
+        || unsafe_now != unsafe_at_install
+        || lock_admission()
+            .get(&key)
+            .map(|g| (g.generation, g.revoked, g.admission_open))
+            != initial
+        || peer_changed
+    {
+        return Err(std::io::Error::other(
+            "guard or peer changed during installation",
+        ));
+    }
+    if current_file != inode {
+        return Err(std::io::Error::other(
+            "file changed during guard installation",
+        ));
+    }
+    let mut map = lock_admission();
+    if map.get(&key).is_some_and(|g| {
+        g.pin.leases.load(Ordering::Acquire) != 0 || std::sync::Arc::strong_count(&g.pin) > 1
+    }) {
+        return Err(std::io::Error::other(
+            "drain borrowers before replacing guard",
+        ));
+    }
+    let borrowers = matching();
+    let mut fence_guard = FenceRollback::default();
+    for b in borrowers.iter().filter(|b| b.generation() == 0) {
+        if let Some(pool) = b.pool.get().and_then(std::sync::Weak::upgrade)
+            && !b.fencing.swap(true, Ordering::AcqRel)
+        {
+            disable_reconnect(&pool);
+            fence_guard.0.push((b.clone(), pool));
+        }
+    }
+    check_openings(&borrowers, true)?;
+    let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pin = std::sync::Arc::new(AdmissionGuard {
+        canonical: canonical.clone(),
+        inode,
+        peer,
+        unsafe_at_install,
+        generation,
+        leases: Default::default(),
+        expected_role,
+        commit: Default::default(),
+    });
+    pin.fence(&live_pools().lock().unwrap_or_else(|e| e.into_inner()));
+    ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    map.insert(
+        key,
+        GuardState {
+            pin,
+            lane,
+            mixed_layout,
+            hot_journal_blocked,
+            track_identity,
+            published: None,
+            canonical,
+            generation,
+            revoked: false,
+            admission_open: true,
+            open_attempts: 0,
+            physical_connects: 0,
+            old_pool_lends: 0,
+            deliveries: 0,
+            bypass_accepts: 0,
+            blocked: 0,
+        },
+    );
+    fence_guard.commit();
+    refresh_guard_flag(&map);
+    Ok(())
+}
+#[derive(Default)]
+struct FenceRollback(Vec<(SharedBorrower, std::sync::Arc<sea_orm::sqlx::SqlitePool>)>);
+impl FenceRollback {
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+impl Drop for FenceRollback {
+    fn drop(&mut self) {
+        for (b, p) in &self.0 {
+            if let Some(options) = b.original.get() {
+                p.set_connect_options((**options).clone());
+            }
+            b.fencing.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Lane installed for `path`, when a guard exists.
+pub fn guard_lane(path: &std::path::Path) -> Option<OpenLane> {
+    if !admission_guards_active() {
+        return None;
+    }
+    let key = admission_key(path);
+    let map = lock_admission();
+    map.get(&key).map(|guard| guard.lane)
+}
+
+pub(crate) fn read_opened_identity(path: &std::path::Path) -> std::io::Result<OpenedIdentity> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| std::io::Error::other("identity unreadable; connection not lent"))?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database identity is not a regular file; the connection was not lent",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(OpenedIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        file_opened_identity(&std::fs::File::open(path)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "database identity is unavailable on this platform; the connection was not lent",
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_opened_identity(_: &std::fs::File) -> std::io::Result<OpenedIdentity> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+#[cfg(windows)]
+pub(crate) fn file_opened_identity(file: &std::fs::File) -> std::io::Result<OpenedIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    // BY_HANDLE_FILE_INFORMATION contains three FILETIME pairs of DWORDs.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        high: u32,
+        low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
+    }
+    let mut info = Info::default();
+    // SAFETY: the borrowed File owns the handle throughout and Info matches the Win32 ABI.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(OpenedIdentity {
+        dev: info.volume.into(),
+        ino: (u64::from(info.high) << 32) | u64::from(info.low),
+    })
+}
+#[cfg(unix)]
+pub(crate) fn file_opened_identity(file: &std::fs::File) -> std::io::Result<OpenedIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(OpenedIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+fn sqlite_main_header(path: &std::path::Path) -> std::io::Result<bool> {
+    Ok(super::capture_witness::prefix::<16>(path)? == *b"SQLite format 3\0")
+}
+
+fn sidecar_is_real_hot_journal(path: &std::path::Path) -> bool {
+    #[cfg(test)]
+    sqr105::delay_sidecar(path);
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let journal = path.with_file_name(format!("{name}-journal"));
+    let wal = path.with_file_name(format!("{name}-wal"));
+    let journal_hot = std::fs::metadata(&journal)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && meta.len() >= 512);
+    let wal_hot = match super::capture_witness::prefix::<4>(&wal) {
+        Ok(magic) => matches!(magic, [0x37, 0x7f, 0x06, 0x82 | 0x83]),
+        Err(_) => std::fs::symlink_metadata(&wal).is_ok(),
+    };
+    (journal_hot || wal_hot) && sqlite_main_header(path).unwrap_or(true)
+}
+
+#[derive(Clone, Copy)]
+enum CheckPhase {
+    PreOpen,
+    WriterCommit,
+}
+fn refuse_before_connect(
+    guard: &GuardState,
+    path: &std::path::Path,
+    phase: CheckPhase,
+) -> Option<std::io::Error> {
+    if !guard.admission_open || guard.revoked {
+        return Some(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "admission is closed for this database",
+        ));
+    }
+    if guard.lane == OpenLane::Unrelated {
+        return None;
+    }
+    if guard.pin.unsafe_at_install
+        || guard.pin.peer.as_ref().is_some_and(|(p, id)| {
+            observed_file(p).ok() != Some(*id) || (guard.hot_journal_blocked && sidecar_present(p))
+        })
+    {
+        return Some(std::io::Error::other(
+            "unsafe journal or changed layout peer; reinstall guard",
+        ));
+    }
+    if guard.mixed_layout {
+        return Some(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "capture request was refused before connecting to the original: the layout is mixed",
+        ));
+    }
+    let registered = std::path::Path::new(&guard.canonical);
+    if guard.hot_journal_blocked
+        && sidecar_present(registered)
+        && path.canonicalize().as_deref().ok() != Some(registered)
+    {
+        return Some(std::io::Error::other(
+            "unsafe SQLite sidecar at registered database path",
+        ));
+    }
+    if guard.hot_journal_blocked
+        && matches!(phase, CheckPhase::WriterCommit)
+        && guard.lane == OpenLane::Ordinary
+    {
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        if ["-wal","-shm"].iter().any(|suffix| {
+            let mut side=path.as_os_str().to_owned();
+            side.push(suffix);
+            !matches!(std::fs::symlink_metadata(side),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        }) || !matches!(std::fs::symlink_metadata(journal),Ok(m) if m.is_file()) && sidecar_present(path) {
+            return Some(std::io::Error::other("unexpected SQLite sidecar during commit"))
+        }
+        return None;
+    }
+    if guard.hot_journal_blocked && sidecar_is_real_hot_journal(path) {
+        return Some(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "capture request was refused before connecting: a hot journal or WAL is not safe to judge",
+        ));
+    }
+    if guard.hot_journal_blocked && sidecar_present(path) {
+        return Some(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capture request was refused before connecting: the sidecar is not a sqlite hot journal",
+        ));
+    }
+    None
+}
+
+fn sidecar_present(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    [
+        format!("{name}-journal"),
+        format!("{name}-wal"),
+        format!("{name}-shm"),
+    ]
+    .into_iter()
+    .any(|sidecar| !matches!(std::fs::symlink_metadata(path.with_file_name(sidecar)),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+}
+
+fn identity_matches(published: &PoolIdentity, identity: OpenedIdentity) -> bool {
+    published.dev == identity.dev && published.ino == identity.ino
+}
+
+/// Refuse a mixed layout or a blocked hot journal before a physical connect.
+///
+/// Unguarded paths return on the atomic load. The default lane is ordinary.
+pub fn before_physical_connect(path: &std::path::Path) -> std::io::Result<()> {
+    if !admission_guards_active() {
+        return Ok(());
+    }
+    open_with_lane(path, OpenLane::Ordinary)
+}
+
+pub fn open_with_lane(path: &std::path::Path, lane: OpenLane) -> std::io::Result<()> {
+    admit(path, lane, None, None).map(|_| ())
+}
+fn admit(
+    path: &std::path::Path,
+    lane: OpenLane,
+    auth: Option<&super::capture_witness::WitnessAuthorization>,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<Option<String>> {
+    if lane == OpenLane::Controlled {
+        auth.ok_or_else(|| std::io::Error::other("no witness authorization"))?
+            .validate_with_deadline(path, deadline)?;
+        CONNECTION_WITNESS_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    super::capture_witness::with_observation_deadline(deadline, || {
+        admit_local(path, lane, CheckPhase::PreOpen)
+    })
+}
+fn admit_local(
+    path: &std::path::Path,
+    lane: OpenLane,
+    phase: CheckPhase,
+) -> std::io::Result<Option<String>> {
+    if !admission_guards_active() && lane != OpenLane::Controlled {
+        return Ok(None);
+    }
+    let key = resolve_key(path)?;
+    let guard = lock_admission().get(&key).cloned();
+    let Some(guard) = guard else {
+        if lane == OpenLane::Controlled {
+            return Err(std::io::Error::other("missing controlled guard"));
+        }
+        return Ok(None);
+    };
+    if guard.lane == OpenLane::Unrelated && lane == OpenLane::Unrelated {
+        return Ok(None);
+    }
+    if guard.lane != lane {
+        if let Some(g) = lock_admission().get_mut(&key) {
+            g.blocked += 1;
+        }
+        return Err(std::io::Error::other(
+            "ordinary and controlled lanes cannot be interchanged",
+        ));
+    }
+    if let Some(error) = refuse_before_connect(&guard, path, phase) {
+        return Err(error);
+    }
+    Ok(Some(key))
+}
+pub(crate) fn identity(
+    path: &std::path::Path,
+    lane: OpenLane,
+    auth: Option<&super::capture_witness::WitnessAuthorization>,
+) -> std::io::Result<Option<PoolIdentity>> {
+    identity_with_deadline(path, lane, auth, None)
+}
+fn identity_with_deadline(
+    path: &std::path::Path,
+    lane: OpenLane,
+    auth: Option<&super::capture_witness::WitnessAuthorization>,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<Option<PoolIdentity>> {
+    let Some(key) = admit(path, lane, auth, deadline)? else {
+        return Ok(None);
+    };
+    let opened = read_opened_identity(path)?;
+    let _gate = serial();
+    let mut map = lock_admission();
+    let g = map
+        .get_mut(&key)
+        .ok_or_else(|| std::io::Error::other("guard disappeared"))?;
+    if g.revoked || !g.admission_open || g.lane != lane {
+        return Err(std::io::Error::other("generation unavailable"));
+    }
+    let token = PoolIdentity {
+        dev: opened.dev,
+        ino: opened.ino,
+        generation: g.generation,
+    };
+    if g.published.is_some_and(|old| old != token)
+        || (g.published.is_none() && g.pin.inode != Some(opened))
+    {
+        g.blocked += 1;
+        g.revoked = true;
+        g.pin
+            .fence(&live_pools().lock().unwrap_or_else(|e| e.into_inner()));
+        ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+        return Err(std::io::Error::other("database file replaced"));
+    }
+    g.published = Some(token);
+    Ok(Some(token))
+}
+#[doc(hidden)]
+pub struct CreatedPinRollback {
+    key: String,
+    generation: u64,
+    expected_identity: OpenedIdentity,
+    prev_role: Option<DatabaseRole>,
+    armed: bool,
+}
+impl CreatedPinRollback {
+    #[cfg(feature = "storage-sqlite")]
+    pub(crate) fn revoke_on_failed_cleanup(mut self) {
+        self.armed = false;
+        let _gate = serial();
+        if let Some(g) = lock_admission().get_mut(&self.key)
+            && g.generation == self.generation
+        {
+            g.revoked = true;
+            g.pin
+                .fence(&live_pools().lock().unwrap_or_else(|e| e.into_inner()));
+            ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    pub fn commit(mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for CreatedPinRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _gate = serial();
+        let mut map = lock_admission();
+        if let Some(g) = map.get_mut(&self.key)
+            && g.generation == self.generation
+            && g.pin.inode == Some(self.expected_identity)
+        {
+            // A cancelled establishment may still hold the old snapshot.
+            let pin = std::sync::Arc::make_mut(&mut g.pin);
+            pin.inode = None;
+            pin.expected_role = self.prev_role;
+            if g.published.is_some_and(|p| {
+                p.generation == self.generation
+                    && p.dev == self.expected_identity.dev
+                    && p.ino == self.expected_identity.ino
+            }) {
+                g.published = None;
+            }
+        }
+    }
+}
+/// Only an exclusive create with a live file descriptor can initialize an absent pin.
+#[doc(hidden)]
+pub fn confirm_created(
+    path: &std::path::Path,
+    file: &std::fs::File,
+    role: DatabaseRole,
+) -> std::io::Result<Option<CreatedPinRollback>> {
+    if !admission_guards_active() {
+        return Ok(None);
+    }
+    let key = resolve_key(path)?;
+    let actual = read_opened_identity(path)?;
+    #[cfg(any(unix, windows))]
+    if actual != file_opened_identity(file)? {
+        return Err(std::io::Error::other("new database file was replaced"));
+    }
+    let _gate = serial();
+    let mut map = lock_admission();
+    let Some(g) = map.get_mut(&key) else {
+        return Ok(None);
+    };
+    if g.revoked
+        || !g.admission_open
+        || g.pin.inode.is_some()
+        || g.pin.expected_role.is_some_and(|r| r != role)
+    {
+        return Err(std::io::Error::other(
+            "guard does not authorize database creation",
+        ));
+    }
+    let pin = std::sync::Arc::get_mut(&mut g.pin)
+        .ok_or_else(|| std::io::Error::other("database guard is in use"))?;
+    let prev_role = pin.expected_role;
+    pin.inode = Some(actual);
+    pin.expected_role = Some(role);
+    Ok(Some(CreatedPinRollback {
+        key,
+        generation: g.generation,
+        expected_identity: actual,
+        prev_role,
+        armed: true,
+    }))
+}
+pub fn remember_pool_identity(path: &std::path::Path) -> std::io::Result<()> {
+    identity(path, OpenLane::Ordinary, None).map(|_| ())
+}
+pub fn cached_pool_must_not_be_lent(path: &std::path::Path) -> std::io::Result<bool> {
+    let key = resolve_key(path)?;
+    let opened = read_opened_identity(path)?;
+    let _gate = serial();
+    let mut map = lock_admission();
+    let Some(g) = map.get_mut(&key) else {
+        return Ok(false);
+    };
+    if g.track_identity
+        && g.published
+            .is_none_or(|p| !identity_matches(&p, opened) || p.generation != g.generation)
+    {
+        g.revoked = true;
+        g.pin
+            .fence(&live_pools().lock().unwrap_or_else(|e| e.into_inner()));
+        ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(g.revoked || !g.admission_open)
+}
+pub fn cache_decision(path: &std::path::Path) -> std::io::Result<CacheDecision> {
+    Ok(if cached_pool_must_not_be_lent(path)? {
+        CacheDecision::EvictStale
+    } else {
+        CacheDecision::Proceed
+    })
+}
+pub fn revoke_connection_generation(path: &std::path::Path) {
+    let key = resolve_key(path).unwrap_or_else(|_| admission_key(path));
+    let _gate = serial();
+    if let Some(g) = lock_admission().get_mut(&key) {
+        g.revoked = true;
+        g.pin
+            .fence(&live_pools().lock().unwrap_or_else(|e| e.into_inner()));
+        ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+pub fn commit_blocked(path: &std::path::Path) -> bool {
+    lock_admission()
+        .get(&admission_key(path))
+        .is_some_and(|g| g.revoked || !g.admission_open)
+}
+type SharedBorrower = std::sync::Arc<Borrower>;
+type PoolRegistry = BTreeMap<u64, std::sync::Weak<Borrower>>;
+fn live_pools() -> &'static std::sync::Mutex<PoolRegistry> {
+    static LIVE: std::sync::Mutex<PoolRegistry> = std::sync::Mutex::new(BTreeMap::new());
+    &LIVE
+}
+pub(crate) fn borrower(id: u64) -> std::io::Result<SharedBorrower> {
+    live_pools()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or_else(|| std::io::Error::other("database borrower has expired"))
+}
+pub(crate) fn disable_reconnect(pool: &sea_orm::sqlx::SqlitePool) {
+    // SQLx reloads options inside its retry loop. An invalid filename fails before sqlite3_open.
+    pool.set_connect_options(
+        sea_orm::sqlx::sqlite::SqliteConnectOptions::new().filename("blocked\0"),
+    );
+}
+pub(crate) fn close_epoch(id: &str, epoch: &str) {
+    for b in live_pools()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(std::sync::Weak::upgrade)
+    {
+        if b.auth
+            .as_ref()
+            .and_then(|a| a.lifetime())
+            .is_some_and(|(i, e, _, _)| i == id && e == epoch)
+        {
+            b.close_pool()
+        }
+    }
+}
+pub(crate) struct Opening(SharedBorrower);
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.opening.store(false, Ordering::Release)
+    }
+}
+#[cfg(test)]
+thread_local! {static DELIVERY_SWAP:std::cell::RefCell<Option<std::path::PathBuf>>=const{std::cell::RefCell::new(None)};}
+pub(crate) struct Borrower {
+    fencing: std::sync::atomic::AtomicBool,
+    original: std::sync::OnceLock<std::sync::Arc<sea_orm::sqlx::sqlite::SqliteConnectOptions>>,
+    pub(crate) rejected: tokio::sync::Notify,
+    pub(crate) vfs_in_flight: std::sync::atomic::AtomicUsize,
+    pub(crate) reconnecting: std::sync::atomic::AtomicUsize,
+    pub(crate) idle_checkout_active: std::sync::atomic::AtomicBool,
+    pub(crate) opening: std::sync::atomic::AtomicBool,
+    pub(crate) delivery_armed: std::sync::atomic::AtomicBool,
+    pub(crate) checked_api: std::sync::atomic::AtomicBool,
+    pool: std::sync::OnceLock<std::sync::Weak<sea_orm::sqlx::SqlitePool>>,
+    pub(crate) expected_role: DatabaseRole,
+    pub(crate) read_only: bool,
+    pub(crate) id: u64,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) canonical: std::path::PathBuf,
+    file: std::sync::OnceLock<OpenedIdentity>,
+    token: Option<PoolIdentity>,
+    pub(crate) lane: OpenLane,
+    pub(crate) auth: Option<super::capture_witness::WitnessAuthorization>,
+    _lease: ConnectionLease,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigSnapshotMode {
+    #[cfg(unix)]
+    RepairPrecreatedEmpty {
+        expected_identity: OpenedIdentity,
+    },
+    MigrationPrecreatedEmpty {
+        expected_identity: OpenedIdentity,
+    },
+}
+pub(crate) struct SnapshotDestination {
+    key: String,
+    file: Option<OpenedIdentity>,
+    len: Option<u64>,
+}
+impl SnapshotDestination {
+    pub(crate) fn observe(path: &std::path::Path) -> std::io::Result<Self> {
+        let key = canonical_key(path)?;
+        let file = observed_file(path)?;
+        let len = file
+            .map(|_| std::fs::symlink_metadata(path).map(|m| m.len()))
+            .transpose()?;
+        Ok(Self { key, file, len })
+    }
+    fn matches(&self, mode: ConfigSnapshotMode) -> bool {
+        self.file == Some(mode.identity()) && self.len == Some(0)
+    }
+}
+impl ConfigSnapshotMode {
+    fn identity(self) -> OpenedIdentity {
+        match self {
+            #[cfg(unix)]
+            Self::RepairPrecreatedEmpty { expected_identity } => expected_identity,
+            Self::MigrationPrecreatedEmpty { expected_identity } => expected_identity,
+        }
+    }
+}
+type SnapshotKey = (u64, String);
+static SNAPSHOTS: std::sync::Mutex<BTreeMap<SnapshotKey, ConfigSnapshotMode>> =
+    std::sync::Mutex::new(BTreeMap::new());
+pub(crate) struct ConfigSnapshotGuard {
+    key: SnapshotKey,
+    _reservation: Installing,
+}
+impl Drop for ConfigSnapshotGuard {
+    fn drop(&mut self) {
+        SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+#[cfg(unix)]
+#[doc(hidden)]
+pub async fn authorize_repair_backup(
+    conn: &sea_orm::DatabaseConnection,
+    path: &std::path::Path,
+    file: &std::fs::File,
+) -> std::io::Result<impl Drop + Send + use<>> {
+    authorize_config_snapshot(
+        conn,
+        path,
+        ConfigSnapshotMode::RepairPrecreatedEmpty {
+            expected_identity: file_opened_identity(file)?,
+        },
+    )
+    .await
+}
+pub(crate) async fn authorize_config_snapshot(
+    conn: &sea_orm::DatabaseConnection,
+    path: &std::path::Path,
+    mode: ConfigSnapshotMode,
+) -> std::io::Result<ConfigSnapshotGuard> {
+    let denied = || std::io::Error::other("unexpected SQLite configuration snapshot target");
+    let b = crate::internal::db::bound_borrower(conn)
+        .await?
+        .ok_or_else(denied)?;
+    b.verify_identity()?;
+    let dest = SnapshotDestination::observe(path)?;
+    if b.lane != OpenLane::Unrelated
+        || b.expected_role != DatabaseRole::GlobalConfig
+        || b.read_only != matches!(mode, ConfigSnapshotMode::MigrationPrecreatedEmpty { .. })
+        || !dest.matches(mode)
+    {
+        return Err(denied());
+    }
+    let _gate = serial();
+    if !b.worker_allowed()
+        || lock_admission().values().any(|g| {
+            g.pin
+                .matches(std::path::Path::new(&dest.key), dest.file.as_ref())
+        })
+    {
+        return Err(denied());
+    }
+    Installing::check(&dest.key, Some(mode.identity()), true)?;
+    let guard = ConfigSnapshotGuard {
+        key: (b.id, dest.key.clone()),
+        _reservation: Installing(dest.key),
+    };
+    SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(guard.key.clone(), mode);
+    Ok(guard)
+}
+impl Borrower {
+    pub(crate) fn consume_config_snapshot(&self, dest: SnapshotDestination) -> bool {
+        let mut map = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.id, dest.key.clone());
+        if map.get(&key).is_some_and(|mode| dest.matches(*mode)) {
+            map.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn matches_target(&self, path: &std::path::Path) -> bool {
+        path.canonicalize().is_ok_and(|actual| {
+            actual == self.canonical
+                && read_opened_identity(&actual).is_ok_and(|id| self.file.get() == Some(&id))
+        })
+    }
+    pub(crate) fn worker_allowed(&self) -> bool {
+        if self.fencing.load(Ordering::Acquire)
+            || Installing::check(
+                &self.canonical.to_string_lossy(),
+                self.file.get().copied(),
+                false,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let map = lock_admission();
+        match map
+            .values()
+            .find(|g| g.pin.matches(&self.canonical, self.file.get()))
+        {
+            None => self.token.is_none(),
+            Some(g) if g.lane == OpenLane::Unrelated && self.lane == OpenLane::Unrelated => {
+                self.token.is_none()
+            }
+            Some(g) => {
+                g.generation == self.generation()
+                    && !g.revoked
+                    && g.admission_open
+                    && g.lane == self.lane
+                    && g.published == self.token
+                    && g.pin.inode.as_ref() == self.file.get()
+            }
+        }
+    }
+    pub(crate) fn new(
+        path: &std::path::Path,
+        expected_role: DatabaseRole,
+        read_only: bool,
+        lane: OpenLane,
+        auth: Option<super::capture_witness::WitnessAuthorization>,
+    ) -> std::io::Result<SharedBorrower> {
+        Self::new_with_deadline(path, expected_role, read_only, lane, auth, None)
+    }
+    pub(crate) fn new_with_deadline(
+        path: &std::path::Path,
+        expected_role: DatabaseRole,
+        read_only: bool,
+        lane: OpenLane,
+        auth: Option<super::capture_witness::WitnessAuthorization>,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<SharedBorrower> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let path = std::path::absolute(path)?;
+        if (lane == OpenLane::Controlled) != auth.is_some()
+            || auth
+                .as_ref()
+                .is_some_and(|a| !a.permits(expected_role, read_only))
+        {
+            return Err(std::io::Error::other(
+                "database role or access mode is outside the authorization",
+            ));
+        }
+        let token = identity_with_deadline(&path, lane, auth.as_ref(), deadline)?;
+        let canonical = std::fs::canonicalize(&path)?;
+        if [path.as_path(), canonical.as_path()]
+            .iter()
+            .any(|p| physical_role(p).is_some_and(|role| role != expected_role))
+        {
+            return Err(std::io::Error::other(
+                "database path conflicts with its requested role",
+            ));
+        }
+        let file = std::sync::OnceLock::new();
+        // Exclusive creators already own a descriptor before requesting a ticket.
+        let _ = file.set(read_opened_identity(&canonical)?);
+        let b = std::sync::Arc::new(Self {
+            expected_role,
+            read_only,
+            fencing: Default::default(),
+            original: Default::default(),
+            rejected: Default::default(),
+            vfs_in_flight: Default::default(),
+            reconnecting: Default::default(),
+            idle_checkout_active: Default::default(),
+            opening: Default::default(),
+            delivery_armed: Default::default(),
+            checked_api: Default::default(),
+            pool: Default::default(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            canonical,
+            file,
+            token,
+            lane,
+            auth,
+            _lease: ConnectionLease::enter(&path)?,
+            path,
+        });
+        let mut live = live_pools().lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|_, b| b.strong_count() != 0);
+        live.insert(b.id, std::sync::Arc::downgrade(&b));
+        drop(live);
+        b.check_with_deadline(false, deadline)?;
+        Ok(b)
+    }
+    pub(crate) fn commit_gate(&self) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+        self._lease.pin.as_ref().map(|p| p.commit.clone())
+    }
+    pub(crate) fn attach(
+        &self,
+        pool: &std::sync::Arc<sea_orm::sqlx::SqlitePool>,
+    ) -> std::io::Result<()> {
+        let _ = self.original.set(pool.connect_options());
+        self.pool
+            .set(std::sync::Arc::downgrade(pool))
+            .map_err(|_| std::io::Error::other("duplicate pool owner"))?;
+        self.check_local(false, CheckPhase::PreOpen)
+    }
+    pub(crate) fn close_pool(&self) {
+        self.idle_checkout_active.store(false, Ordering::Release);
+        self.rejected.notify_one();
+        if let Some(pool) = self.pool.get().and_then(std::sync::Weak::upgrade) {
+            disable_reconnect(&pool);
+            drop(pool.close());
+        }
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        self.token.map_or(0, |t| t.generation)
+    }
+    pub(crate) fn recorded_identity(&self) -> std::io::Result<OpenedIdentity> {
+        self.file.get().copied().ok_or_else(|| {
+            std::io::Error::other("missing physical identity; obtain a fresh connection")
+        })
+    }
+    pub(crate) fn verify_identity(&self) -> std::io::Result<()> {
+        if read_opened_identity(&self.path)? != self.recorded_identity()? {
+            return Err(std::io::Error::other(
+                "database replaced; obtain a fresh connection",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn verify_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if std::fs::canonicalize(path)? != std::fs::canonicalize(&self.path)? {
+            return Err(std::io::Error::other("borrower path mismatch"));
+        }
+        Ok(())
+    }
+    pub(crate) fn watch(self: &std::sync::Arc<Self>) -> std::io::Result<()> {
+        let Some((id, epoch, until, file)) = self.auth.as_ref().and_then(|a| a.lifetime()) else {
+            return Ok(());
+        };
+        let weak = std::sync::Arc::downgrade(self);
+        let end = super::capture_witness::expiry_deadline(until)?;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {_=tokio::time::sleep_until(end)=>break,_=tokio::time::sleep(std::time::Duration::from_millis(20))=>{}}
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                if !file.exists() {
+                    break;
+                }
+            }
+            close_epoch(&id, &epoch);
+        });
+        Ok(())
+    }
+    pub(crate) fn opening_with_deadline(
+        self: &SharedBorrower,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<Opening> {
+        let opening = {
+            let _gate = serial();
+            if !self.worker_allowed() {
+                return Err(std::io::Error::other("database opening fenced"));
+            }
+            self.opening.store(true, Ordering::Release);
+            Opening(self.clone())
+        };
+        self.check_with_deadline(false, deadline)?;
+        let _gate = serial();
+        if !self.worker_allowed() {
+            return Err(std::io::Error::other(
+                "database admission changed during opening",
+            ));
+        }
+        if let Some(t) = self.token
+            && let Some(g) = lock_admission()
+                .values_mut()
+                .find(|g| g.generation == t.generation)
+        {
+            g.open_attempts += 1;
+        }
+        Ok(opening)
+    }
+    pub(crate) fn physical(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if admission_guards_active() {
+            let key = resolve_key(path)?;
+            if let Some(g) = lock_admission().get_mut(&key) {
+                g.physical_connects += 1;
+            }
+        }
+        let actual = std::fs::canonicalize(path)?;
+        if actual != std::fs::canonicalize(&self.path)?
+            || (self.canonical != self.path && actual != self.canonical)
+        {
+            return Err(std::io::Error::other("physical SQLite path changed"));
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let id = read_opened_identity(&actual)?;
+            if self.recorded_identity()? != id {
+                return Err(std::io::Error::other("physical SQLite identity changed"));
+            }
+        }
+        self.check_local(false, CheckPhase::PreOpen)
+    }
+    pub(crate) fn authorize(&self, deadline: Option<std::time::Instant>) -> std::io::Result<()> {
+        if let Some(auth) = &self.auth {
+            auth.validate_with_deadline(&self.path, deadline)?;
+            CONNECTION_WITNESS_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_commit(&self) -> std::io::Result<()> {
+        self.authorize(None)?;
+        self.check_local(
+            false,
+            if self.read_only {
+                CheckPhase::PreOpen
+            } else {
+                CheckPhase::WriterCommit
+            },
+        )
+    }
+    pub(crate) fn check(&self, delivery: bool) -> std::io::Result<()> {
+        self.check_with_deadline(delivery, None)
+    }
+    pub(crate) fn check_with_deadline(
+        &self,
+        delivery: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<()> {
+        self.authorize(deadline)?;
+        self.finish_check(delivery, deadline)
+    }
+    pub(crate) fn finish_check(
+        &self,
+        delivery: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<()> {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        super::capture_witness::with_observation_deadline(deadline, || {
+            self.check_local(delivery, CheckPhase::PreOpen)
+        })
+    }
+    fn check_local(&self, delivery: bool, phase: CheckPhase) -> std::io::Result<()> {
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| !a.permits(self.expected_role, self.read_only))
+            || self
+                ._lease
+                .pin
+                .as_ref()
+                .and_then(|p| p.expected_role)
+                .is_some_and(|r| r != self.expected_role)
+        {
+            return Err(std::io::Error::other(
+                "incompatible physical role or access mode",
+            ));
+        }
+        if self.token.is_none() {
+            self.verify_identity()?;
+        }
+        if self.token.is_none() && !admission_guards_active() {
+            return Ok(());
+        }
+        let key = admit_local(&self.path, self.lane, phase)?;
+        let Some(key) = key else {
+            // A retained descriptor can still name a guarded inode after its
+            // original hard-link spelling has disappeared or been replaced.
+            if self.token.is_some()
+                || lock_admission().values().any(|g| {
+                    g.lane != OpenLane::Unrelated
+                        && (self.canonical == std::path::Path::new(&g.canonical)
+                            || (g.pin.inode.is_some() && g.pin.inode.as_ref() == self.file.get()))
+                })
+            {
+                return Err(std::io::Error::other(
+                    "guard removed or database alias changed",
+                ));
+            }
+            return Ok(());
+        };
+        if let Some(auth) = &self.auth {
+            auth.check_live_local()?;
+        }
+        let actual = read_opened_identity(&self.path)?;
+        let mut map = lock_admission();
+        let g = map
+            .get_mut(&key)
+            .ok_or_else(|| std::io::Error::other("guard removed"))?;
+        if g.revoked
+            || !g.admission_open
+            || g.lane != self.lane
+            || self.token.is_none_or(|t| {
+                t.generation != g.generation
+                    || Some(t) != g.published
+                    || !identity_matches(&t, actual)
+            })
+        {
+            g.blocked += 1;
+            self.close_pool();
+            return Err(std::io::Error::other("stale database borrower"));
+        }
+        if delivery {
+            drop(map);
+            let observed = read_opened_identity(&self.path)?;
+            let mut map = lock_admission();
+            let g = map
+                .get_mut(&key)
+                .filter(|g| {
+                    g.generation == self.generation()
+                        && !g.revoked
+                        && g.admission_open
+                        && g.published == self.token
+                        && self.file.get() == Some(&observed)
+                })
+                .ok_or_else(|| std::io::Error::other("database changed before delivery"))?;
+            // Simulate a stale delivery after the final check to calibrate the
+            // observer independently of the checks it monitors.
+            #[cfg(test)]
+            if let Some(replacement) = DELIVERY_SWAP.take() {
+                g.lane = OpenLane::Controlled;
+                #[cfg(unix)]
+                std::fs::rename(replacement, &self.path)?;
+                #[cfg(windows)]
+                {
+                    self.audit_delivery(g, read_opened_identity(&replacement)?);
+                    return Ok(());
+                }
+            }
+            #[cfg(test)]
+            let observed = read_opened_identity(&self.path)?;
+            self.audit_delivery(g, observed)
+        }
+        Ok(())
+    }
+    fn audit_delivery(&self, g: &mut GuardState, actual: OpenedIdentity) {
+        g.deliveries += 1;
+        if self.file.get() != Some(&actual) || self.generation() != g.pin.generation {
+            g.old_pool_lends += 1
+        }
+        if g.lane != self.lane || (g.lane == OpenLane::Controlled && self.auth.is_none()) {
+            g.bypass_accepts += 1
+        }
+    }
+}
+pub fn blocked_attempts(path: &std::path::Path) -> u64 {
+    lock_admission()
+        .get(&admission_key(path))
+        .map_or(0, |g| g.blocked)
+}
+pub(crate) fn record_lend(
+    path: &std::path::Path,
+    token: PoolIdentity,
+    lane: OpenLane,
+) -> std::io::Result<()> {
+    let key = resolve_key(path)?;
+    let opened = read_opened_identity(path)?;
+    let _gate = serial();
+    let mut map = lock_admission();
+    let g = map
+        .get_mut(&key)
+        .ok_or_else(|| std::io::Error::other("guard removed"))?;
+    if g.revoked
+        || !g.admission_open
+        || !identity_matches(&token, opened)
+        || g.generation != token.generation
+    {
+        return Err(std::io::Error::other("invalid checkout"));
+    }
+    // Audit the pool identity independently at delivery.
+    if g.published != Some(token) {
+        g.blocked += 1;
+        return Err(std::io::Error::other("unpublished pool"));
+    }
+    if lane != g.lane {
+        g.blocked += 1;
+        return Err(std::io::Error::other("lane mismatch"));
+    }
+    Ok(())
+}
+
+pub fn physical_connects(path: &std::path::Path) -> u64 {
+    if !admission_guards_active() {
+        return 0;
+    }
+    let key = admission_key(path);
+    let map = lock_admission();
+    map.get(&key)
+        .map(|guard| guard.physical_connects)
+        .unwrap_or(0)
+}
+
+pub fn old_pool_lends(path: &std::path::Path) -> u64 {
+    if !admission_guards_active() {
+        return 0;
+    }
+    let key = admission_key(path);
+    let map = lock_admission();
+    map.get(&key).map(|guard| guard.old_pool_lends).unwrap_or(0)
+}
+
+pub fn bypass_accepts(path: &std::path::Path) -> u64 {
+    if !admission_guards_active() {
+        return 0;
+    }
+    let key = admission_key(path);
+    let map = lock_admission();
+    map.get(&key).map(|guard| guard.bypass_accepts).unwrap_or(0)
+}
+
+/// A borrowed connection lease. It stays live until dropped, unlike a cache
+/// lookup guard that ends when the lookup function returns.
+pub struct ConnectionLease {
+    pin: Option<std::sync::Arc<AdmissionGuard>>,
+}
+impl ConnectionLease {
+    pub fn enter(path: &std::path::Path) -> std::io::Result<Self> {
+        if !admission_guards_active() {
+            return Ok(Self { pin: None });
+        }
+        let key = resolve_key(path)?;
+        let map = lock_admission();
+        let Some(g) = map.get(&key) else {
+            return Ok(Self { pin: None });
+        };
+        if !g.admission_open || g.revoked {
+            return Err(std::io::Error::other("admission is closed"));
+        }
+        g.pin.leases.fetch_add(1, Ordering::AcqRel);
+        Ok(Self {
+            pin: Some(g.pin.clone()),
+        })
+    }
+}
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        if let Some(pin) = &self.pin {
+            pin.leases.fetch_sub(1, Ordering::AcqRel);
+            admission_wake().notify_all();
+        }
+    }
+}
+
+/// Hold a cache checkout. Prefer [`ConnectionLease`] for a connection that
+/// outlives the lookup; this remains for callers that only cover the lookup.
+pub struct CacheHold {
+    // Held so the lease lives as long as the cache checkout.
+    #[allow(dead_code)]
+    lease: ConnectionLease,
+}
+
+impl CacheHold {
+    pub fn enter(path: &std::path::Path) -> Self {
+        let lease = ConnectionLease::enter(path).unwrap_or(ConnectionLease { pin: None });
+        Self { lease }
+    }
+}
+
+/// Close admission, revoke the generation, and wait until borrowed leases drain.
+///
+/// Returns an error if `timeout` elapses first. New leases fail as soon as
+/// admission is closed, which is before the wait.
+pub fn invalidate_and_drain(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    // Drain is addressed by the literal registered path. No filesystem I/O
+    // or blocking locks are permitted within this deadline.
+    let key = admission_key(path);
+    let mut pinned: Option<std::sync::Arc<AdmissionGuard>> = None;
+    while started.elapsed() < timeout {
+        if let Some(pin) = &pinned {
+            if crate::internal::db::try_evict_guarded(pin)
+                && pin.leases.load(Ordering::Acquire) == 0
+                && let Ok(live) = live_pools().try_lock()
+                && !live.values().filter_map(std::sync::Weak::upgrade).any(|b| {
+                    (b.generation() == 0 || b.generation() == pin.generation)
+                        && (b.canonical == std::path::Path::new(&pin.canonical)
+                            || (pin.inode.is_some() && b.file.get() == pin.inode.as_ref()))
+                })
+                && started.elapsed() < timeout
+            {
+                return Ok(());
+            }
+        } else if let Ok(_gate) = state_serial().try_lock()
+            && let Ok(mut map) = admission_state().try_lock()
+        {
+            let g = map
+                .get_mut(&key)
+                .ok_or_else(|| std::io::Error::other("drain requires a registered database"))?;
+            let Ok(_commit) = g.pin.commit.try_lock() else {
+                continue;
+            };
+            let Ok(live) = live_pools().try_lock() else {
+                continue;
+            };
+            g.pin.fence(&live);
+            ACTIVATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+            g.admission_open = false;
+            g.revoked = true;
+            pinned = Some(g.pin.clone());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "database drain timed out",
+    ))
+}
+pub async fn revoke_for_commit(path: &std::path::Path) {
+    let key = resolve_key(path).unwrap_or_else(|_| admission_key(path));
+    let pin = lock_admission().get(&key).map(|g| g.pin.clone());
+    if let Some(pin) = pin {
+        let _gate = pin.commit.lock().await;
+        revoke_connection_generation(path);
+    }
+}
+
 // Tests (SQR-169)
 // ============================================================================
 
@@ -14108,5 +15829,2789 @@ mod tests {
         );
         assert_ne!(report.origin_verdict, OriginVerdict::Consistent);
         assert_ne!(report.watermark_verdict, WatermarkVerdict::Consistent);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_deliveries(path: &std::path::Path) -> u64 {
+    lock_admission()[&admission_key(path)].deliveries
+}
+#[cfg(test)]
+pub(crate) fn test_guard_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[cfg(test)]
+pub(crate) struct GuardReset;
+#[cfg(test)]
+impl Drop for GuardReset {
+    fn drop(&mut self) {
+        clear_admission_guards();
+    }
+}
+
+/// Clears only one migration fixture's keyed lifecycle evidence. Other
+/// concurrently armed staging directories retain their traces and VFS state.
+#[cfg(test)]
+pub(crate) struct MigrationLifecycleReset {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl MigrationLifecycleReset {
+    pub(crate) fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: migration_lifecycle_path(dir),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MigrationLifecycleReset {
+    fn drop(&mut self) {
+        migration_lifecycle()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.dir);
+        validation_query_paths()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|path| path.parent() != Some(self.dir.as_path()));
+        validation_callback_errors()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|path, _| path.parent() != Some(self.dir.as_path()));
+    }
+}
+
+/// Independently observed migration events, recorded at the actual VFS and
+/// ownership boundaries rather than inferred from future completion.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MigrationLifecycleEvent {
+    ValidationIntegrityVfsRead,
+    ValidationConnCloseCompleted,
+    StagingCleanupStarted,
+    MigrationLockReleased,
+}
+
+#[cfg(test)]
+fn migration_lifecycle()
+-> &'static std::sync::Mutex<BTreeMap<std::path::PathBuf, Vec<MigrationLifecycleEvent>>> {
+    static TRACE: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<std::path::PathBuf, Vec<MigrationLifecycleEvent>>>,
+    > = std::sync::OnceLock::new();
+    TRACE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+fn validation_query_paths()
+-> &'static std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> {
+    static PATHS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+#[cfg(test)]
+fn validation_callback_errors() -> &'static std::sync::Mutex<BTreeMap<std::path::PathBuf, String>> {
+    static ERRORS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<std::path::PathBuf, String>>> =
+        std::sync::OnceLock::new();
+    ERRORS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn record_validation_callback_error(path: &std::path::Path, error: &str) {
+    validation_callback_errors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(migration_lifecycle_path(path), error.to_string());
+}
+
+#[cfg(test)]
+pub(crate) fn validation_callback_error(path: &std::path::Path) -> Option<String> {
+    validation_callback_errors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&migration_lifecycle_path(path))
+        .cloned()
+}
+
+#[cfg(test)]
+fn migration_lifecycle_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(real) = std::fs::canonicalize(parent)
+    {
+        return real.join(name);
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+pub(crate) fn arm_migration_lifecycle(dir: &std::path::Path) {
+    let dir = migration_lifecycle_path(dir);
+    migration_lifecycle()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(dir, Vec::new());
+}
+
+#[cfg(test)]
+pub(crate) fn migration_lifecycle_active(path: &std::path::Path) -> bool {
+    let path = migration_lifecycle_path(path);
+    let trace = migration_lifecycle()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    path.parent()
+        .is_some_and(|parent| trace.contains_key(parent))
+}
+
+#[cfg(test)]
+pub(crate) fn record_migration_lifecycle(path: &std::path::Path, event: MigrationLifecycleEvent) {
+    let path = migration_lifecycle_path(path);
+    let mut trace = migration_lifecycle()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(events) = path.parent().and_then(|parent| trace.get_mut(parent)) {
+        // Post-migration lock probes reuse MigrationLock; only the owned
+        // migration's first release belongs to this lifecycle trace.
+        if event != MigrationLifecycleEvent::MigrationLockReleased
+            || !events.contains(&MigrationLifecycleEvent::MigrationLockReleased)
+        {
+            events.push(event);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn migration_lifecycle_has(
+    path: &std::path::Path,
+    event: MigrationLifecycleEvent,
+) -> bool {
+    let path = migration_lifecycle_path(path);
+    let trace = migration_lifecycle()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    path.parent()
+        .and_then(|parent| trace.get(parent))
+        .is_some_and(|events| events.contains(&event))
+}
+
+#[cfg(test)]
+pub(crate) fn migration_lifecycle_events(dir: &std::path::Path) -> Vec<MigrationLifecycleEvent> {
+    let dir = migration_lifecycle_path(dir);
+    migration_lifecycle()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&dir)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn record_migration_lock_released(lock_path: &std::path::Path) {
+    record_migration_lifecycle(lock_path, MigrationLifecycleEvent::MigrationLockReleased);
+}
+
+/// The VFS file wrapper is installed only for a validation staging path with
+/// an armed lifecycle trace. It remains dormant until the integrity query is
+/// explicitly armed below.
+#[cfg(test)]
+pub(crate) fn validation_vfs_should_wrap(path: &std::path::Path) -> bool {
+    migration_lifecycle_active(path)
+}
+
+#[cfg(test)]
+pub(crate) fn arm_validation_query(path: &std::path::Path) {
+    if migration_lifecycle_active(path) {
+        validation_query_paths()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(migration_lifecycle_path(path));
+    }
+}
+
+/// Real SQLite `xRead` checkpoint. The first read after arming records the
+/// event, then blocks only SQLx's worker on the bounded migration channel.
+#[cfg(test)]
+pub(crate) fn validation_vfs_read(path: &std::path::Path) -> Result<(), String> {
+    let armed = validation_query_paths()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&migration_lifecycle_path(path));
+    if armed {
+        record_migration_lifecycle(path, MigrationLifecycleEvent::ValidationIntegrityVfsRead);
+        crate::internal::config::global_migration::pause_validation_vfs_read(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn validation_vfs_close_completed(path: &std::path::Path) {
+    record_migration_lifecycle(path, MigrationLifecycleEvent::ValidationConnCloseCompleted);
+}
+
+#[cfg(test)]
+pub(crate) fn probe_snapshot(path: &std::path::Path) {
+    sqr105::pause(&sqr105::SNAPSHOT, path)
+}
+#[cfg(test)]
+pub(crate) fn probe_registration(path: &std::path::Path) {
+    sqr105::pause(&sqr105::REGISTER, path)
+}
+#[cfg(test)]
+fn probe_publication(path: &std::path::Path) {
+    sqr105::pause(&sqr105::PUBLISH, path)
+}
+#[cfg(test)]
+pub(crate) mod sqr105 {
+    use std::{fs, path::Path, sync::Arc, time::Duration};
+
+    use sea_orm::ConnectionTrait;
+
+    use super::{
+        ConnectionLease, GuardReset, OpenLane, bypass_accepts, clear_admission_guards,
+        commit_blocked, connection_witness_calls, install_admission_guard, invalidate_and_drain,
+        old_pool_lends, open_with_lane, physical_connects, remember_pool_identity,
+        revoke_for_commit, test_guard_lock as exclusive,
+    };
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    // SQLite calls auto extensions during physical initialization, before SQLx callbacks.
+    static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    use std::sync::{Mutex, mpsc};
+    pub(crate) type Probe =
+        Mutex<Option<(std::path::PathBuf, mpsc::Sender<()>, mpsc::Receiver<()>)>>;
+    pub(crate) static SNAPSHOT: Probe = Mutex::new(None);
+    static WORKER_WAIT: Probe = Mutex::new(None);
+    pub(super) static REGISTER: Probe = Mutex::new(None);
+    pub(super) static PUBLISH: Probe = Mutex::new(None);
+    pub(super) fn pause(probe: &Probe, path: &Path) {
+        let mut slot = probe.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(p, _, _)| same_probe(p, path))
+            && let Some((_, tx, rx)) = slot.take()
+        {
+            drop(slot);
+            let _ = tx.send(());
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+    pub(crate) struct Release(&'static Probe, mpsc::Receiver<()>, mpsc::Sender<()>);
+    impl Release {
+        pub(crate) fn new(probe: &'static Probe, path: &Path) -> Self {
+            let (entered, rx) = mpsc::channel();
+            let (tx, resume) = mpsc::channel();
+            *probe.lock().unwrap() = Some((path.to_owned(), entered, resume));
+            Self(probe, rx, tx)
+        }
+        pub(crate) fn entered(&self) {
+            self.1.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.2.send(());
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    fn windows_probe_name(name: &str) -> String {
+        let s = name.replace('/', "\\").to_ascii_lowercase();
+        let s = if let Some(unc) = s.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        let unc = s.starts_with(r"\\");
+        let root = if unc { 2 } else { 1 };
+        let mut parts = Vec::new();
+        for part in s.split('\\') {
+            match part {
+                "" | "." => (),
+                ".." => {
+                    if parts.len() > root {
+                        parts.pop();
+                    }
+                }
+                _ => parts.push(part),
+            }
+        }
+        let joined = parts.join("\\");
+        if unc {
+            format!(r"\\{joined}")
+        } else if joined.ends_with(':') {
+            format!("{joined}\\")
+        } else {
+            joined
+        }
+    }
+    fn normalize_probe_path(path: &Path) -> std::path::PathBuf {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        #[cfg(windows)]
+        return windows_probe_name(&absolute.to_string_lossy()).into();
+        #[cfg(not(windows))]
+        absolute
+    }
+    fn same_probe(a: &Path, b: &Path) -> bool {
+        match (
+            super::read_opened_identity(a),
+            super::read_opened_identity(b),
+        ) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => normalize_probe_path(a) == normalize_probe_path(b),
+        }
+    }
+    #[test]
+    fn sqr105_windows_probe_paths() {
+        for (input, expected) in [
+            (r"C:/Repo/./db/", r"c:\repo\db"),
+            (r"\\?\C:\Repo\\sub\..\DB", r"c:\repo\db"),
+            (r"\\Server\SHARE\db", r"\\server\share\db"),
+            (
+                r"\\?\uNc\Server/Share\\.\folder\..\DB\",
+                r"\\server\share\db",
+            ),
+            (r"C:\", r"c:\"),
+        ] {
+            assert_eq!(windows_probe_name(input), expected);
+        }
+        let p = Path::new("missing-probe-file");
+        assert!(same_probe(p, &std::path::absolute(p).unwrap()));
+    }
+    struct OpenProbe;
+    unsafe extern "C" fn observe_open(
+        db: *mut std::ffi::c_void,
+        _err: *mut *mut std::ffi::c_char,
+        _api: *const std::ffi::c_void,
+    ) -> i32 {
+        unsafe extern "C" {
+            fn sqlite3_db_filename(
+                db: *mut std::ffi::c_void,
+                name: *const std::ffi::c_char,
+            ) -> *const std::ffi::c_char;
+        }
+        // SAFETY: SQLite owns both the callback handle and the filename for this call.
+        unsafe {
+            let ptr = sqlite3_db_filename(db, c"main".as_ptr());
+            if !ptr.is_null() {
+                let path = std::path::PathBuf::from(
+                    std::ffi::CStr::from_ptr(ptr).to_string_lossy().as_ref(),
+                );
+                pause(&WORKER_WAIT, &path);
+                OPENED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(normalize_probe_path(&path));
+            }
+        }
+        0
+    }
+    type AutoExtension = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *mut *mut std::ffi::c_char,
+        *const std::ffi::c_void,
+    ) -> i32;
+    unsafe extern "C" {
+        fn sqlite3_auto_extension(f: AutoExtension) -> i32;
+        fn sqlite3_cancel_auto_extension(f: AutoExtension) -> i32;
+    }
+    impl OpenProbe {
+        fn start() -> Self {
+            OPENED.lock().unwrap().clear();
+            // SAFETY: observe_open has SQLite's extension entry point ABI and static lifetime.
+            assert_eq!(unsafe { sqlite3_auto_extension(observe_open) }, 0);
+            Self
+        }
+        fn count(&self, path: &Path) -> usize {
+            let name =
+                normalize_probe_path(&path.canonicalize().unwrap_or_else(|_| path.to_owned()));
+            OPENED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| same_probe(p, &name))
+                .count()
+        }
+    }
+    impl Drop for OpenProbe {
+        fn drop(&mut self) {
+            // SAFETY: unregister only this static callback.
+            unsafe {
+                sqlite3_cancel_auto_extension(observe_open);
+            }
+        }
+    }
+    fn write_sqlite(path: &Path, sql: &str) {
+        let rt = runtime();
+        rt.block_on(async {
+            let conn = sea_orm::Database::connect(format!("sqlite://{}?mode=rwc", path.display()))
+                .await
+                .expect("sqlite");
+            conn.execute_unprepared(sql).await.expect("sql");
+            conn.close().await.expect("close");
+        });
+    }
+
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_file() {
+                files.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).expect("bytes"),
+                ));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    #[cfg(unix)]
+    fn sqr105_backend_role_matrix_and_wal() {
+        use crate::{
+            internal::db, storage::capture_store::sqlite_capture_store::connect_sqlite_capture,
+        };
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("libra.db");
+        fs::create_dir(tmp.path().join("private")).unwrap();
+        let capture = tmp.path().join("private/capture.db");
+        write_sqlite(
+            &repo,
+            "CREATE TABLE reference(id INTEGER);CREATE TABLE agent_session(id INTEGER)",
+        );
+        install_admission_guard(&repo, OpenLane::Ordinary, false, false, true).unwrap();
+        assert!(
+            runtime()
+                .block_on(connect_sqlite_capture(&repo, true, Duration::from_secs(1)))
+                .is_err()
+        );
+        runtime()
+            .block_on(db::open_database_without_migrations(&repo))
+            .unwrap();
+        clear_admission_guards();
+        write_sqlite(&repo, "DROP TABLE agent_session;");
+        write_sqlite(&capture, db::schema::CAPTURE_DATABASE_SQL);
+        let timeout = Duration::from_secs(1);
+        install_admission_guard(&repo, OpenLane::Ordinary, false, false, true).unwrap();
+        install_admission_guard(&capture, OpenLane::Ordinary, false, false, true).unwrap();
+        runtime().block_on(async {
+            assert!(db::open_cached_repository(&capture).await.is_err());
+            assert!(connect_sqlite_capture(&repo, false, timeout).await.is_err());
+        });
+        assert_eq!(physical_connects(&repo) + physical_connects(&capture), 0);
+        runtime()
+            .block_on(connect_sqlite_capture(&capture, true, timeout))
+            .unwrap();
+        write_sqlite(&repo, "CREATE TABLE agent_session(id INTEGER)");
+        assert!(install_admission_guard(&capture, OpenLane::Ordinary, false, false, true).is_err());
+        for wal in [false, true] {
+            if wal {
+                let status=std::process::Command::new("/usr/bin/python3").args(["-c","import os,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript('pragma journal_mode=wal; create table wal_test(n);'); os._exit(0)"]).arg(&capture).status().unwrap();
+                assert!(status.success() && super::sidecar_is_real_hot_journal(&capture));
+            }
+            install_admission_guard(&capture, OpenLane::Ordinary, !wal, wal, true).unwrap();
+            let before = snapshot(capture.parent().unwrap());
+            for ro in [true, false] {
+                assert!(
+                    runtime()
+                        .block_on(connect_sqlite_capture(&capture, ro, timeout))
+                        .is_err()
+                );
+            }
+            assert_eq!(physical_connects(&capture), 0);
+            assert_eq!(
+                super::lock_admission()[&super::admission_key(&capture)].open_attempts,
+                0
+            );
+            assert_eq!(before, snapshot(capture.parent().unwrap()));
+        }
+    }
+
+    #[test]
+    fn sqr105_cache_generation_zero() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            for hit in [false, true] {
+                let path = tmp.path().join(format!("swap-{hit}.db"));
+                db::create_database(path.to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+                db::reset_db_conn_instance_for_path(&path).await;
+                let old = if hit {
+                    Some(db::open_cached_repository(&path).await.unwrap())
+                } else {
+                    None
+                };
+                let wait = Arc::new(db::CacheWait {
+                    path: path.clone(),
+                    hit,
+                    entered: Default::default(),
+                    resume: Default::default(),
+                });
+                *db::CACHE_WAIT.lock().unwrap() = Some(wait.clone());
+                #[cfg(not(unix))]
+                let replacement = tmp.path().join(format!("replacement-{hit}.db"));
+                let swap = async {
+                    wait.entered.notified().await;
+                    #[cfg(unix)]
+                    {
+                    fs::rename(&path, path.with_extension("old")).unwrap();
+                    fs::write(&path, b"replacement").unwrap();
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::write(&replacement,b"replacement").unwrap();
+                        *db::CACHE_OBSERVE_OVERRIDE.lock().unwrap() = Some((path.clone(),replacement.clone()));
+                    }
+                    wait.resume.notify_one();
+                };
+                let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(db::open_cached_repository(&path), swap)
+                })
+                .await
+                .unwrap();
+                db::CACHE_WAIT.lock().unwrap().take();
+                assert!(out.is_err());
+                #[cfg(unix)]
+                assert_eq!(fs::read(&path).unwrap(), b"replacement");
+                #[cfg(not(unix))]
+                {
+                    db::CACHE_OBSERVE_OVERRIDE.lock().unwrap().take();
+                    assert!(fs::read(&path).unwrap().starts_with(b"SQLite format 3\0"));
+                    assert_eq!(fs::read(&replacement).unwrap(), b"replacement");
+                }
+                if let Some(old) = old {
+                    assert!(old.get_sqlite_connection_pool().is_closed());
+                }
+            }
+            #[derive(Debug)]
+            struct CodeError(i32);
+            impl std::fmt::Display for CodeError {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("SQLITE_BUSY SQLITE_LOCKED database is locked")
+                }
+            }
+            impl std::error::Error for CodeError {}
+            impl sea_orm::sqlx::error::DatabaseError for CodeError {
+                fn message(&self) -> &str { "SQLITE_BUSY SQLITE_LOCKED database is locked" }
+                fn code(&self) -> Option<std::borrow::Cow<'_, str>> { Some(self.0.to_string().into()) }
+                fn kind(&self) -> sea_orm::sqlx::error::ErrorKind { sea_orm::sqlx::error::ErrorKind::Other }
+                fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) { self }
+                fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) { self }
+                fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> { self }
+            }
+            let inspection = |code| std::io::Error::other(sea_orm::sqlx::Error::Database(Box::new(CodeError(code))));
+            for code in [5,6,261,517,262] {
+                assert!(db::sqlite_contention(code));
+                assert!(db::transient_inspection(&inspection(code)), "code {code}");
+            }
+            assert!(!db::sqlite_contention(1));
+            assert!(!db::transient_inspection(&inspection(1)));
+            for kind in [std::io::ErrorKind::WouldBlock,std::io::ErrorKind::TimedOut] {
+                assert!(db::transient_inspection(&kind.into()));
+            }
+            let misleading = tmp.path().join("misleading.db");
+            db::create_database(misleading.to_str().unwrap()).await.unwrap().close().await.unwrap();
+            let conn = db::open_cached_repository(&misleading).await.unwrap();
+            // Shadow the table only for SELECT, keeping the sqlite_master probe positive.
+            conn.execute_unprepared(r#"CREATE TEMP VIEW schema_versions AS SELECT 1 AS version FROM "SQLITE_BUSY SQLITE_LOCKED database is locked""#).await.unwrap();
+            let err = db::inspect_database_schema_for_connection(&conn).await.unwrap_err();
+            assert!(err.to_string().contains("SQLITE_BUSY SQLITE_LOCKED database is locked"), "{err}");
+            assert!(!db::transient_inspection(&err));
+            assert!(db::open_cached_repository(&misleading).await.is_err());
+            assert!(conn.get_sqlite_connection_pool().is_closed());
+            let busy = tmp.path().join("busy.db");
+            let locker = db::create_database(busy.to_str().unwrap()).await.unwrap();
+            let cached = db::open_cached_repository(&busy).await.unwrap();
+            cached
+                .execute_unprepared("PRAGMA busy_timeout=5")
+                .await
+                .unwrap();
+            locker
+                .execute_unprepared("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+                .await
+                .unwrap();
+            assert!(
+                db::inspect_database_schema_for_connection(&cached)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("database is locked")
+            );
+            let reused = db::open_cached_repository(&busy).await.unwrap();
+            locker.execute_unprepared("ROLLBACK").await.unwrap();
+            assert!(!cached.get_sqlite_connection_pool().is_closed());
+            drop(reused);
+            db::reset_db_conn_instance_for_path(&busy).await;
+            let path = tmp.path().join("schema-error.db");
+            db::create_database(path.to_str().unwrap())
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            let conn = db::open_cached_repository(&path).await.unwrap();
+            conn.execute_unprepared(
+                "DROP TABLE schema_versions; CREATE TABLE schema_versions(bad)",
+            )
+            .await
+            .unwrap();
+            assert!(db::open_cached_repository(&path).await.is_err());
+            assert!(conn.get_sqlite_connection_pool().is_closed());
+        });
+    }
+    #[test]
+    fn sqr105_activation_during_cached_inspection_and_refill() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            for (hit, unrelated) in [(false, false), (true, false), (false, true), (true, true)] {
+                let path = tmp.path().join(format!("cache-{hit}-{unrelated}.db"));
+                let other = tmp.path().join(format!("other-{hit}.db"));
+                db::create_database(path.to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+                db::reset_db_conn_instance_for_path(&path).await;
+                if hit {
+                    db::open_cached_repository(&path).await.unwrap();
+                }
+                let barrier = std::sync::Arc::new(db::CacheWait {
+                    path: path.clone(),
+                    hit,
+                    entered: Default::default(),
+                    resume: Default::default(),
+                });
+                *db::CACHE_WAIT.lock().unwrap() = Some(barrier.clone());
+                let reader = db::open_cached_repository(&path);
+                let activate = async {
+                    barrier.entered.notified().await;
+                    // A just-returned SQLx slot may still be between after_release
+                    // and idle publication. Keep inspection paused across the retry.
+                    while let Err(e) = install_admission_guard(
+                        if unrelated { &other } else { &path },
+                        OpenLane::Controlled,
+                        false,
+                        false,
+                        true,
+                    ) {
+                        assert!(e.to_string().contains("physical open"), "{e}");
+                        tokio::task::yield_now().await;
+                    }
+                    barrier.resume.notify_one();
+                };
+                let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(reader, activate)
+                })
+                .await
+                .unwrap();
+                *db::CACHE_WAIT.lock().unwrap() = None;
+                assert_eq!(out.is_ok(), unrelated);
+                assert_eq!(old_pool_lends(&path) + bypass_accepts(&path), 0);
+                db::reset_db_conn_instance_for_path(&path).await;
+            }
+        });
+    }
+
+    #[test]
+    fn sqr105_cold_swap_literal_filename_and_mode() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("name.db");
+        write_sqlite(&plain, "create table untouched(x)");
+        let before = fs::read(&plain).unwrap();
+        for name in [
+            #[cfg(unix)]
+            "name.db?mode=rw",
+            "name.db#fragment",
+            "name%2edb",
+        ] {
+            let path = tmp.path().join(name);
+            fs::copy(&plain, &path).unwrap();
+            runtime().block_on(async {
+                let c = db::open_database_without_migrations(&path).await.unwrap();
+                c.execute_unprepared("CREATE TABLE literal(x)")
+                    .await
+                    .unwrap();
+                c.close().await.unwrap();
+                let c = db::open_database_readonly_without_migrations(&path)
+                    .await
+                    .unwrap();
+                assert!(db::connection_has_table(&c, "literal").await.unwrap());
+                c.close().await.unwrap();
+            });
+            assert_eq!(fs::read(&plain).unwrap(), before);
+        }
+        let renamed = tmp.path().join("renamed.db");
+        write_sqlite(&renamed, "create table agent_session(id integer)");
+        install_admission_guard(&renamed, OpenLane::Ordinary, false, false, true).unwrap();
+        assert!(
+            runtime()
+                .block_on(db::open_database_without_migrations(&renamed))
+                .is_err()
+        );
+        runtime().block_on(async {
+            let c = db::open_database_without_migrations(&plain).await.unwrap();
+            assert!(
+                db::schema::upgrade_connection_for_role(&c, db::DatabaseRole::GlobalConfig)
+                    .await
+                    .is_err()
+            );
+            c.close().await.unwrap();
+        });
+        let decoy = tmp.path().join("decoy");
+        fs::copy(&plain, &decoy).unwrap();
+        let probe = OpenProbe::start();
+        let before = fs::read(&decoy).unwrap();
+        for (file, mode) in [(plain.clone(), false), (decoy.clone(), true)] {
+            assert!(
+                db::configure_sqlite_pool(
+                    db::PoolSettings::existing(file, mode, Duration::from_secs(1)),
+                    &plain,
+                    db::DatabaseRole::Repository,
+                    true,
+                    OpenLane::Ordinary,
+                    None
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(probe.count(&decoy), 0);
+        assert_eq!(fs::read(&decoy).unwrap(), before);
+        install_admission_guard(&plain, OpenLane::Ordinary, false, false, true).unwrap();
+        let other = tmp.path().join("swap");
+        fs::copy(&plain, &other).unwrap();
+        fs::rename(other, &plain).unwrap();
+        assert!(
+            runtime()
+                .block_on(db::open_cached_repository(&plain))
+                .is_err()
+        );
+        assert_eq!(physical_connects(&plain), 0);
+    }
+    #[test]
+    fn sqr105_configuration_legacy_upgrade() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        write_sqlite(
+            &path,
+            "CREATE TABLE schema_versions(version INTEGER PRIMARY KEY,name TEXT,applied_at TEXT)",
+        );
+        runtime().block_on(async {
+            let c = db::open_database_without_migrations(&path).await.unwrap();
+            let b = db::bound_borrower(&c).await.unwrap().unwrap();
+            let report =
+                db::schema::reopen_configuration(&b, &path, db::DatabaseRole::GlobalConfig)
+                    .await
+                    .unwrap();
+            assert_eq!(report.current_version, report.latest_version);
+            for table in ["config_kv", "configuration_schema_versions"] {
+                assert!(db::connection_has_table(&c, table).await.unwrap())
+            }
+        });
+    }
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    fn sqr105_create_confirmation_rollback() {
+        use crate::storage::{
+            SqliteCaptureStore, capture_store::sqlite_capture_store::AFTER_CONFIRM,
+        };
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        for mode in [1, 2, 3, 4, 5, 6] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("private/capture.db");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+            runtime().block_on(async{
+                let before=snapshot(path.parent().unwrap());
+                AFTER_CONFIRM.set(mode);
+                if mode==3{
+                    let mut create=Box::pin(SqliteCaptureStore::create(&path));
+                    tokio::time::timeout(Duration::from_secs(5),async{
+                        loop{tokio::select!{_=&mut create=>panic!("unexpected completion"),_=tokio::time::sleep(Duration::from_millis(5))=>if AFTER_CONFIRM.get()==0{break}}}
+                    }).await.unwrap();
+                    drop(create);
+                }else{assert!(SqliteCaptureStore::create(&path).await.is_err());}
+                if mode==4 {assert_eq!(snapshot(path.parent().unwrap()),before);}
+                if mode==2 || mode==5 {
+                    if mode==2{assert_eq!(fs::read(&path).unwrap(),b"replacement");}
+                    assert!(path.is_file() && commit_blocked(&path));
+                    assert!(super::lock_admission()[&super::admission_key(&path)].pin.inode.is_some());
+                }
+                else if mode==6 || (cfg!(windows) && mode!=4){
+                    assert!(!path.exists() && commit_blocked(&path));
+                    assert!(super::lock_admission()[&super::admission_key(&path)].pin.inode.is_some());
+                }
+                else{assert!(!path.exists());SqliteCaptureStore::create(&path).await.unwrap();}
+            });
+            if !commit_blocked(&path) {
+                invalidate_and_drain(&path, Duration::from_secs(2)).unwrap();
+            }
+            clear_admission_guards();
+        }
+    }
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    fn sqr105_cancel_after_final_handle_open() {
+        use crate::{internal::db, storage::SqliteCaptureStore};
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("private/capture.db");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+        let wait = Arc::new(db::CacheWait {
+            path: path.clone(),
+            hit: false,
+            entered: Default::default(),
+            resume: Default::default(),
+        });
+        *db::FINAL_WAIT.lock().unwrap() = Some(wait.clone());
+        runtime().block_on(async{
+            let mut create=Box::pin(SqliteCaptureStore::create(&path));
+            tokio::select!{
+                _=&mut create=>panic!("creation completed before final handle"),
+                ready=tokio::time::timeout(Duration::from_secs(5),wait.entered.notified())=>ready.unwrap(),
+            }
+            drop(create);
+            wait.resume.notify_one();
+            db::FINAL_WAIT.lock().unwrap().take();
+            let exists=path.exists() || cfg!(windows);
+            assert_eq!(commit_blocked(&path),exists);
+            assert_eq!(super::lock_admission()[&super::admission_key(&path)].pin.inode.is_some(),exists);
+            #[cfg(unix)]
+            assert!(!exists);
+            tokio::time::timeout(Duration::from_secs(3),async{
+                while super::live_pools().lock().unwrap().values().filter_map(std::sync::Weak::upgrade).any(|b|b.path==path){tokio::task::yield_now().await;}
+            }).await.unwrap();
+        });
+    }
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    fn sqr105_backend_confirms_absent_pin() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("private/capture.db");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+        runtime().block_on(async {
+            let store = crate::storage::SqliteCaptureStore::create(&path)
+                .await
+                .unwrap();
+            assert!(path.is_file());
+            let c = sea_orm::Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+                .await
+                .unwrap();
+            assert!(
+                crate::internal::db::connection_has_table(&c, "agent_bridge_link")
+                    .await
+                    .unwrap()
+            );
+            c.close().await.unwrap();
+            drop(store);
+            assert!(physical_connects(&path) > 0);
+        });
+        invalidate_and_drain(&path, Duration::from_secs(2)).unwrap();
+    }
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    fn sqr105_backend_competing_publish_survives() {
+        let _lock = exclusive();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("capture.db");
+        crate::storage::capture_store::sqlite_capture_store::COMPETING_PUBLICATION.set(true);
+        assert!(
+            runtime()
+                .block_on(crate::storage::SqliteCaptureStore::create(&path))
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"competing owner");
+        assert_eq!(snapshot(tmp.path()).len(), 1);
+    }
+    #[test]
+    fn sqr105_configuration_reopen_rejects_replacement() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let other = tmp.path().join("other.db");
+        write_sqlite(&path, "CREATE TABLE config_kv(id)");
+        write_sqlite(
+            &other,
+            "CREATE TABLE config_kv(id);INSERT INTO config_kv VALUES(42)",
+        );
+        let before = fs::read(&other).unwrap();
+        runtime().block_on(async {
+            let conn = db::open_database_without_migrations(&path).await.unwrap();
+            let b = db::bound_borrower(&conn).await.unwrap().unwrap();
+            conn.close().await.unwrap();
+            fs::rename(other, &path).unwrap();
+            let err = db::schema::reopen_configuration(&b, &path, db::DatabaseRole::GlobalConfig)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("fresh connection"));
+            assert!(b.verify_identity().is_err());
+            assert_eq!(fs::read(path).unwrap(), before);
+        });
+    }
+    #[test]
+    fn sqr105_inventory_conflicts_and_peer_changes() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        for (name, ddl) in [
+            ("libra.db", "CREATE TABLE agent_session(id)"),
+            ("private/capture.db", "CREATE TABLE reference(id)"),
+            ("renamed", "CREATE TABLE config_kv(id)"),
+            (
+                "libra.db",
+                "CREATE TABLE reference(id); CREATE TABLE schema_versions(version,name,applied_at);INSERT INTO schema_versions VALUES(2026111601,'capture_database','now')",
+            ),
+            (
+                "libra.db",
+                "CREATE TABLE reference(id); CREATE TABLE schema_versions(version,name,applied_at);INSERT INTO schema_versions VALUES(2026050301,'wrong','now')",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_sqlite(&path, ddl);
+            let before = fs::read(&path).unwrap();
+            assert!(
+                install_admission_guard(&path, OpenLane::Ordinary, false, true, true).is_err(),
+                "{name}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("libra.db");
+        let peer = tmp.path().join("private/capture.db");
+        fs::create_dir(peer.parent().unwrap()).unwrap();
+        write_sqlite(&path, "CREATE TABLE reference(id)");
+        for change in 0..3 {
+            install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+            open_with_lane(&path, OpenLane::Ordinary).unwrap();
+            match change {
+                0 => write_sqlite(&peer, "CREATE TABLE agent_session(id)"),
+                1 => {
+                    let other = tmp.path().join("other");
+                    fs::copy(&peer, &other).unwrap();
+                    fs::rename(other, &peer).unwrap();
+                }
+                _ => fs::remove_file(&peer).unwrap(),
+            }
+            assert!(open_with_lane(&path, OpenLane::Ordinary).is_err());
+            clear_admission_guards();
+        }
+        write_sqlite(&peer, "CREATE TABLE agent_session(id)");
+        write_sqlite(&path, "CREATE TABLE agent_session(id)");
+        assert!(install_admission_guard(&path, OpenLane::Ordinary, false, true, true).is_err());
+    }
+    #[test]
+    fn sqr105_inventory_allows_unrelated_open_and_revocation() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for p in [&a, &b] {
+            write_sqlite(p, "CREATE TABLE reference(id)");
+        }
+        install_admission_guard(&b, OpenLane::Ordinary, false, true, true).unwrap();
+        let barrier = Release::new(&super::INVENTORY_WAIT, &a);
+        let worker = std::thread::spawn(move || {
+            install_admission_guard(&a, OpenLane::Ordinary, false, true, true)
+        });
+        barrier.entered();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let conn = runtime()
+                .block_on(crate::internal::db::open_database_without_migrations(&b))
+                .unwrap();
+            super::revoke_connection_generation(&b);
+            tx.send(conn.get_sqlite_connection_pool().is_closed())
+                .unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(barrier);
+        worker.join().unwrap().unwrap();
+        other.join().unwrap();
+        assert_eq!(result, Ok(true));
+    }
+    #[test]
+    fn sqr105_config_snapshot_secondary_only() {
+        use crate::internal::db::schema;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.db");
+        write_sqlite(&path, "CREATE TABLE t(id)");
+        let staging = tmp.path().join(format!(
+            "config.db.migrate.{}.12345678.tmp",
+            std::process::id()
+        ));
+        let other = tmp.path().join("other.db");
+        runtime().block_on(async {
+            let conn = schema::open_readonly_connection_for_role(
+                &path,
+                Duration::from_secs(1),
+                super::DatabaseRole::GlobalConfig,
+            )
+            .await
+            .unwrap();
+            use super::{ConfigSnapshotMode, authorize_config_snapshot};
+            async fn vacuum(c: &sea_orm::DatabaseConnection, p: &Path) -> bool {
+                c.execute_raw(sea_orm::Statement::from_sql_and_values(
+                    c.get_database_backend(),
+                    "VACUUM INTO ?",
+                    [p.to_string_lossy().into_owned().into()],
+                ))
+                .await
+                .is_ok()
+            }
+            let another = schema::open_readonly_connection_for_role(
+                &path,
+                Duration::from_secs(1),
+                super::DatabaseRole::GlobalConfig,
+            )
+            .await
+            .unwrap();
+            let absent = tmp.path().join(format!(
+                "config.db.migrate.{}.87654321.tmp",
+                std::process::id()
+            ));
+            assert!(!vacuum(&conn, &absent).await);
+            #[cfg(unix)]
+            {
+                let repair = schema::open_configuration_repair_connection(&path)
+                    .await
+                    .unwrap();
+                let backup = tmp.path().join(".libra-config-repair-test/backup.sqlite");
+                fs::create_dir(backup.parent().unwrap()).unwrap();
+                fs::write(&backup, []).unwrap();
+                assert!(!vacuum(&repair, &backup).await);
+                repair.close().await.unwrap();
+            }
+            let alias = tmp.path().join("alias.db");
+            let file = fs::File::create_new(&staging).unwrap();
+            let expected_identity = super::file_opened_identity(&file).unwrap();
+            drop(file);
+            let mode = ConfigSnapshotMode::MigrationPrecreatedEmpty { expected_identity };
+            assert!(
+                authorize_config_snapshot(&conn, &absent, mode)
+                    .await
+                    .is_err()
+            );
+            fs::hard_link(&staging, &alias).unwrap();
+            let guard = authorize_config_snapshot(&conn, &staging, mode)
+                .await
+                .unwrap();
+            assert!(!vacuum(&another, &staging).await);
+            assert!(!vacuum(&conn, &other).await);
+            assert_eq!(fs::metadata(&staging).unwrap().len(), 0);
+            let link = alias.clone();
+            let wait = Release::new(&SNAPSHOT, &staging);
+            let output = staging.clone();
+            let control = std::thread::spawn(move || {
+                wait.entered();
+                let install =
+                    |p: &Path| install_admission_guard(p, OpenLane::Ordinary, false, false, true);
+                assert!(
+                    install(&output)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("installation in progress")
+                );
+                assert!(
+                    install(&link)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("installation in progress")
+                );
+                install(&other).unwrap();
+            });
+            assert!(vacuum(&conn, &staging).await);
+            control.join().unwrap();
+            assert!(staging.is_file());
+            fs::write(&staging, []).unwrap();
+            assert!(!vacuum(&conn, &staging).await);
+            assert!(
+                install_admission_guard(&alias, OpenLane::Ordinary, false, false, true).is_err()
+            );
+            drop(guard);
+            install_admission_guard(&alias, OpenLane::Ordinary, false, false, true).unwrap();
+            another.close().await.unwrap();
+            conn.close().await.unwrap();
+        });
+    }
+    #[test]
+    fn sqr105_vfs_denial_and_busy_bounds() {
+        use crate::internal::db::{self, DatabaseRole, worker_gate};
+        let _lock = exclusive();
+        let mut header = [0xAAu8; 64];
+        assert_eq!(worker_gate::denied_open(header.as_mut_ptr().cast()), 14);
+        assert_eq!(&header[..size_of::<usize>()], &[0; size_of::<usize>()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let ticket = |busy| {
+            db::configure_sqlite_pool(
+                db::PoolSettings::existing(path.clone(), false, busy),
+                &path,
+                DatabaseRole::Repository,
+                false,
+                OpenLane::Ordinary,
+                None,
+            )
+        };
+        let max = Duration::from_millis(i32::MAX as u64);
+        assert!(ticket(max).is_err());
+        fs::write(&path, []).unwrap();
+        assert!(ticket(max).is_ok());
+        for timeout in [
+            Duration::MAX,
+            Duration::from_secs(u64::MAX / 2),
+            Duration::from_secs(31 * 86400 + 1),
+        ] {
+            let result = db::configure_sqlite_pool_with_deadline(
+                db::PoolSettings::existing(path.clone(), false, max).timeout(timeout),
+                &path,
+                DatabaseRole::Repository,
+                false,
+                OpenLane::Ordinary,
+                None,
+                Some(db::controlled_deadline(Duration::from_secs(5)).unwrap()),
+            );
+            assert_eq!(
+                result.err().unwrap().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        for busy in [max + Duration::from_millis(1), Duration::MAX] {
+            assert_eq!(
+                ticket(busy).err().unwrap().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+    #[test]
+    #[cfg(feature = "storage-sqlite")]
+    fn sqr105_implicit_acquisition_errors() {
+        use crate::internal::db::{self, worker_gate};
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            for mode in 0..20 {
+                let path = tmp.path().join(format!("error-{mode}.db"));
+                let conn = if mode == 4 {
+                    fs::write(&path, []).unwrap();
+                    db::configure_sqlite_pool(
+                        db::PoolSettings::existing(path.clone(), false, Duration::from_secs(1)),
+                        &path,
+                        db::DatabaseRole::GlobalConfig,
+                        false,
+                        OpenLane::Unrelated,
+                        None,
+                    )
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap()
+                } else {
+                    db::create_database(path.to_str().unwrap())
+                        .await
+                        .unwrap()
+                        .close()
+                        .await
+                        .unwrap();
+                    db::open_cached_repository(&path).await.unwrap()
+                };
+                let b = db::bound_borrower(&conn).await.unwrap().unwrap();
+                if mode == 4 {
+                    *db::schema::FAIL_UPGRADE.lock().unwrap() = Some(path.clone());
+                    let result = db::schema::upgrade_connection_for_role(
+                        &conn,
+                        db::DatabaseRole::GlobalConfig,
+                    )
+                    .await;
+                    db::schema::FAIL_UPGRADE.lock().unwrap().take();
+                    let error = result.err().unwrap().to_string();
+                    assert!(
+                        error.contains("transaction rolled back")
+                            && error.contains("missing-sqr105-vfs"),
+                        "{error}"
+                    );
+                } else {
+                    let pool = conn.get_sqlite_connection_pool();
+                    pool.acquire().await.unwrap().close().await.unwrap();
+                    pool.set_connect_options(
+                        (*pool.connect_options()).clone().vfs("missing-sqr105-vfs"),
+                    );
+                    if mode == 0 {
+                        let error = db::inspect_database_schema_for_connection(&conn)
+                            .await
+                            .unwrap_err();
+                        assert!(error.to_string().contains("missing-sqr105-vfs"), "{error}");
+                    } else if mode == 3 {
+                        let error = db::setup_database_sql(&conn).await.unwrap_err();
+                        assert!(error.to_string().contains("missing-sqr105-vfs"), "{error}");
+                    } else if mode == 5 {
+                        let error = db::migration::probe_forward_transaction_acquisition(&conn)
+                            .await
+                            .unwrap_err();
+                        assert!(error.to_string().contains("missing-sqr105-vfs"), "{error}");
+                    } else if mode == 6 {
+                        let error = db::migration::probe_down_transaction_acquisition(&conn)
+                            .await
+                            .unwrap_err();
+                        assert!(error.to_string().contains("missing-sqr105-vfs"), "{error}");
+                    } else if mode >= 7 {
+                        use sea_orm::ActiveModelTrait as _;
+
+                        let managed = db::managed_conn(&conn);
+                        let error = if mode == 7 {
+                            crate::internal::model::reference::ActiveModel {
+                                name: sea_orm::Set(Some("refs/heads/managed".to_string())),
+                                kind: sea_orm::Set(
+                                    crate::internal::model::reference::ConfigKind::Branch,
+                                ),
+                                ..Default::default()
+                            }
+                            .insert(&managed)
+                            .await
+                            .err()
+                            .unwrap()
+                            .to_string()
+                        } else if mode == 8 {
+                            crate::internal::branch::Branch::find_branch_result_with_conn(
+                                &managed, "managed", None,
+                            )
+                            .await
+                            .err()
+                            .unwrap()
+                            .to_string()
+                        } else {
+                            use crate::internal::{config::ConfigKv, head::Head};
+                            match mode {
+                                9 => {
+                                    let error = ConfigKv::get_with_conn(&managed, "core.bare")
+                                        .await
+                                        .err()
+                                        .unwrap();
+                                    format!("{error:#}")
+                                }
+                                10 => Head::current_result_with_conn(&managed)
+                                    .await
+                                    .err()
+                                    .unwrap()
+                                    .to_string(),
+                                11 => {
+                                    let error = ConfigKv::set_with_conn(
+                                        &managed,
+                                        "remote.origin.url",
+                                        "https://example.invalid/repo",
+                                        false,
+                                    )
+                                    .await
+                                    .err()
+                                    .unwrap();
+                                    format!("{error:#}")
+                                }
+                                12 => Head::update_result_with_conn(
+                                    &managed,
+                                    Head::Branch("managed".to_string()),
+                                    None,
+                                )
+                                .await
+                                .err()
+                                .unwrap()
+                                .to_string(),
+                                13 => {
+                                    crate::internal::branch::Branch::find_branch_result_with_conn(
+                                        &managed,
+                                        "missing-no-branch",
+                                        None,
+                                    )
+                                    .await
+                                    .err()
+                                    .unwrap()
+                                    .to_string()
+                                }
+                                14 => {
+                                    let error = ConfigKv::add_with_conn(
+                                        &managed,
+                                        "remote.origin.fetch",
+                                        "+refs/heads/*:refs/remotes/origin/*",
+                                        false,
+                                    )
+                                    .await
+                                    .err()
+                                    .unwrap();
+                                    format!("{error:#}")
+                                }
+                                15 => {
+                                    let error = ConfigKv::unset_with_conn(
+                                        &managed,
+                                        "remote.origin.uploadpack",
+                                    )
+                                    .await
+                                    .err()
+                                    .unwrap();
+                                    format!("{error:#}")
+                                }
+                                // The exact managed SQLite query consumed by
+                                // clone_list_raw_tag_refs during dissociation.
+                                16 => db::list_clone_tag_refs(&conn)
+                                    .await
+                                    .err()
+                                    .unwrap()
+                                    .to_string(),
+                                17 => {
+                                    crate::internal::branch::Branch::list_branches_result_with_conn(
+                                        &managed,
+                                        Some("origin"),
+                                    )
+                                    .await
+                                    .err()
+                                    .unwrap()
+                                    .to_string()
+                                }
+                                18 => Head::list_all_remote_heads_result_with_conn(&managed)
+                                    .await
+                                    .err()
+                                    .unwrap()
+                                    .to_string(),
+                                19 => {
+                                    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+                                    use crate::internal::model::reference;
+                                    reference::Entity::delete_many()
+                                        .filter(
+                                            reference::Column::Kind.eq(reference::ConfigKind::Head),
+                                        )
+                                        .filter(reference::Column::Remote.eq("origin"))
+                                        .exec(&managed)
+                                        .await
+                                        .err()
+                                        .unwrap()
+                                        .to_string()
+                                }
+                                _ => unreachable!("covered managed acquisition mode"),
+                            }
+                        };
+                        assert!(error.contains("missing-sqr105-vfs"), "mode {mode}: {error}");
+                    } else {
+                        crate::storage::capture_store::sqlite_capture_store::probe_acquisition(
+                            conn.clone(),
+                            mode == 1,
+                        )
+                        .await;
+                    }
+                }
+                assert!(!worker_gate::pending_for(b.id));
+                assert_eq!(b.reconnecting.load(std::sync::atomic::Ordering::Acquire), 0);
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+                    .unwrap_or_else(|error| panic!("mode {mode}: {error}"));
+                db::reset_db_conn_instance_for_path(&path).await;
+            }
+        });
+    }
+    #[test]
+    fn sqr105_pre_vfs_reconnect_errors() {
+        use crate::internal::db::{DatabaseRole, worker_gate};
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, error) in [
+            sea_orm::sqlx::Error::Io(std::io::Error::other("spawn failed")),
+            sea_orm::sqlx::Error::WorkerCrashed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = tmp.path().join(format!("{i}.db"));
+            fs::write(&path, []).unwrap();
+            let b = super::Borrower::new(
+                &path,
+                DatabaseRole::Repository,
+                false,
+                OpenLane::Ordinary,
+                None,
+            )
+            .unwrap();
+            let result = runtime().block_on(worker_gate::managed(async {
+                worker_gate::Reconnect::default().start(u64::MAX - 10 - i as u64, b.clone());
+                assert!(worker_gate::pending_for(b.id));
+                Err::<(), _>(error)
+            }));
+            assert!(result.is_err());
+            assert!(!worker_gate::pending_for(b.id));
+            assert_eq!(b.reconnecting.load(std::sync::atomic::Ordering::Acquire), 0);
+            install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn sqr105_fifo_parent_does_not_block_admission() {
+        use crate::internal::db::{DatabaseRole, worker_gate};
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let borrower = |p: &Path| {
+            super::Borrower::new(p, DatabaseRole::Repository, true, OpenLane::Ordinary, None)
+        };
+        assert!(borrower(&fifo).is_err());
+        let db = tmp.path().join("db");
+        fs::write(&db, []).unwrap();
+        let b = borrower(&db).unwrap();
+        let name = worker_gate::Gate::default().start(u64::MAX - 5, &b);
+        let pipe = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                worker_gate::test_parent(|| {
+                    tx.send(()).unwrap();
+                    fs::File::open(pipe).unwrap();
+                    0
+                })
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let other = tmp.path().join("other");
+        fs::write(&other, []).unwrap();
+        let (done, result) = mpsc::channel();
+        let control = std::thread::spawn(move || {
+            assert!(install_admission_guard(&db, OpenLane::Ordinary, false, false, true).is_err());
+            install_admission_guard(&other, OpenLane::Ordinary, false, false, true).unwrap();
+            super::revoke_connection_generation(&other);
+            done.send(commit_blocked(&other)).unwrap();
+        });
+        let progress = result.recv_timeout(Duration::from_secs(3));
+        let _release = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        control.join().unwrap();
+        assert!(progress.unwrap());
+    }
+    #[test]
+    fn sqr105_delayed_sidecar_deadline() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("slow.db");
+        fs::write(&path, []).unwrap();
+        install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+        let b = super::Borrower::new(
+            &path,
+            super::DatabaseRole::Repository,
+            false,
+            OpenLane::Ordinary,
+            None,
+        )
+        .unwrap();
+        let wait = Release::new(&SIDECAR, &path);
+        let task = std::thread::spawn(move || {
+            b.opening_with_deadline(
+                std::time::Instant::now().checked_add(Duration::from_millis(600)),
+            )
+            .err()
+            .unwrap()
+        });
+        wait.entered();
+        let other = tmp.path().join("other.db");
+        install_admission_guard(&other, OpenLane::Ordinary, false, false, true).unwrap();
+        super::revoke_connection_generation(&other);
+        assert!(commit_blocked(&other));
+        assert!(!task.is_finished());
+        assert_eq!(task.join().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    }
+    static SIDECAR: Probe = Mutex::new(None);
+    pub(super) fn delay_sidecar(path: &Path) {
+        let mut probe = SIDECAR.lock().unwrap();
+        if probe.as_ref().is_some_and(|(p, _, _)| p == path)
+            && let Some((_, tx, rx)) = probe.take()
+        {
+            drop(probe);
+            tx.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(3)
+                && super::super::capture_witness::check_budget().is_ok()
+                && rx.recv_timeout(Duration::from_millis(5)).is_err()
+            {}
+        }
+    }
+    #[test]
+    fn sqr105_pre_extension_failure_releases_opening() {
+        use crate::internal::db::{DatabaseRole, worker_gate};
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        fs::write(&path, []).unwrap();
+        let b = super::Borrower::new(
+            &path,
+            DatabaseRole::Repository,
+            false,
+            OpenLane::Ordinary,
+            None,
+        )
+        .unwrap();
+        let weak = Arc::downgrade(&b);
+        let opening = b.opening_with_deadline(None).unwrap();
+        drop(b);
+        worker_gate::install().unwrap();
+        let gate = worker_gate::Gate::default();
+        let name = gate.start(u64::MAX, &weak.upgrade().unwrap());
+        runtime().block_on(async {
+            let mut task = tokio::spawn(async move {
+                let _opening = opening;
+                gate.wait(true).await;
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), &mut task)
+                    .await
+                    .is_err()
+            );
+            assert!(worker_gate::pending(&name));
+            assert!(
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("physical open")
+            );
+            let dir = std::ffi::CString::new(tmp.path().as_os_str().as_encoded_bytes()).unwrap();
+            let worker = std::thread::Builder::new()
+                .name(name.clone())
+                .spawn(move || {
+                    // A directory is rejected by SQLite before any auto-extension runs.
+                    unsafe extern "C" {
+                        fn sqlite3_open_v2(
+                            path: *const std::ffi::c_char,
+                            db: *mut *mut std::ffi::c_void,
+                            flags: i32,
+                            vfs: *const std::ffi::c_char,
+                        ) -> i32;
+                        fn sqlite3_close(db: *mut std::ffi::c_void) -> i32;
+                    }
+                    let mut db = std::ptr::null_mut();
+                    // SAFETY: SQLite receives a live CString, a handle output slot and the guarded VFS.
+                    unsafe {
+                        let rc =
+                            sqlite3_open_v2(dir.as_ptr(), &mut db, 2, c"libra-guarded".as_ptr());
+                        sqlite3_close(db);
+                        assert_ne!(rc, 0);
+                    }
+                    assert!(!worker_gate::pending(
+                        std::thread::current().name().unwrap()
+                    ));
+                })
+                .unwrap();
+
+            worker.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!worker_gate::pending(&name) && weak.upgrade().is_none());
+            install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        });
+    }
+    #[test]
+    #[cfg(unix)]
+    fn sqr105_inventory_preserves_process_locks() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("libra.db");
+        let alias = tmp.path().join("alias.db");
+        let peer = tmp.path().join("private/capture.db");
+        fs::create_dir(peer.parent().unwrap()).unwrap();
+        write_sqlite(&repo, "CREATE TABLE reference(id)");
+        write_sqlite(&peer, "CREATE TABLE other(id)");
+        fs::hard_link(&repo, &alias).unwrap();
+        runtime().block_on(async {
+            let mut writers = Vec::new();
+            for path in [&repo, &peer] {
+                let c = sea_orm::Database::connect(format!("sqlite://{}?mode=rw", path.display()))
+                    .await
+                    .unwrap();
+                let mut writer = c.get_sqlite_connection_pool().acquire().await.unwrap();
+                sea_orm::sqlx::query("BEGIN IMMEDIATE")
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap();
+                writers.push((c, writer));
+            }
+            install_admission_guard(&repo, OpenLane::Ordinary, false, true, true).unwrap();
+            install_admission_guard(&peer, OpenLane::Ordinary, false, true, true).unwrap();
+            assert_eq!(
+                crate::storage::capture_witness::independent_tree_manifest(tmp.path())
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.kind == crate::storage::capture_witness::EntryKind::File)
+                    .count(),
+                3
+            );
+            crate::storage::capture_witness::independent_tree_digest(tmp.path()).unwrap();
+            for path in [&repo, &alias, &peer] {
+                let journal = path.with_extension("db-journal");
+                fs::write(&journal, [1u8; 512]).unwrap();
+                assert!(super::sidecar_is_real_hot_journal(path));
+                assert!(open_with_lane(path, OpenLane::Ordinary).is_err());
+                fs::remove_file(journal).unwrap();
+                let status = std::process::Command::new("/usr/bin/python3")
+                    .arg("-c")
+                    .arg(
+                        r#"import sqlite3,sys
+db=sqlite3.connect(sys.argv[1],timeout=0)
+db.execute('PRAGMA busy_timeout=0')
+try: db.execute('BEGIN IMMEDIATE')
+except sqlite3.OperationalError as e:
+    assert getattr(e,'sqlite_errorcode',5)==5 and 'locked' in str(e)
+else: raise AssertionError('writer lock lost')"#,
+                    )
+                    .arg(path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            drop(writers);
+        });
+    }
+    #[test]
+    fn sqr105_registration_and_publication_are_serialized() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        write_sqlite(&path, "CREATE TABLE t(x)");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn = rt
+            .block_on(crate::internal::db::open_database_without_migrations(&path))
+            .unwrap();
+        let pool = conn.get_sqlite_connection_pool();
+        rt.block_on(async { pool.acquire().await.unwrap().close().await.unwrap() });
+        let register = Release::new(&REGISTER, &path);
+        let publish = Release::new(&PUBLISH, &path);
+        let inventory = Release::new(&super::INVENTORY_WAIT, &path);
+        let target = path.clone();
+        let install = std::thread::spawn(move || {
+            install_admission_guard(&target, OpenLane::Ordinary, false, false, true)
+        });
+        inventory.entered();
+        let task = rt.spawn(pool.acquire());
+        register.entered();
+        drop(inventory);
+        publish.entered();
+        drop(register);
+        let locked = super::state_serial().try_lock().is_err();
+        drop(publish);
+        let result = install.join().unwrap();
+        assert!(locked && result.is_err());
+        let c = rt.block_on(task).unwrap().unwrap();
+        rt.block_on(c.close()).unwrap();
+        rt.block_on(conn.execute_unprepared("SELECT 1")).unwrap();
+    }
+    #[test]
+    fn sqr105_checked_physical_default_timeout() {
+        use crate::internal::db;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("libra.db");
+        write_sqlite(&path, "CREATE TABLE reference(id)");
+        runtime().block_on(async {
+            let pool = db::open_physical_connection_with_auth(&path, OpenLane::Ordinary, None)
+                .await
+                .unwrap();
+            let _held = pool.acquire_checked().await.unwrap();
+            let start = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                db::DEFAULT_CONTROLLED_TIMEOUT + Duration::from_secs(3),
+                pool.acquire_checked(),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err() && pool.closed());
+            assert!(start.elapsed() >= db::DEFAULT_CONTROLLED_TIMEOUT - Duration::from_secs(1));
+        });
+    }
+    #[test]
+    fn sqr105_failed_reconnect_releases_before_extension() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        write_sqlite(&path, "CREATE TABLE t(x)");
+        runtime().block_on(async {
+            use crate::internal::db;
+            let conn = db::open_database_without_migrations(&path).await.unwrap();
+            let b = db::bound_borrower(&conn).await.unwrap().unwrap();
+            let pool = conn.get_sqlite_connection_pool();
+            pool.acquire().await.unwrap().close().await.unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), pool.acquire())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while b.reconnecting.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!db::worker_gate::pending_for(b.id));
+        });
+    }
+    #[test]
+    fn sqr105_cancelled_reconnect_reserves_worker() {
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        write_sqlite(&path, "CREATE TABLE t(x)");
+        let probe = OpenProbe::start();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let conn = crate::internal::db::open_database_without_migrations(&path)
+                .await
+                .unwrap();
+            assert_eq!(probe.count(&path), 1);
+            let pool = conn.get_sqlite_connection_pool();
+            pool.acquire().await.unwrap().close().await.unwrap();
+            let gate = Release::new(&WORKER_WAIT, &path.canonicalize().unwrap());
+            let task = tokio::spawn(pool.acquire());
+            gate.entered();
+            task.abort();
+            let cancelled = task.await;
+            drop(conn);
+            let result = install_admission_guard(&path, OpenLane::Ordinary, false, false, true);
+            drop(gate);
+            assert!(cancelled.is_err());
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("physical open"), "{err}");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+    #[test]
+    fn sqr105_worker_timeout_retains_opening() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = OpenProbe::start();
+        for guarded in [false, true] {
+            let path = tmp.path().join(format!("{guarded}.db"));
+            write_sqlite(&path, "CREATE TABLE t(x)");
+            let prior = probe.count(&path);
+            if guarded {
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let gate = Release::new(&WORKER_WAIT, &path.canonicalize().unwrap());
+            let ticket = db::configure_sqlite_pool(
+                db::PoolSettings::existing(path.clone(), false, Duration::from_secs(1))
+                    .timeout(Duration::from_millis(50)),
+                &path,
+                db::DatabaseRole::Repository,
+                false,
+                OpenLane::Ordinary,
+                None,
+            )
+            .unwrap();
+            let task = rt.spawn(ticket.connect());
+            gate.entered();
+            let outcome = rt.block_on(task);
+            std::thread::sleep(Duration::from_millis(80));
+            let count = probe.count(&path);
+            let result = install_admission_guard(&path, OpenLane::Ordinary, false, false, true);
+            drop(gate);
+            assert!(outcome.unwrap().is_err());
+            assert_eq!(count, prior);
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("physical open"), "{err}");
+            let start = std::time::Instant::now();
+            while install_admission_guard(&path, OpenLane::Ordinary, false, false, true).is_err() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(probe.count(&path), prior + 1);
+        }
+    }
+    #[test]
+    fn sqr105_first_delivery_before_sender_drop() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        write_sqlite(&path, "CREATE TABLE t(x)");
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        let gate = Arc::new(db::CacheWait {
+            path: path.clone(),
+            hit: false,
+            entered: Default::default(),
+            resume: Default::default(),
+        });
+        *db::SENT_WAIT.lock().unwrap() = Some(gate.clone());
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let c = db::open_database_without_migrations(&path).await.unwrap();
+                gate.entered.notified().await;
+                c.execute_unprepared("SELECT 1").await.unwrap();
+                assert_eq!(super::test_deliveries(&path), 1);
+                *db::SENT_WAIT.lock().unwrap() = None;
+                gate.resume.notify_one();
+            });
+    }
+    #[test]
+    fn sqr105_alias_installers_and_protected_commit() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let alias = tmp.path().join("alias");
+        write_sqlite(
+            &path,
+            &format!(
+                "{} CREATE TABLE reference(id); CREATE TABLE business(x)",
+                db::schema::CONFIG_KV_SQL
+            ),
+        );
+        fs::hard_link(&path, &alias).unwrap();
+        let gate = Release::new(&super::INVENTORY_WAIT, &path);
+        let p = path.clone();
+        let installer = std::thread::spawn(move || {
+            install_admission_guard(&p, OpenLane::Ordinary, false, true, true)
+        });
+        gate.entered();
+        assert!(install_admission_guard(&alias, OpenLane::Controlled, false, false, true).is_err());
+        assert!(
+            runtime()
+                .block_on(db::open_database_without_migrations(&alias))
+                .is_err()
+        );
+        drop(gate);
+        installer.join().unwrap().unwrap();
+        assert!(install_admission_guard(&alias, OpenLane::Controlled, false, false, true).is_err());
+        runtime().block_on(async {
+            let c = db::open_database_without_migrations(&path).await.unwrap();
+            c.execute_unprepared("BEGIN IMMEDIATE;INSERT INTO business VALUES(42);COMMIT")
+                .await
+                .unwrap();
+            db::write_transaction(&c, |txn| {
+                Box::pin(async move {
+                    txn.execute_unprepared("INSERT INTO business VALUES(7)")
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .await
+            .unwrap();
+            let other = db::open_database_without_migrations(&alias).await.unwrap();
+            let x: i64 = sea_orm::sqlx::query_scalar("SELECT sum(x) FROM business")
+                .fetch_one(other.get_sqlite_connection_pool())
+                .await
+                .unwrap();
+            assert_eq!(x, 49);
+            super::revoke_connection_generation(&alias);
+            for conn in [c, other] {
+                assert!(conn.get_sqlite_connection_pool().is_closed());
+                conn.close().await.unwrap();
+            }
+        });
+        invalidate_and_drain(&path, Duration::from_secs(2)).unwrap();
+    }
+    #[test]
+    fn sqr105_direct_and_role_reconnect_then_fence() {
+        use crate::internal::db;
+        let _lock = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        write_sqlite(&path, "CREATE TABLE t(x)");
+        runtime().block_on(async {
+            let direct = db::open_database_without_migrations(&path).await.unwrap();
+            let role = db::schema::open_readonly_connection_for_role(
+                &path,
+                Duration::from_secs(1),
+                db::DatabaseRole::Repository,
+            )
+            .await
+            .unwrap();
+            for conn in [&direct, &role] {
+                let pool = conn.get_sqlite_connection_pool();
+                pool.acquire().await.unwrap().close().await.unwrap();
+                conn.execute_unprepared("SELECT * FROM t").await.unwrap();
+            }
+            install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+            for conn in [direct, role] {
+                assert!(conn.get_sqlite_connection_pool().is_closed());
+            }
+        });
+    }
+    #[test]
+    fn sqr105_refill_cancellation_connect_retry_and_return() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        runtime().block_on(async {
+            db::create_database(path.to_str().unwrap())
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            db::reset_db_conn_instance_for_path(&path).await;
+            let barrier = |hit| {
+                Arc::new(db::CacheWait {
+                    path: path.clone(),
+                    hit,
+                    entered: Default::default(),
+                    resume: Default::default(),
+                })
+            };
+            let probe = OpenProbe::start();
+            for physical in [true, false] {
+                let b = barrier(false);
+                let slot = if physical {
+                    &db::PHYSICAL_WAIT
+                } else {
+                    &db::CACHE_WAIT
+                };
+                *slot.lock().unwrap() = Some(b.clone());
+                let p = path.clone();
+                let job = tokio::spawn(async move { db::open_cached_repository(&p).await });
+                b.entered.notified().await;
+                if physical {
+                    assert_eq!(probe.count(&path), 0);
+                    assert!(
+                        install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+                            .is_err()
+                    );
+                }
+                *slot.lock().unwrap() = None;
+                job.abort();
+                assert!(job.await.unwrap_err().is_cancelled());
+                if physical {
+                    assert!(
+                        install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+                            .is_err()
+                    );
+                    b.resume.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while super::live_pools()
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .filter_map(std::sync::Weak::upgrade)
+                            .any(|x| {
+                                x.path == path
+                                    && x.opening.load(std::sync::atomic::Ordering::Acquire)
+                            })
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+            let b = barrier(false);
+            *db::CACHE_WAIT.lock().unwrap() = Some(b.clone());
+            let p = path.clone();
+            let first = tokio::spawn(async move { db::open_cached_repository(&p).await });
+            b.entered.notified().await;
+            *db::CACHE_WAIT.lock().unwrap() = None;
+            let c = db::open_cached_repository(&path).await.unwrap();
+            b.resume.notify_one();
+            let second = first.await.unwrap().unwrap();
+            let pool = c.get_sqlite_connection_pool();
+            let held = pool.acquire().await.unwrap();
+            assert!(second.get_sqlite_connection_pool().try_acquire().is_none());
+            held.close().await.unwrap();
+            let b = barrier(false);
+            *db::PHYSICAL_WAIT.lock().unwrap() = Some(b.clone());
+            let prior = probe.count(&path);
+            assert!(prior > 0);
+            pool.acquire().await.unwrap().close().await.unwrap();
+            let prior = prior + 1;
+            assert_eq!(probe.count(&path), prior);
+            let p = path.clone();
+            let refill = tokio::spawn(async move { db::open_cached_repository(&p).await });
+            tokio::time::timeout(Duration::from_secs(5), b.entered.notified())
+                .await
+                .unwrap();
+            assert!(
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true).is_err()
+            );
+            assert_eq!(probe.count(&path), prior);
+            *db::PHYSICAL_WAIT.lock().unwrap() = None;
+            b.resume.notify_one();
+            let fresh = refill.await.unwrap().unwrap();
+            fresh.execute_unprepared("SELECT 1").await.unwrap();
+            assert_eq!(probe.count(&path), prior + 1);
+            install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+            assert!(fresh.get_sqlite_connection_pool().is_closed());
+            assert!(pool.is_closed());
+            let c = db::open_database_without_migrations(&path).await.unwrap();
+            let pool = c.get_sqlite_connection_pool();
+            let held = pool.acquire().await.unwrap();
+            let b = barrier(true);
+            *db::PHYSICAL_WAIT.lock().unwrap() = Some(b.clone());
+            drop(held);
+            b.entered.notified().await;
+            super::revoke_connection_generation(&path);
+            *db::PHYSICAL_WAIT.lock().unwrap() = None;
+            b.resume.notify_one();
+            assert!(pool.is_closed() && pool.try_acquire().is_none());
+            db::reset_db_conn_instance_for_path(&path).await;
+        });
+    }
+    #[test]
+    fn sqr105_initial_lock_deadline_and_delivery_controls() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("libra.db");
+        write_sqlite(&path, "create table t(x)");
+        let rt = runtime();
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        let conn = rt
+            .block_on(crate::internal::db::open_physical_connection_with_auth(
+                &path,
+                OpenLane::Ordinary,
+                None,
+            ))
+            .unwrap();
+        let mut checkout = rt.block_on(conn.acquire_checked()).unwrap();
+        let file: String = rt
+            .block_on(
+                sea_orm::sqlx::query_scalar(
+                    "SELECT file FROM pragma_database_list WHERE name='main'",
+                )
+                .fetch_one(&mut *checkout),
+            )
+            .unwrap();
+        assert_eq!(
+            super::read_opened_identity(Path::new(&file)).unwrap(),
+            super::read_opened_identity(&path).unwrap()
+        );
+        let n: i64 = rt
+            .block_on(
+                sea_orm::sqlx::query_scalar("SELECT count(*) FROM t").fetch_one(&mut *checkout),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        rt.block_on(async { drop(checkout) });
+        super::revoke_connection_generation(&path);
+        assert!(rt.block_on(conn.acquire_checked()).is_err());
+        let map = super::lock_admission();
+        let g = &map[&super::admission_key(&path)];
+        assert_eq!(
+            (g.deliveries, g.old_pool_lends, g.bypass_accepts),
+            (1, 0, 0)
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(
+            invalidate_and_drain(&path, Duration::from_millis(30))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(start.elapsed() < Duration::from_millis(150));
+        drop(map);
+        drop(conn);
+        clear_admission_guards();
+        let replacement = tmp.path().join("replacement");
+        write_sqlite(&replacement, "CREATE TABLE t(x);INSERT INTO t VALUES(1)");
+        let original = super::read_opened_identity(&path).unwrap();
+        let next = super::read_opened_identity(&replacement).unwrap();
+        assert_ne!(original, next);
+        #[cfg(unix)]
+        let bytes = fs::read(&replacement).unwrap();
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        rt.block_on(async {
+            let conn = crate::internal::db::open_physical_connection_with_auth(
+                &path,
+                OpenLane::Ordinary,
+                None,
+            )
+            .await
+            .unwrap();
+            super::DELIVERY_SWAP.set(Some(replacement));
+            let mut checkout = conn.acquire_checked().await.unwrap();
+            #[cfg(unix)]
+            {
+                assert_eq!(super::read_opened_identity(&path).unwrap(), next);
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+            #[cfg(windows)]
+            assert_eq!(super::read_opened_identity(&path).unwrap(), original);
+            let n: i64 = sea_orm::sqlx::query_scalar("SELECT count(*) FROM t")
+                .fetch_one(&mut *checkout)
+                .await
+                .unwrap();
+            assert_eq!(n, 0);
+            assert_eq!((old_pool_lends(&path), bypass_accepts(&path)), (1, 1));
+        });
+    }
+    #[test]
+    fn sqr105_ordinary_commits_are_independent() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            let a = db::create_database(tmp.path().join("a.db").to_str().unwrap())
+                .await
+                .unwrap();
+            let b = db::create_database(tmp.path().join("b.db").to_str().unwrap())
+                .await
+                .unwrap();
+            for conn in [&a, &b] {
+                conn.execute_unprepared("CREATE TABLE business(n)")
+                    .await
+                    .unwrap();
+            }
+            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            let signal = entered.clone();
+            let mut physical = a.get_sqlite_connection_pool().acquire().await.unwrap();
+            physical
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_commit_hook(move || {
+                    signal.notify_one();
+                    std::thread::sleep(Duration::from_millis(350));
+                    true
+                });
+            drop(physical);
+            async fn write(c: &sea_orm::DatabaseConnection) {
+                db::write_transaction(c, |t| {
+                    Box::pin(async move {
+                        t.execute_unprepared("insert into business values(1)")
+                            .await?;
+                        Ok::<_, sea_orm::DbErr>(())
+                    })
+                })
+                .await
+                .unwrap();
+            }
+            let fast = async {
+                entered.notified().await;
+                tokio::time::timeout(Duration::from_millis(200), write(&b))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(write(&a), fast);
+        });
+    }
+    #[test]
+    fn sqr105_mixed_layout_capture_request_is_refused_before_connect() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        write_sqlite(
+            &path,
+            "CREATE TABLE business(id INTEGER PRIMARY KEY, n INTEGER);",
+        );
+        write_sqlite(
+            &path,
+            "CREATE TABLE reference(id INTEGER); CREATE TABLE agent_session(id INTEGER)",
+        );
+        fs::create_dir(tmp.path().join("private")).unwrap();
+        write_sqlite(
+            &tmp.path().join("private/capture.db"),
+            "CREATE TABLE agent_session(id INTEGER)",
+        );
+        let before = snapshot(tmp.path());
+        install_admission_guard(&path, OpenLane::Ordinary, true, false, false).expect("guard");
+        let error = runtime().block_on(async {
+            use crate::internal::db;
+            assert!(
+                db::migration::open_dedicated_check_connection(&path)
+                    .await
+                    .is_err()
+            );
+            assert!(db::open_cached_repository(&path).await.is_err());
+            db::schema::open_readonly_connection_for_role(
+                &path,
+                Duration::from_secs(1),
+                db::DatabaseRole::Repository,
+            )
+            .await
+            .expect_err("mixed")
+        });
+        assert!(
+            error.to_string().contains("refused before connecting"),
+            "{error}"
+        );
+        assert_eq!(physical_connects(&path), 0);
+        assert_eq!(snapshot(tmp.path()), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sqr105_blocked_hot_journal_leaves_files_unchanged() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        let status=std::process::Command::new("python3").args(["-c",r#"
+import sqlite3,os,sys,signal
+db=sqlite3.connect(sys.argv[1])
+db.executescript("pragma journal_mode=delete;pragma cache_size=4;pragma cache_spill=1;create table business(n blob);begin;")
+db.executemany("insert into business values(zeroblob(4096))",[()]*128)
+db.commit()
+db.execute("begin immediate")
+db.execute("update business set n=randomblob(4096)")
+os.kill(os.getpid(),signal.SIGKILL)
+"#]).arg(&path).status().unwrap();
+        assert!(!status.success());
+        let journal = fs::read(tmp.path().join("libra.db-journal")).unwrap();
+        assert_eq!(
+            &journal[..8],
+            &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+        );
+        let alias = tmp.path().join("alias.db");
+        fs::remove_file(tmp.path().join("libra.db-journal")).unwrap();
+        install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        fs::write(tmp.path().join("libra.db-journal"), &journal).unwrap();
+        let stale = tmp.path().join("stale.db");
+        write_sqlite(&stale, "CREATE TABLE t(x)");
+        runtime().block_on(async {
+            let probe = OpenProbe::start();
+            let conn = crate::internal::db::open_database_without_migrations(&stale)
+                .await
+                .unwrap();
+            assert_eq!(probe.count(&stale), 1);
+            let pool = conn.get_sqlite_connection_pool();
+            pool.acquire().await.unwrap().close().await.unwrap();
+            drop(probe);
+            fs::remove_file(&stale).unwrap();
+            fs::hard_link(&path, &stale).unwrap();
+            fs::write(tmp.path().join("stale.db-journal"), journal).unwrap();
+            let before = snapshot(tmp.path());
+            let probe = OpenProbe::start();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), pool.acquire())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert_eq!(probe.count(&stale), 0);
+            assert_eq!(snapshot(tmp.path()), before);
+            conn.close().await.unwrap();
+        });
+        let before = snapshot(tmp.path());
+        let probe = OpenProbe::start();
+        assert!(
+            runtime()
+                .block_on(crate::internal::db::open_database_without_migrations(
+                    &alias
+                ))
+                .is_err()
+        );
+        assert_eq!(probe.count(&alias) + probe.count(&path), 0);
+        assert_eq!(snapshot(tmp.path()), before);
+        install_admission_guard(&path, OpenLane::Ordinary, false, true, true).unwrap();
+        assert!(
+            runtime()
+                .block_on(crate::internal::db::open_database_without_migrations(&path))
+                .is_err()
+        );
+        assert_eq!(physical_connects(&path), 0);
+        assert_eq!(snapshot(tmp.path()), before);
+    }
+
+    #[test]
+    fn sqr105_same_path_swap_lends_old_pool_zero_times() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        let replacement = tmp.path().join("replacement.db");
+        let schema = "CREATE TABLE business(id INTEGER PRIMARY KEY, n INTEGER);";
+        write_sqlite(
+            &path,
+            &format!("{schema} INSERT INTO business(n) VALUES (1);"),
+        );
+        write_sqlite(
+            &replacement,
+            &format!("{schema} INSERT INTO business(n) VALUES (2);"),
+        );
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, true).expect("guard");
+        open_with_lane(&path, OpenLane::Ordinary).expect("first");
+        remember_pool_identity(&path).expect("publish");
+        write_sqlite(&path, "INSERT INTO business(n) VALUES (3);");
+        assert!(
+            !super::cached_pool_must_not_be_lent(&path).expect("same inode"),
+            "an in-place write keeps the opened file"
+        );
+        let original = super::read_opened_identity(&path).expect("original identity");
+        let foreign = super::read_opened_identity(&replacement).expect("foreign identity");
+        assert_ne!(original, foreign);
+        fs::rename(&replacement, &path).expect("atomically replace cache pathname");
+        assert!(
+            super::cached_pool_must_not_be_lent(&path).expect("replaced"),
+            "a same-path replacement must not lend the old pool"
+        );
+        assert_eq!(old_pool_lends(&path), 0);
+    }
+
+    #[test]
+    fn sqr105_invalidated_connection_commits_zero_business_delta() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        let rt = runtime();
+        rt.block_on(async {
+            let conn = crate::internal::db::create_database(path.to_str().expect("utf8"))
+                .await
+                .expect("create");
+            conn.execute_unprepared(
+                "CREATE TABLE business_delta(id INTEGER PRIMARY KEY, n INTEGER);",
+            )
+            .await
+            .expect("table");
+            install_admission_guard(&path, OpenLane::Ordinary, false, false, true).expect("guard");
+            remember_pool_identity(&path).expect("publish");
+            let retained = conn.clone();
+            revoke_for_commit(&path).await;
+            assert!(commit_blocked(&path));
+            let error = tokio::time::timeout(
+                Duration::from_millis(500),
+                crate::internal::db::write_transaction(&retained, |txn| {
+                    Box::pin(async move {
+                        txn.execute_unprepared("INSERT INTO business_delta(n) VALUES (7)")
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        Ok::<_, String>(())
+                    })
+                }),
+            )
+            .await;
+            assert!(
+                matches!(error, Ok(Err(_))),
+                "revoked generation must not commit"
+            );
+            let fresh = sea_orm::Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+                .await
+                .unwrap();
+            let count: i64 = fresh
+                .query_one_raw(sea_orm::Statement::from_string(
+                    fresh.get_database_backend(),
+                    "SELECT COUNT(*) FROM business_delta".to_string(),
+                ))
+                .await
+                .expect("count")
+                .expect("row")
+                .try_get_by_index(0)
+                .expect("value");
+            assert_eq!(count, 0);
+            drop(retained);
+            drop(conn);
+            crate::internal::db::reset_db_conn_instance_for_path(&path).await;
+        });
+    }
+
+    #[test]
+    fn sqr105_direct_transactions_cannot_commit_after_revocation() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        for (catalog, pre) in [(true, true), (false, true), (true, false), (false, false)] {
+            let path = tmp.path().join(format!("{catalog}-{pre}.db"));
+            write_sqlite(
+                &path,
+                if catalog {
+                    "CREATE TABLE schema_versions(version INTEGER,name TEXT,applied_at TEXT);CREATE TABLE agent_session(session_id TEXT PRIMARY KEY);CREATE TABLE business(n INTEGER)"
+                } else {
+                    "CREATE TABLE reference(id INTEGER);CREATE TABLE config_kv(id INTEGER PRIMARY KEY);CREATE TABLE business(n INTEGER)"
+                },
+            );
+            if !pre {
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+            }
+            runtime().block_on(async {
+                use crate::internal::db;
+                let conn = if catalog {
+                    let opts =
+                        db::PoolSettings::existing(path.clone(), false, Duration::from_secs(5));
+                    db::configure_sqlite_pool(
+                        opts,
+                        &path,
+                        db::DatabaseRole::Capture,
+                        false,
+                        OpenLane::Ordinary,
+                        None,
+                    )
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap()
+                } else {
+                    db::open_database_without_migrations(&path).await.unwrap()
+                };
+                let txn = if catalog {
+                    assert!(!db::connection_has_table(&conn, "config_kv").await.unwrap());
+                    db::begin_catalog_or_repository_write(&conn).await
+                } else {
+                    db::begin_write_transaction(&conn).await
+                }
+                .unwrap();
+                txn.execute_unprepared("INSERT INTO business VALUES(1)")
+                    .await
+                    .unwrap();
+                if pre {
+                    install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap()
+                }
+                revoke_for_commit(&path).await;
+                assert!(txn.commit().await.is_err());
+                let fresh =
+                    sea_orm::Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+                        .await
+                        .unwrap();
+                let row = fresh
+                    .query_one_raw(sea_orm::Statement::from_string(
+                        fresh.get_database_backend(),
+                        "SELECT COUNT(*) FROM business".to_string(),
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn sqr105_concurrent_invalidation_finishes_within_the_limit() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        write_sqlite(&path, "CREATE TABLE business(id INTEGER PRIMARY KEY);");
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, false).expect("guard");
+        struct Resume(mpsc::Sender<()>);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let release = Resume(release);
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let rt = runtime();
+            let lease = rt.block_on(crate::internal::db::open_database_without_migrations(
+                &worker_path,
+            ));
+            let _ = started.send(lease.as_ref().map(|_| ()).map_err(ToString::to_string));
+            let _ = wait.recv_timeout(Duration::from_secs(6));
+            drop(lease);
+        });
+        let opened = ready.recv_timeout(Duration::from_secs(4));
+        let drain_path = path.clone();
+        let drain =
+            std::thread::spawn(move || invalidate_and_drain(&drain_path, Duration::from_secs(2)));
+        let start = std::time::Instant::now();
+        while !commit_blocked(&path) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now()
+        }
+        let blocked = commit_blocked(&path) && !drain.is_finished();
+        drop(release);
+        let drained = drain.join();
+        worker.join().unwrap();
+        opened.unwrap().unwrap();
+        assert!(blocked);
+        drained.unwrap().unwrap();
+        let closed = ConnectionLease::enter(&path);
+        assert!(closed.is_err(), "admission stays closed after the drain");
+    }
+
+    #[test]
+    fn sqr105_controlled_request_cannot_borrow_an_ordinary_connection() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("capture.db");
+        write_sqlite(
+            &path,
+            "CREATE TABLE business(id INTEGER PRIMARY KEY, n INTEGER);",
+        );
+        install_admission_guard(&path, OpenLane::Controlled, false, false, true).expect("guard");
+        let before = connection_witness_calls();
+        let ordinary = open_with_lane(&path, OpenLane::Ordinary).expect_err("bypass");
+        assert!(ordinary.to_string().contains("ordinary"), "{ordinary}");
+        assert!(super::blocked_attempts(&path) > 0);
+        assert_eq!(bypass_accepts(&path), 0);
+        assert_eq!(connection_witness_calls(), before);
+        let unbound = open_with_lane(&path, OpenLane::Controlled).expect_err("unbound");
+        assert!(unbound.to_string().contains("no witness"), "{unbound}");
+        assert_eq!(connection_witness_calls(), before);
+        assert!(
+            runtime()
+                .block_on(crate::internal::db::open_physical_connection_with_lane(
+                    &path,
+                    OpenLane::Controlled
+                ))
+                .is_err()
+        );
+        clear_admission_guards();
+        assert!(
+            runtime()
+                .block_on(crate::internal::db::open_physical_connection_with_lane(
+                    &path,
+                    OpenLane::Controlled
+                ))
+                .is_err()
+        );
+        assert_eq!(bypass_accepts(&path), 0);
+    }
+
+    #[test]
+    fn sqr105_ordinary_repository_and_unrelated_role_keep_the_original_contract() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let repo = tmp.path().join("libra.db");
+        let config = tmp.path().join("config.db");
+        write_sqlite(&repo, "CREATE TABLE business(id INTEGER PRIMARY KEY);");
+        write_sqlite(&config, "CREATE TABLE config_kv(id INTEGER PRIMARY KEY);");
+        let before_files = snapshot(tmp.path());
+        install_admission_guard(&repo, OpenLane::Ordinary, false, false, false).expect("repo");
+        install_admission_guard(&config, OpenLane::Unrelated, false, false, false).expect("config");
+        let before = connection_witness_calls();
+        open_with_lane(&repo, OpenLane::Ordinary).expect("repo open");
+        open_with_lane(&config, OpenLane::Unrelated).expect("config open");
+        runtime()
+            .block_on(
+                crate::internal::db::schema::open_readonly_connection_for_role(
+                    &config,
+                    Duration::from_secs(1),
+                    super::DatabaseRole::GlobalConfig,
+                ),
+            )
+            .unwrap();
+        assert_eq!(connection_witness_calls(), before);
+        assert_eq!(snapshot(tmp.path()), before_files);
+    }
+
+    #[test]
+    fn sqr105_ordinary_connections_make_zero_external_witness_calls() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("libra.db");
+        write_sqlite(&path, "CREATE TABLE business(id INTEGER PRIMARY KEY);");
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, false).expect("guard");
+        let before = connection_witness_calls();
+        open_with_lane(&path, OpenLane::Ordinary).expect("open");
+        open_with_lane(&path, OpenLane::Ordinary).expect("reuse");
+        assert_eq!(connection_witness_calls(), before);
+        runtime().block_on(async {
+            for _ in 0..2 {
+                crate::internal::db::open_database_without_migrations(&path)
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+            }
+        });
+        assert_eq!(physical_connects(&path), 2);
+    }
+
+    #[test]
+    fn sqr105_cached_alias_preguard_drain_and_reconnect() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("libra.db");
+        let alias = tmp.path().join("alias.db");
+        let rt = runtime();
+        let before = connection_witness_calls();
+        let conn = rt.block_on(async {
+            db::create_database(path.to_str().unwrap())
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            fs::hard_link(&path, &alias).unwrap();
+            let first = db::open_cached_repository(&alias).await.unwrap();
+            let second = db::open_cached_repository(&alias).await.unwrap();
+            let pool = first.get_sqlite_connection_pool();
+            let one = pool.acquire().await.unwrap();
+            assert!(second.get_sqlite_connection_pool().try_acquire().is_none());
+            one.close().await.unwrap();
+            second.execute_unprepared("SELECT 1").await.unwrap();
+            let fresh = db::open_database_without_migrations(&alias).await.unwrap();
+            fresh.execute_unprepared("SELECT 1").await.unwrap();
+            fresh
+        });
+        assert_eq!(before, connection_witness_calls());
+        install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+        let pool = conn.get_sqlite_connection_pool();
+        assert!(pool.is_closed() && pool.try_acquire().is_none());
+        assert!(rt.block_on(pool.try_begin()).unwrap().is_none());
+        assert!(invalidate_and_drain(&path, Duration::from_millis(50)).is_err());
+        rt.block_on(pool.close());
+        drop(conn);
+        drop(rt);
+        invalidate_and_drain(&path, Duration::from_secs(2)).unwrap();
+        clear_admission_guards();
+        runtime().block_on(async {
+            let fresh = db::open_cached_repository(&alias).await.unwrap();
+            fresh.execute_unprepared("SELECT 1").await.unwrap();
+            fresh.close().await.unwrap();
+            db::close_cached_db_conn_instance_for_path(&alias)
+                .await
+                .unwrap();
+        });
+        fs::remove_file(&alias).unwrap();
+    }
+    #[test]
+    fn sqr105_forced_reconnect_rejects_replacement_and_new_guard() {
+        use crate::internal::db;
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().unwrap();
+        for pre in [true, false] {
+            let path = tmp.path().join(format!("{pre}.db"));
+            let schema =
+                "CREATE TABLE reference(id INTEGER);CREATE TABLE agent_session(id INTEGER)";
+            write_sqlite(&path, schema);
+            if !pre {
+                fs::remove_file(tmp.path().join("private/capture.db")).unwrap();
+                install_admission_guard(&path, OpenLane::Ordinary, false, false, true).unwrap();
+            }
+            runtime().block_on(async {
+                let conn = db::open_database_without_migrations(&path).await.unwrap();
+                let pool = conn.get_sqlite_connection_pool();
+                pool.acquire().await.unwrap().close().await.unwrap();
+                if pre {
+                    let other = tmp.path().join("private");
+                    fs::create_dir(&other).unwrap();
+                    fs::copy(&path, other.join("capture.db")).unwrap();
+                    fs::remove_file(other.join("capture.db")).unwrap();
+                    let peer = sea_orm::Database::connect(format!(
+                        "sqlite://{}?mode=rwc",
+                        other.join("capture.db").display()
+                    ))
+                    .await
+                    .unwrap();
+                    peer.execute_unprepared("CREATE TABLE agent_session(id)")
+                        .await
+                        .unwrap();
+                    peer.close().await.unwrap();
+                    install_admission_guard(&path, OpenLane::Ordinary, true, false, true).unwrap();
+                } else {
+                    fs::copy(&path, tmp.path().join("private/capture.db")).unwrap();
+                    let replacement = tmp.path().join("other.db");
+                    fs::copy(&path, &replacement).unwrap();
+                    fs::rename(replacement, &path).unwrap();
+                }
+                let count = physical_connects(&path);
+                let before = snapshot(tmp.path());
+                let peer = tmp.path().join("private/capture.db");
+                let peer_before = fs::read(&peer).unwrap();
+                let out = tokio::time::timeout(Duration::from_secs(3), pool.acquire())
+                    .await
+                    .unwrap();
+                assert!(out.is_err());
+                let physical_opens_after_block = physical_connects(&path) - count;
+                assert_eq!(physical_opens_after_block, 0);
+                assert_eq!(fs::read(peer).unwrap(), peer_before);
+                assert_eq!(before, snapshot(tmp.path()));
+                assert_eq!(old_pool_lends(&path), 0);
+            });
+        }
+    }
+    #[test]
+    fn sqr105_unreadable_identity_is_not_lent() {
+        let _exclusive = exclusive();
+        let _reset = GuardReset;
+        let tmp = tempfile::tempdir().expect("temp");
+        let path = tmp.path().join("not-a-database");
+        fs::create_dir(&path).expect("dir");
+        let error = install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+            .expect_err("identity");
+        assert!(error.to_string().contains("not lent"), "{error}");
     }
 }

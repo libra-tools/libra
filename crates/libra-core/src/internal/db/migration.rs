@@ -43,10 +43,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Statement,
-    TransactionTrait,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement, TransactionTrait};
 use thiserror::Error;
 
 use self::copy_validation::validate_copy;
@@ -510,31 +507,32 @@ impl MigrationRunner {
 /// version column.
 async fn ensure_schema_versions_table(conn: &DatabaseConnection) -> Result<(), MigrationError> {
     let backend = conn.get_database_backend();
-    conn.execute_raw(Statement::from_string(backend, SCHEMA_VERSIONS_DDL))
-        .await?;
+    crate::internal::db::worker_gate::managed(
+        conn.execute_raw(Statement::from_string(backend, SCHEMA_VERSIONS_DDL)),
+    )
+    .await?;
     Ok(())
 }
 
 async fn schema_versions_table_exists(conn: &DatabaseConnection) -> Result<bool, MigrationError> {
     let backend = conn.get_database_backend();
-    let row = conn
-        .query_one_raw(Statement::from_sql_and_values(
+    let row = crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_sql_and_values(
             backend,
             "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1",
             ["table".into(), "schema_versions".into()],
-        ))
-        .await?;
+        ),
+    ))
+    .await?;
     Ok(row.is_some())
 }
 
 async fn max_schema_version(conn: &DatabaseConnection) -> Result<Option<i64>, MigrationError> {
     let backend = conn.get_database_backend();
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            backend,
-            "SELECT MAX(version) FROM schema_versions",
-        ))
-        .await?;
+    let row = crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_string(backend, "SELECT MAX(version) FROM schema_versions"),
+    ))
+    .await?;
     let Some(row) = row else { return Ok(None) };
     // SQLite returns NULL for `MAX(version)` when the table is empty; sea-orm
     // surfaces that as `Option<i64>`. We forward the None.
@@ -552,11 +550,11 @@ async fn max_schema_version(conn: &DatabaseConnection) -> Result<Option<i64>, Mi
 async fn applied_schema_versions(
     conn: &DatabaseConnection,
 ) -> Result<BTreeSet<i64>, MigrationError> {
-    let rows = conn
-        .query_all_raw(Statement::from_string(
+    let rows =
+        crate::internal::db::worker_gate::managed(conn.query_all_raw(Statement::from_string(
             conn.get_database_backend(),
             "SELECT version FROM schema_versions ORDER BY version".to_string(),
-        ))
+        )))
         .await?;
     rows.into_iter()
         .map(|row| {
@@ -779,7 +777,7 @@ async fn apply_agent_kind_check_dedicated(
     }
 }
 
-async fn open_dedicated_check_connection(
+pub(crate) async fn open_dedicated_check_connection(
     path: &std::path::Path,
 ) -> Result<DatabaseConnection, MigrationError> {
     let filename = std::path::absolute(path).map_err(|error| {
@@ -794,19 +792,20 @@ async fn open_dedicated_check_connection(
             path.display()
         )));
     }
-    let mut options = ConnectOptions::new("sqlite://dedicated-agent-kind-check");
-    options.max_connections(1);
-    options.sqlx_logging(false);
-    options.connect_timeout(std::time::Duration::from_secs(30));
-    options.map_sqlx_sqlite_pool_opts(super::sqlite_pool_options);
-    options.map_sqlx_sqlite_opts(move |opts| {
-        opts.filename(&filename)
-            .read_only(false)
-            .create_if_missing(false)
-            .busy_timeout(std::time::Duration::from_secs(30))
-            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
-    });
-    Database::connect(options).await.map_err(|error| {
+    let options =
+        super::PoolSettings::existing(filename.clone(), false, std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(30));
+    let ticket = super::configure_sqlite_pool(
+        options,
+        &filename,
+        super::DatabaseRole::Repository,
+        false,
+        super::origin::OpenLane::Ordinary,
+        None,
+    )
+    .map_err(|e| MigrationError::Other(e.into()))?;
+
+    ticket.connect().await.map_err(|error| {
         MigrationError::Other(anyhow::anyhow!(
             "failed to open a dedicated connection for the agent_kind CHECK migration on '{}': {error}. The repository pool was not changed",
             path.display()
@@ -829,14 +828,15 @@ fn agent_kind_check_failpoints_requested() -> bool {
 /// Whether `conn`'s database arms the failpoints.
 async fn agent_kind_check_failpoints_armed(conn: &DatabaseConnection) -> bool {
     agent_kind_check_failpoints_requested()
-        && conn
-            .query_one_raw(Statement::from_sql_and_values(
+        && crate::internal::db::worker_gate::managed(conn.query_one_raw(
+            Statement::from_sql_and_values(
                 conn.get_database_backend(),
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                 [AGENT_KIND_CHECK_FAILPOINT_TABLE.into()],
-            ))
-            .await
-            .is_ok_and(|row| row.is_some())
+            ),
+        ))
+        .await
+        .is_ok_and(|row| row.is_some())
 }
 
 /// Test-only failpoints of the agent_kind CHECK rebuild (PI-07), consulted
@@ -871,7 +871,9 @@ async fn run_agent_kind_check_failpoint(stage: &str) -> Result<(), DbErr> {
         let mut paused = resume.clone().into_os_string();
         paused.push(".paused");
         let _ = std::fs::write(&paused, stage);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(120))
+            .ok_or_else(|| DbErr::Custom("migration pause deadline out of range".into()))?;
         while !resume.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -918,7 +920,7 @@ fn checked_sql(sql: impl AsRef<str>) -> sea_orm::sqlx::AssertSqlSafe<String> {
 
 impl HeldCheckConnection {
     async fn acquire(pool: &sea_orm::sqlx::SqlitePool) -> Result<Self, MigrationError> {
-        let conn = pool.acquire().await.map_err(|error| {
+        let conn = crate::internal::db::worker_gate::managed(pool.acquire()).await.map_err(|error| {
             MigrationError::Other(anyhow::anyhow!(
                 "could not get a connection for the agent_kind CHECK migration ({error}); nothing was changed. Reopen the repository to retry"
             ))
@@ -1776,11 +1778,11 @@ async fn sqlite_database_file(
             .await
             .map_err(|error| lookup_failed(db_error_text(&error)))?;
     }
-    let row = conn
-        .query_one_raw(Statement::from_string(
+    let row =
+        crate::internal::db::worker_gate::managed(conn.query_one_raw(Statement::from_string(
             conn.get_database_backend(),
             "PRAGMA database_list".to_string(),
-        ))
+        )))
         .await
         .map_err(|error| lookup_failed(error.to_string()))?
         .ok_or_else(|| lookup_failed("PRAGMA database_list returned no row".to_string()))?;
@@ -1851,7 +1853,7 @@ async fn apply_one_migration_guarded(
     registry_history: RegistryLinkedHistory,
 ) -> Result<bool, MigrationError> {
     let now: DateTime<Utc> = Utc::now();
-    let inserted = conn
+    let inserted = super::worker_gate::managed(conn
         .transaction::<_, _, DbErr>(|txn| {
             let version = migration.version;
             let name = migration.name;
@@ -1966,7 +1968,7 @@ async fn apply_one_migration_guarded(
                 }
                 Ok::<bool, DbErr>(true)
             })
-        })
+        }))
         .await
         .map_err(|err| match err {
             sea_orm::TransactionError::Connection(db) => MigrationError::Database(db),
@@ -2283,25 +2285,28 @@ async fn copy_legacy_table(
 }
 
 async fn sqlite_table_exists<C: ConnectionTrait>(conn: &C, name: &str) -> Result<bool, DbErr> {
-    Ok(conn
-        .query_one_raw(Statement::from_sql_and_values(
-            conn.get_database_backend(),
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-            [name.into()],
+    Ok(
+        crate::internal::db::worker_gate::managed(conn.query_one_raw(
+            Statement::from_sql_and_values(
+                conn.get_database_backend(),
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                [name.into()],
+            ),
         ))
         .await?
-        .is_some())
+        .is_some(),
+    )
 }
 
 async fn sqlite_table_columns<C: ConnectionTrait>(
     conn: &C,
     table: &str,
 ) -> Result<BTreeSet<String>, DbErr> {
-    let rows = conn
-        .query_all_raw(Statement::from_string(
+    let rows =
+        crate::internal::db::worker_gate::managed(conn.query_all_raw(Statement::from_string(
             conn.get_database_backend(),
             format!("PRAGMA table_info('{table}')"),
-        ))
+        )))
         .await?;
     let mut columns = BTreeSet::new();
     for row in rows {
@@ -2373,12 +2378,12 @@ async fn apply_migration_compatibility<C: ConnectionTrait>(
     // default-zero value before 1407 existed. Backfill independently from
     // column creation so every evolved 1406 shape preserves the allocated
     // revision high-water mark.
-    conn.execute_raw(Statement::from_string(
+    crate::internal::db::worker_gate::managed(conn.execute_raw(Statement::from_string(
         conn.get_database_backend(),
         "UPDATE `agent_subagent_content_claim`
          SET `revision_cursor` = `current_revision`
          WHERE `revision_cursor` < `current_revision`",
-    ))
+    )))
     .await?;
     add_column_if_missing(
         conn,
@@ -2408,22 +2413,23 @@ async fn add_column_if_missing<C: ConnectionTrait>(
 ) -> Result<(), DbErr> {
     let backend = conn.get_database_backend();
     let probe = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ? LIMIT 1");
-    if conn
-        .query_one_raw(Statement::from_sql_and_values(
-            backend,
-            probe,
-            [column.into()],
-        ))
-        .await?
-        .is_some()
+    if crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_sql_and_values(backend, probe, [column.into()]),
+    ))
+    .await?
+    .is_some()
     {
         return Ok(());
     }
-    conn.execute_raw(Statement::from_string(backend, alter_sql))
-        .await?;
+    crate::internal::db::worker_gate::managed(
+        conn.execute_raw(Statement::from_string(backend, alter_sql)),
+    )
+    .await?;
     if let Some(initialize_sql) = initialize_sql {
-        conn.execute_raw(Statement::from_string(backend, initialize_sql))
-            .await?;
+        crate::internal::db::worker_gate::managed(
+            conn.execute_raw(Statement::from_string(backend, initialize_sql)),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -2440,48 +2446,67 @@ async fn apply_down_migration(
     version: i64,
     down: &'static str,
 ) -> Result<bool, MigrationError> {
-    let owned = conn
-        .transaction::<_, _, DbErr>(|txn| {
-            Box::pin(async move {
-                let backend = txn.get_database_backend();
-                // DELETE first — the row's presence is our ownership
-                // claim for this rollback. SQLite's `changes()` reports
-                // the rows affected by the LAST INSERT/UPDATE/DELETE on
-                // this connection, so we read it immediately after the
-                // delete, still inside the transaction.
-                txn.execute_raw(Statement::from_sql_and_values(
-                    backend,
-                    "DELETE FROM schema_versions WHERE version = ?",
-                    [version.into()],
-                ))
+    let owned = super::worker_gate::managed(conn.transaction::<_, _, DbErr>(|txn| {
+        Box::pin(async move {
+            let backend = txn.get_database_backend();
+            // DELETE first — the row's presence is our ownership
+            // claim for this rollback. SQLite's `changes()` reports
+            // the rows affected by the LAST INSERT/UPDATE/DELETE on
+            // this connection, so we read it immediately after the
+            // delete, still inside the transaction.
+            txn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "DELETE FROM schema_versions WHERE version = ?",
+                [version.into()],
+            ))
+            .await?;
+            let row = txn
+                .query_one_raw(Statement::from_string(backend, "SELECT changes()"))
+                .await?
+                .ok_or_else(|| DbErr::Custom("SELECT changes() returned no row".to_string()))?;
+            let changed: i64 = row
+                .try_get_by_index(0)
+                .map_err(|err| DbErr::Custom(format!("changes() decode failed: {err}")))?;
+            if changed == 0 {
+                // Another caller already rolled this version back.
+                // Skip the down DDL — running it twice is exactly the
+                // bug this fix prevents.
+                return Ok::<bool, DbErr>(false);
+            }
+            // We own the rollback for this version. Execute the down
+            // DDL inside the same transaction so a SQL failure rolls
+            // both the DELETE and the partial DDL back.
+            txn.execute_raw(Statement::from_string(backend, down))
                 .await?;
-                let row = txn
-                    .query_one_raw(Statement::from_string(backend, "SELECT changes()"))
-                    .await?
-                    .ok_or_else(|| DbErr::Custom("SELECT changes() returned no row".to_string()))?;
-                let changed: i64 = row
-                    .try_get_by_index(0)
-                    .map_err(|err| DbErr::Custom(format!("changes() decode failed: {err}")))?;
-                if changed == 0 {
-                    // Another caller already rolled this version back.
-                    // Skip the down DDL — running it twice is exactly the
-                    // bug this fix prevents.
-                    return Ok::<bool, DbErr>(false);
-                }
-                // We own the rollback for this version. Execute the down
-                // DDL inside the same transaction so a SQL failure rolls
-                // both the DELETE and the partial DDL back.
-                txn.execute_raw(Statement::from_string(backend, down))
-                    .await?;
-                Ok::<bool, DbErr>(true)
-            })
+            Ok::<bool, DbErr>(true)
         })
-        .await
-        .map_err(|err| match err {
-            sea_orm::TransactionError::Connection(db) => MigrationError::Database(db),
-            sea_orm::TransactionError::Transaction(db) => MigrationError::Database(db),
-        })?;
+    }))
+    .await
+    .map_err(|err| match err {
+        sea_orm::TransactionError::Connection(db) => MigrationError::Database(db),
+        sea_orm::TransactionError::Transaction(db) => MigrationError::Database(db),
+    })?;
     Ok(owned)
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+pub(crate) async fn probe_forward_transaction_acquisition(
+    conn: &DatabaseConnection,
+) -> Result<bool, MigrationError> {
+    let migration = Migration {
+        version: i64::MAX - 10,
+        name: "sqr105_forward_acquisition",
+        up: "CREATE TABLE sqr105_forward_acquisition(id INTEGER)",
+        down: Some("DROP TABLE sqr105_forward_acquisition"),
+    };
+    apply_one_migration_guarded(conn, &migration, RegistryLinkedHistory::Never).await
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+pub(crate) async fn probe_down_transaction_acquisition(
+    conn: &DatabaseConnection,
+) -> Result<bool, MigrationError> {
+    apply_down_migration(conn, i64::MAX - 10, "DROP TABLE sqr105_forward_acquisition").await
 }
 
 /// Returns the canonical migration set the libra runtime registers on every
@@ -3818,11 +3843,11 @@ fn is_missing_table_error(error: &DbErr) -> bool {
 /// The directory holding this connection's SQLite file, via
 /// `PRAGMA database_list`. `None` for `:memory:` and anything path-less.
 async fn sqlite_database_dir(conn: &DatabaseConnection) -> Option<std::path::PathBuf> {
-    let row = conn
-        .query_one_raw(Statement::from_string(
+    let row =
+        crate::internal::db::worker_gate::managed(conn.query_one_raw(Statement::from_string(
             conn.get_database_backend(),
             "PRAGMA database_list".to_string(),
-        ))
+        )))
         .await
         .ok()??;
     let file: String = row.try_get_by_index(2).ok()?;
@@ -3959,9 +3984,10 @@ const BISECT_STATE_SCOPE_MIGRATION: i64 = 2026072301;
 /// table.
 async fn normalize_rebase_state_shape(conn: &DatabaseConnection) -> Result<()> {
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    conn.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
-        r#"
+    crate::internal::db::worker_gate::managed(
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            r#"
             CREATE TABLE IF NOT EXISTS `rebase_state` (
                 `id`           INTEGER PRIMARY KEY AUTOINCREMENT,
                 `head_name`    TEXT NOT NULL,
@@ -3976,8 +4002,9 @@ async fn normalize_rebase_state_shape(conn: &DatabaseConnection) -> Result<()> {
                 `empty_mode`   TEXT NOT NULL DEFAULT 'keep'
             );
         "#
-        .to_string(),
-    ))
+            .to_string(),
+        )),
+    )
     .await
     .with_context(|| "failed to ensure the rebase_state table exists")?;
     for add_column in [
@@ -3985,12 +4012,10 @@ async fn normalize_rebase_state_shape(conn: &DatabaseConnection) -> Result<()> {
         "ALTER TABLE `rebase_state` ADD COLUMN `todo_actions` TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE `rebase_state` ADD COLUMN `empty_mode` TEXT NOT NULL DEFAULT 'keep'",
     ] {
-        if let Err(error) = conn
-            .execute_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                add_column.to_string(),
-            ))
-            .await
+        if let Err(error) = crate::internal::db::worker_gate::managed(conn.execute_raw(
+            Statement::from_string(DbBackend::Sqlite, add_column.to_string()),
+        ))
+        .await
             && !error.to_string().contains("duplicate column name")
         {
             return Err(error)
@@ -4014,9 +4039,10 @@ async fn normalize_rebase_state_shape(conn: &DatabaseConnection) -> Result<()> {
 /// every `ADD COLUMN` hits "duplicate column name").
 async fn normalize_bisect_state_shape(conn: &DatabaseConnection) -> Result<()> {
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    conn.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
-        r#"
+    crate::internal::db::worker_gate::managed(
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            r#"
             CREATE TABLE IF NOT EXISTS `bisect_state` (
                 `id`             INTEGER PRIMARY KEY AUTOINCREMENT,
                 `orig_head`      TEXT NOT NULL,
@@ -4031,8 +4057,9 @@ async fn normalize_bisect_state_shape(conn: &DatabaseConnection) -> Result<()> {
                 `worktree_id`    TEXT NOT NULL DEFAULT ''
             );
         "#
-        .to_string(),
-    ))
+            .to_string(),
+        )),
+    )
     .await
     .with_context(|| "failed to ensure the bisect_state table exists")?;
     for add_column in [
@@ -4040,12 +4067,10 @@ async fn normalize_bisect_state_shape(conn: &DatabaseConnection) -> Result<()> {
         "ALTER TABLE `bisect_state` ADD COLUMN `first_parent` INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE `bisect_state` ADD COLUMN `worktree_id` TEXT NOT NULL DEFAULT ''",
     ] {
-        if let Err(error) = conn
-            .execute_raw(Statement::from_string(
-                DbBackend::Sqlite,
-                add_column.to_string(),
-            ))
-            .await
+        if let Err(error) = crate::internal::db::worker_gate::managed(conn.execute_raw(
+            Statement::from_string(DbBackend::Sqlite, add_column.to_string()),
+        ))
+        .await
             && !error.to_string().contains("duplicate column name")
         {
             return Err(error)

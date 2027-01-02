@@ -1,0 +1,160 @@
+{
+  "schema": "libra-sqr458-mcp-http/1",
+  "card": "SQR-458",
+  "synthetic": true,
+  "note": "Frozen synthetic expectations for the Unix MCP HTTP original-client handover (SQR-458). synthetic: true. This file is not a host receipt, signed package, live approval, token or private client state. Windows HTTP is out of scope. Real disposable Unix hosts, signed packages and the website gate stay deferred to DEP-SQR-01, DEP-SQR-04, DEP-SQR-05 and DEP-SQR-10. Applicable clients are exactly the MCP HTTP clients already assigned on the SQR-245 original-install roster. The same-host HTTPS proxy terminates TLS on an HTTPS loopback frontend and forwards to the HTTP loopback upstream the server announces (http://127.0.0.1:<port>). Authorization is the server actor, allow_write, and the effective read/write tool set.",
+  "receipt_key_prefix": "sqr458",
+  "phases": ["round-1", "round-2"],
+  "receipt_policy": {
+    "max_validity_seconds": 2592000,
+    "require_expiry": true
+  },
+  "required_credentials": ["mcp-http-client-roster", "mcp-http-rotation-ledger"],
+  "service": "mcp-http",
+  "allowed_platforms": ["linux-x86_64", "macos-arm64"],
+  "allowed_transports": ["loopback-direct", "same-host-https-proxy"],
+  "allowed_port_modes": ["dynamic", "fixed"],
+  "allowed_via": ["client", "original-proxy"],
+  "swap_phases": ["pre-swap", "post-swap"],
+  "rotation_control": "isolation-protocol-regression",
+  "timing_budget": {
+    "stop_seconds": 30,
+    "drain_seconds": 30,
+    "reopen_seconds": 60,
+    "proxy_reload_seconds": 30,
+    "client_response_seconds": 15,
+    "max_retries": 2
+  },
+  "clients": [
+    {
+      "id": "http-client-1",
+      "install": "ext-official-linux",
+      "platform": "linux-x86_64",
+      "transport": "loopback-direct",
+      "port_mode": "dynamic",
+      "service_manager": "original-systemd-user",
+      "proxy": null,
+      "applies": ["inventory", "quiesce", "endpoint", "rotation", "scope", "call"]
+    },
+    {
+      "id": "http-client-2",
+      "install": "ext-official-macos",
+      "platform": "macos-arm64",
+      "transport": "same-host-https-proxy",
+      "port_mode": "fixed",
+      "service_manager": "original-launchd-user",
+      "proxy": "proxy-same-host-1",
+      "applies": ["inventory", "quiesce", "endpoint", "rotation", "scope", "call"]
+    }
+  ],
+  "inapplicable_installs": [
+    {"install": "ext-official-macos-x86_64", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-official-windows", "reason": "windows-http-unsupported"},
+    {"install": "ext-homebrew", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-source-build", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-unknown-source", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-locked-version", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-revoked-replay", "reason": "no-original-mcp-http-client"},
+    {"install": "ext-reinstall-verification", "reason": "no-original-mcp-http-client"}
+  ],
+  "endpoint_groups": [
+    {
+      "id": "direct-dynamic",
+      "client": "http-client-1",
+      "via": "client",
+      "proxy_id": null,
+      "port_mode": "dynamic",
+      "fixed_port": null,
+      "approved_frontends": null,
+      "approved_upstreams": ["http://127.0.0.1:49152"],
+      "previous_upstreams": ["http://127.0.0.1:49151"]
+    },
+    {
+      "id": "proxy-fixed",
+      "client": "http-client-2",
+      "via": "original-proxy",
+      "proxy_id": "proxy-same-host-1",
+      "port_mode": "fixed",
+      "fixed_port": 8443,
+      "approved_frontends": ["https://127.0.0.1:8443"],
+      "approved_upstreams": ["http://127.0.0.1:8765"],
+      "previous_upstreams": ["http://127.0.0.1:8764"]
+    }
+  ],
+  "actor_authorization": {
+    "http-client-1": {
+      "actor": "http-client-1",
+      "allow_write": false,
+      "read_tools": [
+        "libra_checkpoint_list",
+        "libra_checkpoint_show",
+        "libra_diff",
+        "libra_status",
+        "libra_trace_checkpoint_list",
+        "libra_trace_checkpoint_show",
+        "libra_trace_session_list",
+        "libra_trace_session_show",
+        "libra_workspace_list",
+        "libra_workspace_show"
+      ],
+      "write_tools": []
+    },
+    "http-client-2": {
+      "actor": "http-client-2",
+      "allow_write": false,
+      "read_tools": [
+        "libra_checkpoint_list",
+        "libra_checkpoint_show",
+        "libra_diff",
+        "libra_status",
+        "libra_trace_checkpoint_list",
+        "libra_trace_checkpoint_show",
+        "libra_trace_session_list",
+        "libra_trace_session_show",
+        "libra_workspace_list",
+        "libra_workspace_show"
+      ],
+      "write_tools": []
+    }
+  },
+  "business_records": {
+    "http-client-1": {
+      "tool": "libra_status",
+      "input": {},
+      "repo": "synthetic-repo-linux",
+      "result_digest": "sha256:9a5c81c01202b6583578f21b8e03b7ca13b0de83b8ec942bd8eed26c95721469"
+    },
+    "http-client-2": {
+      "tool": "libra_status",
+      "input": {},
+      "repo": "synthetic-repo-macos",
+      "result_digest": "sha256:113d0dbba7c7ca442429867222b14c4037d6ecc26b0e77a0acec13d643555d3a"
+    }
+  },
+  "receipt_subjects": {
+    "inventory": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ],
+    "quiesce": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ],
+    "endpoint": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ],
+    "rotation": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ],
+    "scope": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ],
+    "call": [
+      {"id": "http-client-1", "phases": ["round-1", "round-2"]},
+      {"id": "http-client-2", "phases": ["round-1", "round-2"]}
+    ]
+  }
+}

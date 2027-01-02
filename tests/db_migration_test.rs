@@ -7809,6 +7809,130 @@ async fn insert_capture_sessions(database: &Path, count: usize, payload: &str) {
     conn.close().await.unwrap();
 }
 
+async fn capture_i64(conn: &DatabaseConnection, sql: &str) -> i64 {
+    conn.query_one_raw(Statement::from_string(
+        conn.get_database_backend(),
+        sql.to_owned(),
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get_by_index(0)
+    .unwrap()
+}
+
+async fn capture_text(conn: &DatabaseConnection, sql: &str) -> String {
+    conn.query_one_raw(Statement::from_string(
+        conn.get_database_backend(),
+        sql.to_owned(),
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get_by_index(0)
+    .unwrap()
+}
+
+async fn capture_pairs(conn: &DatabaseConnection, sql: &str) -> Vec<(String, String)> {
+    conn.query_all_raw(Statement::from_string(
+        conn.get_database_backend(),
+        sql.to_owned(),
+    ))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.try_get_by_index::<String>(0).unwrap(),
+            row.try_get_by_index::<String>(1).unwrap(),
+        )
+    })
+    .collect()
+}
+
+async fn capture_session_ids(conn: &DatabaseConnection) -> Vec<String> {
+    conn.query_all_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT session_id FROM agent_session ORDER BY session_id".to_owned(),
+    ))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| row.try_get_by_index(0).unwrap())
+    .collect()
+}
+
+async fn seed_capture_database(storage: &Path, extra_sql: &str) {
+    let private_dir = storage.join("private");
+    std::fs::create_dir_all(&private_dir).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = private_dir.join("capture.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    conn.execute_unprepared(db::schema::CAPTURE_DATABASE_SQL)
+        .await
+        .unwrap();
+    conn.execute_unprepared(&format!(
+        "INSERT OR IGNORE INTO schema_versions(version,name,applied_at) VALUES({},'{}','2000-01-01T00:00:00Z')",
+        db::schema::CAPTURE_SCHEMA_VERSION,
+        db::schema::CAPTURE_SCHEMA_NAME,
+    ))
+    .await
+    .unwrap();
+    if !extra_sql.is_empty() {
+        conn.execute_unprepared(extra_sql).await.unwrap();
+    }
+    conn.close().await.unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+async fn insert_bridge_allocation(database: &Path, count: i64) {
+    let conn = db::establish_connection(database.to_str().unwrap())
+        .await
+        .unwrap();
+    conn.execute_unprepared(
+        "INSERT INTO agent_bridge_session(bridge_session_id,source,repository_id,session_state,created_at,updated_at) VALUES('b1','deepseek-harness','repo','open',1,1)",
+    )
+    .await
+    .unwrap();
+    for id in 1..=count {
+        conn.execute_unprepared(&format!(
+            "INSERT INTO agent_bridge_event(event_id,bridge_session_id,event_seq,event_type,payload_sha256,payload,created_at) VALUES({id},'b1',{id},'test','digest','{{}}',1)"
+        ))
+        .await
+        .unwrap();
+        conn.execute_unprepared(&format!(
+            "INSERT INTO agent_bridge_link(link_id,bridge_session_id,source_type,source_id,target_type,target_id,created_at) VALUES({id},'b1','event','e{id}','commit','c{id}',1)"
+        ))
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+}
+
+async fn next_bridge_allocation(capture: &DatabaseConnection, kind: &str) -> i64 {
+    let (sql, query) = if kind == "event" {
+        (
+            "INSERT INTO agent_bridge_event(bridge_session_id,event_seq,event_type,payload_sha256,payload,created_at) VALUES('b1',1000,'test','digest','{}',2)",
+            "SELECT event_id FROM agent_bridge_event WHERE event_seq=1000",
+        )
+    } else {
+        (
+            "INSERT INTO agent_bridge_link(bridge_session_id,source_type,source_id,target_type,target_id,created_at) VALUES('b1','event','allocated','commit','allocated',2)",
+            "SELECT link_id FROM agent_bridge_link WHERE source_id='allocated'",
+        )
+    };
+    capture.execute_unprepared(sql).await.unwrap();
+    capture_i64(capture, query).await
+}
+
 #[tokio::test]
 async fn capture_db_new_repository_creates_private_capture_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -7986,6 +8110,784 @@ async fn capture_db_copy_keeps_rows_guarded_by_tombstones() {
         .expect("tombstoned catalog rows must copy");
     assert_eq!(capture_count(&capture, "agent_session").await, 1);
     assert_eq!(capture_count(&capture, "agent_import_tombstone").await, 1);
+}
+
+#[tokio::test]
+async fn capture_ordinary_copy_keeps_distinct_sessions_that_share_a_hidden_rowid() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    source
+        .execute_unprepared(
+            "INSERT INTO agent_session(rowid,session_id,agent_kind,provider_session_id,state,working_dir,started_at,last_event_at) VALUES(1,'session-A','claude_code','provider-A','active','/work',1,1)",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
+    seed_capture_database(
+        &storage,
+        "INSERT INTO agent_session(rowid,session_id,agent_kind,provider_session_id,state,working_dir,started_at,last_event_at) VALUES(1,'session-B','claude_code','provider-B','active','/work',1,1)",
+    )
+    .await;
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("distinct business keys must survive a shared hidden rowid");
+    assert_eq!(
+        capture_session_ids(&capture).await,
+        vec!["session-A".to_string(), "session-B".to_string()]
+    );
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !capture_has_table(&source, "agent_session").await,
+        "detach must succeed after both sessions are present"
+    );
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_ordinary_copy_replays_existing_business_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_capture_sessions(&repository, 1, "{}").await;
+    seed_capture_database(
+        &storage,
+        "INSERT INTO agent_session(session_id,agent_kind,provider_session_id,state,working_dir,metadata_json,started_at,last_event_at) VALUES('session-0','claude_code','provider-0','active','/work','{}',0,0)",
+    )
+    .await;
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("an existing business key is an idempotent replay");
+    assert_eq!(capture_count(&capture, "agent_session").await, 1);
+    assert_eq!(
+        capture_session_ids(&capture).await,
+        vec!["session-0".to_string()]
+    );
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source, "agent_session").await);
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_ordinary_copy_completes_a_partial_catalog_without_a_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_capture_sessions(&repository, 2, "{}").await;
+    seed_capture_database(
+        &storage,
+        "INSERT INTO agent_session(session_id,agent_kind,provider_session_id,state,working_dir,metadata_json,started_at,last_event_at) VALUES('session-0','claude_code','provider-0','active','/work','{}',0,0)",
+    )
+    .await;
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("a partial capture without a receipt must finish the copy");
+    assert_eq!(
+        capture_session_ids(&capture).await,
+        vec!["session-0".to_string(), "session-1".to_string()]
+    );
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source, "agent_session").await);
+    source.close().await.unwrap();
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[tokio::test]
+async fn capture_ordinary_copy_retries_after_failure_before_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_capture_sessions(&repository, 2, "{}").await;
+    let guard = store::arm_copy_interrupt(&repository, 3).expect("arm copy interrupt");
+    let interrupted = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect_err("failure before the receipt must not publish the copy");
+    assert!(
+        interrupted.to_string().contains("copy interrupted"),
+        "{interrupted}"
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(capture_count(&source, "agent_session").await, 2);
+    source.close().await.unwrap();
+    let capture = Database::connect(format!(
+        "sqlite://{}?mode=ro",
+        storage.join("private/capture.db").display()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        0
+    );
+    assert_eq!(capture_count(&capture, "agent_session").await, 0);
+    capture.close().await.unwrap();
+    drop(guard);
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("retry after a receipt failure must finish the copy");
+    assert_eq!(capture_count(&capture, "agent_session").await, 2);
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source, "agent_session").await);
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_preserves_deleted_bridge_allocation_high_water() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_bridge_allocation(&repository, 100).await;
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    source
+        .execute_unprepared(
+            "DELETE FROM agent_bridge_event WHERE event_id>80; DELETE FROM agent_bridge_link WHERE link_id>80",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("ordinary split must preserve deleted bridge ids");
+    assert_eq!(capture_count(&capture, "agent_bridge_event").await, 80);
+    assert_eq!(capture_count(&capture, "agent_bridge_link").await, 80);
+    assert_eq!(next_bridge_allocation(&capture, "event").await, 101);
+    assert_eq!(next_bridge_allocation(&capture, "link").await, 101);
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source, "agent_bridge_event").await);
+    assert!(!capture_has_table(&source, "agent_bridge_link").await);
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_preserves_empty_bridge_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_bridge_allocation(&repository, 1).await;
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    source
+        .execute_unprepared(
+            "DELETE FROM agent_bridge_event; DELETE FROM agent_bridge_link; UPDATE sqlite_sequence SET seq=50 WHERE name IN ('agent_bridge_event','agent_bridge_link')",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("an empty bridge table must keep its allocation floor");
+    assert_eq!(capture_count(&capture, "agent_bridge_event").await, 0);
+    assert_eq!(capture_count(&capture, "agent_bridge_link").await, 0);
+    assert_eq!(next_bridge_allocation(&capture, "event").await, 51);
+    assert_eq!(next_bridge_allocation(&capture, "link").await, 51);
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_does_not_decrease_destination_bridge_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_bridge_allocation(&repository, 100).await;
+    seed_capture_database(
+        &storage,
+        "DELETE FROM sqlite_sequence WHERE name IN ('agent_bridge_event','agent_bridge_link'); INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',500),('agent_bridge_link',500)",
+    )
+    .await;
+    let capture = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect("a higher capture sequence must be preserved");
+    assert_eq!(
+        capture_i64(
+            &capture,
+            "SELECT seq FROM sqlite_sequence WHERE name='agent_bridge_event'",
+        )
+        .await,
+        500
+    );
+    assert_eq!(
+        capture_i64(
+            &capture,
+            "SELECT seq FROM sqlite_sequence WHERE name='agent_bridge_link'",
+        )
+        .await,
+        500
+    );
+    assert_eq!(next_bridge_allocation(&capture, "event").await, 501);
+    assert_eq!(next_bridge_allocation(&capture, "link").await, 501);
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_rejects_contradictory_bridge_sequence_before_receipt() {
+    async fn rejected(sql: &str, fragment: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = capture_repository(dir.path()).await;
+        let repository = storage.join("libra.db");
+        insert_bridge_allocation(&repository, 10).await;
+        let source = db::establish_connection(repository.to_str().unwrap())
+            .await
+            .unwrap();
+        source.execute_unprepared(sql).await.unwrap();
+        let before = capture_count(&source, "agent_bridge_event").await;
+        let before_seq = capture_i64(
+            &source,
+            "SELECT seq FROM sqlite_sequence WHERE name='agent_bridge_event'",
+        )
+        .await;
+        source.close().await.unwrap();
+        let error = store::open(&storage, Duration::from_secs(30))
+            .await
+            .expect_err("malformed bridge sequence must fail before the receipt");
+        assert!(error.to_string().contains(fragment), "{error}");
+        let source = db::establish_connection(repository.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(capture_has_table(&source, "agent_bridge_event").await);
+        assert_eq!(capture_count(&source, "agent_bridge_event").await, before);
+        assert_eq!(
+            capture_i64(
+                &source,
+                "SELECT seq FROM sqlite_sequence WHERE name='agent_bridge_event'",
+            )
+            .await,
+            before_seq
+        );
+        source.close().await.unwrap();
+        let capture = Database::connect(format!(
+            "sqlite://{}?mode=ro",
+            storage.join("private/capture.db").display()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            capture_count(&capture, "capture_catalog_copy_receipt").await,
+            0
+        );
+        assert_eq!(capture_count(&capture, "agent_bridge_event").await, 0);
+        capture.close().await.unwrap();
+    }
+    rejected(
+        "UPDATE sqlite_sequence SET seq=-5 WHERE name='agent_bridge_event'",
+        "negative sqlite_sequence",
+    )
+    .await;
+    rejected(
+        "UPDATE sqlite_sequence SET seq=4 WHERE name='agent_bridge_event'",
+        "contradictory sqlite_sequence",
+    )
+    .await;
+}
+
+async fn reject_ordinary_bridge_sequence(
+    source_sql: &str,
+    dest_sql: &str,
+    fragment: &str,
+    dest_events: Option<i64>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_bridge_allocation(&repository, 10).await;
+    if !source_sql.is_empty() {
+        let source = db::establish_connection(repository.to_str().unwrap())
+            .await
+            .unwrap();
+        source.execute_unprepared(source_sql).await.unwrap();
+        source.close().await.unwrap();
+    }
+    if !dest_sql.is_empty() {
+        seed_capture_database(&storage, dest_sql).await;
+    }
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    let before_rows = capture_count(&source, "agent_bridge_event").await;
+    let before_typeof = capture_text(
+        &source,
+        "SELECT typeof(seq) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+    )
+    .await;
+    let before_cast = capture_text(
+        &source,
+        "SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+    )
+    .await;
+    source.close().await.unwrap();
+    let error = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect_err("malformed bridge sequence must fail before the receipt");
+    assert!(error.to_string().contains(fragment), "{error}");
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source, "agent_bridge_event").await);
+    assert!(capture_has_table(&source, "agent_bridge_link").await);
+    assert_eq!(
+        capture_count(&source, "agent_bridge_event").await,
+        before_rows
+    );
+    assert_eq!(
+        capture_text(
+            &source,
+            "SELECT typeof(seq) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+        )
+        .await,
+        before_typeof
+    );
+    assert_eq!(
+        capture_text(
+            &source,
+            "SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+        )
+        .await,
+        before_cast
+    );
+    source.close().await.unwrap();
+    let capture = Database::connect(format!(
+        "sqlite://{}?mode=ro",
+        storage.join("private/capture.db").display()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        0
+    );
+    let events = capture_count(&capture, "agent_bridge_event").await;
+    assert_eq!(events, dest_events.unwrap_or(0));
+    if let Some(expected_events) = dest_events {
+        let (typeof_seq, cast_seq) = destination_sequence_expectation(dest_sql);
+        assert_eq!(
+            capture_text(
+                &capture,
+                "SELECT typeof(seq) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+            )
+            .await,
+            typeof_seq,
+            "destination sequence storage class changed"
+        );
+        assert_eq!(
+            capture_text(
+                &capture,
+                "SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='agent_bridge_event'",
+            )
+            .await,
+            cast_seq,
+            "destination sequence was normalized before rejection"
+        );
+        assert_eq!(expected_events, events);
+    }
+    capture.close().await.unwrap();
+}
+
+fn destination_sequence_expectation(dest_sql: &str) -> (&'static str, &'static str) {
+    if dest_sql.contains("X'353030'") {
+        ("blob", "500")
+    } else if dest_sql.contains("seq='500'") {
+        ("text", "500")
+    } else if dest_sql.contains("seq=-5") {
+        ("integer", "-5")
+    } else if dest_sql.contains("seq=1") {
+        ("integer", "1")
+    } else {
+        ("integer", "")
+    }
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_rejects_text_bridge_sequence_before_receipt() {
+    reject_ordinary_bridge_sequence(
+        "UPDATE sqlite_sequence SET seq='500' WHERE name='agent_bridge_event'",
+        "",
+        "storage class 'text'",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_rejects_blob_bridge_sequence_before_receipt() {
+    reject_ordinary_bridge_sequence(
+        "UPDATE sqlite_sequence SET seq=X'353030' WHERE name='agent_bridge_event'",
+        "",
+        "storage class 'blob'",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_rejects_malformed_destination_bridge_sequence_before_copy() {
+    const SESSION: &str = "INSERT INTO agent_bridge_session(bridge_session_id,source,repository_id,session_state,created_at,updated_at) VALUES('b1','deepseek-harness','repo','open',1,1);";
+    const EVENT: &str = "INSERT INTO agent_bridge_event(event_id,bridge_session_id,event_seq,event_type,payload_sha256,payload,created_at) VALUES(10,'b1',10,'test','digest','{}',1);";
+    reject_ordinary_bridge_sequence(
+        "",
+        &format!(
+            "{SESSION}{EVENT}UPDATE sqlite_sequence SET seq='500' WHERE name='agent_bridge_event'"
+        ),
+        "storage class 'text'",
+        Some(1),
+    )
+    .await;
+    reject_ordinary_bridge_sequence(
+        "",
+        &format!("{SESSION}{EVENT}UPDATE sqlite_sequence SET seq=X'353030' WHERE name='agent_bridge_event'"),
+        "storage class 'blob'",
+        Some(1),
+    )
+    .await;
+    reject_ordinary_bridge_sequence(
+        "",
+        &format!(
+            "{SESSION}{EVENT}UPDATE sqlite_sequence SET seq=-5 WHERE name='agent_bridge_event'"
+        ),
+        "negative destination sqlite_sequence",
+        Some(1),
+    )
+    .await;
+    reject_ordinary_bridge_sequence(
+        "",
+        &format!(
+            "{SESSION}{EVENT}UPDATE sqlite_sequence SET seq=1 WHERE name='agent_bridge_event'"
+        ),
+        "contradictory destination sqlite_sequence",
+        Some(1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capture_catalog_detach_rejects_missing_zero_sequence_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    source
+        .execute_unprepared(
+            "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',0)",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
+    seed_capture_database(
+        &storage,
+        "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_link',0)",
+    )
+    .await;
+    let capture = Database::connect(format!(
+        "sqlite://{}?mode=rwc",
+        storage.join("private/capture.db").display()
+    ))
+    .await
+    .unwrap();
+    let error = libra::internal::ai::capture::detach::detach_copied_catalog(&capture, &repository)
+        .await
+        .expect_err("a missing capture sequence row is not a stored zero allocation");
+    assert!(
+        error.to_string().contains("no capture allocation sequence"),
+        "{error}"
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source, "agent_bridge_event").await);
+    assert_eq!(
+        capture_i64(
+            &source,
+            "SELECT seq FROM sqlite_sequence WHERE name='agent_bridge_event'",
+        )
+        .await,
+        0
+    );
+    source.close().await.unwrap();
+    capture.close().await.unwrap();
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[tokio::test]
+async fn capture_ordinary_copy_interrupt_does_not_cross_repositories() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let storage_a = capture_repository(dir_a.path()).await;
+    let storage_b = capture_repository(dir_b.path()).await;
+    let repo_a = storage_a.join("libra.db");
+    let repo_b = storage_b.join("libra.db");
+    insert_capture_sessions(&repo_a, 1, "{}").await;
+    insert_capture_sessions(&repo_b, 1, "{}").await;
+    let _guard = store::arm_copy_interrupt(&repo_a, 3).expect("arm copy interrupt");
+    let capture_b = store::open(&storage_b, Duration::from_secs(30))
+        .await
+        .expect("another repository must not observe this copy interrupt");
+    assert_eq!(capture_count(&capture_b, "agent_session").await, 1);
+    assert_eq!(
+        capture_count(&capture_b, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source_b = db::establish_connection(repo_b.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source_b, "agent_session").await);
+    source_b.close().await.unwrap();
+    let interrupted = store::open(&storage_a, Duration::from_secs(30))
+        .await
+        .expect_err("the armed repository is still interrupted");
+    assert!(
+        interrupted.to_string().contains("copy interrupted"),
+        "{interrupted}"
+    );
+    let source_a = db::establish_connection(repo_a.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source_a, "agent_session").await);
+    source_a.close().await.unwrap();
+}
+
+const BRIDGE_SEQUENCE_ROWS: &str = "SELECT typeof(seq), CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='agent_bridge_event' ORDER BY rowid";
+
+async fn reject_duplicate_bridge_sequence(source_sql: &str, dest_sql: &str, dest_events: i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    insert_bridge_allocation(&repository, 10).await;
+    if !source_sql.is_empty() {
+        let source = db::establish_connection(repository.to_str().unwrap())
+            .await
+            .unwrap();
+        source.execute_unprepared(source_sql).await.unwrap();
+        source.close().await.unwrap();
+    }
+    if !dest_sql.is_empty() {
+        seed_capture_database(&storage, dest_sql).await;
+    }
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    let before_rows = capture_count(&source, "agent_bridge_event").await;
+    let before_seq = capture_pairs(&source, BRIDGE_SEQUENCE_ROWS).await;
+    source.close().await.unwrap();
+    let capture_path = storage.join("private/capture.db");
+    let before_dest = if dest_sql.is_empty() {
+        Vec::new()
+    } else {
+        let capture = Database::connect(format!("sqlite://{}?mode=ro", capture_path.display()))
+            .await
+            .unwrap();
+        let rows = capture_pairs(&capture, BRIDGE_SEQUENCE_ROWS).await;
+        capture.close().await.unwrap();
+        rows
+    };
+    let error = store::open(&storage, Duration::from_secs(30))
+        .await
+        .expect_err("duplicate bridge sequence rows must fail before the receipt");
+    assert!(
+        error.to_string().contains("duplicate sqlite_sequence"),
+        "{error}"
+    );
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source, "agent_bridge_event").await);
+    assert!(capture_has_table(&source, "agent_bridge_link").await);
+    assert_eq!(
+        capture_count(&source, "agent_bridge_event").await,
+        before_rows
+    );
+    assert_eq!(
+        capture_pairs(&source, BRIDGE_SEQUENCE_ROWS).await,
+        before_seq,
+        "source sequence rows changed"
+    );
+    source.close().await.unwrap();
+    let capture = Database::connect(format!("sqlite://{}?mode=ro", capture_path.display()))
+        .await
+        .unwrap();
+    assert_eq!(
+        capture_count(&capture, "capture_catalog_copy_receipt").await,
+        0
+    );
+    assert_eq!(
+        capture_count(&capture, "agent_bridge_event").await,
+        dest_events
+    );
+    if !before_dest.is_empty() {
+        assert_eq!(
+            capture_pairs(&capture, BRIDGE_SEQUENCE_ROWS).await,
+            before_dest,
+            "destination sequence rows changed"
+        );
+    }
+    capture.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_ordinary_split_rejects_duplicate_bridge_sequence_rows() {
+    const SESSION: &str = "INSERT INTO agent_bridge_session(bridge_session_id,source,repository_id,session_state,created_at,updated_at) VALUES('b1','deepseek-harness','repo','open',1,1);";
+    const EVENT: &str = "INSERT INTO agent_bridge_event(event_id,bridge_session_id,event_seq,event_type,payload_sha256,payload,created_at) VALUES(10,'b1',10,'test','digest','{}',1);";
+    reject_duplicate_bridge_sequence(
+        "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',1),('agent_bridge_event','500')",
+        "",
+        0,
+    )
+    .await;
+    reject_duplicate_bridge_sequence(
+        "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',1),('agent_bridge_event',99)",
+        "",
+        0,
+    )
+    .await;
+    reject_duplicate_bridge_sequence(
+        "",
+        &format!("{SESSION}{EVENT}DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',1),('agent_bridge_event','bad')"),
+        1,
+    )
+    .await;
+    reject_duplicate_bridge_sequence(
+        "",
+        &format!("{SESSION}{EVENT}DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',1),('agent_bridge_event',99)"),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capture_catalog_detach_rejects_duplicate_sequence_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = capture_repository(dir.path()).await;
+    let repository = storage.join("libra.db");
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    source
+        .execute_unprepared(
+            "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',4)",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
+    seed_capture_database(
+        &storage,
+        "DELETE FROM sqlite_sequence WHERE name='agent_bridge_event'; INSERT INTO sqlite_sequence(name,seq) VALUES('agent_bridge_event',4),('agent_bridge_event','500')",
+    )
+    .await;
+    let capture_path = storage.join("private/capture.db");
+    let capture = Database::connect(format!("sqlite://{}?mode=rwc", capture_path.display()))
+        .await
+        .unwrap();
+    let before_capture = capture_pairs(&capture, BRIDGE_SEQUENCE_ROWS).await;
+    assert_eq!(before_capture.len(), 2, "{before_capture:?}");
+    let error = libra::internal::ai::capture::detach::detach_copied_catalog(&capture, &repository)
+        .await
+        .expect_err("duplicate capture sequence rows must refuse detach");
+    assert!(
+        error.to_string().contains("duplicate sqlite_sequence"),
+        "{error}"
+    );
+    assert_eq!(
+        capture_pairs(&capture, BRIDGE_SEQUENCE_ROWS).await,
+        before_capture,
+        "capture sequence rows changed"
+    );
+    capture.close().await.unwrap();
+    let source = db::establish_connection(repository.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source, "agent_bridge_event").await);
+    assert_eq!(
+        capture_pairs(&source, BRIDGE_SEQUENCE_ROWS).await,
+        vec![("integer".to_string(), "4".to_string())]
+    );
+    source.close().await.unwrap();
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[tokio::test]
+async fn capture_ordinary_copy_interrupt_keeps_concurrent_repository_arms() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let storage_a = capture_repository(dir_a.path()).await;
+    let storage_b = capture_repository(dir_b.path()).await;
+    let repo_a = storage_a.join("libra.db");
+    let repo_b = storage_b.join("libra.db");
+    insert_capture_sessions(&repo_a, 1, "{}").await;
+    insert_capture_sessions(&repo_b, 1, "{}").await;
+    let guard_a = store::arm_copy_interrupt(&repo_a, 3).expect("arm A");
+    let guard_b = store::arm_copy_interrupt(&repo_b, 3).expect("arm B");
+    let interrupted_a = store::open(&storage_a, Duration::from_secs(30))
+        .await
+        .expect_err("repository A must interrupt while both guards are armed");
+    let interrupted_b = store::open(&storage_b, Duration::from_secs(30))
+        .await
+        .expect_err("repository B must interrupt while both guards are armed");
+    assert!(
+        interrupted_a.to_string().contains("copy interrupted"),
+        "{interrupted_a}"
+    );
+    assert!(
+        interrupted_b.to_string().contains("copy interrupted"),
+        "{interrupted_b}"
+    );
+    drop(guard_a);
+    let still_b = store::open(&storage_b, Duration::from_secs(30))
+        .await
+        .expect_err("dropping A's guard must leave B armed");
+    assert!(
+        still_b.to_string().contains("copy interrupted"),
+        "{still_b}"
+    );
+    let capture_a = store::open(&storage_a, Duration::from_secs(30))
+        .await
+        .expect("repository A must complete after its own guard is dropped");
+    assert_eq!(capture_count(&capture_a, "agent_session").await, 1);
+    assert_eq!(
+        capture_count(&capture_a, "capture_catalog_copy_receipt").await,
+        1
+    );
+    let source_a = db::establish_connection(repo_a.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!capture_has_table(&source_a, "agent_session").await);
+    source_a.close().await.unwrap();
+    let source_b = db::establish_connection(repo_b.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(capture_has_table(&source_b, "agent_session").await);
+    source_b.close().await.unwrap();
+    drop(guard_b);
 }
 
 #[tokio::test]
@@ -10953,4 +11855,783 @@ fn protected_linked_worktree_storage_is_refused_without_modifying_database() {
         String::from_utf8_lossy(&logfile.stderr)
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
+}
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+#[path = "helpers/sqr_capture_witness.rs"]
+mod sqr_capture_witness;
+
+#[tokio::test]
+async fn sqr105_cached_repository_does_not_lend_a_replaced_pool() {
+    if let Ok(mode) = std::env::var("SQR105_UPGRADE_CHILD") {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                db::set_schema_upgrade_allowed(true);
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _restore = Restore;
+        db::set_schema_upgrade_allowed(mode.parse().unwrap());
+        closed_handle_replacement().await;
+        replacement_case().await;
+        guarded_capture_creation().await;
+        println!("completed replacement {mode}");
+        return;
+    }
+    for mode in ["true", "false"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db_migration_test::sqr105_cached_repository_does_not_lend_a_replaced_pool",
+                "--nocapture",
+            ])
+            .env("SQR105_UPGRADE_CHILD", mode)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout)
+                    .contains(&format!("completed replacement {mode}")),
+            "{child:?}"
+        );
+    }
+}
+async fn guarded_capture_creation() {
+    use libra::storage::capture_origin as origin;
+    let tmp = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_secs(3);
+    for competing in [false, true] {
+        let storage = tmp.path().join(format!("{competing}/.libra"));
+        let path = storage.join("private/capture.db");
+        std::fs::create_dir_all(storage.join("private")).unwrap();
+        origin::install_admission_guard(&path, origin::OpenLane::Ordinary, false, false, true)
+            .unwrap();
+        for busy in [Duration::from_millis(i32::MAX as u64 + 1), Duration::MAX] {
+            let error = store::open(&storage, busy).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                std::fs::read_dir(storage.join("private")).unwrap().count(),
+                0
+            );
+            assert!(!origin::commit_blocked(&path));
+        }
+        if competing {
+            std::fs::write(&path, b"competing").unwrap();
+            assert!(store::open(&storage, timeout).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"competing");
+        } else {
+            let c = store::open(&storage, timeout).await.unwrap();
+            c.close().await.unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() > 0);
+            let independent = Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+                .await
+                .unwrap();
+            assert!(
+                db::connection_has_table(&independent, "agent_session")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                db::schema::current_schema_version_for_role(&independent, DatabaseRole::Capture)
+                    .await
+                    .unwrap(),
+                Some(db::schema::CAPTURE_SCHEMA_VERSION)
+            );
+            independent.close().await.unwrap();
+            origin::clear_admission_guards();
+            let c = store::open_readonly(&storage, timeout).await.unwrap();
+            let pool = c.get_sqlite_connection_pool();
+            pool.acquire().await.unwrap().close().await.unwrap();
+            c.execute_unprepared("SELECT * FROM agent_session")
+                .await
+                .unwrap();
+            origin::install_admission_guard(&path, origin::OpenLane::Ordinary, false, false, true)
+                .unwrap();
+            assert!(pool.is_closed());
+        }
+        origin::clear_admission_guards();
+    }
+}
+
+async fn closed_handle_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("libra.db");
+    let replacement = tmp.path().join("replacement.db");
+    for (file, value) in [(&path, 1), (&replacement, 2)] {
+        db::create_database(file.to_str().unwrap())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let conn = db::get_db_conn_instance_for_path(file).await.unwrap();
+        conn.execute_unprepared(&format!("CREATE TABLE marker AS SELECT {value} AS n"))
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        db::close_cached_db_conn_instance_for_path(file)
+            .await
+            .unwrap();
+    }
+    std::fs::rename(&replacement, &path).unwrap();
+    let fresh = db::get_db_conn_instance_for_path(&path).await.unwrap();
+    let value: i64 = sea_orm::sqlx::query_scalar("SELECT n FROM marker")
+        .fetch_one(fresh.get_sqlite_connection_pool())
+        .await
+        .unwrap();
+    assert_eq!(value, 2);
+    fresh.close().await.unwrap();
+    db::close_cached_db_conn_instance_for_path(&path)
+        .await
+        .unwrap();
+}
+
+async fn replacement_case() {
+    let dir = tempfile::tempdir().expect("temp");
+    let database = dir.path().join("libra.db");
+    db::create_database(database.to_str().expect("utf8"))
+        .await
+        .expect("create");
+    libra::storage::capture_origin::install_admission_guard(
+        &database,
+        libra::storage::capture_origin::OpenLane::Ordinary,
+        false,
+        false,
+        true,
+    )
+    .expect("guard");
+    let conn = db::get_db_conn_instance_for_path(&database)
+        .await
+        .expect("first open");
+    conn.execute_unprepared("CREATE TABLE business_delta(id INTEGER PRIMARY KEY, n INTEGER);")
+        .await
+        .expect("table");
+    libra::storage::capture_origin::remember_pool_identity(&database).expect("identity");
+    let retained = conn.clone();
+    let replacement = dir.path().join("replacement.db");
+    let other = db::create_database(replacement.to_str().expect("utf8"))
+        .await
+        .expect("replacement");
+    other
+        .execute_unprepared("CREATE TABLE business_delta(id INTEGER PRIMARY KEY, n INTEGER);")
+        .await
+        .unwrap();
+    other.close().await.unwrap();
+    db::close_cached_db_conn_instance_for_path(&replacement)
+        .await
+        .expect("close replacement");
+    let original = dir.path().join("original.db");
+    std::fs::hard_link(&database, &original).unwrap();
+    #[cfg(not(unix))]
+    {
+        conn.clone().close().await.unwrap();
+        std::fs::rename(&replacement, &database).unwrap();
+    }
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("/usr/bin/python3")
+            .args(["-c", "import os,sys;os.replace(sys.argv[1],sys.argv[2])"])
+            .arg(&replacement)
+            .arg(&database)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let again = db::get_db_conn_instance_for_path(&database).await;
+    assert!(again.is_err(), "a replaced file must not lend the old pool");
+    assert_eq!(libra::storage::capture_origin::old_pool_lends(&database), 0);
+    assert!(libra::storage::capture_origin::blocked_attempts(&database) > 0);
+    libra::storage::capture_origin::revoke_for_commit(&database).await;
+    let error = db::write_transaction(&retained, |txn| {
+        Box::pin(async move {
+            txn.execute_unprepared("INSERT INTO business_delta(n) VALUES (1)")
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>(())
+        })
+    })
+    .await;
+    assert!(error.is_err(), "retained clone must not commit");
+    libra::storage::capture_origin::clear_admission_guards();
+    let fresh = db::open_database_readonly_without_migrations(&database)
+        .await
+        .expect("reopen");
+    let count: i64 = fresh
+        .query_one_raw(Statement::from_string(
+            fresh.get_database_backend(),
+            "SELECT COUNT(*) FROM business_delta".to_string(),
+        ))
+        .await
+        .expect("count")
+        .expect("row")
+        .try_get_by_index(0)
+        .expect("value");
+    assert_eq!(count, 0, "the replacement database has no business row");
+    let original = db::open_database_readonly_without_migrations(&original)
+        .await
+        .unwrap();
+    let n: i64 = sea_orm::sqlx::query_scalar("SELECT COUNT(*) FROM business_delta")
+        .fetch_one(original.get_sqlite_connection_pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    drop(retained);
+    drop(conn);
+    db::reset_db_conn_instance_for_path(&database).await;
+    libra::storage::capture_origin::clear_admission_guards();
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[cfg(unix)]
+#[test]
+fn sqr104_storage_suite_recomputes_bridge_sequences_and_refuses_rollback() {
+    use libra::storage::capture_witness as w;
+    async fn paired_fixture(storage: &std::path::Path) {
+        let path = storage.join("private/capture.db");
+        let raw = sea_orm::Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+            .await
+            .unwrap();
+        assert_eq!(
+            db::connection_storage_root(&raw)
+                .await
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            storage.canonicalize().unwrap()
+        );
+        if w::controlled_capture_requested() {
+            assert!(!libra::storage::capture_origin::admission_guards_active());
+            let err = db::open_paired_repository(&raw).await.unwrap_err();
+            assert_eq!(err.to_string(), "controlled peer requires checked checkout");
+            use libra::storage::SqliteCaptureStore;
+            let dest = storage.join("absent/capture.db");
+            let before = std::fs::read(&path).unwrap();
+            for result in [
+                SqliteCaptureStore::create(&dest).await,
+                SqliteCaptureStore::open_read_write(&path).await,
+                SqliteCaptureStore::open_read_only(&path).await,
+            ] {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("controlled capture requires checked checkout")
+                );
+            }
+            assert!(!dest.parent().unwrap().exists());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        } else {
+            let peer = db::open_paired_repository(&raw).await.unwrap();
+            let value: String =
+                sea_orm::sqlx::query_scalar("SELECT value FROM config_kv WHERE key='probe'")
+                    .fetch_one(peer.get_sqlite_connection_pool())
+                    .await
+                    .unwrap();
+            assert_eq!(value, "ordinary");
+            peer.close().await.unwrap();
+        }
+        raw.close().await.unwrap();
+    }
+    if let Ok(mode) = std::env::var("SQR104_READER_CHILD") {
+        use libra::storage::capture_origin as origin;
+        let handle = PathBuf::from(std::env::var_os("LIBRA_CAPTURE_WITNESS_HANDLE").unwrap());
+        let storage = handle.parent().unwrap().join("repo/.libra");
+        let timeout = Duration::from_secs(5);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(w::controlled_capture_requested());
+                paired_fixture(&storage).await;
+                let repo = storage.join("libra.db");
+                origin::install_admission_guard(
+                    &repo,
+                    origin::OpenLane::Controlled,
+                    false,
+                    false,
+                    true,
+                )
+                .unwrap();
+                let reader = store::open_readonly_controlled(&storage, timeout)
+                    .await
+                    .unwrap();
+                let peer = db::open_paired_repository_with_auth(&reader).await.unwrap();
+                let reader2 = store::open_readonly_controlled(&storage, timeout)
+                    .await
+                    .unwrap();
+                let peer2 = db::controlled_repository(&reader2, &repo, true)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                for pool in [&reader, &peer, &reader2, &peer2] {
+                    drop(pool.try_acquire_checked().unwrap().unwrap());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                // No yield until the first synchronous check on both physical roles.
+                if mode == "expire" {
+                    let until = std::fs::read_to_string(&handle)
+                        .unwrap()
+                        .lines()
+                        .nth(6)
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    while std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        < until
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                } else {
+                    assert!(
+                        std::process::Command::new("unlink")
+                            .arg(&handle)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+                for pool in [&reader, &peer] {
+                    assert!(pool.try_acquire_checked().is_err());
+                }
+                for pool in [&reader2, &peer2, &reader, &peer] {
+                    assert!(pool.acquire_checked().await.is_err());
+                    assert!(pool.try_acquire_checked().is_err());
+                }
+            });
+        println!("checked retained {mode}");
+        return;
+    }
+    if let Some(handle) = std::env::var_os("LIBRA_CAPTURE_WITNESS_HANDLE") {
+        let handle = std::fs::read_to_string(handle).unwrap();
+        let op = handle.lines().nth(4).unwrap();
+        let repo = std::env::current_dir().unwrap().join("repo");
+        let storage = repo.join(".libra");
+        let timeout = Duration::from_secs(10);
+        async fn execute_epoch(op: &str, repo: PathBuf, storage: PathBuf, timeout: Duration) {
+            match op {
+                "init" => {
+                    std::fs::create_dir_all(&storage).unwrap();
+                    let conn = Database::connect(format!(
+                        "sqlite://{}?mode=rwc",
+                        storage.join("libra.db").display()
+                    ))
+                    .await
+                    .unwrap();
+                    conn.execute_unprepared(db::schema::CAPTURE_DATABASE_SQL)
+                        .await
+                        .unwrap();
+                    conn.execute_unprepared(r#"CREATE TABLE config (id INTEGER PRIMARY KEY AUTOINCREMENT,`configuration` TEXT,`name` TEXT,`key` TEXT,`value` TEXT);
+CREATE TABLE config_kv (id INTEGER PRIMARY KEY AUTOINCREMENT,`key` TEXT,`value` TEXT,`encrypted` TEXT);
+CREATE TABLE reference (id INTEGER PRIMARY KEY AUTOINCREMENT,`name` TEXT,`kind` TEXT,`commit` TEXT,`remote` TEXT,`worktree_id` TEXT);
+CREATE TABLE reflog (id INTEGER PRIMARY KEY AUTOINCREMENT,`ref_name` TEXT,`old_oid` TEXT,`new_oid` TEXT,`committer_name` TEXT,`committer_email` TEXT,`timestamp` TEXT,`action` TEXT,`message` TEXT,`worktree_id` TEXT);
+CREATE TABLE worktree_intent_journal (id INTEGER PRIMARY KEY AUTOINCREMENT,`op` TEXT,`worktree_id` TEXT,`payload` TEXT,`stage` TEXT,`created_at` TEXT);
+CREATE TABLE namespace_reference (id INTEGER PRIMARY KEY AUTOINCREMENT,`namespace` TEXT,`refname` TEXT,`target_oid` TEXT);
+CREATE TABLE agent_mcp_link (link_id INTEGER PRIMARY KEY AUTOINCREMENT,`bridge_session_id` TEXT,`source_type` TEXT,`source_id` TEXT,`target_type` TEXT,`target_id` TEXT,`created_at` TEXT);
+CREATE TABLE object_index (id INTEGER PRIMARY KEY AUTOINCREMENT,`o_id` TEXT,`o_type` TEXT,`o_size` TEXT,`repo_id` TEXT,`created_at` TEXT,`is_synced` TEXT);
+CREATE TABLE symbolic_reference (id INTEGER PRIMARY KEY AUTOINCREMENT,`name` TEXT,`target` TEXT,`worktree_id` TEXT);
+CREATE TABLE pseudo_reference (id INTEGER PRIMARY KEY AUTOINCREMENT,`name` TEXT,`target_oid` TEXT,`worktree_id` TEXT);
+CREATE TABLE metadata_kv (id INTEGER PRIMARY KEY AUTOINCREMENT,`scope` TEXT,`target` TEXT,`key` TEXT,`value` TEXT,`value_type` TEXT,`created_at` TEXT,`updated_at` TEXT);
+CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT,`notes_ref` TEXT,`object` TEXT,`blob` TEXT);
+CREATE TABLE object_obliteration (id INTEGER PRIMARY KEY AUTOINCREMENT,`oid` TEXT,`hash_kind` TEXT,`state` TEXT,`reason` TEXT,`actor` TEXT,`approval_source` TEXT,`requested_at` TEXT,`tombstone_written_at` TEXT,`payload_deleted_at` TEXT,`updated_at` TEXT);
+CREATE TABLE revision_ordinal (id INTEGER PRIMARY KEY AUTOINCREMENT,`ref_name` TEXT,`ordinal` TEXT,`oid` TEXT);
+CREATE TABLE working_dirty (id INTEGER PRIMARY KEY AUTOINCREMENT,`worktree_id` TEXT,`path` TEXT,`kind` TEXT,`source` TEXT,`marked_at` TEXT,`verified_at` TEXT);
+CREATE TABLE layer (id INTEGER PRIMARY KEY AUTOINCREMENT,`worktree_id` TEXT,`name` TEXT,`source` TEXT,`priority` TEXT,`enabled` TEXT,`created_at` TEXT,`updated_at` TEXT);
+CREATE TABLE layer_path (id INTEGER PRIMARY KEY AUTOINCREMENT,`worktree_id` TEXT,`layer_name` TEXT,`path` TEXT,`content_hash` TEXT,`materialized_at` TEXT);
+CREATE TABLE sparse_view (id INTEGER PRIMARY KEY AUTOINCREMENT,`worktree_id` TEXT,`pattern` TEXT,`ordinal` TEXT);"#).await.unwrap();
+                    conn.execute_unprepared("INSERT INTO reference(kind) VALUES('Head');INSERT INTO schema_versions VALUES(2026070801,'worktree_isolation','fixture'),(2026072302,'working_dirty_worktree_scope','fixture'),(2026072303,'layer_worktree_scope','fixture'),(2026072304,'sparse_view_worktree_scope','fixture'),(2026072403,'worktree_migrate_intent','fixture'),(2026082401,'agent_bridge_link_relations','fixture'),(2026050301,'automation_log','fixture'),(2026061401,'notes','fixture'),(2026070201,'metadata_kv','fixture'),(2026070202,'working_dirty','fixture'),(2026070301,'revision_ordinal','fixture'),(2026070501,'layer','fixture'),(2026070601,'object_obliteration','fixture'),(2026070701,'sparse_view','fixture'),(2026072402,'worktree_lifecycle_journal','fixture'),(2026081801,'agent_bridge_capture','fixture'),(2026090601,'legacy_config_table','fixture'),(2026120101,'symbolic_reference','fixture'),(2026120102,'namespace_reference','fixture'),(2026120201,'agent_mcp_store','fixture'),(2026120601,'pseudo_reference','fixture');").await.unwrap();
+                    conn.execute_unprepared("INSERT INTO sqlite_sequence VALUES ('agent_bridge_event',7),('agent_bridge_link',3);INSERT INTO agent_session(session_id,provider_session_id,agent_kind,state,working_dir,started_at,last_event_at) VALUES ('s','p','codex','active','.',1,1)").await.unwrap();
+                    conn.execute_unprepared("UPDATE agent_session SET rowid=-7;INSERT INTO agent_session(rowid,session_id,provider_session_id,agent_kind,state,working_dir,started_at,last_event_at) VALUES(0,'z','pz','codex','active','.',1,1),(77,'g','pg','codex','active','.',1,1)").await.unwrap();
+                    conn.close().await.unwrap();
+                    w::observe_repository_initialized(&repo).unwrap();
+                }
+                "write-r" => {
+                    let conn = Database::connect(format!(
+                        "sqlite://{}?mode=rw",
+                        storage.join("libra.db").display()
+                    ))
+                    .await
+                    .unwrap();
+                    conn.execute_unprepared("BEGIN IMMEDIATE;
+ INSERT INTO agent_bridge_session(bridge_session_id,source,repository_id,session_state,created_at,updated_at) VALUES('temporary','deepseek-harness','repo-104','open',1,1);
+ INSERT INTO agent_bridge_event(bridge_session_id,event_seq,event_type,payload_sha256,payload,created_at) VALUES('temporary',1,'test','digest','{}',1);
+ DELETE FROM agent_bridge_event WHERE bridge_session_id='temporary';
+ DELETE FROM agent_bridge_session WHERE bridge_session_id='temporary';
+ COMMIT;").await.unwrap();
+                    conn.close().await.unwrap();
+                    w::observe_capture_phase(&repo, &storage, "write-r").unwrap();
+                }
+                "split" => {
+                    use libra::storage::capture_origin as origin;
+                    origin::install_admission_guard(
+                        &storage.join("libra.db"),
+                        origin::OpenLane::Controlled,
+                        false,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                    if let Ok(point) = std::fs::read_to_string("interrupt") {
+                        store::INTERRUPT_COPY
+                            .store(point.parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    assert!(store::open(&storage, timeout).await.is_err());
+                    store::open_controlled(&storage, timeout)
+                        .await
+                        .unwrap()
+                        .close()
+                        .await
+                        .unwrap();
+                }
+                "write-a" => {
+                    assert!(store::open_readonly(&storage, timeout).await.is_err());
+                    assert!(
+                        store::open_existing_writer(&storage, timeout)
+                            .await
+                            .is_err()
+                    );
+                    let conn = store::open_existing_writer_controlled(&storage, timeout)
+                        .await
+                        .unwrap();
+                    use libra::storage::capture_origin as origin;
+                    let path = storage.join("private/capture.db");
+                    let repo_db = storage.join("libra.db");
+                    origin::install_admission_guard(
+                        &repo_db,
+                        origin::OpenLane::Controlled,
+                        false,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                    let auth = w::WitnessAuthorization::capture(&path).unwrap();
+                    let peer = db::open_paired_repository_with_auth(&conn).await.unwrap();
+                    assert!(
+                        peer.query_one_checked(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='config_kv'"
+                        )
+                        .await
+                        .unwrap()
+                        .is_some()
+                    );
+                    assert!(
+                        peer.execute_checked(
+                            "INSERT INTO config_kv(key,value) VALUES ('forbidden','1')"
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(auth.repository(false).is_err());
+                    let options = db::PoolSettings::existing(path.clone(), true, timeout);
+                    assert!(
+                        db::configure_sqlite_pool(
+                            options,
+                            &path,
+                            DatabaseRole::Capture,
+                            true,
+                            origin::OpenLane::Controlled,
+                            Some(auth.clone())
+                        )
+                        .is_err()
+                    );
+                    assert_eq!(
+                        origin::old_pool_lends(&repo_db) + origin::bypass_accepts(&repo_db),
+                        0
+                    );
+                    peer.close().await.unwrap();
+                    let rollback = std::env::current_dir().unwrap().join("rollback").exists();
+                    let mut txn = conn.begin_immediate_checked().await.unwrap();
+                    let sql = if rollback {
+                        "UPDATE sqlite_sequence SET seq=1 WHERE name='agent_bridge_event'"
+                    } else {
+                        "INSERT INTO agent_session(session_id,provider_session_id,agent_kind,state,working_dir,started_at,last_event_at) VALUES('new','new-provider','codex','active','.',1,1);
+ INSERT INTO agent_import_tombstone(tombstone_id,agent_kind,provider_session_id,erased_session_id,erased_at) VALUES('tomb','codex','erased-provider','erased',2)"
+                    };
+                    sea_orm::sqlx::Executor::execute(&mut *txn, sql)
+                        .await
+                        .unwrap();
+                    txn.commit().await.unwrap();
+                    assert_eq!(
+                        origin::old_pool_lends(&path) + origin::bypass_accepts(&path),
+                        0
+                    );
+                    origin::revoke_for_commit(&repo_db).await;
+                    assert!(db::open_paired_repository_with_auth(&conn).await.is_err());
+                    origin::revoke_for_commit(&path).await;
+                    assert!(
+                        db::open_physical_connection_with_auth(
+                            &path,
+                            origin::OpenLane::Controlled,
+                            Some(auth)
+                        )
+                        .await
+                        .is_err()
+                    );
+                    conn.close().await.unwrap();
+                    assert!(libra::storage::capture_origin::connection_witness_calls() > 0);
+                    w::observe_capture_phase(&repo, &storage, "write-a").unwrap();
+                }
+                _ => panic!("unexpected operation"),
+            }
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(execute_epoch(op, repo, storage, timeout));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ledger");
+    let operations = ["init", "write-r", "split", "write-a"];
+    let mut spec = sqr_capture_witness::witness_request(tmp.path(), "repo", &operations);
+    let command = vec![
+        std::env::current_exe().unwrap().display().to_string(),
+        "--exact".to_string(),
+        "db_migration_test::sqr104_storage_suite_recomputes_bridge_sequences_and_refuses_rollback"
+            .to_string(),
+        "--nocapture".to_string(),
+    ];
+    for mode in ["expire", "revoke"] {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::net::UnixListener,
+        };
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path();
+        let storage = base.join("repo/.libra");
+        std::fs::create_dir_all(storage.join("private")).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async{
+            assert!(!w::controlled_capture_requested());
+            let repo=Database::connect(format!("sqlite://{}?mode=rwc",storage.join("libra.db").display())).await.unwrap();
+            repo.execute_unprepared("CREATE TABLE config_kv(key TEXT,value TEXT);INSERT INTO config_kv VALUES('probe','ordinary')").await.unwrap();
+            repo.close().await.unwrap();
+            drop(libra::storage::SqliteCaptureStore::create(storage.join("private/capture.db")).await.unwrap());
+            paired_fixture(&storage).await;
+        });
+        let handle = base.join("handle");
+        let socket = base.join("sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + if mode == "expire" { 3 } else { 60 };
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&handle)
+                .unwrap(),
+            "v1\nid\ntoken\n{}\nwrite-a\nstamp\n{until}",
+            socket.display()
+        )
+        .unwrap();
+        struct Server(
+            Option<std::sync::mpsc::Sender<()>>,
+            Option<std::thread::JoinHandle<()>>,
+        );
+        impl Drop for Server {
+            fn drop(&mut self) {
+                if let Some(stop) = self.0.take() {
+                    let _ = stop.send(());
+                }
+                if let Some(worker) = self.1.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+        let start = |listener: UnixListener| {
+            let (stop, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                while matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        if BufReader::new(&stream)
+                            .read_line(&mut String::new())
+                            .is_ok()
+                        {
+                            let _ = writeln!(stream, "{{\"ok\":true}}");
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+            Server(Some(stop), Some(worker))
+        };
+        let mut disconnected = start(listener.try_clone().unwrap());
+        drop(disconnected.0.take());
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !disconnected.1.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        disconnected.1.take().unwrap().join().unwrap();
+        let _server = start(listener);
+        let mut stdout = tempfile::tempfile().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(&command[1..])
+            .env("LIBRA_CAPTURE_WITNESS_HANDLE", handle)
+            .env("LIBRA_TEST", "1")
+            .env("SQR104_READER_CHILD", mode)
+            .stdout(stdout.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("reader failed or timed out: {result:?}")
+                }
+            }
+        };
+        std::io::Seek::rewind(&mut stdout).unwrap();
+        let output = std::io::read_to_string(stdout).unwrap();
+        assert!(
+            status.success() && output.contains(&format!("checked retained {mode}")),
+            "{status} {output}"
+        );
+    }
+    for op in operations {
+        spec.commands.insert(op.into(), command.clone());
+    }
+    let init = vec![
+        env!("CARGO_BIN_EXE_libra").to_string(),
+        "init".into(),
+        "--vault".into(),
+        "false".into(),
+        tmp.path().join("repo").display().to_string(),
+    ];
+    spec.commands.insert("init".into(), init);
+    let env = vec![
+        ("LIBRA_STORAGE_BACKEND".into(), "sqlite".into()),
+        ("LIBRA_NO_AUTO_MAINTENANCE".into(), "1".into()),
+        (
+            "LIBRA_CONFIG_GLOBAL_DB".into(),
+            tmp.path().join("global.db").display().to_string(),
+        ),
+        (
+            "LIBRA_CONFIG_SYSTEM_DB".into(),
+            tmp.path().join("system.db").display().to_string(),
+        ),
+    ];
+    let id = sqr_capture_witness::begin(&dir, &spec)
+        .unwrap()
+        .registration_id;
+    std::fs::create_dir(tmp.path().join("repo")).unwrap();
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    use sha2::{Digest, Sha256};
+    let scope = hex::encode(Sha256::digest(b"repo-104\ncopy-104"));
+    for role in ["repository", "capture"] {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(format!("{scope}.{role}.watermark")))
+            .unwrap()
+            .write_all(b"0")
+            .unwrap();
+    }
+    for op in operations {
+        eprintln!("witnessing {op}");
+        let generation = sqr_capture_witness::serve_run(
+            &dir,
+            &id,
+            op,
+            &spec.commands[op],
+            &env,
+            Some(tmp.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            generation.digest,
+            sqr_capture_witness::oracle(&tmp.path().join("repo"))
+        );
+    }
+    let frozen = sqr_capture_witness::freeze(&dir, &id).unwrap();
+    assert_eq!(
+        (frozen.bridge_event_seq, frozen.bridge_link_seq),
+        (Some(1), Some(0))
+    );
+    assert!(frozen.key_diff_empty);
+    assert_eq!(w::accepts_while_invalid(&dir, &id).unwrap(), 0);
+    assert_eq!(sqr_capture_witness::end(&dir, &id).unwrap().state, "ended");
+    let storage = tmp.path().join("repo/.libra");
+    let before = w::external_witness_calls();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = store::open(&storage, Duration::from_secs(5)).await.unwrap();
+            conn.execute_unprepared("UPDATE sqlite_sequence SET seq=seq+1")
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        });
+    assert_eq!(w::external_witness_calls(), before);
+    for point in 1..=3 {
+        let interrupted = tempfile::tempdir().unwrap();
+        let root = interrupted.path();
+        let ledger = root.join("ledger");
+        let mut spec = sqr_capture_witness::witness_request(root, "repo", &["init", "split"]);
+        for op in ["init", "split"] {
+            spec.commands.insert(op.into(), command.clone());
+        }
+        let id = sqr_capture_witness::begin(&ledger, &spec)
+            .unwrap()
+            .registration_id;
+        for role in ["repository", "capture"] {
+            let name = format!("{scope}.{role}.watermark");
+            std::fs::copy(dir.join(&name), ledger.join(name)).unwrap();
+        }
+        sqr_capture_witness::serve_run(&ledger, &id, "init", &command, &[], Some(root)).unwrap();
+        std::fs::write(root.join("interrupt"), point.to_string()).unwrap();
+        assert!(
+            sqr_capture_witness::serve_run(&ledger, &id, "split", &command, &[], Some(root))
+                .is_err()
+        );
+        assert!(std::process::Command::new("/usr/bin/python3").args(["-c","import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert all(c.execute('select count(*) from '+t).fetchone()==(0,) for t in ['agent_session','sqlite_sequence','capture_catalog_copy_receipt']); r=sqlite3.connect(sys.argv[2]); assert r.execute('select count(*) from agent_session').fetchone()==(3,); assert sorted(r.execute('select seq from sqlite_sequence where name like \\\'agent_bridge_%\\\'').fetchall())==[(3,),(7,)]"]).arg(root.join("repo/.libra/private/capture.db")).arg(root.join("repo/.libra/libra.db")).status().unwrap().success());
+    }
+    let other = tempfile::tempdir().unwrap();
+    let ledger = other.path().join("ledger");
+    let mut request = sqr_capture_witness::witness_request(other.path(), "repo", &operations);
+    request.commands = spec.commands;
+    request.commands.insert("init".into(), command.clone());
+    let id = sqr_capture_witness::begin(&ledger, &request)
+        .unwrap()
+        .registration_id;
+    for role in ["repository", "capture"] {
+        let name = format!("{scope}.{role}.watermark");
+        std::fs::copy(dir.join(&name), ledger.join(name)).unwrap();
+    }
+    for op in ["init", "split"] {
+        sqr_capture_witness::serve_run(&ledger, &id, op, &command, &[], Some(other.path()))
+            .unwrap();
+    }
+    std::fs::write(other.path().join("rollback"), []).unwrap();
+    let rejected =
+        sqr_capture_witness::serve_run(&ledger, &id, "write-a", &command, &[], Some(other.path()))
+            .unwrap_err();
+    assert!(rejected.contains("sequence regression"), "{rejected}");
+    assert_eq!(w::completed_generation_count(&ledger, &id).unwrap(), 2);
 }

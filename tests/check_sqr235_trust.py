@@ -126,12 +126,14 @@ CARD_FIXTURES: Dict[str, Tuple[str, Path]] = {
     "SQR-245": ("libra-sqr245-upgrade/1", TESTS_DIR / "fixtures" / "sqr245_upgrade.json"),
     "SQR-451": ("libra-sqr451-maintenance/1", TESTS_DIR / "fixtures" / "sqr451_maintenance.json"),
     "SQR-460": ("libra-sqr460-stdio-hosts/1", TESTS_DIR / "fixtures" / "sqr460_stdio_hosts.json"),
+    "SQR-458": ("libra-sqr458-mcp-http/1", TESTS_DIR / "fixtures" / "sqr458_mcp_http.json"),
 }
 CARD_SECTION_KEYS: Dict[str, str] = {
     "SQR-235": "sqr235",
     "SQR-245": "sqr245",
     "SQR-451": "sqr451",
     "SQR-460": "sqr460",
+    "SQR-458": "sqr458",
 }
 # Frozen mode -> plan container mapping and the closed key set of every container.
 CARD_MODE_CONTAINERS: Dict[str, Dict[str, str]] = {
@@ -152,6 +154,14 @@ CARD_MODE_CONTAINERS: Dict[str, Dict[str, str]] = {
         "read": "read",
         "write": "write",
         "restart": "restart",
+    },
+    "SQR-458": {
+        "inventory": "inventory",
+        "quiesce": "quiesce",
+        "endpoint": "endpoint",
+        "rotation": "rotation",
+        "scope": "scope",
+        "call": "call",
     },
 }
 CARD_MODE_CONTAINER_KEYS: Dict[Tuple[str, str], Tuple[str, ...]] = {
@@ -186,6 +196,12 @@ CARD_MODE_CONTAINER_KEYS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ("SQR-460", "read"): ("records",),
     ("SQR-460", "write"): ("records",),
     ("SQR-460", "restart"): ("records",),
+    ("SQR-458", "inventory"): ("bindings",),
+    ("SQR-458", "quiesce"): ("records",),
+    ("SQR-458", "endpoint"): ("records",),
+    ("SQR-458", "rotation"): ("records",),
+    ("SQR-458", "scope"): ("records",),
+    ("SQR-458", "call"): ("records",),
 }
 # The required observation type of every member of a known mode container.  A
 # container that declares the right key with the wrong type (for example a null
@@ -223,6 +239,12 @@ CARD_MODE_CONTAINER_MEMBER_TYPES: Dict[Tuple[str, str], Dict[str, type]] = {
     ("SQR-460", "read"): {"records": list},
     ("SQR-460", "write"): {"records": list},
     ("SQR-460", "restart"): {"records": list},
+    ("SQR-458", "inventory"): {"bindings": list},
+    ("SQR-458", "quiesce"): {"records": list},
+    ("SQR-458", "endpoint"): {"records": list},
+    ("SQR-458", "rotation"): {"records": list},
+    ("SQR-458", "scope"): {"records": list},
+    ("SQR-458", "call"): {"records": list},
 }
 
 # The required element type of every known observation-object list member.  A
@@ -250,6 +272,12 @@ CARD_MODE_CONTAINER_MEMBER_ELEMENT_TYPES: Dict[Tuple[str, str], Dict[str, type]]
     ("SQR-460", "read"): {"records": dict},
     ("SQR-460", "write"): {"records": dict},
     ("SQR-460", "restart"): {"records": dict},
+    ("SQR-458", "inventory"): {"bindings": dict},
+    ("SQR-458", "quiesce"): {"records": dict},
+    ("SQR-458", "endpoint"): {"records": dict},
+    ("SQR-458", "rotation"): {"records": dict},
+    ("SQR-458", "scope"): {"records": dict},
+    ("SQR-458", "call"): {"records": dict},
 }
 
 # Every grammar below is applied with ``fullmatch`` so a trailing newline (or any
@@ -357,6 +385,7 @@ PLAN_PERMITTED_KEYS: Tuple[str, ...] = PLAN_REQUIRED_KEYS + (
     "sqr245",
     "sqr451",
     "sqr460",
+    "sqr458",
 )
 # The receipt-evidence rule family, retained for cross-reference.  It is NOT the
 # source of truth for the reported receipt status: `complete_plan_gate` derives
@@ -693,6 +722,51 @@ def observation_content_digest(
     )
 
 
+_SIGNOFF_SUBJECT_FIELDS: Tuple[str, ...] = ("client", "task", "entry", "subject", "id")
+
+
+def observation_signoffs(plan: Dict[str, Any]) -> Dict[Tuple[str, str, str], datetime]:
+    """Latest parseable ``signoff_at`` for each ``(card, mode, subject)`` observation.
+
+    A receipt certifies one observation.  The corresponding signoff is the
+    stop-write (or other) signoff recorded on that same subject, not merely any
+    timestamp inside the phase window.
+    """
+    found: Dict[Tuple[str, str, str], datetime] = {}
+    if not isinstance(plan, dict):
+        return found
+    for card, section_key in CARD_SECTION_KEYS.items():
+        section = plan.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        for mode, container_key in CARD_MODE_CONTAINERS.get(card, {}).items():
+            container = section.get(container_key)
+            if not isinstance(container, dict):
+                continue
+            for value in container.values():
+                if not isinstance(value, list):
+                    continue
+                for record in value:
+                    if not isinstance(record, dict) or "signoff_at" not in record:
+                        continue
+                    signoff = parse_iso(record.get("signoff_at"))
+                    if signoff is None:
+                        continue
+                    subject: Optional[str] = None
+                    for field in _SIGNOFF_SUBJECT_FIELDS:
+                        candidate = record.get(field)
+                        if isinstance(candidate, str) and candidate:
+                            subject = candidate
+                            break
+                    if subject is None:
+                        continue
+                    key = (card, mode, subject)
+                    previous = found.get(key)
+                    if previous is None or signoff > previous:
+                        found[key] = signoff
+    return found
+
+
 # --------------------------------------------------------------------------- #
 # Input loading (strict JSON, controlled encoding failures)
 # --------------------------------------------------------------------------- #
@@ -733,17 +807,55 @@ def _reject_constant(name: str) -> Any:
     raise _JsonReject("INPUT-NONSTANDARD-CONSTANT", f"nonstandard numeric constant {name!r} is not allowed")
 
 
+# Below CPython's recursion ceiling.  ``json.loads`` can return a value that a
+# later recursive walk (secret scanning, canonical ``json.dumps``) cannot
+# process.  Reject that shape iteratively, immediately after decoding and
+# before any recursive consumer.
+MAX_JSON_NESTING_DEPTH = 64
+
+
+def _reject_excessive_json_nesting(value: Any, what: str, source: str) -> None:
+    """Raise ``InputError`` when decoded JSON is nested deeper than the supported limit.
+
+    Depth counts containers: the root container is depth 1, and each nested
+    object or array adds one.  The walk is an explicit stack so the guard
+    itself cannot raise ``RecursionError``.
+    """
+    stack: List[Tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        if depth > MAX_JSON_NESTING_DEPTH:
+            raise InputError(
+                f"{what} is not valid JSON ({source}): nesting exceeds the supported limit",
+                "INPUT-JSON",
+            )
+        next_depth = depth + 1
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, next_depth))
+
+
 def load_json_text(text: str, what: str, source: str) -> Any:
     try:
-        return json.loads(
+        decoded = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
         )
     except _JsonReject as exc:
         raise InputError(f"{what} is not valid JSON ({source}): {exc}", exc.code) from exc
+    except RecursionError as exc:
+        raise InputError(
+            f"{what} is not valid JSON ({source}): nesting exceeds the supported limit",
+            "INPUT-JSON",
+        ) from exc
     except ValueError as exc:
         raise InputError(f"{what} is not valid JSON ({source}): {exc}", "INPUT-JSON") from exc
+    _reject_excessive_json_nesting(decoded, what, source)
+    return decoded
 
 
 def load_json_file(path: Path, what: str) -> Any:
@@ -784,6 +896,23 @@ def scan_secrets(value: Any, path: str, findings: List[str], code: str) -> None:
             scan_secrets(item, f"{path}[{index}]", findings, code)
     elif isinstance(value, str) and SECRET_VALUE_RE.search(value):
         findings.append(f"[{code}] {path}: value looks like a credential")
+
+
+def reject_private_observation_fields(report: "Report", plan: Dict[str, Any], cards: Sequence[str]) -> None:
+    """Reject private fields in every declared observation section.
+
+    This runs before mode dispatch and before receipt acceptance.  A private
+    field in a section the selected mode does not inspect (for example a
+    ``token`` on a rotation record during ``--inventory`` or hub ``--receipts``)
+    still fails closed.
+    """
+    findings: List[str] = []
+    for card in cards:
+        section_key = CARD_SECTION_KEYS.get(card)
+        if section_key is None or section_key not in plan:
+            continue
+        scan_secrets(plan.get(section_key), f"plan.{section_key}", findings, "R-OBSERVATION-SECRET")
+    report.extend(findings)
 
 
 # --------------------------------------------------------------------------- #
@@ -1091,12 +1220,70 @@ def expected_receipt_keys(fixture: Dict[str, Any], phase: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 
+SQR458_MODES: Tuple[str, ...] = ("inventory", "quiesce", "endpoint", "rotation", "scope", "call")
+SQR458_CLIENTS: Tuple[str, ...] = ("http-client-1", "http-client-2")
+SQR458_PHASES: Tuple[str, ...] = ("round-1", "round-2")
+SQR458_CREDENTIALS: Tuple[str, ...] = ("mcp-http-client-roster", "mcp-http-rotation-ledger")
+
+
+def sqr458_receipt_contract() -> Dict[str, Any]:
+    """Receipt contract embedded beside the fixture, not copied out of the fixture."""
+    return {
+        "modes": list(SQR458_MODES),
+        "required_credentials": list(SQR458_CREDENTIALS),
+        "subjects": {
+            mode: [{"id": client, "phases": list(SQR458_PHASES)} for client in SQR458_CLIENTS]
+            for mode in SQR458_MODES
+        },
+    }
+
+
+EMBEDDED_CARD_RECEIPT_CONTRACTS: Dict[str, Dict[str, Any]] = {
+    "SQR-458": sqr458_receipt_contract(),
+}
+
+
+def explicit_embedded_contract_problem(policy_fixture: Dict[str, Any], card: str) -> Optional[str]:
+    """Why an explicit embedded-card policy entry is not exactly the embedded contract."""
+    embedded = EMBEDDED_CARD_RECEIPT_CONTRACTS.get(card)
+    declared = policy_fixture.get("card_receipt_contract") if isinstance(policy_fixture, dict) else None
+    if not isinstance(embedded, dict) or not isinstance(declared, dict) or card not in declared:
+        return None
+    entry = declared[card]
+    if not isinstance(entry, dict):
+        return (
+            f"[R-FIXTURE-SCHEMA] policy `card_receipt_contract[{card}]` must be an object "
+            "equal to the embedded contract"
+        )
+    if entry != embedded:
+        return (
+            f"[R-FIXTURE-SCHEMA] policy `card_receipt_contract[{card}]` does not equal the embedded contract"
+        )
+    return None
+
+
 def contract_for(policy_fixture: Dict[str, Any], card: str) -> Dict[str, Any]:
-    contract = policy_fixture.get("card_receipt_contract")
-    if not isinstance(contract, dict):
+    """Receipt contract for ``card``.
+
+    An absent embedded card uses the policy-fixture object when one is declared.
+    SQR-458 is intentionally absent from ``sqr235_trust.json``; that absence
+    selects the embedded contract.  An explicit SQR-458 entry must be an object
+    equal to the embedded contract.  A malformed or divergent explicit entry
+    fails closed instead of overriding the embedded contract or falling back to it.
+    """
+    embedded = EMBEDDED_CARD_RECEIPT_CONTRACTS.get(card)
+    embedded_contract = embedded if isinstance(embedded, dict) else None
+    declared = policy_fixture.get("card_receipt_contract") if isinstance(policy_fixture, dict) else None
+    if embedded_contract is not None and isinstance(declared, dict) and card in declared:
+        entry = declared[card]
+        if isinstance(entry, dict) and entry == embedded_contract:
+            return entry
         return {}
-    entry = contract.get(card)
-    return entry if isinstance(entry, dict) else {}
+    if isinstance(declared, dict):
+        entry = declared.get(card)
+        if isinstance(entry, dict):
+            return entry
+    return embedded_contract if embedded_contract is not None else {}
 
 
 def validate_receipt_fixture(
@@ -1128,6 +1315,9 @@ def validate_receipt_fixture(
         if policy.get("require_expiry") is not True:
             problems.append("[R-FIXTURE-RECEIPT-POLICY] `receipt_policy.require_expiry` must be exactly true")
 
+    explicit_problem = explicit_embedded_contract_problem(policy_fixture, card)
+    if explicit_problem is not None:
+        problems.append(explicit_problem)
     contract = contract_for(policy_fixture, card)
     contract_modes = contract.get("modes") if isinstance(contract.get("modes"), list) else None
     contract_subjects = contract.get("subjects") if isinstance(contract.get("subjects"), dict) else None
@@ -1200,6 +1390,9 @@ def validate_receipt_fixture(
 
 def validate_receipt_fixture_mode_sets(fixture: Dict[str, Any], card: str, policy_fixture: Dict[str, Any]) -> List[str]:
     """The card's own frozen mode set must equal the independently frozen contract."""
+    explicit_problem = explicit_embedded_contract_problem(policy_fixture, card)
+    if explicit_problem is not None:
+        return [explicit_problem]
     contract = contract_for(policy_fixture, card)
     contract_modes = contract.get("modes") if isinstance(contract.get("modes"), list) else None
     if contract_modes is None:
@@ -1262,6 +1455,15 @@ def validate_receipt(
             report.add(f"{ctx}: `signed_at` precedes the trusted phase start", "R-RECEIPT-FRESHNESS")
         if as_of is not None and signed_at > as_of:
             report.add(f"{ctx}: `signed_at` is after the trusted evaluation instant", "R-RECEIPT-FRESHNESS")
+        signoffs = context.get("observation_signoffs")
+        if parsed is not None and isinstance(signoffs, dict):
+            _prefix, mode, subject, _key_phase = parsed
+            signoff = signoffs.get((card, mode, subject))
+            if signoff is not None and signed_at < signoff:
+                report.add(
+                    f"{ctx}: `signed_at` precedes the client's observation signoff",
+                    "R-RECEIPT-FRESHNESS",
+                )
     if expires_at is not None:
         if as_of is not None and expires_at <= as_of:
             report.add(f"{ctx}: the receipt has already expired at the evaluation instant", "R-RECEIPT-EXPIRY")
@@ -2011,6 +2213,9 @@ def complete_plan_gate(
     validate_card_sections(report, plan, cards, policy_fixture)
     note_stage(stage_start)
     stage_start = len(report.findings)
+    reject_private_observation_fields(report, plan, cards)
+    note_stage(stage_start)
+    stage_start = len(report.findings)
     parsed["replay_schedule"] = validate_replay_context(report, parsed, policy_fixture)
     note_stage(stage_start)
 
@@ -2176,6 +2381,7 @@ def complete_plan_gate(
         "max_validity": max_validity,
         "authorities": [str(item) for item in authorities] if isinstance(authorities, list) else [],
         "offline_authorities": [str(item) for item in offline_authorities] if isinstance(offline_authorities, list) else [],
+        "observation_signoffs": observation_signoffs(plan),
     }
 
     stage_start = len(report.findings)

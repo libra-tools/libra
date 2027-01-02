@@ -17,6 +17,8 @@ use sea_orm::DatabaseTransaction;
 use serde::Serialize;
 
 use super::fetch::{self, RemoteSpecErrorKind};
+#[cfg(all(test, feature = "storage-sqlite"))]
+use crate::internal::db::get_db_conn_instance;
 use crate::{
     command::{
         self,
@@ -27,10 +29,10 @@ use crate::{
     internal::{
         branch::{self, Branch},
         config::{ConfigKeyIdentity, ConfigKv, LocalIdentityTarget, RemoteConfig},
-        db::{self, get_db_conn_instance},
+        db,
         head::Head,
         protocol::{DiscoveryResult, ObjectFilter},
-        reflog::{ReflogAction, ReflogContext, with_reflog},
+        reflog::{ReflogAction, ReflogContext},
         shallow::{ShallowError, ShallowSet},
     },
     utils::{
@@ -440,6 +442,787 @@ fn resolve_clone_reference_objects(
     Ok(resolved)
 }
 
+#[cfg(feature = "test-bridge-hooks")]
+tokio::task_local! {
+    static CLONE_TEST_FAILPOINT: String;
+}
+
+/// Test-only keyed failures are set per child CLI process by the integration
+/// suite. `LIBRA_TEST` is required so ordinary production environments cannot
+// activate them accidentally. In-process tests use a task-local scope instead
+// of mutating process-global environment state.
+#[cfg(feature = "test-bridge-hooks")]
+fn clone_test_failpoint(name: &str) -> Option<anyhow::Error> {
+    if CLONE_TEST_FAILPOINT
+        .try_with(|active| active == name)
+        .unwrap_or(false)
+    {
+        return Some(anyhow::anyhow!("injected clone failpoint: {name}"));
+    }
+    (std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && std::env::var("LIBRA_TEST_CLONE_FAILPOINT").ok().as_deref() == Some(name))
+    .then(|| anyhow::anyhow!("injected clone failpoint: {name}"))
+}
+
+#[cfg(not(feature = "test-bridge-hooks"))]
+fn clone_test_failpoint(_name: &str) -> Option<anyhow::Error> {
+    None
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn with_clone_failpoint_for_test<F>(
+    name: &str,
+    future: F,
+) -> <F as std::future::Future>::Output
+where
+    F: std::future::Future,
+{
+    CLONE_TEST_FAILPOINT.scope(name.to_string(), future).await
+}
+
+/// Resolve and acquire the current repository's SQLite connection without the
+/// panicking convenience wrapper. The operation is included in the error chain
+/// so clone's ordinary failure cleanup can report the required write or read.
+async fn clone_sqlite_conn(operation: &str) -> anyhow::Result<sea_orm::DatabaseConnection> {
+    let db_path = util::try_get_storage_path(None)
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "failed to resolve repository storage while attempting to {operation}"
+            ))
+        })?
+        .join(util::DATABASE);
+    db::get_db_conn_instance_for_path(&db_path)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "failed to acquire SQLite connection '{}' while attempting to {operation}",
+                db_path.display()
+            ))
+        })
+}
+
+/// Preserve the full `anyhow` cause chain when an acquisition becomes a
+/// string-backed [`CloneError`]. Ordinary `Display` keeps only the outer context.
+fn clone_chain_setup_error(error: &impl std::fmt::Display) -> CloneError {
+    CloneError::SetupFailed {
+        message: format!("{error:#}"),
+    }
+}
+
+fn clone_context_setup_error(
+    context: impl std::fmt::Display,
+    error: &impl std::fmt::Display,
+) -> CloneError {
+    CloneError::SetupFailed {
+        message: format!("{context}: {error:#}"),
+    }
+}
+
+async fn clone_acquire_sqlite(operation: &str) -> Result<sea_orm::DatabaseConnection, CloneError> {
+    clone_sqlite_conn(operation)
+        .await
+        .map_err(|error| clone_chain_setup_error(&error))
+}
+
+// Backend-aware command helpers keep every SQLite SeaORM acquisition inside
+// the managed worker scope while retaining the existing Redb implementations.
+async fn clone_config_set(key: &str, value: &str, encrypted: bool) -> anyhow::Result<()> {
+    if let Some(error) = clone_test_failpoint(&format!("config:{key}")) {
+        return Err(error);
+    }
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+    {
+        crate::storage::StorageBackendKind::Redb => ConfigKv::set(key, value, encrypted).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("write clone configuration").await?;
+            ConfigKv::set_with_conn(&db::managed_conn(&db), key, value, encrypted).await
+        }
+    }
+}
+
+async fn clone_config_add(key: &str, value: &str, encrypted: bool) -> anyhow::Result<()> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+    {
+        crate::storage::StorageBackendKind::Redb => ConfigKv::add(key, value, encrypted).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("add clone configuration").await?;
+            ConfigKv::add_with_conn(&db::managed_conn(&db), key, value, encrypted).await
+        }
+    }
+}
+
+fn clone_partial_clone_config_ops(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Vec<crate::storage::ConfigBatchOp> {
+    vec![
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.promisor"),
+            value: "true".to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.partialclonefilter"),
+            value: filter_spec.to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: "extensions.partialClone".to_string(),
+            value: remote_name.to_string(),
+            encrypted: false,
+        },
+    ]
+}
+
+/// Persist the three interdependent partial-clone settings in one storage
+/// transaction. The store's SQLite implementation uses
+/// `db::begin_write_transaction`; Redb uses its corresponding write transaction.
+async fn clone_set_partial_clone_config(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Result<(), CloneError> {
+    let ops = clone_partial_clone_config_ops(remote_name, filter_spec);
+    for op in &ops {
+        let crate::storage::ConfigBatchOp::Set { key, .. } = op else {
+            continue;
+        };
+        if let Some(error) = clone_test_failpoint(&format!("config:{key}")) {
+            return Err(clone_context_setup_error(
+                format!("failed to write partial-clone config '{key}'"),
+                &error,
+            ));
+        }
+    }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CloneError::SetupFailed {
+            message: format!("failed to persist partial-clone configuration atomically: {error:#}"),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!(
+                        "failed to persist partial-clone configuration atomically: {error:#}"
+                    ),
+                })?;
+            crate::storage::ConfigStore::apply_batch(store.as_ref(), &ops)
+                .await
+                .map(|_| ())
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!(
+                        "failed to persist partial-clone configuration atomically: {error:#}"
+                    ),
+                })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db = clone_sqlite_conn("persist partial-clone configuration")
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to persist partial-clone configuration atomically: {error:#}"
+                        ),
+                    })?;
+                let store = crate::storage::sqlite::SqliteConfigStore::from_connection(
+                    db,
+                    crate::internal::db::schema::DatabaseRole::Repository,
+                    false,
+                )
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!(
+                        "failed to persist partial-clone configuration atomically: {error:#}"
+                    ),
+                })?;
+                crate::storage::ConfigStore::apply_batch(&store, &ops)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to persist partial-clone configuration atomically: {error:#}"
+                        ),
+                    })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = ops;
+                Err(CloneError::SetupFailed {
+                    message: "failed to persist partial-clone configuration atomically: SQLite storage backend is disabled in this build".to_string(),
+                })
+            }
+        }
+    }
+}
+
+async fn clone_config_unset(key: &str) -> anyhow::Result<usize> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+    {
+        crate::storage::StorageBackendKind::Redb => ConfigKv::unset(key).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("unset clone configuration").await?;
+            ConfigKv::unset_with_conn(&db::managed_conn(&db), key).await
+        }
+    }
+}
+
+async fn clone_config_set_required(key: &str, value: &str) -> Result<(), CloneError> {
+    clone_config_set(key, value, false).await.map_err(|error| {
+        clone_context_setup_error(format!("failed to write config '{key}'"), &error)
+    })
+}
+
+fn clone_branch_backend_error(error: impl std::fmt::Display) -> branch::BranchStoreError {
+    branch::BranchStoreError::Query(format!("{error:#}"))
+}
+
+async fn clone_list_branches(
+    remote: Option<&str>,
+) -> Result<Vec<Branch>, branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Branch::list_branches_result(remote).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("list clone branches")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            Branch::list_branches_result_with_conn(&db::managed_conn(&db), remote).await
+        }
+    }
+}
+
+async fn clone_list_all_remote_branches() -> Result<Vec<Branch>, branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Branch::list_all_remote_branches_result().await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("list remote clone branches")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            Branch::list_all_remote_branches_result_with_conn(&db::managed_conn(&db)).await
+        }
+    }
+}
+
+async fn clone_list_generic_refs() -> Result<Vec<(String, ObjectHash)>, branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Branch::list_generic_refs_result().await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("list generic clone refs")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            Branch::list_generic_refs_result_with_conn(&db::managed_conn(&db)).await
+        }
+    }
+}
+
+async fn clone_delete_branch_sqlite(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    let txn = db::begin_write_transaction(db).await.map_err(|error| {
+        branch::BranchStoreError::Delete {
+            name: name.to_string(),
+            detail: error.to_string(),
+        }
+    })?;
+    Branch::delete_branch_result_with_conn(&txn, name, remote).await?;
+    if let Some(error) = clone_test_failpoint("branch-delete-before-commit") {
+        return Err(branch::BranchStoreError::Delete {
+            name: name.to_string(),
+            detail: error.to_string(),
+        });
+    }
+    txn.commit()
+        .await
+        .map_err(|error| branch::BranchStoreError::Delete {
+            name: name.to_string(),
+            detail: error.to_string(),
+        })
+}
+
+async fn clone_delete_branch(
+    name: &str,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            Branch::delete_branch_result(name, remote).await
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("delete a clone branch")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            clone_delete_branch_sqlite(&db, name, remote).await
+        }
+    }
+}
+
+async fn clone_list_all_remote_heads() -> Result<Vec<(String, Head)>, branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Head::list_all_remote_heads_result().await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("list remote clone HEADs")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            Head::list_all_remote_heads_result_with_conn(&db::managed_conn(&db)).await
+        }
+    }
+}
+
+async fn clone_current_commit_result() -> Result<Option<ObjectHash>, branch::BranchStoreError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Head::current_commit_result().await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("read the current clone commit")
+                .await
+                .map_err(|error| clone_branch_backend_error(format!("{error:#}")))?;
+            Head::current_commit_result_with_conn(&db::managed_conn(&db)).await
+        }
+    }
+}
+
+async fn clone_update_head_sqlite(
+    db: &sea_orm::DatabaseConnection,
+    head: Head,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    let txn = db::begin_write_transaction(db)
+        .await
+        .map_err(|error| branch::BranchStoreError::Query(error.to_string()))?;
+    Head::update_result_with_conn(&txn, head, remote).await?;
+    if let Some(error) = clone_test_failpoint("head-update-before-commit") {
+        return Err(branch::BranchStoreError::Query(error.to_string()));
+    }
+    txn.commit()
+        .await
+        .map_err(|error| branch::BranchStoreError::Query(error.to_string()))
+}
+
+async fn clone_update_head(
+    head: Head,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    if let Some(error) = clone_test_failpoint("head-update") {
+        return Err(branch::BranchStoreError::Query(error.to_string()));
+    }
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(clone_branch_backend_error)?
+    {
+        crate::storage::StorageBackendKind::Redb => Head::update_result(head, remote).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("update clone HEAD")
+                .await
+                .map_err(clone_branch_backend_error)?;
+            clone_update_head_sqlite(&db, head, remote).await
+        }
+    }
+}
+
+async fn clone_find_tag_ref(
+    name: &str,
+) -> Result<Option<crate::internal::tag::TagReference>, sea_orm::DbErr> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?
+    {
+        crate::storage::StorageBackendKind::Redb => crate::internal::tag::find_tag_ref(name).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("find a clone tag")
+                .await
+                .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
+            crate::internal::tag::find_tag_ref_with_conn(&db::managed_conn(&db), name).await
+        }
+    }
+}
+
+fn decode_clone_raw_tag(name: String, raw_target: String) -> anyhow::Result<(String, ObjectHash)> {
+    let oid = crate::internal::object_format::parse_repo_oid(&raw_target).map_err(|error| {
+        anyhow::anyhow!("tag '{name}' points to invalid object id '{raw_target}': {error}")
+    })?;
+    let short = name.strip_prefix("refs/tags/").unwrap_or(name.as_str());
+    Ok((format!("refs/tags/{short}"), oid))
+}
+
+async fn clone_list_raw_tag_refs_sqlite(
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<Vec<(String, ObjectHash)>> {
+    let rows = db::list_clone_tag_refs(db).await?;
+    let mut tags = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.remote.is_some() || row.worktree_id.is_some() {
+            return Err(anyhow::anyhow!(
+                "corrupt tag row carrying remote or worktree scope"
+            ));
+        }
+        let name = row
+            .name
+            .ok_or_else(|| anyhow::anyhow!("corrupt tag row missing name"))?;
+        let raw_target = row
+            .commit
+            .filter(|target| !target.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("corrupt tag row '{name}' missing commit OID"))?;
+        tags.push(decode_clone_raw_tag(name, raw_target)?);
+    }
+    Ok(tags)
+}
+
+/// Backend-aware raw tag enumeration for `--dissociate`. Unlike the show-ref
+/// compatibility helper, the SQLite route performs its query through the
+/// managed adapter before any error stringification.
+async fn clone_list_raw_tag_refs() -> anyhow::Result<Vec<(String, ObjectHash)>> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let records = store.list_refs(Some("refs/tags/")).await?;
+            let mut tags = Vec::new();
+            for record in records {
+                let crate::storage::RefKey::Tag { name } = record.key else {
+                    continue;
+                };
+                let raw_target = match record.target {
+                    crate::storage::RefTarget::Direct(target)
+                    | crate::storage::RefTarget::Symbolic(target) => target,
+                };
+                tags.push(decode_clone_raw_tag(name, raw_target)?);
+            }
+            Ok(tags)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("enumerate raw clone tag refs").await?;
+            clone_list_raw_tag_refs_sqlite(&db).await
+        }
+    }
+}
+
+/// Canonical reflog ref for a tag row.
+///
+/// `refs/tags/<short>` and a legacy unprefixed `<short>` are accepted.
+/// `HEAD`, `*_HEAD`, any other `refs/...` namespace, and invalid ref
+/// components fail closed so cleanup cannot delete an unrelated reflog.
+fn clone_validated_tag_reflog_ref(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() {
+        return Err("missing or empty name");
+    }
+    let invalid = "invalid tag name";
+    if name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains('\\')
+        || name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(invalid);
+    }
+    let short = if let Some(rest) = name.strip_prefix("refs/tags/") {
+        if rest.is_empty() {
+            return Err(invalid);
+        }
+        rest
+    } else if name.starts_with("refs/") || name == "HEAD" || name.ends_with("_HEAD") {
+        return Err(invalid);
+    } else {
+        name
+    };
+    for component in short.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.ends_with(".lock")
+        {
+            return Err(invalid);
+        }
+    }
+    let canonical = format!("refs/tags/{short}");
+    if !util::is_valid_refname(&canonical) {
+        return Err(invalid);
+    }
+    Ok(canonical)
+}
+
+async fn clone_clear_tags_sqlite(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
+    use crate::internal::model::{reference, reflog};
+    let txn = db::begin_write_transaction(db).await?;
+    let tags = reference::Entity::find()
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .order_by_asc(reference::Column::Id)
+        .all(&txn)
+        .await?;
+    for tag in tags {
+        if tag.remote.is_some() || tag.worktree_id.is_some() {
+            return Err(anyhow::anyhow!(
+                "corrupt tag row {} carries remote or worktree scope; clone tag cleanup rolled back",
+                tag.id
+            ));
+        }
+        let Some(name) = tag.name.filter(|name| !name.is_empty()) else {
+            return Err(anyhow::anyhow!(
+                "corrupt tag row {} has a missing or empty name; clone tag cleanup rolled back",
+                tag.id
+            ));
+        };
+        let canonical_ref = clone_validated_tag_reflog_ref(&name).map_err(|reason| {
+            anyhow::anyhow!(
+                "corrupt tag row {} has {reason} '{name}'; clone tag cleanup rolled back",
+                tag.id
+            )
+        })?;
+        let deleted = reference::Entity::delete_by_id(tag.id).exec(&txn).await?;
+        if deleted.rows_affected != 1 {
+            return Err(anyhow::anyhow!(
+                "expected to delete exactly one tag reference '{name}', deleted {}",
+                deleted.rows_affected
+            ));
+        }
+        if let Some(error) = clone_test_failpoint(&format!("tag-reflog:{name}")) {
+            return Err(error);
+        }
+        reflog::Entity::delete_many()
+            .filter(reflog::Column::RefName.eq(&canonical_ref))
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn clone_clear_tags() -> anyhow::Result<()> {
+    if let Some(error) = clone_test_failpoint("clear-tags") {
+        return Err(error);
+    }
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            for tag in crate::internal::tag::list().await? {
+                crate::internal::tag::delete(&tag.name).await?;
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_sqlite_conn("clear clone tags").await?;
+            clone_clear_tags_sqlite(&db).await?;
+        }
+    }
+    Ok(())
+}
+
+fn clone_detached_tag_cleanup_error(error: &anyhow::Error) -> CloneError {
+    clone_context_setup_error("failed to clear tags for detached clone", error)
+}
+
+async fn clone_clear_detached_tags() -> Result<(), CloneError> {
+    clone_clear_tags()
+        .await
+        .map_err(|error| clone_detached_tag_cleanup_error(&error))
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_update_head_sqlite_for_test(
+    db: &sea_orm::DatabaseConnection,
+    head: Head,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    clone_update_head_sqlite(db, head, remote).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_delete_branch_sqlite_for_test(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+    remote: Option<&str>,
+) -> Result<(), branch::BranchStoreError> {
+    clone_delete_branch_sqlite(db, name, remote).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_clear_tags_sqlite_for_test(
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<()> {
+    clone_clear_tags_sqlite(db).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_list_raw_tag_refs_for_test() -> anyhow::Result<Vec<(String, ObjectHash)>> {
+    clone_list_raw_tag_refs().await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_list_raw_tag_refs_sqlite_for_test(
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<Vec<(String, ObjectHash)>> {
+    clone_list_raw_tag_refs_sqlite(db).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub fn clone_partial_clone_config_ops_for_test(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Vec<crate::storage::ConfigBatchOp> {
+    clone_partial_clone_config_ops(remote_name, filter_spec)
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_set_partial_clone_config_for_test(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Result<(), CloneError> {
+    clone_set_partial_clone_config(remote_name, filter_spec).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_write_required_config_for_test(
+    key: &str,
+    value: &str,
+) -> Result<(), CloneError> {
+    clone_config_set_required(key, value).await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_clear_detached_tags_for_test() -> Result<(), CloneError> {
+    clone_clear_detached_tags().await
+}
+
+#[cfg(all(feature = "test-bridge-hooks", feature = "storage-sqlite"))]
+#[doc(hidden)]
+pub async fn clone_bare_setup_reflog_for_test() -> Result<(), CloneError> {
+    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+    clone_with_reflog_sqlite(
+        ReflogContext {
+            old_oid: zero.clone(),
+            new_oid: zero,
+            action: ReflogAction::Clone {
+                from: "r18-bare-setup".to_string(),
+            },
+        },
+        |_txn: &DatabaseTransaction| Box::pin(async { Ok(()) }),
+        false,
+        "configure the bare clone repository",
+    )
+    .await
+}
+
+#[cfg(all(feature = "test-bridge-hooks", feature = "storage-sqlite"))]
+#[doc(hidden)]
+pub async fn clone_ordinary_setup_reflog_for_test() -> Result<(), CloneError> {
+    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+    clone_with_reflog_sqlite(
+        ReflogContext {
+            old_oid: zero.clone(),
+            new_oid: zero,
+            action: ReflogAction::Clone {
+                from: "r18-ordinary-setup".to_string(),
+            },
+        },
+        |_txn: &DatabaseTransaction| Box::pin(async { Ok(()) }),
+        true,
+        "configure the ordinary clone repository",
+    )
+    .await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub fn clone_context_setup_error_for_test(
+    context: &str,
+    error: &impl std::fmt::Display,
+) -> CloneError {
+    clone_context_setup_error(context, error)
+}
+
+#[cfg(all(feature = "test-bridge-hooks", feature = "storage-sqlite"))]
+#[doc(hidden)]
+pub async fn clone_acquire_sqlite_for_test(operation: &str) -> Result<(), CloneError> {
+    clone_acquire_sqlite(operation).await.map(|_| ())
+}
+
+#[cfg(all(feature = "test-bridge-hooks", feature = "storage-sqlite"))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum CloneReflogFixture {
+    Marker,
+    MarkerThenSql(&'static str),
+    MarkerThenFail,
+}
+
+#[cfg(all(feature = "test-bridge-hooks", feature = "storage-sqlite"))]
+#[doc(hidden)]
+pub async fn clone_with_reflog_sqlite_for_test(
+    insert_ref: bool,
+    op_label: &str,
+    fixture: CloneReflogFixture,
+) -> Result<(), CloneError> {
+    use sea_orm::ConnectionTrait;
+
+    let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+    clone_with_reflog_sqlite(
+        ReflogContext {
+            old_oid: zero.clone(),
+            new_oid: zero,
+            action: ReflogAction::Clone {
+                from: "r19-reflog-insert".to_string(),
+            },
+        },
+        move |txn: &DatabaseTransaction| {
+            Box::pin(async move {
+                ConfigKv::set_with_conn(txn, "r19.business", "mutated", false)
+                    .await
+                    .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
+                match fixture {
+                    CloneReflogFixture::Marker => {}
+                    CloneReflogFixture::MarkerThenSql(sql) => {
+                        txn.execute_unprepared(sql).await?;
+                    }
+                    CloneReflogFixture::MarkerThenFail => {
+                        return Err(sea_orm::DbErr::Custom(
+                            "r19 operation failed before reflog insert".to_string(),
+                        ));
+                    }
+                }
+                Ok(())
+            })
+        },
+        insert_ref,
+        op_label,
+    )
+    .await
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn apply_sparse_cone_clone_for_test() -> Result<(), CloneError> {
+    apply_sparse_cone_clone().await
+}
+
 /// Materialize every object reachable from the cloned repository that currently
 /// resides only in registered `objects/info/alternates` into the clone's own
 /// local object store (`dest_objects`), then remove `objects/info/alternates`
@@ -453,55 +1236,39 @@ async fn dissociate_reference_alternates(
 ) -> Result<(), CloneError> {
     let mut roots: Vec<git_internal::hash::ObjectHash> = extra_roots.to_vec();
 
-    let local_branches =
-        Branch::list_branches_result(None)
-            .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to list local branches during --dissociate: {error}"),
-            })?;
+    let local_branches = clone_list_branches(None).await.map_err(|error| {
+        clone_context_setup_error("failed to list local branches during --dissociate", &error)
+    })?;
     roots.extend(local_branches.into_iter().map(|b| b.commit));
 
-    let remote_branches = Branch::list_all_remote_branches_result()
-        .await
-        .map_err(|error| CloneError::SetupFailed {
-            message: format!("failed to list remote branches during --dissociate: {error}"),
-        })?;
+    let remote_branches = clone_list_all_remote_branches().await.map_err(|error| {
+        clone_context_setup_error("failed to list remote branches during --dissociate", &error)
+    })?;
     roots.extend(remote_branches.into_iter().map(|b| b.commit));
 
-    let remote_heads = Head::list_all_remote_heads_result()
-        .await
-        .map_err(|error| CloneError::SetupFailed {
-            message: format!("failed to list remote HEADs during --dissociate: {error}"),
-        })?;
+    let remote_heads = clone_list_all_remote_heads().await.map_err(|error| {
+        clone_context_setup_error("failed to list remote HEADs during --dissociate", &error)
+    })?;
     for (_, head) in remote_heads {
         if let Head::Detached(oid) = head {
             roots.push(oid);
         }
     }
 
-    if let Some(head_oid) =
-        Head::current_commit_result()
-            .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to read HEAD during --dissociate: {error}"),
-            })?
-    {
+    if let Some(head_oid) = clone_current_commit_result().await.map_err(|error| {
+        clone_context_setup_error("failed to read HEAD during --dissociate", &error)
+    })? {
         roots.push(head_oid);
     }
 
-    let raw_tags = command::show_ref::list_raw_tag_refs_for_show_ref()
-        .await
-        .map_err(|error| CloneError::SetupFailed {
-            message: format!("failed to list tags during --dissociate: {error}"),
-        })?;
+    let raw_tags = clone_list_raw_tag_refs().await.map_err(|error| {
+        clone_context_setup_error("failed to list tags during --dissociate", &error)
+    })?;
     roots.extend(raw_tags.into_iter().map(|(_, oid)| oid));
 
-    let generic_refs =
-        Branch::list_generic_refs_result()
-            .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to list generic refs during --dissociate: {error}"),
-            })?;
+    let generic_refs = clone_list_generic_refs().await.map_err(|error| {
+        clone_context_setup_error("failed to list generic refs during --dissociate", &error)
+    })?;
     roots.extend(generic_refs.into_iter().map(|(_, oid)| oid));
 
     dissociate_reachable_objects_from_roots(dest_objects, &roots, hash_kind, allow_partial_missing)
@@ -548,7 +1315,7 @@ fn dissociate_reachable_objects_from_roots(
         crate::utils::client_storage::ClientStorage::try_init_local(dest_objects.to_path_buf())
             .map_err(|error| CloneError::SetupFailed {
                 message: format!(
-                    "could not open local object store '{}' for --dissociate: {error}",
+                    "could not open local object store '{}' for --dissociate: {error:#}",
                     dest_objects.display()
                 ),
             })?;
@@ -577,7 +1344,7 @@ fn dissociate_reachable_objects_from_roots(
                     Err(error) => {
                         return Err(CloneError::SetupFailed {
                             message: format!(
-                                "failed to materialize borrowed object {oid} during --dissociate: {error}"
+                                "failed to materialize borrowed object {oid} during --dissociate: {error:#}"
                             ),
                         });
                     }
@@ -586,7 +1353,7 @@ fn dissociate_reachable_objects_from_roots(
             Err(error) => {
                 return Err(CloneError::SetupFailed {
                     message: format!(
-                        "failed to inspect local object {oid} during --dissociate: {error}"
+                        "failed to inspect local object {oid} during --dissociate: {error:#}"
                     ),
                 });
             }
@@ -596,7 +1363,7 @@ fn dissociate_reachable_objects_from_roots(
             .get_typed_bounded_sync(&oid, MAX_DISSOCIATE_STRUCTURAL_BYTES)
             .map_err(|error| CloneError::SetupFailed {
                 message: format!(
-                    "failed to read local {obj_type} object {oid} during --dissociate: {error}"
+                    "failed to read local {obj_type} object {oid} during --dissociate: {error:#}"
                 ),
             })?;
 
@@ -605,7 +1372,7 @@ fn dissociate_reachable_objects_from_roots(
                 let commit =
                     Commit::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
                         message: format!(
-                            "failed to parse commit {oid} during --dissociate: {error}"
+                            "failed to parse commit {oid} during --dissociate: {error:#}"
                         ),
                     })?;
                 if visited.insert(commit.tree_id) {
@@ -622,7 +1389,9 @@ fn dissociate_reachable_objects_from_roots(
             ObjectType::Tree => {
                 let tree =
                     Tree::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
-                        message: format!("failed to parse tree {oid} during --dissociate: {error}"),
+                        message: format!(
+                            "failed to parse tree {oid} during --dissociate: {error:#}"
+                        ),
                     })?;
                 for item in tree.tree_items {
                     if item.mode == TreeItemMode::Commit {
@@ -635,7 +1404,7 @@ fn dissociate_reachable_objects_from_roots(
             }
             ObjectType::Tag => {
                 let tag = Tag::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to parse tag {oid} during --dissociate: {error}"),
+                    message: format!("failed to parse tag {oid} during --dissociate: {error:#}"),
                 })?;
                 if visited.insert(tag.object_hash) {
                     queue.push_back(tag.object_hash);
@@ -652,7 +1421,7 @@ fn dissociate_reachable_objects_from_roots(
         Err(error) => {
             return Err(CloneError::SetupFailed {
                 message: format!(
-                    "could not remove '{}' during --dissociate: {error}",
+                    "could not remove '{}' during --dissociate: {error:#}",
                     alternates_file.display()
                 ),
             });
@@ -830,11 +1599,11 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
     let symlinks_enabled = crate::internal::config::core_symlinks()
         .await
         .map_err(|source| CloneError::SetupFailed {
-            message: format!("failed to resolve core.symlinks: {source}"),
+            message: format!("failed to resolve core.symlinks: {source:#}"),
         })?;
     let index =
         Index::load(crate::utils::path::index()).map_err(|source| CloneError::SetupFailed {
-            message: format!("failed to read the sparse index: {source}"),
+            message: format!("failed to read the sparse index: {source:#}"),
         })?;
     for entry in index.tracked_entries(0) {
         if entry.name.contains('/') {
@@ -845,12 +1614,12 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|source| CloneError::SetupFailed {
-                message: format!("failed to create '{}': {source}", parent.display()),
+                message: format!("failed to create '{}': {source:#}", parent.display()),
             })?;
         }
         let blob = crate::command::load_object::<Blob>(&entry.hash).map_err(|source| {
             CloneError::SetupFailed {
-                message: format!("failed to read the blob for '{}': {source}", entry.name),
+                message: format!("failed to read the blob for '{}': {source:#}", entry.name),
             }
         })?;
         // 0o120000 is a symlink, 0o100755 the executable bit.
@@ -862,7 +1631,7 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
             )
             .map_err(|source| CloneError::SetupFailed {
                 message: format!(
-                    "failed to materialize link entry '{}': {source}",
+                    "failed to materialize link entry '{}': {source:#}",
                     entry.name
                 ),
             })?;
@@ -873,7 +1642,7 @@ async fn materialize_cone_entries() -> Result<(), CloneError> {
                 entry.mode == 0o100755,
             )
             .map_err(|source| CloneError::SetupFailed {
-                message: format!("failed to write '{}': {source}", entry.name),
+                message: format!("failed to write '{}': {source:#}", entry.name),
             })?;
         }
     }
@@ -903,7 +1672,7 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
             ) -> Result<(), CloneError> {
                 let tree: Tree = crate::command::load_object(&tree_id).map_err(|source| {
                     CloneError::SetupFailed {
-                        message: format!("failed to read a tree for --sparse: {source}"),
+                        message: format!("failed to read a tree for --sparse: {source:#}"),
                     }
                 })?;
                 for item in &tree.tree_items {
@@ -940,14 +1709,22 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                 Ok(())
             }
 
-            let head = crate::internal::head::Head::current_commit()
-                .await
-                .ok_or_else(|| CloneError::SetupFailed {
-                    message: "the sparse clone has no HEAD to build the index from".to_string(),
-                })?;
+            let head = match clone_current_commit_result().await {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    return Err(CloneError::SetupFailed {
+                        message: "the sparse clone has no HEAD to build the index from".to_string(),
+                    });
+                }
+                Err(source) => {
+                    return Err(CloneError::SetupFailed {
+                        message: format!("failed to resolve HEAD for --sparse: {source:#}"),
+                    });
+                }
+            };
             let commit: git_internal::internal::object::commit::Commit =
                 crate::command::load_object(&head).map_err(|source| CloneError::SetupFailed {
-                    message: format!("failed to read HEAD for --sparse: {source}"),
+                    message: format!("failed to read HEAD for --sparse: {source:#}"),
                 })?;
             let mut index = Index::new();
             walk(commit.tree_id, "", &mut index)?;
@@ -971,7 +1748,9 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(CloneError::SetupFailed {
-                    message: format!("failed to remove '{path}' from the sparse checkout: {error}"),
+                    message: format!(
+                        "failed to remove '{path}' from the sparse checkout: {error:#}"
+                    ),
                 });
             }
         }
@@ -979,7 +1758,7 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
     index
         .save(&index_path)
         .map_err(|source| CloneError::SetupFailed {
-            message: format!("failed to save the sparse index: {source}"),
+            message: format!("failed to save the sparse index: {source:#}"),
         })?;
     // Prune the now-empty directories so the working tree matches cone mode.
     let mut dirs = deeper
@@ -995,7 +1774,7 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
     // `restore`, `mv`, `rm`, `add`, and `merge` share one authoritative rule file.
     let worktree_gitdir = crate::utils::util::try_get_worktree_gitdir(None).map_err(|source| {
         CloneError::SetupFailed {
-            message: format!("failed to locate worktree metadata dir for --sparse: {source}"),
+            message: format!("failed to locate worktree metadata dir for --sparse: {source:#}"),
         }
     })?;
     crate::internal::sparse_checkout::write_rules_file(
@@ -1003,7 +1782,7 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
         &crate::internal::sparse_checkout::SparseCheckoutRules::cone_root_only(),
     )
     .map_err(|source| CloneError::SetupFailed {
-        message: format!("failed to write sparse-checkout rules for --sparse: {source}"),
+        message: format!("failed to write sparse-checkout rules for --sparse: {source:#}"),
     })?;
     Ok(())
 }
@@ -1232,23 +2011,26 @@ where
         let url_key = format!("remote.{remote_name}.url");
         set_config(url_key.clone(), url.to_string())
             .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{url_key}': {error}"),
+            .map_err(|error| {
+                clone_context_setup_error(format!("failed to write config '{url_key}'"), &error)
             })?;
     }
     if let Some(spec) = default_fetch_spec {
         add_config(remote_fetch_key.clone(), spec.to_string())
             .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{remote_fetch_key}': {error}"),
+            .map_err(|error| {
+                clone_context_setup_error(
+                    format!("failed to write config '{remote_fetch_key}'"),
+                    &error,
+                )
             })?;
     }
     if mirror_url.is_some() {
         let mirror_key = format!("remote.{remote_name}.mirror");
         set_config(mirror_key.clone(), "true".to_string())
             .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{mirror_key}': {error}"),
+            .map_err(|error| {
+                clone_context_setup_error(format!("failed to write config '{mirror_key}'"), &error)
             })?;
     }
 
@@ -1261,8 +2043,8 @@ where
         }
         add_config(key.clone(), value.clone())
             .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{key}': {error}"),
+            .map_err(|error| {
+                clone_context_setup_error(format!("failed to write config '{key}'"), &error)
             })?;
     }
 
@@ -3242,7 +4024,19 @@ async fn execute_clone_inner(
     )
     .await
     {
-        Ok(clone_output) => Ok(clone_output),
+        Ok(clone_output) => {
+            crate::storage::capture_witness::observe_async(&local_path, None, "clone-finalized")
+                .await
+                .map_err(|source| {
+                    (
+                        CloneError::InitializeRepository {
+                            source: command::init::InitError::Io(source),
+                        },
+                        None,
+                    )
+                })?;
+            Ok(clone_output)
+        }
         Err(error) => {
             if env::current_dir().ok().as_deref() != Some(original_dir) {
                 #[cfg(test)]
@@ -3342,8 +4136,9 @@ async fn apply_deps_of_view(
         return warnings;
     }
 
-    // Persist the opt-in so `libra pull` keeps the graph fresh.
-    let _ = ConfigKv::set(
+    // Optional --deps-of resume hint: this function's contract keeps the
+    // already-complete full checkout successful when only this hint fails.
+    let _ = clone_config_set(
         &format!("remote.{remote_name}.fetchNotesDeps"),
         "true",
         false,
@@ -3516,14 +4311,13 @@ async fn clone_into_destination(
     )
     .await
     .map_err(|source| CloneError::InitializeRepository { source })?;
-
     if defer_vault {
         // `init --vault false` records `vault.signing=false`; a clone leaves
         // the key unset so signing stays opt-in, matching `vault: true`.
-        ConfigKv::unset("vault.signing")
+        clone_config_unset("vault.signing")
             .await
-            .map_err(|source| CloneError::SetupFailed {
-                message: format!("failed to clear clone vault signing default: {source}"),
+            .map_err(|source| {
+                clone_context_setup_error("failed to clear clone vault signing default", &source)
             })?;
     }
 
@@ -3617,8 +4411,8 @@ async fn clone_into_destination(
         &remote_name,
         default_fetch_spec.as_deref(),
         &config_overrides,
-        |key, value| async move { ConfigKv::set(&key, &value, false).await },
-        |key, value| async move { ConfigKv::add(&key, &value, false).await },
+        |key, value| async move { clone_config_set(&key, &value, false).await },
+        |key, value| async move { clone_config_add(&key, &value, false).await },
     )
     .await?;
     if let Some(upload_pack) = args
@@ -3628,11 +4422,7 @@ async fn clone_into_destination(
         .filter(|s| !s.is_empty())
     {
         let uploadpack_key = format!("remote.{remote_name}.uploadpack");
-        ConfigKv::set(&uploadpack_key, upload_pack, false)
-            .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{uploadpack_key}': {error}"),
-            })?;
+        clone_config_set_required(&uploadpack_key, upload_pack).await?;
     }
 
     // `--bundle-uri=<uri>` (CLN-05..07 / CFP-01 DEFER-CLN-01..07): apply
@@ -3681,9 +4471,12 @@ async fn clone_into_destination(
             if applied.uses_creation_token_heuristic
                 && let Some(max_token) = applied.max_creation_token
             {
-                let _ = ConfigKv::set("fetch.bundleURI", &applied.uri, false).await;
+                // Bundle acquisition is explicitly best-effort: verified objects
+                // remain usable when these optional resume hints cannot persist.
+                let _ = clone_config_set("fetch.bundleURI", &applied.uri, false).await;
                 let _ =
-                    ConfigKv::set("fetch.bundleCreationToken", &max_token.to_string(), false).await;
+                    clone_config_set("fetch.bundleCreationToken", &max_token.to_string(), false)
+                        .await;
             }
             bundle_warnings.extend(applied.warnings);
             let verification = (!applied.verification.heads.is_empty()
@@ -3716,7 +4509,7 @@ async fn clone_into_destination(
     if !resolved_reference_objects.is_empty() {
         let info = dest_objects.join("info");
         fs::create_dir_all(&info).map_err(|error| CloneError::SetupFailed {
-            message: format!("could not create '{}': {error}", info.display()),
+            message: format!("could not create '{}': {error:#}", info.display()),
         })?;
         let mut body = String::new();
         for objects_dir in resolved_reference_objects {
@@ -3724,7 +4517,7 @@ async fn clone_into_destination(
             body.push('\n');
         }
         fs::write(info.join("alternates"), body).map_err(|error| CloneError::SetupFailed {
-            message: format!("could not register the reference alternates: {error}"),
+            message: format!("could not register the reference alternates: {error:#}"),
         })?;
     }
 
@@ -3746,10 +4539,11 @@ async fn clone_into_destination(
     // Single-branch transport clones follow only tags pointing into the fetched
     // history (ADR-CLN-03), whereas local-clone semantics and non-single-branch
     // clones keep all tags.
-    let clone_tag_mode = if args.revision.is_some() {
-        fetch::TagFetchMode::NoTags
-    } else if args.no_tags {
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.tagOpt"), "--no-tags", false).await;
+    if args.no_tags {
+        let tag_opt_key = format!("remote.{remote_name}.tagOpt");
+        clone_config_set_required(&tag_opt_key, "--no-tags").await?;
+    }
+    let clone_tag_mode = if args.revision.is_some() || args.no_tags {
         fetch::TagFetchMode::NoTags
     } else if single_branch && !local_clone {
         fetch::TagFetchMode::AutoFollow
@@ -3797,14 +4591,7 @@ async fn clone_into_destination(
     let wire_filter_spec = object_filter.as_ref().map(ObjectFilter::config_value);
     let is_partial_clone = wire_filter_spec.is_some();
     if let Some(spec) = wire_filter_spec.as_deref() {
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.promisor"), "true", false).await;
-        let _ = ConfigKv::set(
-            &format!("remote.{remote_name}.partialclonefilter"),
-            spec,
-            false,
-        )
-        .await;
-        let _ = ConfigKv::set("extensions.partialClone", &remote_name, false).await;
+        clone_set_partial_clone_config(&remote_name, spec).await?;
     }
     let fetch_result =
         crate::internal::protocol::with_active_network_filter(wire_filter_spec, async {
@@ -3940,10 +4727,12 @@ async fn clone_into_destination(
                     && let Some(CloneStartPoint::Tag(tag_name)) =
                         resolve_clone_branch_arg(discovery, branch)
                 {
-                    let already_fetched = crate::internal::tag::find_tag_ref(&tag_name)
+                    let already_fetched = clone_find_tag_ref(&tag_name)
                         .await
                         .map_err(|error| CloneError::SetupFailed {
-                            message: format!("failed to inspect fetched tag '{tag_name}': {error}"),
+                            message: format!(
+                                "failed to inspect fetched tag '{tag_name}': {error:#}"
+                            ),
                         })?
                         .is_some();
                     if !already_fetched {
@@ -4031,37 +4820,33 @@ async fn clone_into_destination(
         // Record the remote URL so a later `libra fetch` still finds it; no
         // `remote.<name>.fetch` refspec is written for a detached or revision clone.
         let url_key = format!("remote.{remote_name}.url");
-        ConfigKv::set(&url_key, remote_url, false)
+        clone_config_set_required(&url_key, remote_url).await?;
+        clone_update_head(Head::Detached(oid), None)
             .await
             .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to write config '{url_key}': {error}"),
+                message: format!("failed to set detached HEAD to {oid}: {error:#}"),
             })?;
-        Head::update(Head::Detached(oid), None).await;
         if !args.bare && !args.no_checkout {
             crate::command::switch::restore_to_commit(oid, output)
                 .await
                 .map_err(|error| CloneError::SetupFailed {
                     message: match &revision_label {
                         Some(revision) => {
-                            format!("failed to check out revision '{revision}': {error}")
+                            format!("failed to check out revision '{revision}': {error:#}")
                         }
-                        None => format!("failed to check out the source HEAD {oid}: {error}"),
+                        None => format!("failed to check out the source HEAD {oid}: {error:#}"),
                     },
                 })?;
         }
-        let tracking = Branch::list_branches_result(Some(&remote_name))
+        let tracking = clone_list_branches(Some(&remote_name))
             .await
             .map_err(|source| CloneError::LocalBranchState { source })?;
         for branch in tracking {
-            Branch::delete_branch_result(&branch.name, Some(&remote_name))
+            clone_delete_branch(&branch.name, Some(&remote_name))
                 .await
                 .map_err(|source| CloneError::LocalBranchState { source })?;
         }
-        if let Ok(tags) = crate::internal::tag::list().await {
-            for tag in tags {
-                let _ = crate::internal::tag::delete(&tag.name).await;
-            }
-        }
+        clone_clear_detached_tags().await?;
         env::set_current_dir(original_dir).map_err(|source| CloneError::RestoreDirectory {
             path: original_dir.to_path_buf(),
             source,
@@ -4146,15 +4931,15 @@ async fn clone_into_destination(
     if args.sparse && !args.bare && !args.no_checkout {
         apply_sparse_cone_clone().await?;
         materialize_cone_entries().await?;
-        ConfigKv::set("core.sparseCheckout", "true", false)
+        clone_config_set("core.sparseCheckout", "true", false)
             .await
-            .map_err(|source| CloneError::SetupFailed {
-                message: format!("failed to set core.sparseCheckout=true: {source}"),
+            .map_err(|source| {
+                clone_context_setup_error("failed to set core.sparseCheckout=true", &source)
             })?;
-        ConfigKv::set("core.sparseCheckoutCone", "true", false)
+        clone_config_set("core.sparseCheckoutCone", "true", false)
             .await
-            .map_err(|source| CloneError::SetupFailed {
-                message: format!("failed to set core.sparseCheckoutCone=true: {source}"),
+            .map_err(|source| {
+                clone_context_setup_error("failed to set core.sparseCheckoutCone=true", &source)
             })?;
     }
 
@@ -4284,7 +5069,7 @@ async fn clone_into_destination(
         command::submodule::ensure_head_gitlinks_in_index_and_worktree(local_path, &clone_storage)
             .await
             .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to register gitlink entries after clone: {error}"),
+                message: format!("failed to register gitlink entries after clone: {error:#}"),
             })?;
         if let Some(sub_spec) = args.recurse_submodules.as_deref()
             && !args.no_recurse_submodules
@@ -4340,7 +5125,7 @@ async fn clone_into_destination(
                 )
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to populate submodules during clone: {error}"),
+                    message: format!("failed to populate submodules during clone: {error:#}"),
                 })?;
         }
     }
@@ -4409,12 +5194,18 @@ async fn setup_mirror_repository(
     discovery: &DiscoveryResult,
     requested_branch: Option<&str>,
 ) -> Result<SetupResult, CloneError> {
-    let _ = ConfigKv::set(
-        &format!("remote.{}.url", remote_config.name),
-        &remote_config.url,
-        false,
-    )
-    .await;
+    if let Some(error) = clone_test_failpoint("mirror-config") {
+        return Err(clone_context_setup_error(
+            "failed to write mirror configuration",
+            &error,
+        ));
+    }
+    let url_key = format!("remote.{}.url", remote_config.name);
+    clone_config_set(&url_key, &remote_config.url, false)
+        .await
+        .map_err(|error| {
+            clone_context_setup_error(format!("failed to write mirror config '{url_key}'"), &error)
+        })?;
 
     let remote_head = discovery
         .refs
@@ -4449,7 +5240,7 @@ async fn setup_mirror_repository(
                 let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                     .map_err(|error| CloneError::SetupFailed {
                         message: format!(
-                            "mirror HEAD '{}' is not a valid object id: {error}",
+                            "mirror HEAD '{}' is not a valid object id: {error:#}",
                             advertised.hash()
                         ),
                     })?;
@@ -4468,10 +5259,10 @@ async fn setup_mirror_repository(
         Head::Branch(name) => Some(name.clone()),
         Head::Detached(_) => None,
     };
-    Head::update_result(head, None)
+    clone_update_head(head, None)
         .await
         .map_err(|error| CloneError::SetupFailed {
-            message: format!("failed to set mirror HEAD: {error}"),
+            message: format!("failed to set mirror HEAD: {error:#}"),
         })?;
     Ok(SetupResult {
         branch_name,
@@ -4499,7 +5290,7 @@ async fn setup_bare_repository(
     let reflog_from = crate::utils::redact::redact_url_credentials(&remote_config.url);
     let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CloneError::SetupFailed {
-            message: format!("failed to detect repository backend: {error}"),
+            message: format!("failed to detect repository backend: {error:#}"),
         }
     })?;
 
@@ -4525,12 +5316,12 @@ async fn setup_bare_repository(
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to open repository git store: {error}"),
+                    message: format!("failed to open repository git store: {error:#}"),
                 })?;
             let config_store = crate::storage::runtime::open_current_repo_config_store_read_write()
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to open repository config store: {error}"),
+                    message: format!("failed to open repository config store: {error:#}"),
                 })?;
 
             ConfigKv::set_with_store(
@@ -4542,7 +5333,7 @@ async fn setup_bare_repository(
             .await
             .map_err(|error| CloneError::SetupFailed {
                 message: format!(
-                    "failed to persist remote.{}.url: {error}",
+                    "failed to persist remote.{}.url: {error:#}",
                     remote_config.name
                 ),
             })?;
@@ -4553,7 +5344,7 @@ async fn setup_bare_repository(
                         crate::internal::tag::find_tag_ref_with_store(&*git_store, &tag_name)
                             .await
                             .map_err(|error| CloneError::SetupFailed {
-                                message: format!("failed to look up tag '{tag_name}': {error}"),
+                                message: format!("failed to look up tag '{tag_name}': {error:#}"),
                             })?
                             .ok_or_else(|| CloneError::RemoteBranchNotFound {
                                 branch: tag_name.clone(),
@@ -4616,7 +5407,7 @@ async fn setup_bare_repository(
                         let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                             .map_err(|error| CloneError::SetupFailed {
                                 message: format!(
-                                    "bare HEAD '{}' is not a valid object id: {error}",
+                                    "bare HEAD '{}' is not a valid object id: {error:#}",
                                     advertised.hash()
                                 ),
                             })?;
@@ -4658,14 +5449,14 @@ async fn setup_bare_repository(
                 )
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
+                    message: format!("{error:#}"),
                 })?;
                 let head_key = crate::storage::git_store::RefKey::LocalHead {
                     worktree_id: crate::utils::util::current_worktree_id(),
                 };
                 let existing_head = git_store.get_ref(&head_key).await.map_err(|error| {
                     CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     }
                 })?;
                 match git_store
@@ -4677,7 +5468,7 @@ async fn setup_bare_repository(
                     )
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     })? {
                     crate::storage::git_store::RefCasOutcome::Applied { .. } => {}
                     crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
@@ -4691,12 +5482,14 @@ async fn setup_bare_repository(
             Ok(setup_result)
         }
         crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_acquire_sqlite("set up the bare clone database").await?;
+            let managed = db::managed_conn(&db);
             let (head_update, new_oid, setup_result) = match start_point {
                 CloneStartPoint::Tag(tag_name) => {
-                    let tag_ref = crate::internal::tag::find_tag_ref(&tag_name)
+                    let tag_ref = crate::internal::tag::find_tag_ref_with_conn(&managed, &tag_name)
                         .await
                         .map_err(|error| CloneError::SetupFailed {
-                            message: format!("failed to look up tag '{tag_name}': {error}"),
+                            message: format!("failed to look up tag '{tag_name}': {error:#}"),
                         })?
                         .ok_or_else(|| CloneError::RemoteBranchNotFound {
                             branch: tag_name.clone(),
@@ -4716,13 +5509,14 @@ async fn setup_bare_repository(
                     )
                 }
                 CloneStartPoint::Branch(branch_name) => {
-                    let local_branch = Branch::find_branch_result(&branch_name, None)
-                        .await
-                        .map_err(|source| CloneError::LocalBranchState { source })?
-                        .ok_or_else(|| CloneError::RemoteBranchNotFound {
-                            branch: branch_name.clone(),
-                            remote: remote_config.name.clone(),
-                        })?;
+                    let local_branch =
+                        Branch::find_branch_result_with_conn(&managed, &branch_name, None)
+                            .await
+                            .map_err(|source| CloneError::LocalBranchState { source })?
+                            .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                                branch: branch_name.clone(),
+                                remote: remote_config.name.clone(),
+                            })?;
                     (
                         Some(Head::Branch(branch_name.clone())),
                         Some(local_branch.commit.to_string()),
@@ -4734,7 +5528,7 @@ async fn setup_bare_repository(
                 }
                 CloneStartPoint::Default => {
                     let resolved_branch = if let Some(name) = default_branch {
-                        Branch::find_branch_result(&name, None)
+                        Branch::find_branch_result_with_conn(&managed, &name, None)
                             .await
                             .map_err(|source| CloneError::LocalBranchState { source })?
                             .map(|branch| (name, branch.commit.to_string()))
@@ -4754,7 +5548,7 @@ async fn setup_bare_repository(
                         let oid = crate::internal::object_format::parse_repo_oid(advertised.hash())
                             .map_err(|error| CloneError::SetupFailed {
                                 message: format!(
-                                    "bare HEAD '{}' is not a valid object id: {error}",
+                                    "bare HEAD '{}' is not a valid object id: {error:#}",
                                     advertised.hash()
                                 ),
                             })?;
@@ -4789,13 +5583,13 @@ async fn setup_bare_repository(
                         from: reflog_from.clone(),
                     },
                 };
-                with_reflog(
+                clone_with_reflog_sqlite(
                     context,
                     move |txn: &DatabaseTransaction| {
                         Box::pin(async move {
                             Head::update_result_with_conn(txn, head, None)
                                 .await
-                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                                .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
                             ConfigKv::set_with_conn(
                                 txn,
                                 &format!("remote.{remote_name_owned}.url"),
@@ -4803,25 +5597,27 @@ async fn setup_bare_repository(
                                 false,
                             )
                             .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
                             Ok(())
                         })
                     },
                     false,
+                    "configure the bare clone repository",
                 )
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to configure bare repository: {error}"),
-                })?;
+                .await?;
             } else {
-                ConfigKv::set(
+                ConfigKv::set_with_conn(
+                    &managed,
                     &format!("remote.{remote_name_owned}.url"),
                     &remote_url_owned,
                     false,
                 )
                 .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to persist remote.{remote_name_owned}.url: {error}"),
+                .map_err(|error| {
+                    clone_context_setup_error(
+                        format!("failed to persist remote.{remote_name_owned}.url"),
+                        &error,
+                    )
                 })?;
             }
             Ok(setup_result)
@@ -4829,13 +5625,644 @@ async fn setup_bare_repository(
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
+const CLONE_SQLITE_BUSY_MAX_RETRIES: usize = 15;
+#[cfg(feature = "storage-sqlite")]
+const CLONE_SQLITE_BUSY_RETRY_BASE_MS: u64 = 100;
+
+#[cfg(feature = "storage-sqlite")]
+fn clone_sqlite_ddl_busy(error: &sea_orm::DbErr) -> bool {
+    let message = error.to_string();
+    message.contains("database is locked") || message.contains("database schema is locked")
+}
+
+/// Test-only scripted DDL outcomes. Production builds omit the seam.
+/// `cfg(test)` covers unit tests; `test-bridge-hooks` covers `command_test`,
+/// because that integration binary does not compile this crate with `cfg(test)`.
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum CloneDdlStep {
+    Busy,
+    SchemaBusy,
+    Error(&'static str),
+    Execute,
+}
+
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+#[doc(hidden)]
+pub struct CloneDdlScript {
+    steps: std::sync::Mutex<std::collections::VecDeque<CloneDdlStep>>,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+impl CloneDdlScript {
+    #[doc(hidden)]
+    pub fn new(steps: Vec<CloneDdlStep>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            steps: std::sync::Mutex::new(std::collections::VecDeque::from(steps)),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+tokio::task_local! {
+    static CLONE_DDL_SCRIPT: std::sync::Arc<CloneDdlScript>;
+}
+
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+#[doc(hidden)]
+pub async fn with_clone_ddl_script_for_test<F>(
+    script: std::sync::Arc<CloneDdlScript>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    CLONE_DDL_SCRIPT.scope(script, future).await
+}
+
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+fn clone_ddl_hook_active() -> bool {
+    CLONE_DDL_SCRIPT.try_with(|_| ()).is_ok()
+}
+
+#[cfg(all(
+    feature = "storage-sqlite",
+    not(any(test, feature = "test-bridge-hooks"))
+))]
+fn clone_ddl_hook_active() -> bool {
+    false
+}
+
+/// `Some` replaces this attempt. `None` executes the real statement.
+#[cfg(all(feature = "storage-sqlite", any(test, feature = "test-bridge-hooks")))]
+fn clone_ddl_hook_error() -> Option<sea_orm::DbErr> {
+    let script = CLONE_DDL_SCRIPT.try_with(std::sync::Arc::clone).ok()?;
+    let mut steps = match script.steps.lock() {
+        Ok(steps) => steps,
+        Err(_) => {
+            return Some(sea_orm::DbErr::Custom(
+                "clone DDL script lock poisoned".to_string(),
+            ));
+        }
+    };
+    script
+        .attempts
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    match steps.pop_front() {
+        Some(CloneDdlStep::Busy) => Some(sea_orm::DbErr::Custom("database is locked".to_string())),
+        Some(CloneDdlStep::SchemaBusy) => Some(sea_orm::DbErr::Custom(
+            "database schema is locked".to_string(),
+        )),
+        Some(CloneDdlStep::Error(message)) => Some(sea_orm::DbErr::Custom(message.to_string())),
+        Some(CloneDdlStep::Execute) => None,
+        None => Some(sea_orm::DbErr::Custom(
+            "clone DDL script exhausted".to_string(),
+        )),
+    }
+}
+
+#[cfg(all(
+    feature = "storage-sqlite",
+    not(any(test, feature = "test-bridge-hooks"))
+))]
+fn clone_ddl_hook_error() -> Option<sea_orm::DbErr> {
+    None
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn clone_ddl_backoff(attempt: usize) {
+    if clone_ddl_hook_active() {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(
+        CLONE_SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
+    ))
+    .await;
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn clone_run_ddl(txn: &DatabaseTransaction, sql: &str) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::ConnectionTrait;
+
+    if let Some(error) = clone_ddl_hook_error() {
+        return Err(error);
+    }
+    txn.execute_unprepared(sql).await.map(|_| ())
+}
+
+/// Bounded contention retry for fallback reflog DDL. Matches `reflog.rs`:
+/// `database is locked` / `database schema is locked` retry up to 15 times
+/// with `100ms * (attempt + 1)` backoff. Any other error returns on attempt 1.
+#[cfg(feature = "storage-sqlite")]
+async fn clone_exec_ddl_with_busy_retry(
+    txn: &DatabaseTransaction,
+    sql: &str,
+    context: &str,
+) -> Result<(), CloneError> {
+    for attempt in 0..=CLONE_SQLITE_BUSY_MAX_RETRIES {
+        match clone_run_ddl(txn, sql).await {
+            Ok(()) => break,
+            Err(error)
+                if clone_sqlite_ddl_busy(&error) && attempt < CLONE_SQLITE_BUSY_MAX_RETRIES =>
+            {
+                clone_ddl_backoff(attempt).await;
+            }
+            Err(error) => return Err(clone_context_setup_error(context, &error)),
+        }
+    }
+    Ok(())
+}
+
+/// Ensure canonical `reflog` storage inside the caller's transaction.
+///
+/// A missing table is created in init-schema column order, including nullable
+/// `worktree_id`. An existing table is not assumed complete: every required
+/// column must already be present. Existing `idx_ref_name_timestamp` and
+/// `idx_reflog_worktree` indexes must already have the canonical column
+/// order; a same-name index with the wrong table, order, uniqueness, or
+/// partial predicate is rejected. Missing indexes are created.
+#[cfg(feature = "storage-sqlite")]
+async fn clone_ensure_reflog_schema(
+    txn: &DatabaseTransaction,
+    op_label: &str,
+) -> Result<(), CloneError> {
+    use sea_orm::ConnectionTrait;
+
+    let probe = sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reflog' LIMIT 1".to_string(),
+    );
+    let existing = txn.query_one_raw(probe).await.map_err(|error| {
+        clone_context_setup_error(
+            format!("failed to {op_label}: failed to inspect the reflog table"),
+            &error,
+        )
+    })?;
+    if existing.is_none() {
+        clone_exec_ddl_with_busy_retry(
+            txn,
+            "CREATE TABLE IF NOT EXISTS `reflog` (
+            `id` INTEGER PRIMARY KEY AUTOINCREMENT,
+            `ref_name` TEXT NOT NULL,
+            `old_oid` TEXT NOT NULL,
+            `new_oid` TEXT NOT NULL,
+            `committer_name` TEXT NOT NULL,
+            `committer_email` TEXT NOT NULL,
+            `timestamp` INTEGER NOT NULL,
+            `action` TEXT NOT NULL,
+            `message` TEXT NOT NULL,
+            `worktree_id` TEXT
+        )",
+            &format!("failed to {op_label}: failed to create the reflog table"),
+        )
+        .await?;
+    } else {
+        let info = txn
+            .query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA table_info('reflog')".to_string(),
+            ))
+            .await
+            .map_err(|error| {
+                clone_context_setup_error(
+                    format!("failed to {op_label}: failed to inspect reflog columns"),
+                    &error,
+                )
+            })?;
+        let mut present = Vec::with_capacity(info.len());
+        for row in info {
+            present.push(row.try_get_by_index::<String>(1).map_err(|error| {
+                clone_context_setup_error(
+                    format!("failed to {op_label}: failed to read reflog column metadata"),
+                    &error,
+                )
+            })?);
+        }
+        const REQUIRED: [&str; 10] = [
+            "id",
+            "ref_name",
+            "old_oid",
+            "new_oid",
+            "committer_name",
+            "committer_email",
+            "timestamp",
+            "action",
+            "message",
+            "worktree_id",
+        ];
+        let missing: Vec<&str> = REQUIRED
+            .into_iter()
+            .filter(|column| !present.iter().any(|name| name == column))
+            .collect();
+        if !missing.is_empty() {
+            return Err(CloneError::SetupFailed {
+                message: format!(
+                    "failed to {op_label}: incompatible reflog table is missing required column(s): {}",
+                    missing.join(", ")
+                ),
+            });
+        }
+    }
+    clone_require_reflog_index(
+        txn,
+        op_label,
+        "idx_ref_name_timestamp",
+        &["ref_name", "timestamp"],
+        "CREATE INDEX IF NOT EXISTS idx_ref_name_timestamp ON `reflog`(`ref_name`, `timestamp`)",
+    )
+    .await?;
+    clone_require_reflog_index(
+        txn,
+        op_label,
+        "idx_reflog_worktree",
+        &["ref_name", "worktree_id", "timestamp"],
+        "CREATE INDEX IF NOT EXISTS idx_reflog_worktree
+    ON `reflog`(`ref_name`, `worktree_id`, `timestamp`);",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Accept a canonical reflog index or create it. SQLite folds index
+/// identifiers without case, while `sqlite_master.name` keeps the original
+/// spelling. An existing case-variant is validated, never skipped. Creation
+/// is also re-checked before the schema is accepted.
+#[cfg(feature = "storage-sqlite")]
+async fn clone_require_reflog_index(
+    txn: &DatabaseTransaction,
+    op_label: &str,
+    name: &str,
+    expected: &[&str],
+    create_sql: &str,
+) -> Result<(), CloneError> {
+    let mut matches = clone_matching_reflog_indexes(txn, op_label, name).await?;
+    if matches.len() > 1 {
+        return Err(CloneError::SetupFailed {
+            message: format!(
+                "failed to {op_label}: reflog index {name} matches {} case-variant sqlite_master entries",
+                matches.len()
+            ),
+        });
+    }
+    if matches.is_empty() {
+        clone_exec_ddl_with_busy_retry(
+            txn,
+            create_sql,
+            &format!("failed to {op_label}: failed to create reflog index {name}"),
+        )
+        .await?;
+        matches = clone_matching_reflog_indexes(txn, op_label, name).await?;
+        if matches.len() != 1 {
+            return Err(CloneError::SetupFailed {
+                message: format!(
+                    "failed to {op_label}: reflog index {name} was not created with a single definition"
+                ),
+            });
+        }
+    }
+    let (actual_name, table, sql) = matches.remove(0);
+    clone_validate_reflog_index(
+        txn,
+        op_label,
+        name,
+        &actual_name,
+        &table,
+        sql.as_deref(),
+        expected,
+    )
+    .await
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn clone_matching_reflog_indexes(
+    txn: &DatabaseTransaction,
+    op_label: &str,
+    name: &str,
+) -> Result<Vec<(String, String, Option<String>)>, CloneError> {
+    use sea_orm::ConnectionTrait;
+
+    let rows = txn
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND LOWER(name) = LOWER(?)",
+            [name.into()],
+        ))
+        .await
+        .map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to inspect reflog index {name}"),
+                &error,
+            )
+        })?;
+    let mut matched = Vec::with_capacity(rows.len());
+    for row in rows {
+        let index_name = row.try_get_by_index::<String>(0).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read the name of reflog index {name}"),
+                &error,
+            )
+        })?;
+        let table = row.try_get_by_index::<String>(1).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read the table of reflog index {name}"),
+                &error,
+            )
+        })?;
+        let sql = row.try_get_by_index::<Option<String>>(2).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read the SQL of reflog index {name}"),
+                &error,
+            )
+        })?;
+        matched.push((index_name, table, sql));
+    }
+    Ok(matched)
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn clone_validate_reflog_index(
+    txn: &DatabaseTransaction,
+    op_label: &str,
+    name: &str,
+    actual_name: &str,
+    table: &str,
+    sql: Option<&str>,
+    expected: &[&str],
+) -> Result<(), CloneError> {
+    use sea_orm::ConnectionTrait;
+
+    let label = if actual_name.eq_ignore_ascii_case(name) && actual_name != name {
+        format!("{name} ({actual_name})")
+    } else {
+        name.to_string()
+    };
+    if table != "reflog" {
+        return Err(CloneError::SetupFailed {
+            message: format!(
+                "failed to {op_label}: reflog index {label} belongs to table '{table}' instead of reflog"
+            ),
+        });
+    }
+    if !clone_reflog_index_ident(actual_name) {
+        return Err(CloneError::SetupFailed {
+            message: format!("failed to {op_label}: reflog index {label} has an unsafe identifier"),
+        });
+    }
+    let sql_is_partial = match sql {
+        Some(sql) => sql
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("where")),
+        None => true,
+    };
+    let listed = txn
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA index_list('reflog')".to_string(),
+        ))
+        .await
+        .map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to list reflog indexes"),
+                &error,
+            )
+        })?;
+    let mut unique = None;
+    let mut partial = None;
+    for row in listed {
+        let index_name = row.try_get_by_index::<String>(1).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read a reflog index name"),
+                &error,
+            )
+        })?;
+        if !index_name.eq_ignore_ascii_case(actual_name) {
+            continue;
+        }
+        unique = Some(row.try_get_by_index::<i64>(2).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read uniqueness of reflog index {label}"),
+                &error,
+            )
+        })?);
+        partial = Some(row.try_get_by_index::<i64>(4).map_err(|error| {
+            clone_context_setup_error(
+                format!(
+                    "failed to {op_label}: failed to read partial flag of reflog index {label}"
+                ),
+                &error,
+            )
+        })?);
+        break;
+    }
+    let Some(unique) = unique else {
+        return Err(CloneError::SetupFailed {
+            message: format!("failed to {op_label}: reflog index {label} is not listed on reflog"),
+        });
+    };
+    let Some(partial) = partial else {
+        return Err(CloneError::SetupFailed {
+            message: format!("failed to {op_label}: reflog index {label} has no partial flag"),
+        });
+    };
+    if unique != 0 || partial != 0 || sql_is_partial {
+        return Err(CloneError::SetupFailed {
+            message: format!(
+                "failed to {op_label}: reflog index {label} must be a non-unique, non-partial index"
+            ),
+        });
+    }
+    let info = txn
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!("PRAGMA index_info('{actual_name}')"),
+        ))
+        .await
+        .map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to inspect columns of reflog index {label}"),
+                &error,
+            )
+        })?;
+    let mut ordered = Vec::with_capacity(info.len());
+    for row in info {
+        let seqno = row.try_get_by_index::<i64>(0).map_err(|error| {
+            clone_context_setup_error(
+                format!(
+                    "failed to {op_label}: failed to read column order of reflog index {label}"
+                ),
+                &error,
+            )
+        })?;
+        let column = row.try_get_by_index::<String>(2).map_err(|error| {
+            clone_context_setup_error(
+                format!("failed to {op_label}: failed to read a column of reflog index {label}"),
+                &error,
+            )
+        })?;
+        ordered.push((seqno, column));
+    }
+    ordered.sort_by_key(|(seqno, _)| *seqno);
+    let actual: Vec<&str> = ordered.iter().map(|(_, column)| column.as_str()).collect();
+    if actual != expected {
+        return Err(CloneError::SetupFailed {
+            message: format!(
+                "failed to {op_label}: reflog index {label} has columns [{}]; expected [{}]",
+                actual.join(", "),
+                expected.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn clone_reflog_index_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Insert the clone reflog on the caller's transaction without reading `HEAD`
+/// unless a branch entry is required. Failures stay inside the transaction so
+/// the caller can roll the preceding mutations back.
+#[cfg(feature = "storage-sqlite")]
+async fn clone_insert_reflog_sqlite(
+    txn: &DatabaseTransaction,
+    context: &ReflogContext,
+    insert_ref: bool,
+    op_label: &str,
+) -> Result<(), CloneError> {
+    clone_ensure_reflog_schema(txn, op_label).await?;
+    let branch_ref = if insert_ref {
+        match Head::current_result_with_conn(txn).await {
+            Ok(Head::Branch(branch_name)) => Some(format!("refs/heads/{branch_name}")),
+            Ok(Head::Detached(_)) => None,
+            Err(error) => {
+                return Err(CloneError::SetupFailed {
+                    message: format!("failed to {op_label}: {error:#}"),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    crate::internal::reflog::Reflog::insert_single_entry(
+        txn,
+        context,
+        crate::internal::reflog::HEAD,
+    )
+    .await
+    .map_err(|error| CloneError::SetupFailed {
+        message: format!("failed to {op_label}: {error:#}"),
+    })?;
+    if let Some(error) = clone_test_failpoint("reflog-insert") {
+        return Err(CloneError::SetupFailed {
+            message: format!("failed to {op_label}: {error:#}"),
+        });
+    }
+    if let Some(branch_ref) = branch_ref.as_deref() {
+        crate::internal::reflog::Reflog::insert_single_entry(txn, context, branch_ref)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to {op_label}: {error:#}"),
+            })?;
+    }
+    Ok(())
+}
+
+/// SQLite setup reflog transaction on a fallibly acquired connection.
+///
+/// The writer lock is taken on that same connection. The mutation and reflog
+/// insert commit together, or the transaction rolls back. This does not
+/// re-enter the worktree-scoped convenience connection.
+#[cfg(feature = "storage-sqlite")]
+async fn clone_with_reflog_sqlite<F>(
+    context: ReflogContext,
+    operation: F,
+    insert_ref: bool,
+    op_label: &str,
+) -> Result<(), CloneError>
+where
+    for<'b> F: FnOnce(
+        &'b DatabaseTransaction,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), sea_orm::DbErr>> + Send + 'b>,
+    >,
+    F: Send + 'static,
+{
+    let db = clone_sqlite_conn(op_label)
+        .await
+        .map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to {op_label}: {error:#}"),
+        })?;
+    let txn = db::begin_write_transaction(&db)
+        .await
+        .map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to {op_label}: {error:#}"),
+        })?;
+    let result = async {
+        operation(&txn)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to {op_label}: {error:#}"),
+            })?;
+        clone_insert_reflog_sqlite(&txn, &context, insert_ref, op_label).await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => txn.commit().await.map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to {op_label}: {error:#}"),
+        }),
+        Err(error) => {
+            let _ = txn.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(feature = "storage-sqlite"))]
+async fn clone_with_reflog_sqlite<F>(
+    context: ReflogContext,
+    operation: F,
+    insert_ref: bool,
+    op_label: &str,
+) -> Result<(), CloneError>
+where
+    for<'b> F: FnOnce(
+        &'b DatabaseTransaction,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), sea_orm::DbErr>> + Send + 'b>,
+    >,
+    F: Send + 'static,
+{
+    let _ = (context, insert_ref);
+    let _ = std::future::ready(operation).await;
+    Err(CloneError::SetupFailed {
+        message: format!("failed to {op_label}: SQLite storage backend is disabled in this build"),
+    })
+}
+
 /// Legacy promote-from-tracking helper retained for unit coverage of the
 /// pre-CL-12 layout transform (production `--mirror` uses
 /// [`setup_mirror_repository`] after a `+refs/*:refs/*` fetch).
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-sqlite"))]
 async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
     let db = get_db_conn_instance().await;
-    let tracking = Branch::list_branches_result_with_conn(&db, Some(remote_name))
+    let managed = db::managed_conn(&db);
+    let tracking = Branch::list_branches_result_with_conn(&managed, Some(remote_name))
         .await
         .map_err(|source| CloneError::LocalBranchState { source })?;
 
@@ -4855,13 +6282,13 @@ async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
         // the same `refs/remotes/<remote>/mr/*` tracking namespace, so the
         // provenance needed to filter is gone — skipping would silently drop real
         // branches. Such refs are therefore mirrored as `refs/heads/mr/*`.
-        Branch::update_branch_with_conn(&db, short_name, &branch.commit.to_string(), None)
+        Branch::update_branch_with_conn(&managed, short_name, &branch.commit.to_string(), None)
             .await
             .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to create mirror branch '{short_name}': {error}"),
+                message: format!("failed to create mirror branch '{short_name}': {error:#}"),
             })?;
         // A mirror keeps no remote-tracking refs.
-        Branch::delete_branch_result_with_conn(&db, &branch.name, Some(remote_name))
+        Branch::delete_branch_result_with_conn(&managed, &branch.name, Some(remote_name))
             .await
             .map_err(|source| CloneError::LocalBranchState { source })?;
     }
@@ -4877,10 +6304,10 @@ async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
         reference::Entity::delete_many()
             .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
             .filter(reference::Column::Remote.eq(remote_name))
-            .exec(&db)
+            .exec(&managed)
             .await
             .map_err(|error| CloneError::SetupFailed {
-                message: format!("failed to drop mirror remote HEAD: {error}"),
+                message: format!("failed to drop mirror remote HEAD: {error:#}"),
             })?;
     }
 
@@ -4888,7 +6315,13 @@ async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
     // deliberately do NOT write a `+refs/*:refs/*` fetch refspec: Libra's fetch
     // does not honor it, so recording it would falsely imply mirror-aware
     // refreshes.
-    let _ = ConfigKv::set(&format!("remote.{remote_name}.mirror"), "true", false).await;
+    let _ = ConfigKv::set_with_conn(
+        &managed,
+        &format!("remote.{remote_name}.mirror"),
+        "true",
+        false,
+    )
+    .await;
     Ok(())
 }
 
@@ -4896,15 +6329,16 @@ async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
 /// annotated tags) to its underlying commit ID for detached-HEAD checkout.
 fn peel_tag_to_commit_oid(target_oid_str: &str, tag_name: &str) -> Result<ObjectHash, CloneError> {
     let mut current =
-        crate::internal::object_format::parse_repo_oid(target_oid_str).map_err(|_| {
-            CloneError::SetupFailed {
-                message: format!("invalid object id '{target_oid_str}' for tag '{tag_name}'"),
-            }
+        crate::internal::object_format::parse_repo_oid(target_oid_str).map_err(|error| {
+            clone_context_setup_error(
+                format!("invalid object id '{target_oid_str}' for tag '{tag_name}'"),
+                &error,
+            )
         })?;
     let storage = crate::utils::client_storage::ClientStorage::try_init(path::objects()).map_err(
         |error| CloneError::SetupFailed {
             message: format!(
-                "failed to open object store while resolving tag '{tag_name}': {error}"
+                "failed to open object store while resolving tag '{tag_name}': {error:#}"
             ),
         },
     )?;
@@ -4920,7 +6354,7 @@ fn peel_tag_to_commit_oid(target_oid_str: &str, tag_name: &str) -> Result<Object
                 .get_object_type(&current)
                 .map_err(|error| CloneError::SetupFailed {
                     message: format!(
-                        "failed to inspect object '{current}' for tag '{tag_name}': {error}"
+                        "failed to inspect object '{current}' for tag '{tag_name}': {error:#}"
                     ),
                 })?;
         match obj_type {
@@ -4930,7 +6364,7 @@ fn peel_tag_to_commit_oid(target_oid_str: &str, tag_name: &str) -> Result<Object
                     crate::command::load_object(&current).map_err(|error| {
                         CloneError::SetupFailed {
                             message: format!(
-                                "failed to load tag object '{current}' for tag '{tag_name}': {error}"
+                                "failed to load tag object '{current}' for tag '{tag_name}': {error:#}"
                             ),
                         }
                     })?;
@@ -4966,7 +6400,7 @@ pub(crate) async fn setup_repository(
     let reflog_from = crate::utils::redact::redact_url_credentials(&remote_config.url);
     let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CloneError::SetupFailed {
-            message: format!("failed to detect repository backend: {error}"),
+            message: format!("failed to detect repository backend: {error:#}"),
         }
     })?;
     match backend {
@@ -4974,18 +6408,18 @@ pub(crate) async fn setup_repository(
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to open repository git store: {error}"),
+                    message: format!("failed to open repository git store: {error:#}"),
                 })?;
             let config_store = crate::storage::runtime::open_current_repo_config_store_read_write()
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to open repository config store: {error}"),
+                    message: format!("failed to open repository config store: {error:#}"),
                 })?;
             if let CloneStartPoint::Tag(tag_name) = start_point {
                 let tag_ref = crate::internal::tag::find_tag_ref_with_store(&*git_store, &tag_name)
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: format!("failed to look up tag '{tag_name}': {error}"),
+                        message: format!("failed to look up tag '{tag_name}': {error:#}"),
                     })?
                     .ok_or_else(|| CloneError::RemoteBranchNotFound {
                         branch: tag_name.clone(),
@@ -5009,14 +6443,14 @@ pub(crate) async fn setup_repository(
                 )
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
+                    message: format!("{error:#}"),
                 })?;
                 let head_key = crate::storage::git_store::RefKey::LocalHead {
                     worktree_id: crate::utils::util::current_worktree_id(),
                 };
                 let existing_head = git_store.get_ref(&head_key).await.map_err(|error| {
                     CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     }
                 })?;
                 match git_store
@@ -5030,7 +6464,7 @@ pub(crate) async fn setup_repository(
                     )
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     })? {
                     crate::storage::git_store::RefCasOutcome::Applied { .. } => {}
                     crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
@@ -5050,7 +6484,7 @@ pub(crate) async fn setup_repository(
                 .await
                 .map_err(|error| CloneError::SetupFailed {
                     message: format!(
-                        "failed to persist remote.{}.url: {error}",
+                        "failed to persist remote.{}.url: {error:#}",
                         remote_config.name
                     ),
                 })?;
@@ -5069,13 +6503,13 @@ pub(crate) async fn setup_repository(
                     let existing = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
                         .await
                         .map_err(|error| CloneError::SetupFailed {
-                            message: format!("failed to inspect {fetch_key}: {error}"),
+                            message: format!("failed to inspect {fetch_key}: {error:#}"),
                         })?;
                     if !existing.iter().any(|entry| entry.value == spec) {
                         ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
                             .await
                             .map_err(|error| CloneError::SetupFailed {
-                                message: format!("failed to persist {fetch_key}: {error}"),
+                                message: format!("failed to persist {fetch_key}: {error:#}"),
                             })?;
                     }
                 }
@@ -5155,7 +6589,7 @@ pub(crate) async fn setup_repository(
                 )
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
+                    message: format!("{error:#}"),
                 })?;
                 let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
                     &*config_store,
@@ -5164,14 +6598,14 @@ pub(crate) async fn setup_repository(
                 )
                 .await
                 .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
+                    message: format!("{error:#}"),
                 })?;
                 let branch_key = crate::storage::git_store::RefKey::LocalBranch {
                     name: branch_name.clone(),
                 };
                 let existing_branch = git_store.get_ref(&branch_key).await.map_err(|error| {
                     CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     }
                 })?;
                 let _ = git_store
@@ -5185,14 +6619,14 @@ pub(crate) async fn setup_repository(
                     )
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     })?;
                 let head_key = crate::storage::git_store::RefKey::LocalHead {
                     worktree_id: crate::utils::util::current_worktree_id(),
                 };
                 let existing_head = git_store.get_ref(&head_key).await.map_err(|error| {
                     CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     }
                 })?;
                 let _ = git_store
@@ -5206,31 +6640,38 @@ pub(crate) async fn setup_repository(
                     )
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     })?;
 
+                if let Some(error) = clone_test_failpoint("tracking-config") {
+                    return Err(clone_context_setup_error(
+                        "failed to write tracking configuration",
+                        &error,
+                    ));
+                }
                 let merge_ref = format!("refs/heads/{}", branch_name);
-                let _ = ConfigKv::set_with_store(
-                    &*config_store,
-                    &format!("branch.{}.merge", branch_name),
-                    &merge_ref,
-                    false,
-                )
-                .await;
-                let _ = ConfigKv::set_with_store(
-                    &*config_store,
-                    &format!("branch.{}.remote", branch_name),
-                    &remote_config.name,
-                    false,
-                )
-                .await;
-                let _ = ConfigKv::set_with_store(
-                    &*config_store,
-                    &format!("remote.{}.url", remote_config.name),
-                    &remote_config.url,
-                    false,
-                )
-                .await;
+                let merge_key = format!("branch.{}.merge", branch_name);
+                ConfigKv::set_with_store(&*config_store, &merge_key, &merge_ref, false)
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to write tracking config '{merge_key}': {error:#}"
+                        ),
+                    })?;
+                let remote_key = format!("branch.{}.remote", branch_name);
+                ConfigKv::set_with_store(&*config_store, &remote_key, &remote_config.name, false)
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to write tracking config '{remote_key}': {error:#}"
+                        ),
+                    })?;
+                let url_key = format!("remote.{}.url", remote_config.name);
+                ConfigKv::set_with_store(&*config_store, &url_key, &remote_config.url, false)
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!("failed to write tracking config '{url_key}': {error:#}"),
+                    })?;
                 let spec = if single_branch && !detached_source {
                     Some(format!(
                         "+refs/heads/{branch_name}:refs/remotes/{}/{branch_name}",
@@ -5248,11 +6689,21 @@ pub(crate) async fn setup_repository(
                     let fetch_key = format!("remote.{}.fetch", remote_config.name);
                     let already_present = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
                         .await
-                        .map(|entries| entries.iter().any(|entry| entry.value == spec))
-                        .unwrap_or(false);
+                        .map_err(|error| CloneError::SetupFailed {
+                            message: format!(
+                                "failed to inspect tracking config '{fetch_key}': {error:#}"
+                            ),
+                        })?
+                        .iter()
+                        .any(|entry| entry.value == spec);
                     if !already_present {
-                        let _ = ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
-                            .await;
+                        ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
+                            .await
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!(
+                                    "failed to write tracking config '{fetch_key}': {error:#}"
+                                ),
+                            })?;
                     }
                 }
                 drop(git_store);
@@ -5283,13 +6734,15 @@ pub(crate) async fn setup_repository(
                     detached_head: false,
                 })
             } else {
-                let _ = ConfigKv::set_with_store(
-                    &*config_store,
-                    &format!("remote.{}.url", remote_config.name),
-                    &remote_config.url,
-                    false,
-                )
-                .await;
+                let url_key = format!("remote.{}.url", remote_config.name);
+                ConfigKv::set_with_store(&*config_store, &url_key, &remote_config.url, false)
+                    .await
+                    .map_err(|error| {
+                        clone_context_setup_error(
+                            format!("failed to write remote config '{url_key}'"),
+                            &error,
+                        )
+                    })?;
                 Ok(SetupResult {
                     branch_name: None,
                     detached_head: false,
@@ -5297,11 +6750,13 @@ pub(crate) async fn setup_repository(
             }
         }
         crate::storage::StorageBackendKind::Sqlite => {
+            let db = clone_acquire_sqlite("set up the clone database").await?;
+            let managed = db::managed_conn(&db);
             if let CloneStartPoint::Tag(tag_name) = start_point {
-                let tag_ref = crate::internal::tag::find_tag_ref(&tag_name)
+                let tag_ref = crate::internal::tag::find_tag_ref_with_conn(&managed, &tag_name)
                     .await
                     .map_err(|error| CloneError::SetupFailed {
-                        message: format!("failed to look up tag '{tag_name}': {error}"),
+                        message: format!("failed to look up tag '{tag_name}': {error:#}"),
                     })?
                     .ok_or_else(|| CloneError::RemoteBranchNotFound {
                         branch: tag_name.clone(),
@@ -5318,13 +6773,13 @@ pub(crate) async fn setup_repository(
                         from: reflog_from.clone(),
                     },
                 };
-                with_reflog(
+                clone_with_reflog_sqlite(
                     context,
                     move |txn: &DatabaseTransaction| {
                         Box::pin(async move {
                             Head::update_result_with_conn(txn, Head::Detached(commit_oid), None)
                                 .await
-                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                                .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
 
                             ConfigKv::set_with_conn(
                                 txn,
@@ -5333,7 +6788,7 @@ pub(crate) async fn setup_repository(
                                 false,
                             )
                             .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
                             let spec = if single_branch && !detached_source {
                                 Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"))
                             } else if !single_branch && !detached_source {
@@ -5348,13 +6803,13 @@ pub(crate) async fn setup_repository(
                                 let fetch_key = format!("remote.{}.fetch", remote_config.name);
                                 let existing =
                                     ConfigKv::get_all_with_conn(txn, &fetch_key).await.map_err(
-                                        |error| sea_orm::DbErr::Custom(error.to_string()),
+                                        |error| sea_orm::DbErr::Custom(format!("{error:#}")),
                                     )?;
                                 if !existing.iter().any(|entry| entry.value == spec) {
                                     ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
                                         .await
                                         .map_err(|error| {
-                                            sea_orm::DbErr::Custom(error.to_string())
+                                            sea_orm::DbErr::Custom(format!("{error:#}"))
                                         })?;
                                 }
                             }
@@ -5362,11 +6817,9 @@ pub(crate) async fn setup_repository(
                         })
                     },
                     false,
+                    "configure the ordinary tag clone repository",
                 )
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
-                })?;
+                .await?;
 
                 if checkout_worktree {
                     command::restore::execute_checked_typed(RestoreArgs {
@@ -5394,8 +6847,7 @@ pub(crate) async fn setup_repository(
                 });
             }
 
-            let db = get_db_conn_instance().await;
-            let remote_head = Head::remote_current_result_with_conn(&db, &remote_config.name)
+            let remote_head = Head::remote_current_result_with_conn(&managed, &remote_config.name)
                 .await
                 .map_err(|source| map_remote_head_error(&remote_config.name, source))?;
 
@@ -5403,10 +6855,10 @@ pub(crate) async fn setup_repository(
                 CloneStartPoint::Branch(branch_name) => Some(branch_name),
                 CloneStartPoint::Default if advertised_head => match remote_head {
                     Some(Head::Branch(name)) => Some(name),
-                    _ => default_tracked_branch(&db, &remote_config.name).await?,
+                    _ => default_tracked_branch(&managed, &remote_config.name).await?,
                 },
                 CloneStartPoint::Default => {
-                    default_tracked_branch(&db, &remote_config.name).await?
+                    default_tracked_branch(&managed, &remote_config.name).await?
                 }
                 CloneStartPoint::Tag(_) => None,
             };
@@ -5415,7 +6867,7 @@ pub(crate) async fn setup_repository(
                 let remote_tracking_ref =
                     format!("refs/remotes/{}/{}", remote_config.name, branch_name);
                 let origin_branch = Branch::find_branch_result_with_conn(
-                    &db,
+                    &managed,
                     &remote_tracking_ref,
                     Some(&remote_config.name),
                 )
@@ -5437,7 +6889,7 @@ pub(crate) async fn setup_repository(
 
                 // Clone the branch name before moving it into the closure.
                 let branch_name_for_result = branch_name.clone();
-                with_reflog(
+                clone_with_reflog_sqlite(
                     context,
                     move |txn: &DatabaseTransaction| {
                         Box::pin(async move {
@@ -5454,30 +6906,38 @@ pub(crate) async fn setup_repository(
                                 None,
                             )
                             .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            .map_err(|error| sea_orm::DbErr::Custom(format!("{error:#}")))?;
 
+                            if let Some(error) = clone_test_failpoint("tracking-config") {
+                                return Err(sea_orm::DbErr::Custom(format!(
+                                    "failed to write tracking configuration: {error:#}"
+                                )));
+                            }
                             let merge_ref = format!("refs/heads/{}", branch_name);
-                            let _ = ConfigKv::set_with_conn(
-                                txn,
-                                &format!("branch.{}.merge", branch_name),
-                                &merge_ref,
-                                false,
-                            )
-                            .await;
-                            let _ = ConfigKv::set_with_conn(
-                                txn,
-                                &format!("branch.{}.remote", branch_name),
-                                &remote_config.name,
-                                false,
-                            )
-                            .await;
-                            let _ = ConfigKv::set_with_conn(
-                                txn,
-                                &format!("remote.{}.url", remote_config.name),
-                                &remote_config.url,
-                                false,
-                            )
-                            .await;
+                            let merge_key = format!("branch.{}.merge", branch_name);
+                            ConfigKv::set_with_conn(txn, &merge_key, &merge_ref, false)
+                                .await
+                                .map_err(|error| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "failed to write tracking config '{merge_key}': {error:#}"
+                                    ))
+                                })?;
+                            let remote_key = format!("branch.{}.remote", branch_name);
+                            ConfigKv::set_with_conn(txn, &remote_key, &remote_config.name, false)
+                                .await
+                                .map_err(|error| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "failed to write tracking config '{remote_key}': {error:#}"
+                                    ))
+                                })?;
+                            let url_key = format!("remote.{}.url", remote_config.name);
+                            ConfigKv::set_with_conn(txn, &url_key, &remote_config.url, false)
+                                .await
+                                .map_err(|error| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "failed to write tracking config '{url_key}': {error:#}"
+                                    ))
+                                })?;
                             // Every non-mirror, non-revision clone records a fetch
                             // refspec: single-branch narrows it to the checked-out
                             // branch, a plain clone records the standard wildcard
@@ -5500,22 +6960,30 @@ pub(crate) async fn setup_repository(
                                 let fetch_key = format!("remote.{}.fetch", remote_config.name);
                                 let already_present = ConfigKv::get_all_with_conn(txn, &fetch_key)
                                     .await
-                                    .map(|entries| entries.iter().any(|entry| entry.value == spec))
-                                    .unwrap_or(false);
+                                    .map_err(|error| {
+                                        sea_orm::DbErr::Custom(format!(
+                                            "failed to inspect tracking config '{fetch_key}': {error:#}"
+                                        ))
+                                    })?
+                                    .iter()
+                                    .any(|entry| entry.value == spec);
                                 if !already_present {
-                                    let _ = ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
-                                        .await;
+                                    ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
+                                        .await
+                                        .map_err(|error| {
+                                            sea_orm::DbErr::Custom(format!(
+                                                "failed to write tracking config '{fetch_key}': {error:#}"
+                                            ))
+                                        })?;
                                 }
                             }
                             Ok(())
                         })
                     },
                     true,
+                    "configure the ordinary clone repository",
                 )
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: error.to_string(),
-                })?;
+                .await?;
 
                 if checkout_worktree {
                     command::restore::execute_checked_typed(RestoreArgs {
@@ -5543,12 +7011,15 @@ pub(crate) async fn setup_repository(
                     detached_head: false,
                 })
             } else {
-                let _ = ConfigKv::set(
-                    &format!("remote.{}.url", remote_config.name),
-                    &remote_config.url,
-                    false,
-                )
-                .await;
+                let url_key = format!("remote.{}.url", remote_config.name);
+                ConfigKv::set_with_conn(&managed, &url_key, &remote_config.url, false)
+                    .await
+                    .map_err(|error| {
+                        clone_context_setup_error(
+                            format!("failed to write remote config '{url_key}'"),
+                            &error,
+                        )
+                    })?;
 
                 Ok(SetupResult {
                     branch_name: None,
@@ -5557,6 +7028,24 @@ pub(crate) async fn setup_repository(
             }
         }
     }
+}
+
+async fn setup_repository_default_impl(
+    remote_config: RemoteConfig,
+    checkout_worktree: bool,
+    single_branch: bool,
+    advertised_head: bool,
+) -> Result<Option<String>, CloneError> {
+    setup_repository(
+        remote_config,
+        CloneStartPoint::Default,
+        checkout_worktree,
+        single_branch,
+        advertised_head,
+        false,
+    )
+    .await
+    .map(|result| result.branch_name)
 }
 
 /// Integration-test entry point into [`setup_repository`] with
@@ -5569,17 +7058,55 @@ pub async fn setup_repository_default_for_test(
     single_branch: bool,
     advertised_head: bool,
 ) -> CliResult<Option<String>> {
-    setup_repository(
+    setup_repository_default_impl(
         remote_config,
-        CloneStartPoint::Default,
         checkout_worktree,
         single_branch,
         advertised_head,
+    )
+    .await
+    .map_err(CliError::from)
+}
+
+/// Same entry as [`setup_repository_default_for_test`] without wrapping the
+/// `SetupFailed` chain in `CliError`, so integration tests can read the nested
+/// configuration cause directly.
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[doc(hidden)]
+pub async fn setup_repository_default_error_for_test(
+    remote_config: RemoteConfig,
+    checkout_worktree: bool,
+    single_branch: bool,
+    advertised_head: bool,
+) -> Result<Option<String>, CloneError> {
+    setup_repository_default_impl(
+        remote_config,
+        checkout_worktree,
+        single_branch,
+        advertised_head,
+    )
+    .await
+}
+
+/// Same entry as [`setup_repository`] for a tag start point, without wrapping
+/// `SetupFailed` in `CliError`, so integration tests can read the tag-target
+/// parser diagnostic preserved by `peel_tag_to_commit_oid`.
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[doc(hidden)]
+pub async fn setup_repository_tag_error_for_test(
+    remote_config: RemoteConfig,
+    tag_name: &str,
+) -> Result<(), CloneError> {
+    setup_repository(
+        remote_config,
+        CloneStartPoint::Tag(tag_name.to_string()),
+        false,
+        false,
+        false,
         false,
     )
     .await
-    .map(|result| result.branch_name)
-    .map_err(CliError::from)
+    .map(|_| ())
 }
 
 async fn default_tracked_branch_with_store(
@@ -5602,8 +7129,8 @@ async fn default_tracked_branch_with_store(
 /// When the remote advertised no HEAD, check out `main`/`master` only if that
 /// tracking ref exists (M-BUNDLE U3). Otherwise leave the clone without a
 /// local branch (U4).
-async fn default_tracked_branch(
-    db: &sea_orm::DatabaseConnection,
+async fn default_tracked_branch<C: sea_orm::ConnectionTrait>(
+    db: &C,
     remote: &str,
 ) -> Result<Option<String>, CloneError> {
     for name in ["main", "master"] {
@@ -6429,6 +7956,93 @@ mod tests {
         .await
         .expect("deduplicated write must succeed");
         assert_eq!(written.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_clone_config_entries_preserves_nested_anyhow_context() {
+        let error = persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &[("core.foo".to_string(), "bar".to_string())],
+            |_key, _value| async { Ok(()) },
+            |_key, _value| async { Err(anyhow::anyhow!("disk full").context("replaced")) },
+        )
+        .await
+        .expect_err("nested configuration failure must surface as SetupFailed");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("failed to write config 'remote.origin.fetch'")
+                && rendered.contains("replaced")
+                && rendered.contains("disk full"),
+            "configuration SetupFailed dropped a nested cause: {rendered}"
+        );
+
+        let mirror = persist_clone_config_entries(
+            Some("https://example.invalid/repo.git"),
+            "origin",
+            None,
+            &[],
+            |_key, _value| async { Err(anyhow::anyhow!("readonly database").context("replaced")) },
+            |_key, _value| async { Ok(()) },
+        )
+        .await
+        .expect_err("nested mirror url failure must surface as SetupFailed");
+        let rendered = mirror.to_string();
+        assert!(
+            rendered.contains("failed to write config 'remote.origin.url'")
+                && rendered.contains("replaced")
+                && rendered.contains("readonly database"),
+            "mirror configuration SetupFailed dropped a nested cause: {rendered}"
+        );
+    }
+
+    #[test]
+    fn detached_tag_cleanup_preserves_nested_anyhow_context() {
+        let error = anyhow::anyhow!("disk full").context("replaced");
+        let rendered = clone_detached_tag_cleanup_error(&error).to_string();
+        assert!(
+            rendered.contains("failed to clear tags for detached clone")
+                && rendered.contains("replaced")
+                && rendered.contains("disk full"),
+            "detached cleanup SetupFailed dropped a nested cause: {rendered}"
+        );
+        let vault =
+            clone_context_setup_error("failed to clear clone vault signing default", &error)
+                .to_string();
+        assert!(
+            vault.contains("failed to clear clone vault signing default")
+                && vault.contains("replaced")
+                && vault.contains("disk full"),
+            "vault SetupFailed dropped a nested cause: {vault}"
+        );
+        let sparse =
+            clone_context_setup_error("failed to set core.sparseCheckout=true", &error).to_string();
+        assert!(
+            sparse.contains("failed to set core.sparseCheckout=true")
+                && sparse.contains("replaced")
+                && sparse.contains("disk full"),
+            "sparse SetupFailed dropped a nested cause: {sparse}"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[test]
+    fn clone_sqlite_ddl_busy_matches_contention_text() {
+        use sea_orm::DbErr;
+
+        assert!(clone_sqlite_ddl_busy(&DbErr::Custom(
+            "database is locked".into()
+        )));
+        assert!(clone_sqlite_ddl_busy(&DbErr::Custom(
+            "database schema is locked".into()
+        )));
+        assert!(!clone_sqlite_ddl_busy(&DbErr::Custom(
+            "no such table: reflog".into()
+        )));
+        assert!(!clone_sqlite_ddl_busy(&DbErr::Custom(
+            "UNIQUE constraint failed: reflog.ref_name".into()
+        )));
     }
 
     #[test]

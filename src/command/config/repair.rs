@@ -373,14 +373,16 @@ mod supported {
     }
 
     async fn scalar<C: ConnectionTrait>(conn: &C, sql: &str) -> CliResult<i64> {
-        conn.query_one_raw(Statement::from_string(conn.get_database_backend(), sql))
-            .await
-            .map_err(|_| {
-                refused("cannot verify configuration schema metadata; no repair is authorized")
-            })?
-            .ok_or_else(|| refused("configuration schema verification returned no result"))?
-            .try_get_by_index(0)
-            .map_err(|_| refused("configuration schema verification returned invalid metadata"))
+        db::managed_sqlite_acquisition(
+            conn.query_one_raw(Statement::from_string(conn.get_database_backend(), sql)),
+        )
+        .await
+        .map_err(|_| {
+            refused("cannot verify configuration schema metadata; no repair is authorized")
+        })?
+        .ok_or_else(|| refused("configuration schema verification returned no result"))?
+        .try_get_by_index(0)
+        .map_err(|_| refused("configuration schema verification returned invalid metadata"))
     }
 
     async fn attest<C: ConnectionTrait>(conn: &C) -> CliResult<Eligibility> {
@@ -402,9 +404,8 @@ mod supported {
                 "configuration ledger is outside the attested legacy repair cohort; no conversion is authorized",
             ));
         }
-        let rows = conn.query_all_raw(Statement::from_string(conn.get_database_backend(),
-            "SELECT CAST(substr(CAST(type AS BLOB),1,33) AS TEXT), CAST(substr(CAST(name AS BLOB),1,257) AS TEXT), CAST(substr(CAST(tbl_name AS BLOB),1,257) AS TEXT), CAST(substr(CAST(sql AS BLOB),1,4097) AS TEXT) FROM main.sqlite_master ORDER BY type,name LIMIT 294"))
-            .await.map_err(|_| refused("cannot inspect the complete schema fingerprint; no repair is authorized"))?;
+        let rows = db::managed_sqlite_acquisition(conn.query_all_raw(Statement::from_string(conn.get_database_backend(),
+            "SELECT CAST(substr(CAST(type AS BLOB),1,33) AS TEXT), CAST(substr(CAST(name AS BLOB),1,257) AS TEXT), CAST(substr(CAST(tbl_name AS BLOB),1,257) AS TEXT), CAST(substr(CAST(sql AS BLOB),1,4097) AS TEXT) FROM main.sqlite_master ORDER BY type,name LIMIT 294"))).await.map_err(|_| refused("cannot inspect the complete schema fingerprint; no repair is authorized"))?;
         let mut objects: Vec<(String, String, String, Option<String>)> =
             Vec::with_capacity(rows.len());
         for row in rows {
@@ -438,9 +439,8 @@ mod supported {
                 "schema fingerprint does not match the registered producer format; no repair is authorized",
             ));
         }
-        let rows = conn.query_all_raw(Statement::from_string(conn.get_database_backend(),
-            "SELECT version, CAST(substr(CAST(name AS BLOB),1,257) AS TEXT) FROM schema_versions ORDER BY version,name LIMIT 61"))
-            .await.map_err(|_| refused("cannot verify the producer receipt fingerprint"))?;
+        let rows = db::managed_sqlite_acquisition(conn.query_all_raw(Statement::from_string(conn.get_database_backend(),
+            "SELECT version, CAST(substr(CAST(name AS BLOB),1,257) AS TEXT) FROM schema_versions ORDER BY version,name LIMIT 61"))).await.map_err(|_| refused("cannot verify the producer receipt fingerprint"))?;
         let mut receipts: Vec<(i64, String)> = Vec::with_capacity(rows.len());
         for row in rows {
             receipts.push((
@@ -547,8 +547,7 @@ mod supported {
                     )
                 })?;
                 let result = async {
-                    let txn = conn
-                        .begin()
+                    let txn = db::managed_sqlite_acquisition(conn.begin())
                         .await
                         .map_err(|_| refused("cannot acquire a read-only schema snapshot"))?;
                     let result = attest(&txn).await;
@@ -627,9 +626,8 @@ mod supported {
     }
 
     async fn connection_version<C: ConnectionTrait>(conn: &C, nonce: &str) -> CliResult<i64> {
-        let row = conn.query_one_raw(Statement::from_string(conn.get_database_backend(),
-            "SELECT data_version, nonce FROM pragma_data_version, temp.libra_config_repair_connection"))
-            .await.map_err(|_| refused("repair connection continuity could not be verified; no snapshot comparison is safe"))?
+        let row = db::managed_sqlite_acquisition(conn.query_one_raw(Statement::from_string(conn.get_database_backend(),
+            "SELECT data_version, nonce FROM pragma_data_version, temp.libra_config_repair_connection"))).await.map_err(|_| refused("repair connection continuity could not be verified; no snapshot comparison is safe"))?
             .ok_or_else(|| refused("repair connection guard disappeared; retry with a fresh verified backup"))?;
         let observed: String = row
             .try_get_by_index(1)
@@ -660,16 +658,16 @@ mod supported {
         report: &mut Report,
     ) -> CliResult<()> {
         let nonce = uuid::Uuid::new_v4().to_string();
-        conn.execute_unprepared(
+        db::managed_sqlite_acquisition(conn.execute_unprepared(
             "CREATE TEMP TABLE libra_config_repair_connection (nonce TEXT NOT NULL)",
-        )
+        ))
         .await
         .map_err(|_| failed("cannot establish the repair connection guard"))?;
-        conn.execute_raw(Statement::from_sql_and_values(
+        db::managed_sqlite_acquisition(conn.execute_raw(Statement::from_sql_and_values(
             conn.get_database_backend(),
             "INSERT INTO temp.libra_config_repair_connection VALUES (?)",
             [nonce.clone().into()],
-        ))
+        )))
         .await
         .map_err(|_| failed("cannot initialize the repair connection guard"))?;
         let before = connection_version(conn, &nonce).await?;
@@ -693,20 +691,33 @@ mod supported {
         report.backup_path = Some(backup.clone());
         report.outcome = "backup_in_progress";
         persist_report(directory, report)?;
+        let snapshot_guard =
+            crate::storage::capture_origin::authorize_repair_backup(conn, &backup, &backup_file)
+                .await
+                .map_err(|_| {
+                    failed("cannot reserve the private backup file; no repair was started")
+                })?;
         set_backup_progress_hook(conn, true).await?;
-        let copied = conn
-            .execute_raw(Statement::from_sql_and_values(
-                conn.get_database_backend(),
-                "VACUUM INTO ?",
-                [backup.to_string_lossy().into_owned().into()],
-            ))
-            .await;
+        let statement = Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "VACUUM INTO ?",
+            [backup.to_string_lossy().into_owned().into()],
+        );
+        let source = conn.clone();
+        // SQLite can keep writing after the awaiting caller is cancelled.
+        let (snapshot_guard, copied) = tokio::spawn(async move {
+            let copied = db::managed_sqlite_acquisition(source.execute_raw(statement)).await;
+            (snapshot_guard, copied)
+        })
+        .await
+        .map_err(|_| failed("backup task interrupted; the retained backup is unverified"))?;
         let removed_hook = set_backup_progress_hook(conn, false).await;
         copied.map_err(|_| failed("SQLite-consistent backup failed or was interrupted; the retained backup is unverified and must not be restored"))?;
         removed_hook?;
         backup_file
             .sync_all()
             .map_err(|_| failed("cannot durably flush the SQLite backup; it is not verified"))?;
+        drop(snapshot_guard);
         let reader = match detect_repair_backend(&backup) {
             crate::storage::StorageBackendKind::Redb => {
                 return Err(failed(
@@ -722,14 +733,13 @@ mod supported {
             }
         };
         let verified = async {
-            let row = reader
-                .query_one_raw(Statement::from_string(
-                    reader.get_database_backend(),
-                    "PRAGMA quick_check(1)",
-                ))
-                .await
-                .map_err(|_| failed("SQLite backup integrity verification failed"))?
-                .ok_or_else(|| failed("SQLite backup integrity verification returned no result"))?;
+            let row = db::managed_sqlite_acquisition(reader.query_one_raw(Statement::from_string(
+                reader.get_database_backend(),
+                "PRAGMA quick_check(1)",
+            )))
+            .await
+            .map_err(|_| failed("SQLite backup integrity verification failed"))?
+            .ok_or_else(|| failed("SQLite backup integrity verification returned no result"))?;
             let integrity: String = row
                 .try_get_by_index(0)
                 .map_err(|_| failed("SQLite backup integrity result is invalid"))?;
@@ -861,7 +871,9 @@ mod supported {
             .mode(0o600)
             .open(suffix(&path, ".ready"))
             .map_err(|_| failed("test repair checkpoint could not be created"))?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now()
+            .checked_add(Duration::from_secs(60))
+            .ok_or_else(|| failed("repair checkpoint deadline out of range"))?;
         loop {
             if let Ok(action) = fs::read(suffix(&path, ".continue")) {
                 return if action == b"continue" {
@@ -884,11 +896,10 @@ mod supported {
                 && std::env::var("LIBRA_TEST_CONFIG_REPAIR_PAUSE_AT").as_deref()
                     == Ok("during_backup")
             {
-                let mut connection = conn
-                    .get_sqlite_connection_pool()
-                    .acquire()
-                    .await
-                    .map_err(|_| failed("cannot acquire test backup connection"))?;
+                let mut connection =
+                    db::managed_sqlite_acquisition(conn.get_sqlite_connection_pool().acquire())
+                        .await
+                        .map_err(|_| failed("cannot acquire test backup connection"))?;
                 let mut handle = connection
                     .lock_handle()
                     .await

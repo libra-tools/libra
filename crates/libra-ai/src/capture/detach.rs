@@ -9,9 +9,9 @@ use std::{
     path::Path,
 };
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use sea_orm::{DatabaseConnection, Statement};
 
-use super::store::{self, CAPTURE_COPY_BATCH};
+use super::store::{self, CAPTURE_COPY_BATCH, CaptureHandle, Opened, table_exists};
 
 /// Drop the repository's capture tables when every primary key is already
 /// in `capture`. This does not insert rows: a second insert would trip
@@ -21,6 +21,13 @@ use super::store::{self, CAPTURE_COPY_BATCH};
 /// repository tables such as `config_kv`.
 pub async fn detach_copied_catalog(
     capture: &DatabaseConnection,
+    repository_db: &Path,
+) -> io::Result<()> {
+    store::require_mode(false)?;
+    detach_handle(CaptureHandle::Ordinary(capture), repository_db).await
+}
+pub(super) async fn detach_handle(
+    capture: CaptureHandle<'_>,
     repository_db: &Path,
 ) -> io::Result<()> {
     if !repository_db.is_file() {
@@ -35,11 +42,20 @@ pub async fn detach_copied_catalog(
             "capture catalog detach requires a UTF-8 repository database path",
         )
     })?;
-    let repo = crate::internal::db::open_connection_without_schema_management(
-        path,
-        std::time::Duration::from_secs(30),
-    )
-    .await?;
+    let opened = if let CaptureHandle::Controlled(c) = capture {
+        Opened::Controlled(
+            crate::internal::db::controlled_repository(c, repository_db, false).await?,
+        )
+    } else {
+        Opened::Ordinary(
+            crate::internal::db::open_connection_without_schema_management(
+                path,
+                std::time::Duration::from_secs(30),
+            )
+            .await?,
+        )
+    };
+    let repo = opened.handle();
     repo.execute_unprepared("PRAGMA foreign_keys = OFF")
         .await
         .map_err(|error| {
@@ -54,7 +70,24 @@ pub async fn detach_copied_catalog(
                 "capture catalog detach could not lock the repository database: {error}"
             ))
         })?;
-    let result = drop_proven_tables(&repo, capture).await;
+    let result = async {
+        if matches!(capture, CaptureHandle::Controlled(_)) {
+            let storage = repository_db
+                .parent()
+                .ok_or_else(|| io::Error::other("missing storage root"))?;
+            let root = storage
+                .parent()
+                .ok_or_else(|| io::Error::other("missing repository root"))?;
+            libra_core::storage::capture_witness::observe_async(
+                root,
+                Some(storage),
+                "admit-verify",
+            )
+            .await?;
+        }
+        drop_proven_tables(repo, capture).await
+    }
+    .await;
     let finished = if result.is_ok() {
         repo.execute_unprepared("COMMIT")
             .await
@@ -68,14 +101,11 @@ pub async fn detach_copied_catalog(
     };
     result?;
     finished?;
-    let _ = repo.close().await;
+    let _ = opened.close().await;
     Ok(())
 }
 
-async fn drop_proven_tables(
-    repo: &DatabaseConnection,
-    capture: &DatabaseConnection,
-) -> io::Result<()> {
+async fn drop_proven_tables(repo: CaptureHandle<'_>, capture: CaptureHandle<'_>) -> io::Result<()> {
     let mut present = Vec::new();
     for table in store::declared_capture_tables() {
         if !safe_ident(&table) {
@@ -100,6 +130,12 @@ async fn drop_proven_tables(
         }
         present.push(table);
     }
+    // Sequence restoration runs in the copy transaction before the receipt.
+    // A failed restore never reaches detach. This check still refuses to drop
+    // a bridge table whose capture allocation floor is below the repository.
+    for table in &present {
+        ensure_bridge_sequence_preserved(repo, capture, table).await?;
+    }
     for table in &present {
         repo.execute_unprepared(&format!("DROP TABLE \"{table}\""))
             .await
@@ -113,8 +149,8 @@ async fn drop_proven_tables(
 }
 
 async fn missing_key_count(
-    repo: &DatabaseConnection,
-    capture: &DatabaseConnection,
+    repo: CaptureHandle<'_>,
+    capture: CaptureHandle<'_>,
     table: &str,
     keys: &[String],
 ) -> io::Result<u64> {
@@ -151,7 +187,7 @@ async fn missing_key_count(
 }
 
 async fn count_keys(
-    capture: &DatabaseConnection,
+    capture: CaptureHandle<'_>,
     table: &str,
     keys: &[String],
     rows: &[Vec<Option<String>>],
@@ -201,7 +237,7 @@ async fn count_keys(
     })
 }
 
-async fn key_columns(conn: &DatabaseConnection, table: &str) -> io::Result<Vec<String>> {
+async fn key_columns(conn: CaptureHandle<'_>, table: &str) -> io::Result<Vec<String>> {
     let primary = text_column(
         conn,
         &format!("SELECT name FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk"),
@@ -235,17 +271,7 @@ async fn key_columns(conn: &DatabaseConnection, table: &str) -> io::Result<Vec<S
     )))
 }
 
-async fn table_exists(conn: &DatabaseConnection, table: &str) -> io::Result<bool> {
-    crate::internal::db::sqlite_schema_contains(conn, "table", table)
-        .await
-        .map_err(|error| {
-            io::Error::other(format!(
-                "capture catalog detach could not inspect table '{table}': {error}"
-            ))
-        })
-}
-
-async fn text_column(conn: &DatabaseConnection, sql: &str) -> io::Result<Vec<String>> {
+async fn text_column(conn: CaptureHandle<'_>, sql: &str) -> io::Result<Vec<String>> {
     let rows = text_rows(conn, sql).await?;
     Ok(rows
         .into_iter()
@@ -253,7 +279,7 @@ async fn text_column(conn: &DatabaseConnection, sql: &str) -> io::Result<Vec<Str
         .collect())
 }
 
-async fn text_rows(conn: &DatabaseConnection, sql: &str) -> io::Result<Vec<Vec<Option<String>>>> {
+async fn text_rows(conn: CaptureHandle<'_>, sql: &str) -> io::Result<Vec<Vec<Option<String>>>> {
     let rows = conn
         .query_all_raw(Statement::from_string(
             conn.get_database_backend(),
@@ -282,6 +308,102 @@ async fn text_rows(conn: &DatabaseConnection, sql: &str) -> io::Result<Vec<Vec<O
         decoded.push(cells);
     }
     Ok(decoded)
+}
+
+async fn ensure_bridge_sequence_preserved(
+    repo: CaptureHandle<'_>,
+    capture: CaptureHandle<'_>,
+    table: &str,
+) -> io::Result<()> {
+    if !libra_core::storage::capture_origin::BRIDGE_SEQUENCE_TABLES.contains(&table) {
+        return Ok(());
+    }
+    if !table_exists(repo, "sqlite_sequence").await? {
+        return Ok(());
+    }
+    let Some(source_seq) = sequence_value(repo, table).await? else {
+        return Ok(());
+    };
+    if source_seq < 0 {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused negative sqlite_sequence {source_seq} for table '{table}'"
+        )));
+    }
+    if !table_exists(capture, "sqlite_sequence").await? {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused because table '{table}' has no capture allocation sequence"
+        )));
+    }
+    // A source allocation row, including seq = 0, is present evidence. A
+    // missing capture row is not the same as a stored zero watermark.
+    let destination_seq = match sequence_value(capture, table).await? {
+        Some(value) => value,
+        None => {
+            return Err(io::Error::other(format!(
+                "capture catalog detach refused because table '{table}' has no capture allocation sequence"
+            )));
+        }
+    };
+    if destination_seq < 0 || destination_seq < source_seq {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused because table '{table}' sequence {destination_seq} is below the repository allocation {source_seq}"
+        )));
+    }
+    Ok(())
+}
+
+async fn sequence_value(conn: CaptureHandle<'_>, table: &str) -> io::Result<Option<i64>> {
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT typeof(seq), CAST(seq AS TEXT) FROM sqlite_sequence WHERE name=? LIMIT 2",
+            [table.into()],
+        ))
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "capture catalog detach could not read sqlite_sequence for table '{table}': {error}"
+            ))
+        })?;
+    let row = match rows.len() {
+        0 => return Ok(None),
+        1 => &rows[0],
+        _ => {
+            return Err(io::Error::other(format!(
+                "capture catalog detach refused duplicate sqlite_sequence rows for table '{table}'"
+            )));
+        }
+    };
+    let storage = row.try_get_by_index::<Option<String>>(0).map_err(|error| {
+        io::Error::other(format!(
+            "capture catalog detach could not read sqlite_sequence storage class for table '{table}': {error}"
+        ))
+    })?;
+    let Some(storage) = storage else {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused sqlite_sequence storage class 'null' for table '{table}'"
+        )));
+    };
+    if storage != "integer" {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused sqlite_sequence storage class '{storage}' for table '{table}'"
+        )));
+    }
+    let text = row.try_get_by_index::<Option<String>>(1).map_err(|error| {
+        io::Error::other(format!(
+            "capture catalog detach could not read sqlite_sequence for table '{table}': {error}"
+        ))
+    })?;
+    let Some(text) = text else {
+        return Err(io::Error::other(format!(
+            "capture catalog detach refused malformed sqlite_sequence value for table '{table}'"
+        )));
+    };
+    text.parse::<i64>().map(Some).map_err(|_| {
+        io::Error::other(format!(
+            "capture catalog detach refused malformed sqlite_sequence value '{text}' for table '{table}'"
+        ))
+    })
 }
 
 fn safe_ident(name: &str) -> bool {

@@ -1668,7 +1668,14 @@ async fn run_init_internal(
                 // INVARIANT: refs are initialized after core config so HEAD/branch rows are
                 // tied to the repository identity and hash/ref-format choices already stored
                 // in config.
-                initialize_refs(&conn, &initial_branch_name).await?;
+                initialize_refs(&db::managed_conn(&conn), &initial_branch_name).await?;
+                crate::storage::capture_witness::observe_async(
+                    &target_dir,
+                    None,
+                    "repository-initialized",
+                )
+                .await
+                .map_err(InitError::Io)?;
                 repo_id
             }
         };
@@ -1730,11 +1737,23 @@ async fn run_init_internal(
 
         let initial_branch_name = if converted_from.is_some() {
             let _guard = CurrentDirGuard::change_to(&target_guard_path)?;
-            match Head::current_result().await.map_err(|error| {
+            let converted_head = match crate::storage::runtime::detect_current_repo_backend()
+                .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?
+            {
+                crate::storage::StorageBackendKind::Redb => Head::current_result().await,
+                crate::storage::StorageBackendKind::Sqlite => {
+                    let db = get_db_conn_instance_for_path(&database_path)
+                        .await
+                        .map_err(InitError::Io)?;
+                    Head::current_result_with_conn(&db::managed_conn(&db)).await
+                }
+            }
+            .map_err(|error| {
                 InitError::Database(DbErr::Custom(format!(
                     "failed to read converted HEAD: {error}"
                 )))
-            })? {
+            })?;
+            match converted_head {
                 Head::Branch(name) => name,
                 Head::Detached(_) => "HEAD".to_string(),
             }
@@ -2031,11 +2050,11 @@ async fn reinitialize_existing(
                 crate::internal::db::open_database_readonly_without_migrations(&database_path)
                     .await
                     .map_err(InitError::Io)?;
-            let obj_fmt = read_config_string(&inspect_conn, "core.objectformat")
+            let obj_fmt = read_config_string(&db::managed_conn(&inspect_conn), "core.objectformat")
                 .await?
                 .unwrap_or_else(|| "sha1".to_string());
             let ref_storage = read_config_string(
-                &inspect_conn,
+                &db::managed_conn(&inspect_conn),
                 crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE,
             )
             .await?;
@@ -2168,8 +2187,9 @@ async fn reinitialize_existing(
             let conn = get_db_conn_instance_for_path(&database_path)
                 .await
                 .map_err(InitError::Io)?;
+            let managed = db::managed_conn(&conn);
             if let Some(shared_mode) = shared_mode {
-                persist_shared_repository(&conn, shared_mode).await?;
+                persist_shared_repository(&managed, shared_mode).await?;
                 // Persisting the new value may touch the storage directory; re-apply
                 // so switching modes (e.g. all -> numeric) leaves the final modes.
                 // Drop the cached pre-reinit value before the final sweep.
@@ -2177,29 +2197,29 @@ async fn reinitialize_existing(
                 apply_shared(root_dir, shared_mode)?;
             }
             if let Some(worktree) = core_worktree {
-                ConfigKv::set_with_conn(&conn, "core.worktree", worktree, false)
+                ConfigKv::set_with_conn(&managed, "core.worktree", worktree, false)
                     .await
                     .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
             }
 
-            let ref_format = read_config_string(&conn, "core.initrefformat")
+            let ref_format = read_config_string(&managed, "core.initrefformat")
                 .await?
                 .unwrap_or_else(|| RefFormat::Strict.as_str().to_string());
-            let repo_id = read_config_string(&conn, "libra.repoid")
+            let repo_id = read_config_string(&managed, "libra.repoid")
                 .await?
                 .unwrap_or_default();
-            let bare = read_config_string(&conn, "core.bare")
+            let bare = read_config_string(&managed, "core.bare")
                 .await?
                 .and_then(|value| crate::internal::config::parse_git_bool(&value))
                 .unwrap_or(args.bare);
-            let vault_signing = read_config_string(&conn, "vault.signing")
+            let vault_signing = read_config_string(&managed, "vault.signing")
                 .await?
                 .map(|value| value == "true")
                 .unwrap_or(false);
             // Use the fallible HEAD reader so a missing/corrupt HEAD surfaces a structured
             // error rather than panicking.
             let initial_branch =
-                match Head::current_result_with_conn(&conn)
+                match Head::current_result_with_conn(&managed)
                     .await
                     .map_err(|error| {
                         InitError::Database(DbErr::Custom(format!(
@@ -2266,8 +2286,8 @@ async fn read_config_string<C: sea_orm::ConnectionTrait>(
         .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))
 }
 
-async fn persist_shared_repository(
-    conn: &DbConn,
+async fn persist_shared_repository<C: sea_orm::ConnectionTrait>(
+    conn: &C,
     shared_mode: &SharedMode,
 ) -> Result<(), InitError> {
     if shared_mode.should_persist() {
@@ -3490,7 +3510,10 @@ async fn create_database_connection(
     }
 }
 
-async fn initialize_refs(conn: &DbConn, initial_branch_name: &str) -> Result<(), InitError> {
+async fn initialize_refs<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    initial_branch_name: &str,
+) -> Result<(), InitError> {
     reference::ActiveModel {
         name: Set(Some(initial_branch_name.to_string())),
         kind: Set(reference::ConfigKind::Head),
@@ -3831,7 +3854,7 @@ async fn set_vault_signing_value(
                 .await
                 .map_err(InitError::Io)?;
             ConfigKv::set_with_conn(
-                &conn,
+                &db::managed_conn(&conn),
                 "vault.signing",
                 if enabled { "true" } else { "false" },
                 false,

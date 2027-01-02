@@ -38,8 +38,8 @@ pub use schema::{
     upgrade_database_schema_for_role,
 };
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbConn, DbErr, Statement,
-    TransactionError, TransactionTrait,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbConn, DbErr,
+    ExecResult, QueryResult, Statement, TransactionError, TransactionTrait,
 };
 
 use crate::utils::path;
@@ -53,7 +53,1205 @@ use crate::utils::path;
 pub fn sqlite_pool_options(
     options: sea_orm::sqlx::sqlite::SqlitePoolOptions,
 ) -> sea_orm::sqlx::sqlite::SqlitePoolOptions {
-    options.idle_timeout(None).max_lifetime(None)
+    let opts = options.idle_timeout(None).max_lifetime(None);
+    let pinned =
+        std::sync::Arc::new(std::sync::OnceLock::<std::sync::Arc<origin::Borrower>>::new());
+    let checkout = pinned.clone();
+    opts.after_connect(move |conn, _| {
+        let pinned = pinned.clone();
+        Box::pin(async move {
+            let file = physical_file(conn).await?;
+            if file.is_empty() {
+                if pinned.get().is_some() {
+                    return Err(io::Error::other("missing physical database").into());
+                }
+                return Ok(());
+            }
+            if pinned.get().is_none() {
+                let b = origin::Borrower::new(
+                    Path::new(&file),
+                    DatabaseRole::Repository,
+                    handle_read_only(conn).await?,
+                    origin::OpenLane::Ordinary,
+                    None,
+                )?;
+                let _ = pinned.set(b);
+            }
+            let b = pinned
+                .get()
+                .ok_or_else(|| io::Error::other("missing borrower"))?;
+            install_commit_hook(conn, b.clone()).await
+        })
+    })
+    .before_acquire(move |_, _| {
+        let checkout = checkout.clone();
+        Box::pin(async move {
+            if let Some(b) = checkout.get() {
+                b.check(true)?
+            }
+            Ok(true)
+        })
+    })
+}
+
+async fn physical_file(
+    conn: &mut sea_orm::sqlx::SqliteConnection,
+) -> Result<String, sea_orm::sqlx::Error> {
+    sea_orm::sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+        .fetch_one(conn)
+        .await
+}
+use crate::storage::{capture_origin as origin, capture_witness::WitnessAuthorization};
+async fn handle_read_only(
+    conn: &mut sea_orm::sqlx::SqliteConnection,
+) -> Result<bool, sea_orm::sqlx::Error> {
+    let mut handle = conn.lock_handle().await?;
+    unsafe extern "C" {
+        fn sqlite3_db_readonly(
+            db: *mut std::ffi::c_void,
+            name: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: lock_handle keeps this SQLite handle live and exclusive throughout the call.
+    let mode =
+        unsafe { sqlite3_db_readonly(handle.as_raw_handle().as_ptr().cast(), c"main".as_ptr()) };
+
+    match mode {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::other("SQLite main database mode unavailable").into()),
+    }
+}
+async fn install_commit_hook(
+    conn: &mut sea_orm::sqlx::SqliteConnection,
+    borrower: std::sync::Arc<origin::Borrower>,
+) -> Result<(), sea_orm::sqlx::Error> {
+    let file = physical_file(conn).await?;
+    if file.is_empty() {
+        borrower.close_pool();
+        return Err(io::Error::other("guarded reconnect requires fresh admission").into());
+    }
+    crate::storage::capture_witness::with_observation_deadline(
+        CALLER_DEADLINE.try_with(|d| *d).unwrap_or_default(),
+        || borrower.physical(Path::new(&file)),
+    )?;
+    async_check(&borrower, false).await?;
+    // A connection-local collation is visible to transactions through
+    // pragma_collation_list without opening a second (temp) database.
+    if handle_read_only(conn).await? != borrower.read_only {
+        return Err(io::Error::other("SQLite handle mode conflicts with admission").into());
+    }
+    let mut handle = conn.lock_handle().await?;
+    handle.create_collation(&format!("libra_borrower_{}", borrower.id), str::cmp)?;
+    handle.create_collation(
+        &format!("libra_generation_{}", borrower.generation()),
+        str::cmp,
+    )?;
+    // SQLite invokes this on the worker thread for explicit and implicit
+    // commits, including direct DatabaseTransaction::commit calls.
+    // Explicit SQLx close skips after_release. Clear the checkout flag
+    // when SQLite destroys this connection's commit hook as well.
+    struct HookOwner(std::sync::Arc<origin::Borrower>);
+    impl Drop for HookOwner {
+        fn drop(&mut self) {
+            self.0
+                .idle_checkout_active
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let owner = HookOwner(borrower);
+    handle.set_commit_hook(move || owner.0.check_commit().is_ok());
+    Ok(())
+}
+
+// SeaORM owns the pool by value. Its clone-shared callback keeps the weak
+// registration alive without a pool -> borrower -> pool reference cycle.
+struct PoolOwner(std::sync::Arc<sea_orm::sqlx::SqlitePool>);
+impl Drop for PoolOwner {
+    fn drop(&mut self) {
+        drop(self.0.close());
+    }
+}
+#[doc(hidden)]
+pub fn validate_sqlite_busy_timeout(busy: std::time::Duration) -> io::Result<()> {
+    i32::try_from(busy.as_millis()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SQLite busy timeout exceeds 2147483647 ms; use a shorter timeout",
+        )
+    })?;
+    Ok(())
+}
+/// Account for pre-VFS failures in capture adapters that acquire directly.
+#[doc(hidden)]
+pub use worker_gate::managed as managed_sqlite_acquisition;
+
+/// A SeaORM connection adapter that keeps every implicit pool acquisition inside
+/// the managed worker-accounting scope. Higher-level helpers may stringify
+/// [`DbErr`]; wrapping their `ConnectionTrait` argument ensures cleanup happens
+/// while the typed error is still available.
+pub struct ManagedDbConn<'a>(&'a DatabaseConnection);
+
+/// Wrap a pool-backed SeaORM connection for use by generic command helpers.
+pub fn managed_conn(conn: &DatabaseConnection) -> ManagedDbConn<'_> {
+    ManagedDbConn(conn)
+}
+
+/// Enumerate raw SQLite tag rows for clone dissociation through the managed
+/// acquisition adapter. Decoding stays in the clone command so raw object IDs
+/// and tag names retain their command-level error context.
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub struct CloneTestPoolAccounting(std::sync::Arc<origin::Borrower>);
+
+#[cfg(feature = "test-bridge-hooks")]
+impl CloneTestPoolAccounting {
+    pub fn snapshot(&self) -> (bool, usize) {
+        (
+            worker_gate::pending_for(self.0.id),
+            self.0
+                .reconnecting
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+}
+
+#[cfg(feature = "test-bridge-hooks")]
+#[doc(hidden)]
+pub async fn clone_test_pool_accounting(
+    conn: &DatabaseConnection,
+) -> io::Result<Option<CloneTestPoolAccounting>> {
+    Ok(bound_borrower(conn).await?.map(CloneTestPoolAccounting))
+}
+
+pub async fn list_clone_tag_refs(
+    conn: &DatabaseConnection,
+) -> Result<Vec<crate::internal::model::reference::Model>, DbErr> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
+    use crate::internal::model::reference;
+    reference::Entity::find()
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .order_by_asc(reference::Column::Id)
+        .all(&managed_conn(conn))
+        .await
+}
+
+#[async_trait::async_trait]
+impl ConnectionTrait for ManagedDbConn<'_> {
+    fn get_database_backend(&self) -> DbBackend {
+        self.0.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        worker_gate::managed(self.0.execute_raw(stmt)).await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        worker_gate::managed(self.0.execute_unprepared(sql)).await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        worker_gate::managed(self.0.query_one_raw(stmt)).await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        worker_gate::managed(self.0.query_all_raw(stmt)).await
+    }
+
+    fn support_returning(&self) -> bool {
+        self.0.support_returning()
+    }
+
+    fn is_mock_connection(&self) -> bool {
+        self.0.is_mock_connection()
+    }
+}
+
+// SQLx can time out while sqlite3_open_v2 is still on its worker stack.
+// Register before spawn. On cancellation the worker drops its TLS sender
+// only after SQLite has returned and the undeliverable connection is gone.
+pub(crate) mod worker_gate {
+    use std::{
+        collections::BTreeMap,
+        ffi::{c_char, c_void},
+        io,
+        sync::{Arc, Mutex, Weak},
+    };
+
+    use tokio::sync::oneshot;
+
+    use super::origin::{self, Borrower};
+    struct Signal {
+        primary_opened: bool,
+        claimed: Option<Arc<Borrower>>,
+        _exit: oneshot::Sender<()>,
+        borrower: Weak<Borrower>,
+        attempt: Option<Arc<Attempt>>,
+    }
+    impl Drop for Signal {
+        fn drop(&mut self) {
+            if let Some(a) = &self.attempt {
+                a.finish();
+            }
+        }
+    }
+    static PENDING: Mutex<BTreeMap<String, Signal>> = Mutex::new(BTreeMap::new());
+    thread_local! { static EXIT:std::cell::RefCell<Option<Signal>>=const{std::cell::RefCell::new(None)}; }
+
+    fn pending_map() -> std::sync::MutexGuard<'static, BTreeMap<String, Signal>> {
+        let mut map = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| s.borrower.strong_count() != 0);
+        map
+    }
+    struct VfsInFlightGuard(Arc<Borrower>);
+    impl Drop for VfsInFlightGuard {
+        fn drop(&mut self) {
+            self.0
+                .vfs_in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    fn guarded(target: Option<(&std::path::Path, bool)>, call: impl FnOnce() -> i32) -> i32 {
+        let thread = std::thread::current();
+        let Some(name) = thread.name().filter(|n| n.starts_with("lo-")) else {
+            return 14;
+        };
+        let _gate = origin::serial();
+        let allowed = EXIT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                let mut signal = pending_map().remove(name)?;
+                signal.claimed = Some(signal.borrower.upgrade()?);
+                *slot = Some(signal);
+            }
+            let signal = slot.as_ref()?;
+            Some((signal.claimed.clone()?, signal.primary_opened))
+        });
+        drop(_gate);
+        let Some((b, opened)) = allowed else {
+            return 14;
+        };
+        let snapshot = match target {
+            Some((path, true)) if opened => {
+                let Ok(dest) = origin::SnapshotDestination::observe(path) else {
+                    return 14;
+                };
+                Some(dest)
+            }
+            Some((_, true)) => return 14,
+            Some((path, false)) if !b.matches_target(path) => return 14,
+            _ => None,
+        };
+        if b.verify_identity().is_err() {
+            return 14;
+        }
+        let _gate = origin::serial();
+        if !b.worker_allowed() || snapshot.is_some_and(|dest| !b.consume_config_snapshot(dest)) {
+            return 14;
+        }
+        b.vfs_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _reservation = VfsInFlightGuard(b);
+        drop(_gate);
+        let rc = call();
+        #[cfg(test)]
+        if rc == 0
+            && let Some((path, true)) = target
+        {
+            origin::probe_snapshot(path);
+        }
+
+        if rc == 0 && target.is_some() && !opened {
+            EXIT.with_borrow_mut(|slot| {
+                if let Some(signal) = slot {
+                    signal.primary_opened = true
+                }
+            });
+        }
+        rc
+    }
+    type Vfs = *mut Sqlite3Vfs;
+    type Name = *const c_char;
+    type Ptr = *mut c_void;
+    type Proc = Option<unsafe extern "C" fn()>;
+
+    // Test-only sqlite3_file/sqlite3_io_methods ABI. A per-file copied method
+    // table delegates every operation except xRead/xClose, which provide an
+    // independently observable integrity-query and physical-close checkpoint.
+    #[cfg(test)]
+    type File = *mut Sqlite3File;
+    #[cfg(test)]
+    #[repr(C)]
+    struct Sqlite3File {
+        methods: *const Sqlite3IoMethods,
+    }
+    #[cfg(test)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Sqlite3IoMethods {
+        version: i32,
+        close: Option<unsafe extern "C" fn(File) -> i32>,
+        read: Option<unsafe extern "C" fn(File, Ptr, i32, i64) -> i32>,
+        write: Option<unsafe extern "C" fn(File, *const c_void, i32, i64) -> i32>,
+        truncate: Option<unsafe extern "C" fn(File, i64) -> i32>,
+        sync: Option<unsafe extern "C" fn(File, i32) -> i32>,
+        file_size: Option<unsafe extern "C" fn(File, *mut i64) -> i32>,
+        lock: Option<unsafe extern "C" fn(File, i32) -> i32>,
+        unlock: Option<unsafe extern "C" fn(File, i32) -> i32>,
+        check_reserved_lock: Option<unsafe extern "C" fn(File, *mut i32) -> i32>,
+        file_control: Option<unsafe extern "C" fn(File, i32, Ptr) -> i32>,
+        sector_size: Option<unsafe extern "C" fn(File) -> i32>,
+        device_characteristics: Option<unsafe extern "C" fn(File) -> i32>,
+        shm_map: Option<unsafe extern "C" fn(File, i32, i32, i32, *mut Ptr) -> i32>,
+        shm_lock: Option<unsafe extern "C" fn(File, i32, i32, i32) -> i32>,
+        shm_barrier: Option<unsafe extern "C" fn(File)>,
+        shm_unmap: Option<unsafe extern "C" fn(File, i32) -> i32>,
+        fetch: Option<unsafe extern "C" fn(File, i64, i32, *mut Ptr) -> i32>,
+        unfetch: Option<unsafe extern "C" fn(File, i64, Ptr) -> i32>,
+    }
+    // sqlite3.h: SQLITE_IOERR | (1 << 8). Keep the extended result code local
+    // to the test wrapper; the owned dependency boundary does not add a direct
+    // libsqlite3-sys crate.
+    #[cfg(test)]
+    mod libsqlite3_sys {
+        pub const SQLITE_IOERR_READ: i32 = 10 | (1 << 8);
+    }
+
+    #[cfg(test)]
+    struct ValidationFile {
+        path: std::path::PathBuf,
+        original: usize,
+        wrapped: usize,
+    }
+    #[cfg(test)]
+    static VALIDATION_FILES: Mutex<BTreeMap<usize, ValidationFile>> = Mutex::new(BTreeMap::new());
+
+    // sqlite3.h, sqlite3_vfs versions 1..3. Keep optional methods null and
+    // substitute the original receiver even for callbacks using pAppData.
+    macro_rules! delegate {
+        ($($version:literal $method:ident ($($arg:ident:$ty:ty),*) -> $ret:ty $body:block)*)=>{
+            #[repr(C)]
+            struct Sqlite3Vfs {
+                version:i32, file_size:i32, max_path:i32, next:Vfs, name:Name, app:Ptr,
+                $($method:Option<unsafe extern "C" fn(Vfs,$($ty),*)->$ret>,)*
+            }
+            $(unsafe extern "C" fn $method(vfs:Vfs,$($arg:$ty),*)->$ret {
+                // SAFETY: SQLite supplies the registered wrapper. Only non-null
+                // parent methods get a trampoline, with unchanged ABI and arguments.
+                let call=||unsafe {
+                    let parent=(*vfs).app.cast::<Sqlite3Vfs>();
+                    match (*parent).$method {Some(f)=>f(parent,$($arg),*),None=>Default::default()}
+                };
+                ($body)(call)
+            })*
+            unsafe fn register(parent:Vfs)->i32{
+                if parent.is_null(){return 14}
+                // SAFETY: the default VFS lives for the process lifetime. Read
+                // only fields supported by its version. SQLite retains this wrapper.
+                unsafe {
+                    let version=(*parent).version.min(3);
+                    let wrapper=Box::new(Sqlite3Vfs{
+                        version,file_size:(*parent).file_size,max_path:(*parent).max_path,
+                        next:std::ptr::null_mut(),name:c"libra-guarded".as_ptr(),app:parent.cast(),
+                        $($method:if version >= $version && (*parent).$method.is_some(){Some($method)}else{None},)*
+                    });
+                    sqlite3_vfs_register(Box::into_raw(wrapper),0)
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    fn validation_file(file: File) -> Option<ValidationFile> {
+        VALIDATION_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(file as usize))
+            .map(|state| ValidationFile {
+                path: state.path.clone(),
+                original: state.original,
+                wrapped: state.wrapped,
+            })
+    }
+
+    #[cfg(test)]
+    unsafe extern "C" fn validation_read(file: File, buffer: Ptr, amount: i32, offset: i64) -> i32 {
+        let Some(state) = validation_file(file) else {
+            return 14;
+        };
+        if let Err(error) = origin::validation_vfs_read(&state.path) {
+            origin::record_validation_callback_error(&state.path, &error);
+            return libsqlite3_sys::SQLITE_IOERR_READ;
+        }
+        // SAFETY: the original VFS method table has process lifetime and the
+        // arguments are forwarded unchanged from SQLite's xRead invocation.
+        let original = unsafe { &*(state.original as *const Sqlite3IoMethods) };
+        match original.read {
+            Some(read) => unsafe { read(file, buffer, amount, offset) },
+            None => 14,
+        }
+    }
+
+    #[cfg(test)]
+    unsafe extern "C" fn validation_close(file: File) -> i32 {
+        let Some(state) = validation_file(file) else {
+            return 14;
+        };
+        // SAFETY: delegate to the original xClose exactly once. The wrapped
+        // table is retained until that physical close has returned.
+        let original = unsafe { &*(state.original as *const Sqlite3IoMethods) };
+        let result = match original.close {
+            Some(close) => unsafe { close(file) },
+            None => 14,
+        };
+        VALIDATION_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(file as usize));
+        // SAFETY: `wrapped` was allocated once for this file and is no longer
+        // reachable after SQLite's close returned.
+        drop(unsafe { Box::from_raw(state.wrapped as *mut Sqlite3IoMethods) });
+        if result == 0 {
+            origin::validation_vfs_close_completed(&state.path);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    unsafe fn wrap_validation_file(path: &std::path::Path, file: Ptr) {
+        if file.is_null() || !origin::validation_vfs_should_wrap(path) {
+            return;
+        }
+        let file = file.cast::<Sqlite3File>();
+        // SAFETY: successful xOpen initialized pMethods for this sqlite3_file.
+        let original = unsafe { (*file).methods };
+        if original.is_null() {
+            return;
+        }
+        let mut files = VALIDATION_FILES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if files.contains_key(&(file as usize)) {
+            return;
+        }
+        // SAFETY: the parent's method table is valid for process lifetime.
+        let mut wrapped = Box::new(unsafe { *original });
+        wrapped.read = Some(validation_read);
+        wrapped.close = Some(validation_close);
+        let wrapped = Box::into_raw(wrapped);
+        files.insert(
+            file as usize,
+            ValidationFile {
+                path: path.to_path_buf(),
+                original: original as usize,
+                wrapped: wrapped as usize,
+            },
+        );
+        // SAFETY: the boxed table stays alive until validation_close.
+        unsafe {
+            (*file).methods = wrapped;
+        }
+    }
+
+    #[cfg(test)]
+    mod validation_tests {
+        use super::*;
+
+        #[test]
+        fn sqr105_validation_read_returns_sqlite_ioerr_read_on_disconnect() {
+            assert_eq!(libsqlite3_sys::SQLITE_IOERR_READ, 266);
+            let _pause_exclusive =
+                crate::internal::config::global_migration::migration_pause_lock();
+            let _exclusive = origin::test_guard_lock();
+            let root = tempfile::tempdir().expect("validation read fixture");
+            let dir = root.path().join("libra");
+            std::fs::create_dir_all(&dir).expect("create validation read directory");
+            let path = dir.join("config.db.migrate.test.tmp");
+            let _lifecycle = origin::MigrationLifecycleReset::new(&dir);
+            let _disconnected =
+                crate::internal::config::global_migration::disconnect_validation_read_for_test(
+                    &dir,
+                );
+            origin::arm_migration_lifecycle(&dir);
+            origin::arm_validation_query(&path);
+
+            unsafe extern "C" fn delegated_read(
+                _file: File,
+                _buffer: Ptr,
+                _amount: i32,
+                _offset: i64,
+            ) -> i32 {
+                14
+            }
+            // SAFETY: this C method table consists solely of integers and
+            // nullable function pointers, for which an all-zero representation
+            // is valid. A valid delegate below prevents a null dereference if
+            // the disconnected-channel branch regresses and falls through.
+            let mut original: Sqlite3IoMethods = unsafe { std::mem::zeroed() };
+            original.read = Some(delegated_read);
+            let mut sqlite_file = Sqlite3File {
+                methods: std::ptr::null(),
+            };
+            let file = &mut sqlite_file as File;
+            VALIDATION_FILES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(
+                    file as usize,
+                    ValidationFile {
+                        path: path.clone(),
+                        original: &original as *const Sqlite3IoMethods as usize,
+                        wrapped: 0,
+                    },
+                );
+            // SAFETY: `file` is registered above and `original` outlives the
+            // call. The null buffer is never dereferenced by either branch.
+            let result = unsafe { validation_read(file, std::ptr::null_mut(), 0, 0) };
+            VALIDATION_FILES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(file as usize));
+            let callback = origin::validation_callback_error(&path);
+            assert_eq!(result, 266);
+            assert!(
+                callback
+                    .as_deref()
+                    .is_some_and(|error| error.contains("release channel closed")),
+                "disconnected validation callback diagnostic missing: {callback:?}"
+            );
+        }
+    }
+
+    fn forward<T>(call: impl FnOnce() -> T) -> T {
+        call()
+    }
+    fn open_main<F: FnOnce() -> i32>(name: Name, file: Ptr, flags: i32) -> impl FnOnce(F) -> i32 {
+        move |call| {
+            if flags & 0x100 == 0 {
+                return call();
+            }
+            // SAFETY: xOpen supplies writable sqlite3_file storage. Even a
+            // rejected open must initialize its first field, pMethods.
+            if !file.is_null() {
+                unsafe {
+                    file.cast::<*const c_void>()
+                        .write_unaligned(std::ptr::null())
+                }
+            }
+            if name.is_null() {
+                return 14;
+            }
+            // SAFETY: SQLite's main filename is NUL-terminated for this call.
+            let Ok(path) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else {
+                return 14;
+            };
+            let path = std::path::Path::new(path);
+            let result = guarded(Some((path, flags & 0x04 != 0)), call);
+            #[cfg(test)]
+            if result == 0 && flags & 0x04 == 0 {
+                // SAFETY: successful guarded xOpen initialized this file. Only
+                // read-only validation opens are wrapped, never VACUUM's
+                // creating secondary connection to the same staging pathname.
+                unsafe {
+                    wrap_validation_file(path, file);
+                }
+            }
+            result
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn denied_open(file: Ptr) -> i32 {
+        // SAFETY: unregistered test thread cannot dispatch to a parent.
+        unsafe {
+            open(
+                std::ptr::null_mut(),
+                c"test".as_ptr(),
+                file,
+                0x100,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_parent(call: impl FnOnce() -> i32) -> i32 {
+        guarded(None, call)
+    }
+    delegate! {
+        1 open(name:Name,file:Ptr,flags:i32,out:*mut i32)->i32 {open_main(name,file,flags)}
+        1 delete(name:Name,sync:i32)->i32 {forward}
+        1 access(name:Name,flags:i32,out:*mut i32)->i32 {forward}
+        1 full_path(name:Name,n:i32,out:*mut c_char)->i32 {|call|guarded(None,call)}
+        1 dl_open(name:Name)->Ptr {forward}
+        1 dl_error(n:i32,out:*mut c_char)->() {forward}
+        1 dl_sym(handle:Ptr,name:Name)->Proc {forward}
+        1 dl_close(handle:Ptr)->() {forward}
+        1 randomness(n:i32,out:*mut c_char)->i32 {forward}
+        1 sleep(us:i32)->i32 {forward}
+        1 current_time(out:*mut f64)->i32 {forward}
+        1 last_error(n:i32,out:*mut c_char)->i32 {forward}
+        2 current_time64(out:*mut i64)->i32 {forward}
+        3 set_system_call(name:Name,proc:Proc)->i32 {forward}
+        3 get_system_call(name:Name)->Proc {forward}
+        3 next_system_call(name:Name)->Name {forward}
+    }
+    unsafe extern "C" {
+        fn sqlite3_vfs_find(name: Name) -> Vfs;
+        fn sqlite3_vfs_register(vfs: Vfs, default: i32) -> i32;
+    }
+    pub(crate) fn install() -> io::Result<()> {
+        static STATUS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        // SAFETY: NULL selects SQLite's default VFS. Register once, never as default.
+        if *STATUS.get_or_init(|| unsafe { register(sqlite3_vfs_find(std::ptr::null())) }) != 0 {
+            return Err(io::Error::other("cannot register guarded SQLite VFS"));
+        }
+        Ok(())
+    }
+    #[cfg(any(test, feature = "test-bridge-hooks"))]
+    pub(crate) fn pending_for(id: u64) -> bool {
+        pending_map()
+            .values()
+            .any(|s| s.borrower.upgrade().is_some_and(|b| b.id == id))
+    }
+    #[cfg(test)]
+    pub(crate) fn pending(name: &str) -> bool {
+        pending_map().contains_key(name)
+    }
+    #[derive(Default)]
+    pub(crate) struct Gate(Mutex<Option<(String, oneshot::Receiver<()>)>>);
+    #[derive(Default)]
+    pub(crate) struct Reconnect(Mutex<Weak<Attempt>>);
+    struct Attempt {
+        borrower: Weak<Borrower>,
+        finished: std::sync::atomic::AtomicBool,
+    }
+    impl Attempt {
+        fn finish(&self) {
+            use std::sync::atomic::Ordering;
+            if !self.finished.swap(true, Ordering::AcqRel)
+                && let Some(b) = self.borrower.upgrade()
+            {
+                b.reconnecting.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+    tokio::task_local! {static ACQUISITION:std::cell::RefCell<Vec<String>>;}
+    pub trait AcquisitionError {
+        fn driver_failed(&self) -> bool;
+    }
+    impl AcquisitionError for sea_orm::sqlx::Error {
+        fn driver_failed(&self) -> bool {
+            matches!(self, Self::Io(_) | Self::Database(_) | Self::WorkerCrashed)
+        }
+    }
+    impl AcquisitionError for sea_orm::DbErr {
+        fn driver_failed(&self) -> bool {
+            use sea_orm::RuntimeErr::SqlxError;
+            matches!(self, Self::Conn(SqlxError(e))|Self::Query(SqlxError(e))|Self::Exec(SqlxError(e)) if e.driver_failed())
+        }
+    }
+    impl<E: AcquisitionError + std::fmt::Debug + std::fmt::Display> AcquisitionError
+        for sea_orm::TransactionError<E>
+    {
+        fn driver_failed(&self) -> bool {
+            match self {
+                Self::Connection(e) => e.driver_failed(),
+                Self::Transaction(e) => e.driver_failed(),
+            }
+        }
+    }
+    pub fn managed<T, E: AcquisitionError>(
+        future: impl std::future::Future<Output = Result<T, E>>,
+    ) -> impl std::future::Future<Output = Result<T, E>> {
+        Box::pin(ACQUISITION.scope(Default::default(), async move {
+            let result = future.await;
+            // Only a completed driver error retires unclaimed registrations.
+            if result.as_ref().is_err_and(AcquisitionError::driver_failed) {
+                for name in ACQUISITION.with(|s| s.take()) {
+                    pending_map().remove(&name);
+                }
+            }
+            result
+        }))
+    }
+    impl Reconnect {
+        pub(crate) fn start(
+            &self,
+            id: u64,
+            borrower: std::sync::Arc<super::origin::Borrower>,
+        ) -> String {
+            #[cfg(test)]
+            origin::probe_registration(&borrower.path);
+            self.register(&Gate::default(), id, borrower)
+        }
+        // The single-slot pool serializes establishment. Both first opens and
+        // reconnects retain their attempt through hook installation or TLS exit.
+        pub(super) fn register(&self, gate: &Gate, id: u64, borrower: Arc<Borrower>) -> String {
+            let _lock = origin::serial();
+            borrower
+                .reconnecting
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let attempt = std::sync::Arc::new(Attempt {
+                borrower: Arc::downgrade(&borrower),
+                finished: Default::default(),
+            });
+
+            let name = gate.register(id, attempt.borrower.clone(), Some(attempt.clone()));
+            let _ = ACQUISITION.try_with(|s| s.borrow_mut().push(name.clone()));
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&attempt);
+            name
+        }
+        pub(super) fn finish(&self) {
+            if let Some(a) = self.0.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+                a.finish()
+            }
+        }
+    }
+    impl Gate {
+        #[cfg(test)]
+        pub(crate) fn start(&self, id: u64, b: &Arc<Borrower>) -> String {
+            Reconnect::default().register(self, id, b.clone())
+        }
+        fn register(
+            &self,
+            id: u64,
+            borrower: Weak<Borrower>,
+            attempt: Option<Arc<Attempt>>,
+        ) -> String {
+            let name = format!("lo-{:x}", id & 0xffff_ffff_ffff);
+            let (tx, rx) = oneshot::channel();
+            let prior = self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace((name.clone(), rx));
+            let mut map = pending_map();
+            if let Some((old, _)) = prior {
+                map.remove(&old);
+            }
+            map.insert(
+                name.clone(),
+                Signal {
+                    primary_opened: false,
+                    claimed: None,
+                    _exit: tx,
+                    borrower,
+                    attempt,
+                },
+            );
+            name
+        }
+        pub(crate) async fn wait(&self, timeout: bool) {
+            let slot = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((name, rx)) = slot {
+                if timeout {
+                    let _ = rx.await;
+                } else {
+                    pending_map().remove(&name);
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) static SENT_WAIT: std::sync::Mutex<Option<std::sync::Arc<CacheWait>>> =
+    std::sync::Mutex::new(None);
+
+tokio::task_local! {static CALLER_DEADLINE:Option<std::time::Instant>;}
+async fn async_check(b: &std::sync::Arc<origin::Borrower>, delivery: bool) -> io::Result<()> {
+    let deadline = CALLER_DEADLINE.try_with(|d| *d).unwrap_or_default();
+    if b.auth.is_some() {
+        let borrower = b.clone();
+        tokio::task::spawn_blocking(move || borrower.authorize(deadline))
+            .await
+            .map_err(io::Error::other)??;
+    }
+    b.finish_check(delivery, deadline)
+}
+pub struct PoolTicket(
+    std::sync::Arc<origin::Borrower>,
+    ConnectOptions,
+    Option<Duration>,
+    std::sync::Arc<worker_gate::Gate>,
+    Option<std::time::Instant>,
+);
+impl PoolTicket {
+    pub async fn connect(self) -> Result<DatabaseConnection, DbErr> {
+        if self.0.lane == origin::OpenLane::Controlled || self.0.auth.is_some() {
+            return Err(DbErr::Custom(
+                "controlled access requires checked checkout".into(),
+            ));
+        }
+        self.connect_inner().await
+    }
+    pub async fn connect_controlled(self) -> Result<ControlledPool, DbErr> {
+        let borrower = self.0.clone();
+        let caller_timeout = self.2.unwrap_or(DEFAULT_CONTROLLED_TIMEOUT);
+        borrower
+            .checked_api
+            .store(true, std::sync::atomic::Ordering::Release);
+        let conn = self.connect_inner().await?;
+        Ok(ControlledPool {
+            conn,
+            borrower,
+            caller_timeout,
+        })
+    }
+    async fn connect_inner(self) -> Result<DatabaseConnection, DbErr> {
+        let deadline = if self.4.is_none()
+            && self
+                .0
+                .checked_api
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Some(
+                capture_deadline(DEFAULT_CONTROLLED_TIMEOUT)
+                    .map_err(|e| DbErr::Custom(e.to_string()))?,
+            )
+        } else {
+            self.4
+        };
+        let worker = self.3.clone();
+        // Dropping the join handle detaches establishment. The task retains the
+        // reservation until the driver returns, including orphan cleanup.
+
+        let (send, recv) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let b = self.0.clone();
+            let opening = if b.auth.is_some() {
+                tokio::task::spawn_blocking(move || b.opening_with_deadline(deadline))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|v| v)
+            } else {
+                b.opening_with_deadline(deadline)
+            };
+            let _opening = match opening {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = send.send(Err(DbErr::Custom(e.to_string())));
+                    return;
+                }
+            };
+            #[cfg(test)]
+            physical_wait(&self.0.path, false).await;
+            #[cfg(test)]
+            let path = self.0.path.clone();
+            let result = CALLER_DEADLINE.scope(deadline, self.establish()).await;
+            let timeout = result.as_ref().is_err_and(|e| {
+                matches!(
+                    e,
+                    DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout)
+                )
+            });
+            worker.wait(timeout).await;
+            if let Err(Ok(conn)) = send.send(result) {
+                let _ = conn.close().await;
+            }
+            #[cfg(test)]
+            {
+                let wait = SENT_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(b) = wait
+                    && b.path == path
+                {
+                    b.entered.notify_one();
+                    b.resume.notified().await;
+                }
+            }
+        });
+        match deadline {
+            Some(t) => tokio::time::timeout_at(t.into(), recv)
+                .await
+                .map_err(|_| DbErr::Custom("SQLite open timed out".into()))?,
+            None => recv.await,
+        }
+        .map_err(|_| DbErr::Custom("SQLite establishment interrupted".into()))?
+    }
+    async fn establish(self) -> Result<DatabaseConnection, DbErr> {
+        // SeaORM may issue a version query even on a lazy pool. Cancel its
+        // pending acquisition before SQLx can retry a rejected first handle.
+        let mut conn = tokio::select! {
+        biased;
+        _=self.0.rejected.notified()=>return Err(DbErr::Custom("SQLite handle failed physical admission".into())),
+        conn=worker_gate::managed(Database::connect(self.1))=>conn?,
+        };
+        let pool = std::sync::Arc::new(conn.get_sqlite_connection_pool().clone());
+        let owner = PoolOwner(pool.clone());
+        crate::storage::capture_witness::with_observation_deadline(
+            CALLER_DEADLINE.try_with(|d| *d).unwrap_or_default(),
+            || self.0.attach(&pool),
+        )
+        .map_err(|e| DbErr::Custom(e.to_string()))?;
+        let first = worker_gate::managed(pool.acquire())
+            .await
+            .map_err(|e| match e {
+                sea_orm::sqlx::Error::PoolTimedOut => {
+                    DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::Timeout)
+                }
+                other => DbErr::Custom(other.to_string()),
+            })?;
+        if self.0.generation() != 0 || self.0.lane == origin::OpenLane::Controlled {
+            origin::disable_reconnect(&pool);
+        }
+        async_check(&self.0, false)
+            .await
+            .map_err(|e| DbErr::Custom(e.to_string()))?;
+        drop(first);
+        self.0.watch().map_err(|e| DbErr::Custom(e.to_string()))?;
+        self.0
+            .delivery_armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        conn.set_metric_callback(move |_| {
+            let _ = &owner;
+        });
+        Ok(conn)
+    }
+}
+/// No caller-supplied URL, creation flag or opaque SQLx mapper crosses admission.
+pub struct PoolSettings {
+    filename: std::path::PathBuf,
+    read_only: bool,
+    busy: Duration,
+    timeout: Option<Duration>,
+    capture: bool,
+}
+impl PoolSettings {
+    pub fn existing(filename: std::path::PathBuf, read_only: bool, busy: Duration) -> Self {
+        Self {
+            filename,
+            read_only,
+            busy,
+            timeout: None,
+            capture: false,
+        }
+    }
+    pub fn capture(mut self) -> Self {
+        self.capture = true;
+        self
+    }
+    pub fn timeout(mut self, value: Duration) -> Self {
+        self.timeout = Some(value);
+        self
+    }
+}
+tokio::task_local! {pub(crate) static OUTER_DEADLINE:std::time::Instant;}
+pub fn capture_deadline(busy: Duration) -> io::Result<std::time::Instant> {
+    let end = controlled_deadline(DEFAULT_CONTROLLED_TIMEOUT.max(busy))?;
+    Ok(OUTER_DEADLINE.try_with(|t| end.min(*t)).unwrap_or(end))
+}
+pub async fn within_controlled_budget<T>(
+    busy: Duration,
+    future: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let end = capture_deadline(busy)?;
+    tokio::time::timeout_at(end.into(), OUTER_DEADLINE.scope(end, future))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+pub const DEFAULT_CONTROLLED_TIMEOUT: Duration = Duration::from_secs(30);
+pub fn controlled_deadline(timeout: Duration) -> io::Result<std::time::Instant> {
+    std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("SQLite timeout exceeds monotonic clock range"))
+}
+pub async fn prepare_controlled<T: Send + 'static>(
+    deadline: std::time::Instant,
+    prepare: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(prepare))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(io::Error::other)?
+}
+pub fn configure_sqlite_pool(
+    settings: PoolSettings,
+    path: &Path,
+    role: DatabaseRole,
+    read_only: bool,
+    lane: origin::OpenLane,
+    auth: Option<crate::storage::capture_witness::WitnessAuthorization>,
+) -> io::Result<PoolTicket> {
+    let timeout = settings
+        .timeout
+        .or_else(|| (lane == origin::OpenLane::Controlled).then_some(DEFAULT_CONTROLLED_TIMEOUT));
+    configure_sqlite_pool_with_deadline(
+        settings,
+        path,
+        role,
+        read_only,
+        lane,
+        auth,
+        timeout.map(controlled_deadline).transpose()?,
+    )
+}
+const MAX_SQLITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(31 * 24 * 3600);
+pub(crate) fn validate_sqlite_acquire_timeout(timeout: Duration) -> io::Result<()> {
+    if timeout > MAX_SQLITE_ACQUIRE_TIMEOUT || controlled_deadline(timeout).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SQLite acquisition timeout exceeds monotonic clock range",
+        ));
+    }
+    Ok(())
+}
+pub fn configure_sqlite_pool_with_deadline(
+    mut settings: PoolSettings,
+    path: &Path,
+    role: DatabaseRole,
+    read_only: bool,
+    lane: origin::OpenLane,
+    auth: Option<WitnessAuthorization>,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<PoolTicket> {
+    validate_sqlite_busy_timeout(settings.busy)?;
+    if let Some(t) = settings.timeout {
+        validate_sqlite_acquire_timeout(t)?;
+    }
+    if lane == origin::OpenLane::Controlled {
+        settings.timeout.get_or_insert(DEFAULT_CONTROLLED_TIMEOUT);
+    }
+    let deadline = match deadline {
+        Some(t) => Some(t),
+        None => settings.timeout.map(controlled_deadline).transpose()?,
+    };
+    if settings.filename != std::path::absolute(path)? || settings.read_only != read_only {
+        return Err(io::Error::other(
+            "SQLite filename or mode conflicts with admission",
+        ));
+    }
+    let borrower =
+        origin::Borrower::new_with_deadline(path, role, read_only, lane, auth, deadline)?;
+    let mut options = ConnectOptions::new("sqlite://managed");
+    options.sqlx_logging(false);
+    if let Some(t) = settings.timeout {
+        options.connect_timeout(t);
+    }
+    worker_gate::install()?;
+    let gate = std::sync::Arc::new(worker_gate::Gate::default());
+    let reconnect = std::sync::Arc::new(worker_gate::Reconnect::default());
+    let reconnect_monitor = reconnect.clone();
+    let monitor = gate.clone();
+    let tracking = std::sync::Arc::downgrade(&borrower);
+    let file = borrower.path.clone();
+    options.map_sqlx_sqlite_opts(move |o| {
+        let gate = monitor.clone();
+        let reconnect = reconnect_monitor.clone();
+        let tracking = tracking.clone();
+        let o = o
+            .vfs("libra-guarded")
+            .thread_name(move |id| {
+                let Some(tracking) = tracking.upgrade() else {
+                    return "retired".into();
+                };
+                if tracking
+                    .delivery_armed
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    reconnect.start(id, tracking.clone())
+                } else {
+                    reconnect.register(&gate, id, tracking)
+                }
+            })
+            .filename(&file)
+            .read_only(read_only)
+            .create_if_missing(false)
+            .busy_timeout(settings.busy)
+            .foreign_keys(true);
+        if read_only {
+            return o;
+        }
+        let o = o.synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full);
+        if settings.capture {
+            o.journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Delete)
+        } else {
+            o
+        }
+    });
+    options
+        .connect_lazy(true)
+        .min_connections(0)
+        .max_connections(1);
+    let registered = borrower.clone();
+    options.map_sqlx_sqlite_pool_opts(move |opts| {
+        let opened = borrower.clone();
+        let checkout = borrower.clone();
+        let returning = borrower.clone();
+        let connected = reconnect.clone();
+        let opts = if borrower.generation() != 0 || borrower.lane == origin::OpenLane::Controlled {
+            opts.acquire_timeout(Duration::from_secs(3600))
+        } else {
+            opts
+        };
+        let opts = opts.after_release(move |_, _| {
+            let b = returning.clone();
+            Box::pin(async move {
+                #[cfg(test)]
+                physical_wait(&b.path, true).await;
+                b.idle_checkout_active
+                    .store(false, std::sync::atomic::Ordering::Release);
+                Ok(true)
+            })
+        });
+        opts.idle_timeout(None)
+            .max_lifetime(None)
+            .after_connect(move |conn, _| {
+                let b = opened.clone();
+                let connected = connected.clone();
+                Box::pin(async move {
+                    #[cfg(test)]
+                    {
+                        let barrier = FINAL_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(wait) = barrier
+                            && wait.path == b.path
+                        {
+                            wait.entered.notify_one();
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                wait.resume.notified(),
+                            )
+                            .await;
+                        }
+                    }
+                    let result = install_commit_hook(conn, b.clone()).await;
+                    if result.is_err() {
+                        b.close_pool();
+                        b.rejected.notify_one();
+                    }
+                    if result.is_ok() {
+                        b.idle_checkout_active
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    if result.is_ok() {
+                        connected.finish();
+                    }
+                    result
+                })
+            })
+            .before_acquire(move |_, _| {
+                let b = checkout.clone();
+                Box::pin(async move {
+                    if let Err(e) = async_check(
+                        &b,
+                        b.delivery_armed.load(std::sync::atomic::Ordering::Acquire)
+                            && !b.checked_api.load(std::sync::atomic::Ordering::Acquire),
+                    )
+                    .await
+                    {
+                        b.close_pool();
+                        return Err(e.into());
+                    }
+                    b.idle_checkout_active
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    Ok(true)
+                })
+            })
+    });
+    Ok(PoolTicket(
+        registered,
+        options,
+        settings.timeout,
+        gate,
+        deadline,
+    ))
 }
 
 /// Result of applying repository database schema upgrades.
@@ -307,6 +1505,39 @@ pub(crate) async fn open_connection_without_schema_management_within(
     busy_timeout: Duration,
     open_timeout: Duration,
 ) -> Result<DatabaseConnection, IOError> {
+    open_connection_without_schema_management_with_lane(
+        db_path,
+        busy_timeout,
+        open_timeout,
+        crate::storage::capture_origin::OpenLane::Ordinary,
+    )
+    .await
+}
+
+pub(crate) async fn open_connection_without_schema_management_with_lane(
+    db_path: &str,
+    busy_timeout: Duration,
+    open_timeout: Duration,
+    lane: crate::storage::capture_origin::OpenLane,
+) -> Result<DatabaseConnection, IOError> {
+    open_with_authorization(
+        db_path,
+        busy_timeout,
+        open_timeout,
+        lane,
+        None,
+        DatabaseRole::Repository,
+    )
+    .await
+}
+async fn open_with_authorization(
+    db_path: &str,
+    busy_timeout: Duration,
+    open_timeout: Duration,
+    lane: origin::OpenLane,
+    auth: Option<WitnessAuthorization>,
+    role: DatabaseRole,
+) -> io::Result<DatabaseConnection> {
     crate::utils::util::check_protected_repository_path(Path::new(db_path))?;
     if !Path::new(db_path).exists() {
         return Err(IOError::new(
@@ -315,10 +1546,15 @@ pub(crate) async fn open_connection_without_schema_management_within(
         ));
     }
 
-    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
-    option.sqlx_logging(false); // TODO use better option
-    option.connect_timeout(open_timeout);
-    option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
+    let read_only = match &auth {
+        Some(a) => a.permits(role, true),
+        None => {
+            lane == origin::OpenLane::Ordinary
+                && std::fs::metadata(db_path)?.permissions().readonly()
+        }
+    };
+    let filename = std::path::absolute(db_path)?;
+    let option = PoolSettings::existing(filename, read_only, busy_timeout).timeout(open_timeout);
     // Recovery-critical durability (lore.md 2.6 / _general.md §12): the
     // sequencer, refs, reflog, and config all live here, so every commit MUST
     // reach disk — pin `synchronous = FULL` explicitly rather than relying on
@@ -342,12 +1578,10 @@ pub(crate) async fn open_connection_without_schema_management_within(
     // now takes that lock via `spawn_blocking`. Raising the pool size would
     // change SQLite read-then-write contention semantics product-wide and is
     // deliberately NOT done as a side effect of that fix.
-    option.map_sqlx_sqlite_opts(move |sqlx_opts| {
-        sqlx_opts
-            .busy_timeout(busy_timeout)
-            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
-    });
-    Database::connect(option)
+    let ticket = configure_sqlite_pool(option, Path::new(db_path), role, read_only, lane, auth)?;
+
+    ticket
+        .connect()
         .await
         .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
 }
@@ -379,9 +1613,124 @@ use tokio::sync::Mutex;
 /// Despite the historical `TEST_` prefix, this cache is used in production
 /// too. Sharing one connection per file matches SQLite's lock model and lets
 /// callers run multiple concurrent reads without re-opening the file.
-static TEST_DB_CONNECTIONS: Lazy<Mutex<HashMap<PathBuf, DbConn>>> =
+#[derive(Clone)]
+struct CacheEntry {
+    instance: std::sync::Arc<()>,
+    canonical_path: PathBuf,
+    file: Option<origin::OpenedIdentity>,
+    conn: DbConn,
+    identity: Option<origin::PoolIdentity>,
+}
+static TEST_DB_CONNECTIONS: Lazy<Mutex<HashMap<PathBuf, CacheEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(test)]
+pub(crate) struct CacheWait {
+    pub path: PathBuf,
+    pub hit: bool,
+    pub entered: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+#[cfg(test)]
+pub(crate) static CACHE_WAIT: std::sync::Mutex<Option<std::sync::Arc<CacheWait>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+async fn cache_wait(path: &Path, hit: bool) {
+    let control = CACHE_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(c) = control
+        && c.path == path
+        && c.hit == hit
+    {
+        c.entered.notify_one();
+        c.resume.notified().await;
+    }
+}
+#[cfg(test)]
+pub(crate) static FINAL_WAIT: std::sync::Mutex<Option<std::sync::Arc<CacheWait>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) static PHYSICAL_WAIT: std::sync::Mutex<Option<std::sync::Arc<CacheWait>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+async fn physical_wait(path: &Path, returning: bool) {
+    let barrier = PHYSICAL_WAIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(b) = barrier
+        && b.path == path
+        && b.hit == returning
+    {
+        b.entered.notify_one();
+        b.resume.notified().await;
+    }
+}
+#[cfg(all(test, not(unix)))]
+pub(crate) static CACHE_OBSERVE_OVERRIDE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(None);
+fn verify_cache_file(
+    path: &Path,
+    canonical: &Path,
+    file: Option<origin::OpenedIdentity>,
+) -> io::Result<()> {
+    #[cfg(all(test, not(unix)))]
+    let redirect = CACHE_OBSERVE_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(from, _)| from == path)
+        .map(|(_, to)| to.clone());
+    #[cfg(all(test, not(unix)))]
+    let path = redirect.as_deref().unwrap_or(path);
+    let observed = path.canonicalize()?;
+    let identity = origin::read_opened_identity(path)?;
+    if observed != canonical || Some(identity) != file {
+        return Err(io::Error::other(
+            "cached database replaced; reopen the database",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn sqlite_contention(code: i32) -> bool {
+    matches!(code & 0xff, 5 | 6)
+}
+pub(crate) fn transient_inspection(error: &io::Error) -> bool {
+    use sea_orm::{ConnAcquireErr, RuntimeErr::SqlxError, sqlx::Error};
+    let transient = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    if transient(error) {
+        return true;
+    }
+    let mut cause = error.get_ref().map(|e| e as &dyn std::error::Error);
+    while let Some(e) = cause {
+        let driver = match e.downcast_ref::<DbErr>() {
+            Some(DbErr::ConnectionAcquire(ConnAcquireErr::Timeout)) => return true,
+            Some(
+                DbErr::Conn(SqlxError(err))
+                | DbErr::Query(SqlxError(err))
+                | DbErr::Exec(SqlxError(err)),
+            ) => Some(err.as_ref()),
+            _ => e.downcast_ref::<Error>(),
+        };
+        if let Some(err) = driver {
+            return match err {
+                Error::PoolTimedOut => true,
+                Error::Io(err) => transient(err),
+                Error::Database(err) => err
+                    .code()
+                    .and_then(|c| c.parse().ok())
+                    .is_some_and(sqlite_contention),
+                _ => false,
+            };
+        }
+        cause = e.source();
+    }
+    false
+}
 /// Lookup-or-create routine for [`TEST_DB_CONNECTIONS`].
 ///
 /// Functional scope:
@@ -393,100 +1742,229 @@ static TEST_DB_CONNECTIONS: Lazy<Mutex<HashMap<PathBuf, DbConn>>> =
 ///   publish it. The double-check pattern is used to avoid two threads racing
 ///   to install the same connection.
 async fn get_or_init_db_conn_instance(db_path: PathBuf) -> io::Result<DbConn> {
-    let mut connections = TEST_DB_CONNECTIONS.lock().await;
-
+    let epoch = origin::activation_epoch();
     if !db_path.exists() {
-        connections.remove(&db_path);
+        let prior = TEST_DB_CONNECTIONS.lock().await.get(&db_path).cloned();
+        if let Some(entry) = prior
+            && !db_path.exists()
+        {
+            let mut entries = TEST_DB_CONNECTIONS.lock().await;
+            if entries
+                .get(&db_path)
+                .is_some_and(|e| std::sync::Arc::ptr_eq(&entry.instance, &e.instance))
+            {
+                entries.remove(&db_path);
+                drop(entry.conn.get_sqlite_connection_pool().close());
+            }
+        }
         return Err(IOError::new(
             ErrorKind::NotFound,
             format!("Database file does not exist: {}", db_path.display()),
         ));
     }
-
     if !schema_upgrade_allowed() {
-        drop(connections);
         return open_database_without_migrations(&db_path).await;
     }
-
-    if let Some(conn) = connections.get(&db_path) {
-        let conn = conn.clone();
-        drop(connections);
-        // The fence must hold for CACHED connections too (W2 r5 #6): a
-        // long-lived process (the `libra code` server) whose cache predates
-        // another process's migration would otherwise keep writing under a
-        // schema its code does not know. One indexed MAX() on a tiny table
-        // per hit; an upgrade requirement or a future schema evicts the
-        // entry and re-resolves.
-        //
-        // SCOPE of the guarantee: this fences every acquisition THROUGH THIS
-        // CACHE. A different (old) binary is fenced by its own open-time
-        // check at its next connect; a connection handle an old process
-        // already holds is inherently beyond any new binary's reach — the
-        // migration protocol's claim-first transaction is what bounds the
-        // damage there (a schema rebuild fails the old writer's statements
-        // rather than accepting them).
-        match inspect_database_schema_for_connection(&conn).await {
-            Ok(SchemaCompatibility::Compatible { .. }) => return Ok(conn),
-            // PROVEN incompatibility: evict, and CLOSE the shared pool so
-            // every already-returned clone is refused too (W2 r7 #4). The
-            // close is spawned: `Pool::close` marks the pool closed at once
-            // (clones fail from that moment) but then WAITS for outstanding
-            // connections — awaiting that here while another task holds an
-            // open transaction on this pool would deadlock the process.
-            Ok(_) => {
-                let mut connections = TEST_DB_CONNECTIONS.lock().await;
-                let evicted = connections.remove(&db_path);
-                drop(connections);
-                // The pool must be MARKED closed before this function
-                // returns, or a concurrent holder of an evicted clone can
-                // still execute SQL in the window before a spawned task runs
-                // (W2 r8 #3). `Pool::close` marks the pool on its FIRST poll
-                // and only then waits for outstanding connections — so a
-                // zero-duration timeout polls it exactly once: the marking is
-                // synchronous with this call, every clone's next statement is
-                // refused from here on, and the drain (which can only end
-                // when open transactions conclude — awaiting it inline
-                // deadlocks) is abandoned to the connections' own drops.
-                if let Some(stale) = evicted {
-                    let _ =
-                        tokio::time::timeout(std::time::Duration::from_millis(0), stale.close())
-                            .await;
-                }
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(0), conn.close()).await;
-                // Fall through: re-establish, which re-checks and either
-                // upgrades or reports the future schema with its hint.
+    let token = origin::identity(&db_path, origin::OpenLane::Ordinary, None)?;
+    let cached = TEST_DB_CONNECTIONS.lock().await.get(&db_path).cloned();
+    if let Some(entry) = cached {
+        if entry.identity != token {
+            return Err(io::Error::other(
+                "cached generation does not match admission",
+            ));
+        }
+        // A short-lived lazy-fetch runtime can stop while SQLx is returning
+        // the sole connection. Retire that empty pool and refill via a new
+        // ticket instead of allowing the driver to reconnect on its own.
+        let pool = entry.conn.get_sqlite_connection_pool();
+        let inspected = if pool.size() == 0 {
+            None
+        } else {
+            Some(inspect_database_schema_for_connection(&entry.conn).await)
+        };
+        #[cfg(test)]
+        cache_wait(&db_path, true).await;
+        let usable = match inspected {
+            Some(Err(ref error)) => transient_inspection(error),
+            Some(Ok(SchemaCompatibility::Compatible { .. })) => true,
+            _ => false,
+        } && pool.size() != 0;
+        let validation = async {
+            if !usable && let Some(Err(error)) = inspected {
+                return Err(error);
             }
-            // A FAILED inspection is not evidence of incompatibility — a
-            // legitimate writer's open transaction makes this read report
-            // BUSY, and evicting (let alone closing) on that would tear the
-            // pool out from under the writer. Hand back the cached
-            // connection; the next acquisition re-checks.
-            Err(_) => {
-                // Callers can reach this from metadata diagnostics. Do not
-                // turn a malformed database path or driver error into a log
-                // disclosure merely because the cached connection is kept.
-                tracing::debug!(
-                    "schema re-check on a cached connection failed transiently; keeping it"
-                );
-                return Ok(conn);
+            if usable && let Some(t) = token {
+                verify_borrowed_generation(&entry.conn, t).await?;
+                origin::record_lend(&db_path, t, origin::OpenLane::Ordinary)?;
             }
+            Ok(())
+        }
+        .await;
+        let mut entries = TEST_DB_CONNECTIONS.lock().await;
+        let validation = validation
+            .and_then(|()| verify_cache_file(&db_path, &entry.canonical_path, entry.file))
+            .and_then(|()| origin::publication(epoch, &db_path, token));
+        if entries
+            .get(&db_path)
+            .is_none_or(|e| !std::sync::Arc::ptr_eq(&entry.instance, &e.instance))
+        {
+            return Err(io::Error::other("cached pool changed during inspection"));
+        }
+        let _publication = match validation {
+            Ok(guard) => guard,
+            Err(error) => {
+                entries.remove(&db_path);
+                drop(pool.close());
+                return Err(error);
+            }
+        };
+        if usable && !entry.conn.get_sqlite_connection_pool().is_closed() {
+            return Ok(entry.conn);
+        }
+        entries.remove(&db_path);
+        drop(entry.conn.get_sqlite_connection_pool().close());
+    }
+    let conn = Box::pin(get_db_conn_for_path(&db_path)).await?;
+    let binding = async {
+        let (canonical, file) = match bound_borrower(&conn).await? {
+            Some(b) => (b.canonical.clone(), Some(b.recorded_identity()?)),
+            None => (
+                db_path.canonicalize()?,
+                Some(origin::read_opened_identity(&db_path)?),
+            ),
+        };
+        #[cfg(test)]
+        cache_wait(&db_path, false).await;
+        if let Some(t) = token {
+            verify_borrowed_generation(&conn, t).await?;
+            origin::record_lend(&db_path, t, origin::OpenLane::Ordinary)?;
+        }
+        Ok::<_, io::Error>((canonical, file))
+    }
+    .await;
+    let mut entries = TEST_DB_CONNECTIONS.lock().await;
+    let (canonical_path, file, _publication) = match binding.and_then(|(canonical, file)| {
+        verify_cache_file(&db_path, &canonical, file)?;
+        Ok((
+            canonical,
+            file,
+            origin::publication(epoch, &db_path, token)?,
+        ))
+    }) {
+        Ok(v) => v,
+        Err(error) => {
+            drop(entries);
+            drop(conn.get_sqlite_connection_pool().close());
+            return Err(error);
+        }
+    };
+    let entry = entries.entry(db_path).or_insert(CacheEntry {
+        conn,
+        identity: token,
+        instance: Default::default(),
+        canonical_path,
+        file,
+    });
+    if entry.identity != token
+        || entry.file != file
+        || entry.conn.get_sqlite_connection_pool().is_closed()
+    {
+        return Err(io::Error::other("cache publication generation mismatch"));
+    }
+    Ok(entry.conn.clone())
+}
+pub(crate) fn try_evict_guarded(pin: &origin::AdmissionGuard) -> bool {
+    let Ok(mut entries) = TEST_DB_CONNECTIONS.try_lock() else {
+        return false;
+    };
+    entries.retain(|_, entry| {
+        if pin.matches(&entry.canonical_path, entry.file.as_ref())
+            || entry.identity.is_some_and(|id| pin.owns(id))
+        {
+            // SQLx starts closing synchronously. Dropping the cache owner leaves
+            // outstanding clones tracked until their callbacks are released.
+            drop(entry.conn.get_sqlite_connection_pool().close());
+            false
+        } else {
+            true
+        }
+    });
+    true
+}
+pub(crate) async fn bound_borrower(
+    conn: &impl ConnectionTrait,
+) -> io::Result<Option<std::sync::Arc<origin::Borrower>>> {
+    lookup_borrower(conn, false).await
+}
+async fn bound_borrower_for_commit(
+    conn: &impl ConnectionTrait,
+) -> io::Result<Option<std::sync::Arc<origin::Borrower>>> {
+    lookup_borrower(conn, true).await
+}
+async fn lookup_borrower(
+    conn: &impl ConnectionTrait,
+    commit: bool,
+) -> io::Result<Option<std::sync::Arc<origin::Borrower>>> {
+    let path = connection_main_file(conn).await?;
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let row = worker_gate::managed(conn.query_one_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT name FROM pragma_collation_list WHERE name GLOB 'libra_borrower_[0-9]*'",
+    )))
+    .await
+    .map_err(io::Error::other)?;
+    let Some(row) = row else {
+        if origin::identity(&path, origin::OpenLane::Ordinary, None)?.is_some() {
+            return Err(io::Error::other("guarded connection lacks borrower"));
+        }
+        return Ok(None);
+    };
+    let name: String = row.try_get_by_index(0).map_err(io::Error::other)?;
+    let id = name
+        .trim_start_matches("libra_borrower_")
+        .parse()
+        .map_err(io::Error::other)?;
+    let b = origin::borrower(id)?;
+    b.verify_path(&path)?;
+    b.verify_identity()?;
+    if commit {
+        if b.auth.is_some() {
+            let owner = b.clone();
+            tokio::task::spawn_blocking(move || owner.check_commit())
+                .await
+                .map_err(io::Error::other)??
+        } else {
+            b.check_commit()?
         }
     } else {
-        drop(connections);
+        async_check(&b, false).await?
     }
-
-    let conn = get_db_conn_for_path(&db_path).await?;
-
-    let mut connections = TEST_DB_CONNECTIONS.lock().await;
-    if let Some(existing) = connections.get(&db_path) {
-        return Ok(existing.clone());
-    }
-    connections.insert(db_path, conn.clone());
-    Ok(conn)
+    Ok(Some(b))
 }
 
-/// The one statement that turns SQLite's DEFERRED `BEGIN` into a write
+async fn verify_borrowed_generation(
+    conn: &impl ConnectionTrait,
+    t: origin::PoolIdentity,
+) -> io::Result<()> {
+    let generation = worker_gate::managed(conn.query_one_raw(Statement::from_string(
+        conn.get_database_backend(),
+        format!(
+            "SELECT 1 FROM pragma_collation_list WHERE name='libra_generation_{}'",
+            t.generation
+        ),
+    )))
+    .await
+    .map_err(|_| io::Error::other("connection predates generation guard"))?
+    .and_then(|r| r.try_get_by_index::<i64>(0).ok());
+    if generation != Some(1) {
+        return Err(io::Error::other("connection generation changed"));
+    }
+    Ok(())
+}
+
+/// Obtain the writer lock in a
 /// transaction without writing anything: any DML acquires the database write
 /// lock before it evaluates its `WHERE`, so a clause that matches no row still
 /// takes the lock and still changes nothing. `config_kv` is created by the
@@ -516,7 +1994,7 @@ pub async fn begin_write_transaction<
 >(
     db: &C,
 ) -> Result<sea_orm::DatabaseTransaction, DbErr> {
-    let txn = db.begin().await?;
+    let txn = worker_gate::managed(db.begin()).await?;
     // Every failure propagates, including a missing `config_kv`. Swallowing
     // that one would silently downgrade to a deferred transaction in exactly
     // the database that most needs reporting: the bootstrap creates the table
@@ -569,13 +2047,12 @@ fn is_capture_database_file(file: &Path) -> bool {
 
 /// The main database file of `conn` (empty for an in-memory database).
 async fn connection_main_file(conn: &impl ConnectionTrait) -> io::Result<PathBuf> {
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            "SELECT file FROM pragma_database_list WHERE name = 'main'".to_string(),
-        ))
-        .await
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    let row = worker_gate::managed(conn.query_one_raw(Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT file FROM pragma_database_list WHERE name = 'main'".to_string(),
+    )))
+    .await
+    .map_err(|err| io::Error::other(err.to_string()))?;
     let file: Option<String> = row.and_then(|row| row.try_get_by("file").ok());
     Ok(file.map(PathBuf::from).unwrap_or_default())
 }
@@ -658,6 +2135,17 @@ where
         .map_err(TransactionError::Connection)?;
     match callback(&txn).await {
         Ok(value) => {
+            let gate = if origin::admission_guards_active() {
+                match bound_borrower_for_commit(&txn).await {
+                    Ok(b) => b.and_then(|b| b.commit_gate()),
+                    Err(e) => {
+                        let _ = txn.rollback().await;
+                        return Err(TransactionError::Connection(DbErr::Custom(e.to_string())));
+                    }
+                }
+            } else {
+                None
+            };
             let post_commit_sidecars = match prepare_db_shared_permissions_in_txn(&txn).await {
                 Ok(target) => target,
                 Err(err) => {
@@ -665,7 +2153,13 @@ where
                     return Err(TransactionError::Connection(DbErr::Custom(err.to_string())));
                 }
             };
-            txn.commit().await.map_err(TransactionError::Connection)?;
+            {
+                let _gate = match gate {
+                    Some(g) => Some(g.lock_owned().await),
+                    None => None,
+                };
+                txn.commit().await.map_err(TransactionError::Connection)?;
+            }
             if let Some((db_path, shared_mode)) = post_commit_sidecars
                 && let Err(err) = crate::utils::shared_perm::adjust_shared_perm_for_db_sidecars(
                     &db_path,
@@ -740,13 +2234,12 @@ pub async fn open_cached_repository(db_path: &Path) -> io::Result<DbConn> {
 
 /// Whether `table` is present in this connection's `sqlite_master`.
 pub async fn connection_has_table(conn: &impl ConnectionTrait, table: &str) -> Result<bool, DbErr> {
-    let row = conn
-        .query_one_raw(Statement::from_sql_and_values(
-            conn.get_database_backend(),
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-            [table.into()],
-        ))
-        .await?;
+    let row = worker_gate::managed(conn.query_one_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        [table.into()],
+    )))
+    .await?;
     Ok(row.is_some())
 }
 
@@ -777,13 +2270,85 @@ pub async fn connection_storage_root(conn: &impl ConnectionTrait) -> io::Result<
 /// `conn` has already opened (and migrated) this repository database, so the
 /// peer skips schema management and only opens the file.
 pub async fn open_paired_repository(conn: &impl ConnectionTrait) -> io::Result<DatabaseConnection> {
+    open_paired_repository_with_lane(conn, origin::OpenLane::Ordinary).await
+}
+pub async fn open_paired_repository_with_lane(
+    conn: &impl ConnectionTrait,
+    lane: origin::OpenLane,
+) -> io::Result<DatabaseConnection> {
+    if lane == origin::OpenLane::Controlled
+        || crate::storage::capture_witness::controlled_capture_requested()
+        || (origin::admission_guards_active()
+            && bound_borrower(conn).await?.is_some_and(|b| b.lane != lane))
+    {
+        return Err(io::Error::other(
+            "controlled peer requires checked checkout",
+        ));
+    }
     let database = connection_storage_root(conn)
         .await?
         .join(crate::utils::util::DATABASE);
-    let database = database
-        .to_str()
-        .ok_or_else(|| io::Error::other("the repository database path is not valid UTF-8"))?;
-    open_connection_without_schema_management(database, DEFAULT_CONNECTION_TIMEOUT).await
+    open_with_authorization(
+        database
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid repository path"))?,
+        DEFAULT_CONNECTION_TIMEOUT,
+        DEFAULT_CONNECTION_TIMEOUT,
+        lane,
+        None,
+        DatabaseRole::Repository,
+    )
+    .await
+}
+pub async fn controlled_repository(
+    capture: &ControlledPool,
+    path: &Path,
+    read_only: bool,
+) -> io::Result<ControlledPool> {
+    let deadline = capture_deadline(DEFAULT_CONTROLLED_TIMEOUT)?;
+    let borrower = capture.borrower.clone();
+    let path = path.to_owned();
+    prepare_controlled(deadline, move || {
+        crate::utils::util::check_protected_repository_path(&path)?;
+        borrower
+            .check_with_deadline(false, Some(deadline))
+            .inspect_err(|_| borrower.close_pool())?;
+        let auth = borrower
+            .auth
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing capture capability"))?
+            .repository_with_deadline(read_only, Some(deadline))?;
+        let settings = PoolSettings::existing(
+            std::path::absolute(&path)?,
+            read_only,
+            DEFAULT_CONNECTION_TIMEOUT,
+        )
+        .timeout(DEFAULT_CONTROLLED_TIMEOUT);
+        configure_sqlite_pool_with_deadline(
+            settings,
+            &path,
+            DatabaseRole::Repository,
+            read_only,
+            origin::OpenLane::Controlled,
+            Some(auth),
+            Some(deadline),
+        )
+    })
+    .await?
+    .connect_controlled()
+    .await
+    .map_err(io::Error::other)
+}
+pub async fn open_paired_repository_with_auth(
+    capture: &ControlledPool,
+) -> io::Result<ControlledPool> {
+    let storage = capture
+        .borrower
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing storage root"))?;
+    controlled_repository(capture, &storage.join(crate::utils::util::DATABASE), true).await
 }
 
 /// Catalog statements guard workspace leases with a correlated
@@ -865,6 +2430,11 @@ pub async fn repository_peer(conn: &DatabaseConnection) -> io::Result<DatabaseCo
         .await
         .map_err(|err| io::Error::other(err.to_string()))?
     {
+        if origin::admission_guards_active()
+            && let Some(b) = bound_borrower(conn).await?
+        {
+            async_check(&b, false).await?
+        }
         Ok(conn.clone())
     } else {
         open_paired_repository(conn).await
@@ -883,7 +2453,7 @@ pub async fn begin_catalog_or_repository_write(
     if connection_has_table(conn, "config_kv").await? {
         return begin_write_transaction(conn).await;
     }
-    let txn = conn.begin().await?;
+    let txn = worker_gate::managed(conn.begin()).await?;
     if txn
         .execute_unprepared(CAPTURE_WRITE_LOCK_SQL)
         .await
@@ -900,23 +2470,18 @@ pub async fn begin_catalog_or_repository_write(
 /// Close and remove the cached shared pool for a SQLite file. A caller that
 /// deletes the file must wait for this result, especially on Windows.
 pub async fn close_cached_db_conn_instance_for_path(db_path: &Path) -> io::Result<()> {
-    let mut connections = TEST_DB_CONNECTIONS.lock().await;
-    // Callers may have opened the same file through a `..` or symlink alias.
-    // Close every matching pool before removing the file on Windows.
     let canonical = canonicalize_cached_db_path(db_path);
+    let mut connections = TEST_DB_CONNECTIONS.lock().await;
     let matching = connections
-        .keys()
-        .filter(|candidate| {
-            candidate.as_path() == db_path
-                || canonical.as_ref().is_some_and(|path| {
-                    canonicalize_cached_db_path(candidate).as_ref() == Some(path)
-                })
+        .iter()
+        .filter(|(candidate, e)| {
+            candidate.as_path() == db_path || canonical.as_ref() == Some(&e.canonical_path)
         })
-        .cloned()
+        .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
     let removed = matching
         .into_iter()
-        .filter_map(|path| connections.remove(&path).map(|conn| (path, conn)))
+        .filter_map(|path| connections.remove(&path).map(|entry| (path, entry.conn)))
         .collect::<Vec<_>>();
     drop(connections);
     close_removed_db_connections(removed).await
@@ -942,17 +2507,13 @@ pub async fn close_cached_db_conn_instances_under_dir(dir: &Path) -> io::Result<
 
     let mut connections = TEST_DB_CONNECTIONS.lock().await;
     let matching = connections
-        .keys()
-        .filter(|candidate| {
-            canonicalize_cached_db_path(candidate)
-                .or_else(|| std::path::absolute(candidate).ok())
-                .is_some_and(|path| path.starts_with(&canonical_dir))
-        })
-        .cloned()
+        .iter()
+        .filter(|(_, e)| e.canonical_path.starts_with(&canonical_dir))
+        .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
     let removed = matching
         .into_iter()
-        .filter_map(|path| connections.remove(&path).map(|conn| (path, conn)))
+        .filter_map(|path| connections.remove(&path).map(|entry| (path, entry.conn)))
         .collect::<Vec<_>>();
     drop(connections);
     close_removed_db_connections(removed).await
@@ -1029,23 +2590,30 @@ pub async fn open_sqlite_readonly_checked_with_timeout(
     role: schema::DatabaseRole,
     busy_timeout: std::time::Duration,
 ) -> Option<DatabaseConnection> {
+    let lane = match role {
+        schema::DatabaseRole::GlobalConfig
+        | schema::DatabaseRole::SystemConfig
+        | schema::DatabaseRole::WorktreeConfig
+        | schema::DatabaseRole::Derived => crate::storage::capture_origin::OpenLane::Unrelated,
+        schema::DatabaseRole::Repository | schema::DatabaseRole::Capture => {
+            crate::storage::capture_origin::OpenLane::Ordinary
+        }
+    };
+    if crate::storage::capture_origin::admission_guards_active()
+        && crate::storage::capture_origin::open_with_lane(db_path, lane).is_err()
+    {
+        return None;
+    }
     let meta = std::fs::metadata(db_path).ok()?;
     if !meta.is_file() {
         return None;
     }
     let filename = std::path::absolute(db_path).ok()?;
     filename.to_str()?;
-    let mut options = ConnectOptions::new("sqlite://completion-readonly");
-    options.max_connections(1);
-    options.sqlx_logging(false);
-    options.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
-    options.map_sqlx_sqlite_opts(move |opts| {
-        opts.filename(&filename)
-            .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(busy_timeout)
-    });
-    let conn = Database::connect(options).await.ok()?;
+    let options = PoolSettings::existing(filename, true, busy_timeout);
+    let ticket = configure_sqlite_pool(options, db_path, role, true, lane, None).ok()?;
+
+    let conn = ticket.connect().await.ok()?;
     let valid = match role {
         schema::DatabaseRole::Repository => matches!(
             schema::inspect_schema_for_connection(&conn, schema::DatabaseRole::Repository).await,
@@ -1134,7 +2702,7 @@ pub async fn upgrade_database_schema(db_path: &Path) -> io::Result<SchemaUpgrade
     upgrade_database_schema_for_role(db_path, DatabaseRole::Repository).await
 }
 
-async fn inspect_database_schema_for_connection(
+pub(crate) async fn inspect_database_schema_for_connection(
     conn: &DatabaseConnection,
 ) -> io::Result<SchemaCompatibility> {
     schema::inspect_schema_for_connection(conn, DatabaseRole::Repository).await
@@ -1164,8 +2732,10 @@ const AI_PROJECTION_SCHEMA_END: &str = "-- END AI PROJECTION SCHEMA";
 ///
 /// Used by [`create_database`]. Existing databases use the idempotent
 /// `ensure_*` migrators instead.
-async fn setup_database_sql(conn: &DatabaseConnection) -> Result<(), TransactionError<DbErr>> {
-    conn.transaction::<_, _, DbErr>(|txn| {
+pub(crate) async fn setup_database_sql(
+    conn: &DatabaseConnection,
+) -> Result<(), TransactionError<DbErr>> {
+    worker_gate::managed(conn.transaction::<_, _, DbErr>(|txn| {
         Box::pin(async move {
             let backend = txn.get_database_backend();
 
@@ -1176,7 +2746,7 @@ async fn setup_database_sql(conn: &DatabaseConnection) -> Result<(), Transaction
             }
             Ok(())
         })
-    })
+    }))
     .await
 }
 
@@ -1228,7 +2798,7 @@ pub async fn sqlite_schema_contains(
         "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1",
         [entry_type.into(), name.into()],
     );
-    let row = conn.query_one_raw(stmt).await?;
+    let row = worker_gate::managed(conn.query_one_raw(stmt)).await?;
     Ok(row.is_some())
 }
 
@@ -1244,7 +2814,7 @@ async fn ensure_config_kv_schema(conn: &DatabaseConnection) -> Result<(), IOErro
     }
 
     let backend = conn.get_database_backend();
-    conn.execute_raw(Statement::from_string(backend, schema::CONFIG_KV_SQL))
+    worker_gate::managed(conn.execute_raw(Statement::from_string(backend, schema::CONFIG_KV_SQL)))
         .await
         .map_err(|err| IOError::other(format!("Failed to create config_kv table: {err}")))?;
     Ok(())
@@ -1256,7 +2826,7 @@ async fn ensure_ai_projection_schema(conn: &DatabaseConnection) -> Result<(), IO
         .map_err(|err| IOError::other(format!("Failed to inspect core schema: {err}")))?
     {
         let backend = conn.get_database_backend();
-        conn.execute_raw(Statement::from_string(backend, BOOTSTRAP_SQL))
+        worker_gate::managed(conn.execute_raw(Statement::from_string(backend, BOOTSTRAP_SQL)))
             .await
             .map_err(|err| IOError::other(format!("Failed to bootstrap SQLite schema: {err}")))?;
         return Ok(());
@@ -1274,7 +2844,7 @@ async fn ensure_ai_projection_schema(conn: &DatabaseConnection) -> Result<(), IO
     }
 
     let backend = conn.get_database_backend();
-    conn.execute_raw(Statement::from_string(backend, ai_projection_sql()?))
+    worker_gate::managed(conn.execute_raw(Statement::from_string(backend, ai_projection_sql()?)))
         .await
         .map_err(|err| IOError::other(format!("Failed to apply AI projection schema: {err}")))?;
     Ok(())
@@ -1287,29 +2857,222 @@ async fn ensure_ai_projection_schema(conn: &DatabaseConnection) -> Result<(), IO
 /// here on first connection.
 pub async fn ensure_ai_runtime_contract_schema(conn: &DatabaseConnection) -> Result<(), IOError> {
     let backend = conn.get_database_backend();
-    conn.execute_raw(Statement::from_string(
+    worker_gate::managed(conn.execute_raw(Statement::from_string(
         backend,
         AI_RUNTIME_CONTRACT_MIGRATION_SQL,
-    ))
+    )))
     .await
     .map_err(|err| IOError::other(format!("Failed to apply AI runtime contract schema: {err}")))?;
     Ok(())
 }
 
 async fn connect_database(db_path: &str) -> io::Result<DatabaseConnection> {
-    let mut option = ConnectOptions::new(sqlite_url_for_path(Path::new(db_path)));
-    option.sqlx_logging(false); // TODO use better option
-    option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
-    Database::connect(option)
+    connect_database_with_lane(db_path, crate::storage::capture_origin::OpenLane::Ordinary).await
+}
+
+/// Open `db_path` on an explicit admission lane.
+///
+/// Ordinary callers keep [`connect_database`]. A controlled lane validates the
+/// bound witness before the physical pool is created.
+pub async fn open_physical_connection_with_lane(
+    db_path: &Path,
+    lane: crate::storage::capture_origin::OpenLane,
+) -> io::Result<DatabaseConnection> {
+    let db_path = db_path
+        .to_str()
+        .ok_or_else(|| IOError::new(ErrorKind::InvalidData, "Database path is not valid UTF-8"))?;
+    connect_database_with_lane(db_path, lane).await
+}
+
+/// Explicitly authorized callers never receive a raw SQLx pool.
+pub struct ControlledPool {
+    caller_timeout: Duration,
+    conn: DatabaseConnection,
+    borrower: std::sync::Arc<origin::Borrower>,
+}
+impl std::fmt::Debug for ControlledPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlledPool")
+    }
+}
+type Checkout = sea_orm::sqlx::pool::PoolConnection<sea_orm::sqlx::Sqlite>;
+impl ControlledPool {
+    fn deadline(&self) -> io::Result<Option<std::time::Instant>> {
+        controlled_deadline(self.caller_timeout)
+            .map(|end| Some(OUTER_DEADLINE.try_with(|t| end.min(*t)).unwrap_or(end)))
+    }
+    pub fn try_acquire_checked(&self) -> io::Result<Option<Checkout>> {
+        let deadline = self.deadline()?;
+        let pool = self.conn.get_sqlite_connection_pool();
+        let c = pool.try_acquire();
+        self.borrower
+            .check_with_deadline(c.is_some(), deadline)
+            .inspect_err(|_| self.borrower.close_pool())?;
+        if pool.is_closed() {
+            return Err(io::Error::other("controlled connection closed"));
+        }
+        Ok(c)
+    }
+    async fn deliver_with_deadline(
+        &self,
+        c: Checkout,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<Checkout> {
+        CALLER_DEADLINE
+            .scope(deadline, async_check(&self.borrower, true))
+            .await?;
+        Ok(c)
+    }
+    pub async fn acquire_checked(&self) -> io::Result<Checkout> {
+        let deadline = self.deadline()?;
+        let acquire = CALLER_DEADLINE.scope(deadline, async {
+            let c = worker_gate::managed(self.conn.get_sqlite_connection_pool().acquire())
+                .await
+                .map_err(io::Error::other)?;
+            self.deliver_with_deadline(c, deadline).await
+        });
+        let result = match deadline {
+            Some(t) => tokio::time::timeout_at(t.into(), acquire)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+            None => acquire.await,
+        };
+        result.inspect_err(|_| self.borrower.close_pool())
+    }
+    pub fn storage_root(&self) -> io::Result<PathBuf> {
+        self.borrower
+            .check(false)
+            .inspect_err(|_| self.borrower.close_pool())?;
+        let path = &self.borrower.path;
+        let root = if is_capture_database_file(path) {
+            path.parent().and_then(Path::parent)
+        } else {
+            path.parent()
+        };
+        root.map(Path::to_owned)
+            .ok_or_else(|| io::Error::other("missing storage root"))
+    }
+    pub fn repository_auth(&self, read_only: bool) -> io::Result<WitnessAuthorization> {
+        self.borrower
+            .check(false)
+            .inspect_err(|_| self.borrower.close_pool())?;
+        self.borrower
+            .auth
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing capture capability"))?
+            .repository(read_only)
+    }
+    pub async fn close(self) -> io::Result<()> {
+        self.conn.close().await.map_err(io::Error::other)
+    }
+    pub async fn begin_immediate_checked(
+        &self,
+    ) -> io::Result<sea_orm::sqlx::Transaction<'static, sea_orm::sqlx::Sqlite>> {
+        use sea_orm::sqlx::SqlSafeStr;
+        sea_orm::sqlx::Transaction::begin(
+            self.acquire_checked().await?,
+            Some("BEGIN IMMEDIATE".into_sql_str()),
+        )
         .await
-        .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
+        .map_err(io::Error::other)
+    }
+    pub async fn execute_checked(&self, sql: &str) -> io::Result<()> {
+        use sea_orm::sqlx::{AssertSqlSafe, Executor};
+        self.acquire_checked()
+            .await?
+            .execute(AssertSqlSafe(sql))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+    pub async fn query_one_checked(&self, sql: &str) -> io::Result<Option<sea_orm::QueryResult>> {
+        Ok(sea_orm::sqlx::query(sea_orm::sqlx::AssertSqlSafe(sql))
+            .fetch_optional(&mut *self.acquire_checked().await?)
+            .await
+            .map_err(io::Error::other)?
+            .map(Into::into))
+    }
+    pub async fn query_all_checked(&self, sql: &str) -> io::Result<Vec<sea_orm::QueryResult>> {
+        Ok(sea_orm::sqlx::query(sea_orm::sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *self.acquire_checked().await?)
+            .await
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> usize {
+        self.conn.get_sqlite_connection_pool().num_idle()
+    }
+    #[cfg(test)]
+    pub(crate) fn closed(&self) -> bool {
+        self.conn.get_sqlite_connection_pool().is_closed()
+    }
+}
+pub async fn open_physical_connection_with_auth(
+    db_path: &Path,
+    lane: origin::OpenLane,
+    auth: Option<WitnessAuthorization>,
+) -> io::Result<ControlledPool> {
+    let role = if auth.is_some() {
+        DatabaseRole::Capture
+    } else {
+        DatabaseRole::Repository
+    };
+    let deadline = capture_deadline(DEFAULT_CONTROLLED_TIMEOUT)?;
+    let path = db_path.to_owned();
+    let ticket = prepare_controlled(deadline, move || {
+        configure_sqlite_pool_with_deadline(
+            PoolSettings::existing(std::path::absolute(&path)?, false, Duration::from_secs(5))
+                .timeout(DEFAULT_CONTROLLED_TIMEOUT),
+            &path,
+            role,
+            false,
+            lane,
+            auth,
+            Some(deadline),
+        )
+    })
+    .await?;
+    ticket.connect_controlled().await.map_err(io::Error::other)
+}
+async fn connect_role(
+    db_path: &Path,
+    role: DatabaseRole,
+    lane: origin::OpenLane,
+    auth: Option<WitnessAuthorization>,
+) -> io::Result<DatabaseConnection> {
+    let read_only = auth.is_none()
+        && lane == origin::OpenLane::Ordinary
+        && std::fs::metadata(db_path)?.permissions().readonly();
+    let filename = std::path::absolute(db_path)?;
+    let option = PoolSettings::existing(filename, read_only, Duration::from_secs(5));
+    let ticket = configure_sqlite_pool(option, db_path, role, read_only, lane, auth)?;
+    ticket.connect().await.map_err(io::Error::other)
+}
+
+async fn connect_database_with_lane(
+    db_path: &str,
+    lane: crate::storage::capture_origin::OpenLane,
+) -> io::Result<DatabaseConnection> {
+    connect_role(Path::new(db_path), DatabaseRole::Repository, lane, None).await
 }
 
 async fn connect_database_readonly(db_path: &str) -> io::Result<DatabaseConnection> {
-    let mut option = ConnectOptions::new(sqlite_readonly_url(db_path));
-    option.sqlx_logging(false);
-    option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
-    Database::connect(option)
+    let lane = origin::OpenLane::Ordinary;
+    let filename = std::path::absolute(db_path)?;
+    let option = PoolSettings::existing(filename, true, Duration::from_secs(5));
+    let ticket = configure_sqlite_pool(
+        option,
+        Path::new(db_path),
+        DatabaseRole::Repository,
+        true,
+        lane,
+        None,
+    )?;
+    ticket
+        .connect()
         .await
         .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
 }

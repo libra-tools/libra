@@ -63,6 +63,7 @@ PREFIX_CARD = {
     "sqr245": "SQR-245",
     "sqr451": "SQR-451",
     "sqr460": "SQR-460",
+    "sqr458": "SQR-458",
 }
 CARD_PREFIX = {card: prefix for prefix, card in PREFIX_CARD.items()}
 ALL_CARDS = ["SQR-235", "SQR-245", "SQR-451", "SQR-460"]
@@ -82,6 +83,7 @@ def load_card_fixtures() -> Dict[str, Dict[str, Any]]:
         "SQR-245": json.loads((TESTS / "fixtures" / "sqr245_upgrade.json").read_text(encoding="utf-8")),
         "SQR-451": json.loads((TESTS / "fixtures" / "sqr451_maintenance.json").read_text(encoding="utf-8")),
         "SQR-460": json.loads((TESTS / "fixtures" / "sqr460_stdio_hosts.json").read_text(encoding="utf-8")),
+        "SQR-458": json.loads((TESTS / "fixtures" / "sqr458_mcp_http.json").read_text(encoding="utf-8")),
     }
 
 
@@ -2421,6 +2423,13 @@ def workflow_cases() -> int:
             4,
             "INPUT-UTF8",
         ),
+        (
+            "raw-deeply-nested-json",
+            ["--window", "--plan", "-"],
+            b'{"schema": "libra-sqr-trust-plan/1", "cards": ' + b"[" * 2000 + b"]" * 2000 + b"}",
+            4,
+            "INPUT-JSON",
+        ),
     ):
         result = subprocess.run(
             [sys.executable, "-B", str(HUB), *command, "--offline-replay"],
@@ -2429,6 +2438,18 @@ def workflow_cases() -> int:
         )
         total += 1
         if not _check_input_error(f"group=cli case={name}", result, expect, code):
+            failures += 1
+
+    import test_sqr458_mcp_http as card458
+
+    deep_signoff = card458.signoff_nested_payload(card458.build_plan())
+    for name, script, argv in (
+        ("signoff-nested-array-inventory", card458.SCRIPT, ["--inventory"]),
+        ("signoff-nested-array-receipts", HUB, ["--receipts"]),
+    ):
+        result = run_cli_raw(script, argv, deep_signoff)
+        total += 1
+        if not _check_input_error(f"group=cli case={name}", result, 4, "INPUT-JSON"):
             failures += 1
 
     malformed_offset = copy.deepcopy(base)
@@ -2658,6 +2679,16 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(len(combinations), 12)
         self.assertIn(("macos-arm64", "stable", "native", "gen-0.30-signed", None), combinations)
         self.assertIn(("windows-x86_64", "stable", "script", None, "install.ps1"), combinations)
+
+    def test_signoff_nested_array_is_a_controlled_input_error(self) -> None:
+        """986 nested arrays decode, then must still be a controlled input error."""
+        nested = "[" * 986 + "]" * 986
+        text = '{"schema":"libra-sqr-trust-plan/1","signoff_at":' + nested + "}"
+        with self.assertRaises(hub.InputError) as caught:
+            hub.load_json_text(text, "trust plan", "<test>")
+        self.assertEqual(caught.exception.code, "INPUT-JSON")
+        bounded = "[" * hub.MAX_JSON_NESTING_DEPTH + "]" * hub.MAX_JSON_NESTING_DEPTH
+        self.assertIsInstance(hub.load_json_text(bounded, "value", "<test>"), list)
 
 
 class RejectionTests(unittest.TestCase):
