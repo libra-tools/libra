@@ -20,6 +20,7 @@ compile_error!("redb-default requires storage-redb");
 pub mod backend;
 pub mod capture_origin;
 pub mod capture_store;
+pub mod capture_witness;
 #[cfg(any(feature = "storage-redb", feature = "storage-queue"))]
 pub mod codec;
 pub mod config_store;
@@ -279,7 +280,11 @@ pub fn durable_replace_file_windows(
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .ok_or_else(|| {
+            std::io::Error::other("Windows file replacement retry deadline out of range")
+        })?;
     loop {
         // SAFETY: both paths are NUL-terminated UTF-16 buffers alive for the
         // synchronous `MoveFileExW` call.
@@ -543,7 +548,9 @@ mod windows_private {
     }
 
     pub(super) fn ensure_private_directory(path: &Path) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(100))
+            .ok_or_else(|| io::Error::other("private directory retry deadline out of range"))?;
         let mut parent_created = false;
         loop {
             match windows_fs::create_private_directory(path) {

@@ -4152,6 +4152,27 @@ fn gic01_init_ref_format_env_empty_override_and_refusal_wording() {
 
 #[test]
 fn cfp13_init_ref_storage_format_precedence_and_reinit_guard() {
+    if let Some(dest) = std::env::var_os("CFP13_REFTABLE_CHILD") {
+        let r_reftable = std::path::PathBuf::from(dest);
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let init_args = <libra::command::init::InitArgs as clap::Parser>::parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "--ref-storage-format=reftable",
+                r_reftable.to_str().unwrap(),
+            ]);
+            libra::command::init::execute_safe(
+                init_args,
+                &libra::utils::output::OutputConfig::default(),
+            )
+            .await
+            .expect("execute_safe --ref-storage-format=reftable");
+        });
+        return;
+    }
     let root = tempdir().unwrap();
 
     // TC-1707: `init --ref-storage-format=files` sets `extensions.refstorage=files` & v1.
@@ -4176,23 +4197,16 @@ fn cfp13_init_ref_storage_format_precedence_and_reinit_guard() {
     // while CLI post-command validation on `reftable` is verified in `cfp13_cli_reftable_end_to_end`
     // once the `src/cli.rs` join-pass lifts `validate_repo_extensions` for `reftable`).
     let r_reftable = root.path().join("rsf-reftable");
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.block_on(async {
-        let init_args = <libra::command::init::InitArgs as clap::Parser>::parse_from([
-            "init",
-            "-q",
-            "--vault",
-            "false",
-            "--ref-storage-format=reftable",
-            r_reftable.to_str().unwrap(),
-        ]);
-        libra::command::init::execute_safe(
-            init_args,
-            &libra::utils::output::OutputConfig::default(),
-        )
-        .await
-        .expect("execute_safe --ref-storage-format=reftable");
-    });
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "command::init_test::cfp13_init_ref_storage_format_precedence_and_reinit_guard",
+        ])
+        .current_dir(root.path())
+        .env("CFP13_REFTABLE_CHILD", &r_reftable)
+        .output()
+        .unwrap();
+    assert!(child.status.success() && r_reftable.is_dir(), "{child:?}");
     let cfg_rt = run_libra_command(&["config", "--get", "extensions.refstorage"], &r_reftable);
     assert_cli_success(&cfg_rt, "config get extensions.refstorage");
     assert_eq!(String::from_utf8_lossy(&cfg_rt.stdout).trim(), "reftable");
@@ -4789,4 +4803,158 @@ async fn r261209_01_init_ref_format_files_reftable_precedence_conflicts_and_rein
     );
     assert_eq!(fresh_bad.status.code(), Some(129));
     assert!(!fresh_invalid_env.exists());
+}
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+#[path = "../helpers/sqr_capture_witness.rs"]
+#[allow(clippy::duplicate_mod)]
+mod sqr_capture_witness;
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+fn write_sqr104_child_env(cwd: &std::path::Path, file: &std::path::Path) {
+    std::fs::create_dir_all(cwd).expect("identity dir");
+    let identity = super::gc14::repo_identity(cwd).expect("prepare private CLI identity");
+    let probe = identity.command(cwd, &["version"]);
+    sqr_capture_witness::write_child_env(cwd, file, &probe);
+}
+
+#[test]
+fn sqr104_ordinary_init_makes_zero_external_witness_calls() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("ordinary");
+    let traffic = temp.path().join("traffic");
+    fs::write(&traffic, []).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "--vault", "false"][..],
+        &["config", "user.name", "Witness"],
+        &["config", "user.email", "fixture@example.org"],
+        &["commit", "--allow-empty", "-m", "ordinary"],
+        &["clone", ".", "../copy"],
+    ] {
+        let output = super::run_libra_command_with_env(
+            args,
+            &repo,
+            &[
+                ("LIBRA_TEST_WITNESS_TRAFFIC", traffic.to_str().unwrap()),
+                ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ],
+        );
+        assert_cli_success(&output, "ordinary command");
+        assert_eq!(fs::metadata(&traffic).unwrap().len(), 0);
+    }
+    assert!(!temp.path().join("custodian").exists());
+}
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+#[test]
+fn sqr104_controlled_init_seals_the_independent_sample() {
+    if std::env::var_os("LIBRA_CAPTURE_WITNESS_HANDLE").is_some() {
+        use libra::internal::protocol::namespace::{
+            parse_namespace, upsert_namespace_ref_with_conn,
+        };
+        use sea_orm::ConnectionTrait;
+        let root = std::env::current_dir().unwrap().join("controlled");
+        let storage = root.join(".libra");
+        tokio::runtime::Runtime::new().unwrap().block_on(async{
+ let conn=libra::internal::db::open_database_without_migrations(&storage.join("libra.db")).await.unwrap();
+ let namespace=parse_namespace("sample").unwrap().unwrap();
+ let oid="a".repeat(40);
+ let count:i64=sea_orm::sqlx::query_scalar("SELECT COUNT(*) FROM namespace_reference").fetch_one(conn.get_sqlite_connection_pool()).await.unwrap();
+ if count==0{
+ conn.execute_unprepared(&format!("INSERT INTO namespace_reference(id,namespace,refname,target_oid) VALUES(7,'sample','refs/heads/main','{oid}');UPDATE sqlite_sequence SET seq=20 WHERE name='namespace_reference'")).await.unwrap();
+ }else{
+ for _ in 0..2 {upsert_namespace_ref_with_conn(&conn,&namespace,"refs/heads/main",&oid).await.unwrap();}
+ }
+ conn.close().await.unwrap();
+ libra::storage::capture_witness::observe_capture_phase(&root,&storage,"write-r").unwrap();
+ });
+        return;
+    }
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+    let temp = tempdir().unwrap();
+    let custodian = temp.path().join("custodian");
+    let child_env_file = temp.path().join("child-env.txt");
+    write_sqr104_child_env(&temp.path().join("controlled-identity"), &child_env_file);
+    let child_env = sqr_capture_witness::read_child_env(&child_env_file);
+    let repo = temp.path().join("controlled");
+    let mut request =
+        sqr_capture_witness::witness_request(temp.path(), "controlled", &["init", "write-r"]);
+    let argv = vec![
+        libra_bin.to_string(),
+        "init".to_string(),
+        "--vault".to_string(),
+        "false".to_string(),
+        repo.display().to_string(),
+    ];
+    request.commands.insert("init".into(), argv.clone());
+    let writer = vec![
+        std::env::current_exe().unwrap().display().to_string(),
+        "--exact".into(),
+        "command::init_test::sqr104_controlled_init_seals_the_independent_sample".into(),
+    ];
+    request.commands.insert("write-r".into(), writer.clone());
+    let begun = sqr_capture_witness::begin(&custodian, &request).expect("begin");
+    sqr_capture_witness::repository_watermark(&custodian);
+    fs::create_dir_all(&repo).unwrap();
+    let settled = sqr_capture_witness::serve_run(
+        &custodian,
+        &begun.registration_id,
+        "init",
+        &argv,
+        &child_env,
+        Some(temp.path()),
+    )
+    .expect("serve");
+    let independent = sqr_capture_witness::oracle(&repo);
+    assert_eq!(settled.digest, independent);
+    assert_eq!(settled.state, "completed");
+    assert!(
+        settled
+            .handover_events
+            .iter()
+            .any(|event| event == "repository-initialized"),
+        "handover events: {:?}",
+        settled.handover_events
+    );
+    assert!(repo.join(".libra").join("libra.db").is_file());
+    for expected in [20, 22] {
+        let run = sqr_capture_witness::serve_run(
+            &custodian,
+            &begun.registration_id,
+            "write-r",
+            &writer,
+            &child_env,
+            Some(temp.path()),
+        )
+        .unwrap();
+        assert_eq!(run.digest, sqr_capture_witness::oracle(&repo));
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(custodian.join("ledger.json")).unwrap()).unwrap();
+        let last = record["registrations"][&begun.registration_id]["generations"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let seq = last["sqlite"]["sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["table"] == "namespace_reference")
+            .unwrap();
+        assert_eq!(seq["value"]["Integer"], expected);
+        let status=std::process::Command::new("/usr/bin/python3").args(["-c","import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('select id,target_oid from namespace_reference').fetchall()==[(7,'a'*40)]; assert c.execute(\"select seq from sqlite_sequence where name='namespace_reference'\").fetchone()==(int(sys.argv[2]),)"]).arg(repo.join(".libra/libra.db")).arg(expected.to_string()).status().unwrap();
+        assert!(status.success());
+    }
+    assert!(
+        sqr_capture_witness::freeze(&custodian, &begun.registration_id)
+            .unwrap()
+            .key_diff_empty
+    );
+    assert_eq!(
+        sqr_capture_witness::end(&custodian, &begun.registration_id)
+            .unwrap()
+            .state,
+        "ended"
+    );
 }

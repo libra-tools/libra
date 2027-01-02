@@ -22,19 +22,18 @@ use std::{
 
 use async_trait::async_trait;
 use sea_orm::{
-    AccessMode, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction,
-    DbBackend, DbErr, ExecResult, IsolationLevel, QueryResult, Statement, TransactionError,
-    TransactionOptions, TransactionSession, TransactionTrait, Value,
+    AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+    ExecResult, IsolationLevel, QueryResult, Statement, TransactionError, TransactionOptions,
+    TransactionSession, TransactionTrait, Value,
 };
 
 use crate::{
     internal::db::{
-        DatabaseRole,
+        DatabaseRole, configure_sqlite_pool,
         schema::{
             CAPTURE_DATABASE_SQL, CAPTURE_SCHEMA_NAME, CAPTURE_SCHEMA_VERSION,
             current_schema_version_for_role, latest_schema_version_for_role,
         },
-        sqlite_pool_options,
     },
     storage::{
         backend::StorageBackendKind,
@@ -150,11 +149,24 @@ fn opt_f64_val(v: Option<f64>) -> Value {
     Value::Double(v)
 }
 
-async fn connect_sqlite_capture(
+#[cfg(test)]
+thread_local! {pub(crate) static AFTER_CONFIRM:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+#[cfg(test)]
+thread_local! {pub(crate) static COMPETING_PUBLICATION:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+fn require_ordinary_capture() -> StorageResult<()> {
+    if crate::storage::capture_witness::controlled_capture_requested() {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "controlled capture requires checked checkout".into(),
+        });
+    }
+    Ok(())
+}
+pub(crate) async fn connect_sqlite_capture(
     db_path: &Path,
     read_only: bool,
     busy_timeout: Duration,
 ) -> StorageResult<DatabaseConnection> {
+    require_ordinary_capture()?;
     crate::utils::util::check_protected_repository_path(db_path)
         .map_err(|err| StorageBackendError::io("open sqlite capture database", err))?;
     let filename = std::path::absolute(db_path)
@@ -164,25 +176,20 @@ async fn connect_sqlite_capture(
             detail: "sqlite capture database path is not valid UTF-8".to_string(),
         });
     }
-    let mut options = ConnectOptions::new("sqlite://capture-store");
-    options.max_connections(1);
-    options.sqlx_logging(false);
-    options.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
-    options.map_sqlx_sqlite_opts(move |opts| {
-        let opts = opts
-            .filename(&filename)
-            .read_only(read_only)
-            .create_if_missing(false)
-            .busy_timeout(busy_timeout)
-            .foreign_keys(true);
-        if read_only {
-            opts
-        } else {
-            opts.synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
-                .journal_mode(sea_orm::sqlx::sqlite::SqliteJournalMode::Delete)
-        }
-    });
-    in_capture_sqlite_runtime(Database::connect(options))
+    let options =
+        crate::internal::db::PoolSettings::existing(filename.clone(), read_only, busy_timeout)
+            .capture();
+    let ticket = configure_sqlite_pool(
+        options,
+        &filename,
+        DatabaseRole::Capture,
+        read_only,
+        crate::storage::capture_origin::OpenLane::Ordinary,
+        None,
+    )
+    .map_err(|err| StorageBackendError::io("admit sqlite capture database", err))?;
+
+    in_capture_sqlite_runtime(ticket.connect())
         .await
         .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "connect capture sqlite", err))
 }
@@ -216,8 +223,7 @@ async fn apply_capture_schema_if_needed<C: ConnectionTrait + TransactionTrait>(
     if current == latest && current.is_some() {
         return Ok(());
     }
-    let txn = conn
-        .begin()
+    let txn = crate::internal::db::worker_gate::managed(conn.begin())
         .await
         .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "begin schema bootstrap", err))?;
     let backend = txn.get_database_backend();
@@ -250,16 +256,15 @@ async fn table_exists_in_txn<C: ConnectionTrait>(
     conn: &C,
     table_name: &str,
 ) -> StorageResult<bool> {
-    let row = conn
-        .query_one_raw(Statement::from_sql_and_values(
+    let row = crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_sql_and_values(
             conn.get_database_backend(),
             "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
             [table_name.into()],
-        ))
-        .await
-        .map_err(|err| {
-            map_sqlite_db_err(DatabaseRole::Capture, "check sqlite_master table", err)
-        })?;
+        ),
+    ))
+    .await
+    .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "check sqlite_master table", err))?;
     Ok(row.is_some())
 }
 
@@ -282,17 +287,33 @@ async fn ensure_batch_internal_tables<C: ConnectionTrait>(txn: &C) -> StorageRes
 
 /// Cancellation-safe RAII guard for [`SqliteCaptureStore::create`].
 ///
-/// Ensures temporary bootstrap files and any freshly published destination
-/// file are removed if creation returns an error OR its future is cancelled
-/// before returning `Ok(Self)`.
+/// Best-effort rollback preserves replacements and fences uncertain cleanup.
 struct SqliteCreatePublishGuard {
     tmp_path: PathBuf,
     dest_path: PathBuf,
     parent: PathBuf,
     published: bool,
+    expected: Option<crate::storage::capture_origin::OpenedIdentity>,
+    #[cfg(test)]
+    fail_unlink: bool,
+    #[cfg(test)]
+    fail_sync: bool,
+    pin: Option<crate::storage::capture_origin::CreatedPinRollback>,
     committed: bool,
 }
 
+fn sync_removed_parent_dir(parent: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fsync_dir(parent).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows directory metadata does not prove durable unlink.
+        let _ = parent;
+        false
+    }
+}
 impl Drop for SqliteCreatePublishGuard {
     fn drop(&mut self) {
         if self.committed {
@@ -300,9 +321,35 @@ impl Drop for SqliteCreatePublishGuard {
         }
         let _ = fs::remove_file(&self.tmp_path);
         let _ = fs::remove_file(self.tmp_path.with_extension("tmp-journal"));
-        if self.published {
-            let _ = fs::remove_file(&self.dest_path);
-            let _ = fsync_dir(&self.parent);
+        if !self.published {
+            return;
+        }
+        let removed = self.expected.is_some_and(|expected| {
+            if crate::storage::capture_origin::read_opened_identity(&self.dest_path).ok()
+                != Some(expected)
+            {
+                return fs::symlink_metadata(&self.dest_path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            }
+            #[cfg(test)]
+            if self.fail_unlink {
+                return false;
+            }
+            match fs::remove_file(&self.dest_path) {
+                Ok(()) => true,
+                Err(e) => {
+                    e.kind() == std::io::ErrorKind::NotFound
+                        && fs::symlink_metadata(&self.dest_path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }
+            }
+        });
+        #[cfg(test)]
+        let removed = removed && !self.fail_sync;
+        if !(removed && sync_removed_parent_dir(&self.parent))
+            && let Some(pin) = self.pin.take()
+        {
+            pin.revoke_on_failed_cleanup()
         }
     }
 }
@@ -408,19 +455,31 @@ impl ConnectionTrait for CaptureSqliteConnection {
     }
 
     async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
-        in_capture_sqlite_runtime(self.inner.execute_raw(stmt)).await
+        crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.execute_raw(stmt),
+        ))
+        .await
     }
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
-        in_capture_sqlite_runtime(self.inner.execute_unprepared(sql)).await
+        crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.execute_unprepared(sql),
+        ))
+        .await
     }
 
     async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
-        in_capture_sqlite_runtime(self.inner.query_one_raw(stmt)).await
+        crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.query_one_raw(stmt),
+        ))
+        .await
     }
 
     async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        in_capture_sqlite_runtime(self.inner.query_all_raw(stmt)).await
+        crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.query_all_raw(stmt),
+        ))
+        .await
     }
 }
 
@@ -429,7 +488,10 @@ impl TransactionTrait for CaptureSqliteConnection {
     type Transaction = CaptureSqliteTransaction;
 
     async fn begin(&self) -> Result<Self::Transaction, DbErr> {
-        let txn = in_capture_sqlite_runtime(self.inner.begin()).await?;
+        let txn = crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.begin(),
+        ))
+        .await?;
         Ok(CaptureSqliteTransaction::new(txn))
     }
 
@@ -438,9 +500,10 @@ impl TransactionTrait for CaptureSqliteConnection {
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
     ) -> Result<Self::Transaction, DbErr> {
-        let txn =
-            in_capture_sqlite_runtime(self.inner.begin_with_config(isolation_level, access_mode))
-                .await?;
+        let txn = crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.begin_with_config(isolation_level, access_mode),
+        ))
+        .await?;
         Ok(CaptureSqliteTransaction::new(txn))
     }
 
@@ -448,7 +511,10 @@ impl TransactionTrait for CaptureSqliteConnection {
         &self,
         options: TransactionOptions,
     ) -> Result<Self::Transaction, DbErr> {
-        let txn = in_capture_sqlite_runtime(self.inner.begin_with_options(options)).await?;
+        let txn = crate::internal::db::worker_gate::managed(in_capture_sqlite_runtime(
+            self.inner.begin_with_options(options),
+        ))
+        .await?;
         Ok(CaptureSqliteTransaction::new(txn))
     }
 
@@ -684,10 +750,13 @@ impl SqliteCaptureStore {
     /// 25 Capture source tables from `2026111601_capture_database.sql`.
     ///
     /// Bootstraps inside a sibling temporary file and atomically publishes via
-    /// non-overwriting `hard_link` + `fsync_dir`. Protected by a
-    /// cancellation-safe RAII guard so neither errors nor dropped futures leave
-    /// behind a stale destination file.
+    /// non-overwriting hard link and directory sync. Errors and dropped futures
+    /// trigger best-effort cleanup. Identity checks preserve replacement files.
+    /// Clearing a confirmed pin requires durable removal (Unix parent fsync_dir).
+    /// On Windows or uncertain removal or sync, retain the pin and revoke the
+    /// matching generation. Inspect the destination and guard before retrying.
     pub async fn create(path: impl AsRef<Path>) -> StorageResult<Self> {
+        require_ordinary_capture()?;
         crate::utils::util::check_protected_repository_path(path.as_ref())
             .map_err(|err| StorageBackendError::io("create sqlite capture database", err))?;
         let path = path.as_ref().to_path_buf();
@@ -728,7 +797,7 @@ impl SqliteCaptureStore {
 
         // Establish exclusive ownership of `tmp_path` BEFORE installing the RAII
         // rollback guard so a collision never deletes a pre-existing file.
-        fs::OpenOptions::new()
+        let tmp_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
@@ -739,21 +808,82 @@ impl SqliteCaptureStore {
             dest_path: path.clone(),
             parent: parent.clone(),
             published: false,
+            pin: None,
+            expected: None,
+            #[cfg(test)]
+            fail_unlink: false,
+            #[cfg(test)]
+            fail_sync: false,
             committed: false,
         };
+        #[cfg(test)]
+        if AFTER_CONFIRM.get() == 4 {
+            AFTER_CONFIRM.set(0);
+            return Err(StorageBackendError::io(
+                "identify staging file",
+                std::io::Error::other("injected identity failure"),
+            ));
+        }
+        guard.expected = Some(
+            crate::storage::capture_origin::file_opened_identity(&tmp_file)
+                .map_err(|e| StorageBackendError::io("identify staging file", e))?,
+        );
 
         let tmp_conn =
             connect_sqlite_capture(&tmp_path, false, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?;
         let schema_res = apply_capture_schema_if_needed(&tmp_conn).await;
         let _ = tmp_conn.close().await;
         schema_res?;
+        #[cfg(test)]
+        if COMPETING_PUBLICATION.take() {
+            fs::write(&path, b"competing owner")
+                .map_err(|e| StorageBackendError::io("publish competitor", e))?;
+        }
         fs::hard_link(&tmp_path, &path)
             .map_err(|err| StorageBackendError::io("publish sqlite capture file", err))?;
         guard.published = true;
-        let _ = fs::remove_file(&tmp_path);
+        fs::remove_file(&tmp_path)
+            .map_err(|e| StorageBackendError::io("unlink capture staging file", e))?;
         fsync_dir(&parent)?;
+        guard.pin = crate::storage::capture_origin::confirm_created(
+            &path,
+            &tmp_file,
+            DatabaseRole::Capture,
+        )
+        .map_err(|e| StorageBackendError::io("confirm published capture database", e))?;
+        #[cfg(test)]
+        match AFTER_CONFIRM.take() {
+            1 => {
+                return Err(StorageBackendError::io(
+                    "final open",
+                    std::io::Error::other("injected failure"),
+                ));
+            }
+            2 => {
+                fs::rename(&path, path.with_extension("old"))
+                    .and_then(|_| fs::write(&path, b"replacement"))
+                    .map_err(|e| StorageBackendError::io("replace fixture", e))?;
+                return Err(StorageBackendError::io(
+                    "final open",
+                    std::io::Error::other("replacement"),
+                ));
+            }
+            3 => std::future::pending::<()>().await,
+            mode @ (5 | 6) => {
+                guard.fail_unlink = mode == 5;
+                guard.fail_sync = mode == 6;
+                return Err(StorageBackendError::io(
+                    "final open",
+                    std::io::Error::other("injected sharing violation"),
+                ));
+            }
+            _ => {}
+        }
         let conn =
             connect_sqlite_capture(&path, false, DEFAULT_SQLITE_CAPTURE_BUSY_TIMEOUT).await?;
+        if let Some(token) = guard.pin.take() {
+            token.commit();
+        }
         guard.committed = true;
 
         Ok(Self {
@@ -766,6 +896,7 @@ impl SqliteCaptureStore {
 
     /// Open an existing SQLite capture database for read-write access.
     pub async fn open_read_write(path: impl AsRef<Path>) -> StorageResult<Self> {
+        require_ordinary_capture()?;
         let path = path.as_ref().to_path_buf();
         if !path.is_file() {
             return Err(StorageBackendError::NotFound {
@@ -786,6 +917,7 @@ impl SqliteCaptureStore {
 
     /// Open an existing SQLite capture database strictly read-only.
     pub async fn open_read_only(path: impl AsRef<Path>) -> StorageResult<Self> {
+        require_ordinary_capture()?;
         let path = path.as_ref().to_path_buf();
         if !path.is_file() {
             return Err(StorageBackendError::NotFound {
@@ -3893,6 +4025,18 @@ impl CaptureStore for SqliteCaptureStore {
 fn _assert_db_err_import(_err: DbErr) {}
 
 #[cfg(test)]
+pub(crate) async fn probe_acquisition(conn: DatabaseConnection, begin: bool) {
+    let c = CaptureSqliteConnection::new(conn);
+    let result = if begin {
+        c.begin().await.map(|_| ())
+    } else {
+        c.query_one_raw(Statement::from_string(c.get_database_backend(), "SELECT 1"))
+            .await
+            .map(|_| ())
+    };
+    assert!(result.is_err_and(|e| e.to_string().contains("missing-sqr105-vfs")));
+}
+#[cfg(test)]
 mod create_guard_tests {
     use super::*;
 
@@ -3937,6 +4081,13 @@ mod create_guard_tests {
                 dest_path: dest.clone(),
                 parent: dir.path().to_path_buf(),
                 published: true,
+                pin: None,
+                expected: Some(
+                    crate::storage::capture_origin::read_opened_identity(&dest).unwrap(),
+                ),
+                fail_unlink: false,
+                #[cfg(test)]
+                fail_sync: false,
                 committed: false,
             };
             guard.published = true;
@@ -3954,6 +4105,13 @@ mod create_guard_tests {
                 dest_path: dest.clone(),
                 parent: dir.path().to_path_buf(),
                 published: true,
+                pin: None,
+                expected: Some(
+                    crate::storage::capture_origin::read_opened_identity(&dest).unwrap(),
+                ),
+                fail_unlink: false,
+                #[cfg(test)]
+                fail_sync: false,
                 committed: false,
             };
             guard.committed = true;

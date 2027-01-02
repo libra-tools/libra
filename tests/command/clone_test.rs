@@ -15146,3 +15146,2507 @@ fn test_promisor_quiet_cli_override_pty_e2e() {
         "expected quiet PTY: {term}"
     );
 }
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r16_open_sqlite_pair(
+    path: &Path,
+) -> (sea_orm::DatabaseConnection, sea_orm::DatabaseConnection) {
+    use libra::internal::db;
+    let path = path.to_str().expect("SQLite fixture path");
+    let first = db::create_database(path)
+        .await
+        .expect("create fixture database");
+    let second = db::establish_connection_for_role(path, db::DatabaseRole::Repository)
+        .await
+        .expect("open competing fixture connection");
+    (first, second)
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r16_insert_reference(
+    conn: &sea_orm::DatabaseConnection,
+    kind: libra::internal::model::reference::ConfigKind,
+    name: Option<&str>,
+    commit: Option<&str>,
+    remote: Option<&str>,
+    worktree_id: Option<&str>,
+) -> i64 {
+    use libra::internal::model::reference;
+    use sea_orm::{ActiveModelTrait, Set};
+    reference::ActiveModel {
+        name: Set(name.map(str::to_string)),
+        kind: Set(kind),
+        commit: Set(commit.map(str::to_string)),
+        remote: Set(remote.map(str::to_string)),
+        worktree_id: Set(worktree_id.map(str::to_string)),
+        ..Default::default()
+    }
+    .insert(conn)
+    .await
+    .expect("insert reference fixture")
+    .id
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r16_clone_head_and_branch_mutations_preserve_sqlite_transactions() {
+    use libra::internal::{branch::BranchStoreError, db, head::Head, model::reference};
+    use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+
+    let root = tempdir().expect("transaction fixture");
+    let (first, second) = r16_open_sqlite_pair(&root.path().join("libra.db")).await;
+    r16_insert_reference(
+        &first,
+        reference::ConfigKind::Head,
+        Some("main"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let detached = git_internal::hash::ObjectHash::from_hex_for_kind(
+        git_internal::hash::HashKind::Sha1,
+        "1111111111111111111111111111111111111111",
+    )
+    .expect("detached fixture OID");
+    let error = command::clone::with_clone_failpoint_for_test(
+        "head-update-before-commit",
+        command::clone::clone_update_head_sqlite_for_test(&first, Head::Detached(detached), None),
+    )
+    .await
+    .expect_err("post-update failure must roll back HEAD");
+    assert!(error.to_string().contains("head-update-before-commit"));
+    assert!(matches!(
+        Head::current_result_with_conn(&first).await.expect("read rolled-back HEAD"),
+        Head::Branch(name) if name == "main"
+    ));
+    first
+        .execute_unprepared(
+            "UPDATE reference SET name = 'initial' \
+             WHERE kind = 'Head' AND worktree_id IS NULL",
+        )
+        .await
+        .expect("move initial HEAD off the competing branch name");
+
+    // A competing writer installs another worktree's checkout before mirror
+    // HEAD setup can begin. Its eligibility check and mutation must share one
+    // writer transaction rather than reading stale state before the commit.
+    let competing = db::begin_write_transaction(&second)
+        .await
+        .expect("begin competing HEAD writer");
+    // Insert through the transaction, not the pool handle used to create it.
+    use sea_orm::{ActiveModelTrait, Set};
+    reference::ActiveModel {
+        name: Set(Some("main".to_string())),
+        kind: Set(reference::ConfigKind::Head),
+        commit: Set(None),
+        remote: Set(None),
+        worktree_id: Set(Some("other-worktree".to_string())),
+        ..Default::default()
+    }
+    .insert(&competing)
+    .await
+    .expect("insert competing checkout inside its transaction");
+    let writer = tokio::spawn({
+        let first = first.clone();
+        async move {
+            command::clone::clone_update_head_sqlite_for_test(
+                &first,
+                Head::Branch("main".to_string()),
+                None,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !writer.is_finished(),
+        "HEAD writer bypassed the SQLite writer lock"
+    );
+    competing
+        .commit()
+        .await
+        .expect("commit competing HEAD writer");
+    let error = writer
+        .await
+        .expect("join HEAD writer")
+        .expect_err("mirror HEAD must observe the competing checkout");
+    assert!(matches!(
+        error,
+        BranchStoreError::CheckedOutElsewhere { .. }
+    ));
+
+    r16_insert_reference(
+        &first,
+        reference::ConfigKind::Branch,
+        Some("refs/remotes/origin/main"),
+        Some("2222222222222222222222222222222222222222"),
+        Some("origin"),
+        None,
+    )
+    .await;
+    let competing = db::begin_write_transaction(&second)
+        .await
+        .expect("begin competing branch writer");
+    reference::Entity::delete_many()
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+        .filter(reference::Column::Name.eq("refs/remotes/origin/main"))
+        .filter(reference::Column::Remote.eq("origin"))
+        .exec(&competing)
+        .await
+        .expect("delete branch in competing transaction");
+    let writer = tokio::spawn({
+        let first = first.clone();
+        async move {
+            command::clone::clone_delete_branch_sqlite_for_test(&first, "main", Some("origin"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !writer.is_finished(),
+        "branch delete bypassed the writer lock"
+    );
+    competing
+        .commit()
+        .await
+        .expect("commit competing branch deletion");
+    let error = writer
+        .await
+        .expect("join branch writer")
+        .expect_err("branch lookup and delete must see one committed state");
+    assert!(matches!(error, BranchStoreError::NotFound(_)));
+
+    r16_insert_reference(
+        &first,
+        reference::ConfigKind::Branch,
+        Some("refs/remotes/origin/main"),
+        Some("2222222222222222222222222222222222222222"),
+        Some("origin"),
+        None,
+    )
+    .await;
+    let error = command::clone::with_clone_failpoint_for_test(
+        "branch-delete-before-commit",
+        command::clone::clone_delete_branch_sqlite_for_test(&first, "main", Some("origin")),
+    )
+    .await
+    .expect_err("post-delete failure must roll back branch deletion");
+    assert!(error.to_string().contains("branch-delete-before-commit"));
+    assert!(
+        libra::internal::branch::Branch::find_branch_result_with_conn(
+            &first,
+            "main",
+            Some("origin"),
+        )
+        .await
+        .expect("read rolled-back branch")
+        .is_some()
+    );
+    first
+        .close()
+        .await
+        .expect("close first transaction fixture");
+    second
+        .close()
+        .await
+        .expect("close second transaction fixture");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r16_clone_tag_cleanup_rolls_back_all_tags_and_reflogs() {
+    use libra::internal::{
+        db,
+        model::{reference, reflog},
+    };
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
+
+    let root = tempdir().expect("tag rollback fixture");
+    let path = root.path().join("libra.db");
+    let conn = db::create_database(path.to_str().expect("tag database path"))
+        .await
+        .expect("create tag database");
+    for name in ["refs/tags/one", "refs/tags/two", "refs/tags/three"] {
+        r16_insert_reference(
+            &conn,
+            reference::ConfigKind::Tag,
+            Some(name),
+            Some("3333333333333333333333333333333333333333"),
+            None,
+            None,
+        )
+        .await;
+        reflog::ActiveModel {
+            ref_name: Set(name.to_string()),
+            old_oid: Set("0000000000000000000000000000000000000000".to_string()),
+            new_oid: Set("3333333333333333333333333333333333333333".to_string()),
+            timestamp: Set(0),
+            committer_name: Set("R16".to_string()),
+            committer_email: Set("r16@example.invalid".to_string()),
+            action: Set("clone".to_string()),
+            message: Set("fixture".to_string()),
+            worktree_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("insert tag reflog fixture");
+    }
+    r16_insert_reference(
+        &conn,
+        reference::ConfigKind::Branch,
+        Some("main"),
+        Some("3333333333333333333333333333333333333333"),
+        None,
+        None,
+    )
+    .await;
+    r16_insert_reference(
+        &conn,
+        reference::ConfigKind::Tag,
+        Some("legacy"),
+        Some("3333333333333333333333333333333333333333"),
+        None,
+        None,
+    )
+    .await;
+    for ref_name in ["HEAD", "refs/heads/main", "refs/tags/legacy"] {
+        reflog::ActiveModel {
+            ref_name: Set(ref_name.to_string()),
+            old_oid: Set("0000000000000000000000000000000000000000".to_string()),
+            new_oid: Set("3333333333333333333333333333333333333333".to_string()),
+            timestamp: Set(0),
+            committer_name: Set("R18".to_string()),
+            committer_email: Set("r18@example.invalid".to_string()),
+            action: Set("clone".to_string()),
+            message: Set("fixture".to_string()),
+            worktree_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("insert protected reflog fixture");
+    }
+    conn.execute_unprepared(
+        "CREATE TRIGGER r16_fail_second_tag_reflog BEFORE DELETE ON reflog \
+         WHEN OLD.ref_name = 'refs/tags/two' BEGIN \
+         SELECT RAISE(ABORT, 'injected second tag reflog failure'); END;",
+    )
+    .await
+    .expect("install second-tag reflog fault");
+    let error = command::clone::clone_clear_tags_sqlite_for_test(&conn)
+        .await
+        .expect_err("second-tag reflog deletion must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("injected second tag reflog failure")
+    );
+    let rolled_back_refs = reference::Entity::find()
+        .all(&conn)
+        .await
+        .expect("read refs after rollback");
+    assert_eq!(
+        rolled_back_refs.len(),
+        5,
+        "tag and branch deletions must roll back: {rolled_back_refs:?}"
+    );
+    for (kind, name) in [
+        (reference::ConfigKind::Tag, Some("refs/tags/one")),
+        (reference::ConfigKind::Tag, Some("refs/tags/two")),
+        (reference::ConfigKind::Tag, Some("refs/tags/three")),
+        (reference::ConfigKind::Tag, Some("legacy")),
+        (reference::ConfigKind::Branch, Some("main")),
+    ] {
+        assert!(
+            rolled_back_refs
+                .iter()
+                .any(|row| row.kind == kind && row.name.as_deref() == name),
+            "missing surviving ref {name:?}"
+        );
+    }
+    let rolled_back_reflogs = reflog::Entity::find()
+        .all(&conn)
+        .await
+        .expect("read reflogs after rollback");
+    assert_eq!(rolled_back_reflogs.len(), 6, "{rolled_back_reflogs:?}");
+    for name in [
+        "refs/tags/one",
+        "refs/tags/two",
+        "refs/tags/three",
+        "refs/tags/legacy",
+        "HEAD",
+        "refs/heads/main",
+    ] {
+        assert!(
+            rolled_back_reflogs.iter().any(|row| row.ref_name == name),
+            "missing surviving reflog {name}"
+        );
+    }
+
+    conn.execute_unprepared("DROP TRIGGER r16_fail_second_tag_reflog")
+        .await
+        .expect("remove second-tag reflog fault");
+    for (name, remote, worktree_id, expected) in [
+        (None, None, None, "missing or empty name"),
+        (Some(""), None, None, "missing or empty name"),
+        (
+            Some("refs/tags/remote-scoped"),
+            Some("origin"),
+            None,
+            "remote or worktree scope",
+        ),
+        (
+            Some("refs/tags/worktree-scoped"),
+            None,
+            Some("worktree"),
+            "remote or worktree scope",
+        ),
+        (Some("HEAD"), None, None, "invalid tag name"),
+        (Some("ORIG_HEAD"), None, None, "invalid tag name"),
+        (Some("refs/heads/main"), None, None, "invalid tag name"),
+        (
+            Some("refs/remotes/origin/main"),
+            None,
+            None,
+            "invalid tag name",
+        ),
+        (Some("refs/tags/"), None, None, "invalid tag name"),
+        (Some("refs/tags/foo.lock"), None, None, "invalid tag name"),
+        (Some("refs/tags/a//b"), None, None, "invalid tag name"),
+        (Some("refs/tags/.hidden"), None, None, "invalid tag name"),
+        (Some(".hidden"), None, None, "invalid tag name"),
+        (
+            Some("refs/tags/releases/.candidate"),
+            None,
+            None,
+            "invalid tag name",
+        ),
+        (Some("releases/.candidate"), None, None, "invalid tag name"),
+        (Some("refs/tags/v1."), None, None, "invalid tag name"),
+        (Some("v1."), None, None, "invalid tag name"),
+        (Some("refs/tags/a:b"), None, None, "invalid tag name"),
+        (Some("a:b"), None, None, "invalid tag name"),
+        (Some("refs/tags/a~1"), None, None, "invalid tag name"),
+        (Some("a~1"), None, None, "invalid tag name"),
+        (Some("refs/tags/a^"), None, None, "invalid tag name"),
+        (Some("a^"), None, None, "invalid tag name"),
+        (Some("refs/tags/a?b"), None, None, "invalid tag name"),
+        (Some("a?b"), None, None, "invalid tag name"),
+        (Some("refs/tags/a*b"), None, None, "invalid tag name"),
+        (Some("a*b"), None, None, "invalid tag name"),
+        (Some("refs/tags/a[b"), None, None, "invalid tag name"),
+        (Some("a[b"), None, None, "invalid tag name"),
+    ] {
+        conn.execute_unprepared("PRAGMA ignore_check_constraints = ON")
+            .await
+            .expect("permit malformed tag corruption fixture");
+        let malformed = r16_insert_reference(
+            &conn,
+            reference::ConfigKind::Tag,
+            name,
+            Some("3333333333333333333333333333333333333333"),
+            remote,
+            worktree_id,
+        )
+        .await;
+        conn.execute_unprepared("PRAGMA ignore_check_constraints = OFF")
+            .await
+            .expect("restore SQLite constraint checks");
+        let error = command::clone::clone_clear_tags_sqlite_for_test(&conn)
+            .await
+            .expect_err("malformed or scoped tags must abort cleanup");
+        assert!(
+            error.to_string().contains("corrupt tag row") && error.to_string().contains(expected),
+            "unexpected malformed-tag error: {error}"
+        );
+        let surviving = reference::Entity::find()
+            .all(&conn)
+            .await
+            .expect("read tags after malformed-row rollback");
+        assert_eq!(
+            surviving.len(),
+            6,
+            "one malformed fixture plus valid tags and the branch"
+        );
+        for valid in [
+            "refs/tags/one",
+            "refs/tags/two",
+            "refs/tags/three",
+            "legacy",
+            "main",
+        ] {
+            assert!(
+                surviving
+                    .iter()
+                    .any(|tag| tag.name.as_deref() == Some(valid)),
+                "valid ref {valid} was deleted by a transaction that later failed"
+            );
+        }
+        let surviving_reflogs = reflog::Entity::find()
+            .all(&conn)
+            .await
+            .expect("read reflogs after malformed-row rollback");
+        assert_eq!(surviving_reflogs.len(), 6, "{surviving_reflogs:?}");
+        for name in [
+            "refs/tags/one",
+            "refs/tags/two",
+            "refs/tags/three",
+            "refs/tags/legacy",
+            "HEAD",
+            "refs/heads/main",
+        ] {
+            assert!(
+                surviving_reflogs.iter().any(|row| row.ref_name == name),
+                "reflog {name} was deleted by a transaction that later failed"
+            );
+        }
+        reference::Entity::delete_by_id(malformed)
+            .exec(&conn)
+            .await
+            .expect("remove rejected malformed fixture");
+    }
+    command::clone::clone_clear_tags_sqlite_for_test(&conn)
+        .await
+        .expect("valid tag cleanup commits");
+    let cleared = reference::Entity::find()
+        .all(&conn)
+        .await
+        .expect("read refs after successful cleanup");
+    assert!(
+        cleared
+            .iter()
+            .all(|row| row.kind != reference::ConfigKind::Tag),
+        "tag rows survived successful cleanup: {cleared:?}"
+    );
+    assert!(
+        cleared.iter().any(|row| {
+            row.kind == reference::ConfigKind::Branch && row.name.as_deref() == Some("main")
+        }),
+        "branch ref was deleted with the tags: {cleared:?}"
+    );
+    let cleared_reflogs = reflog::Entity::find()
+        .all(&conn)
+        .await
+        .expect("read reflogs after successful cleanup");
+    assert!(
+        cleared_reflogs.iter().any(|row| row.ref_name == "HEAD"),
+        "HEAD reflog was deleted: {cleared_reflogs:?}"
+    );
+    assert!(
+        cleared_reflogs
+            .iter()
+            .any(|row| row.ref_name == "refs/heads/main"),
+        "branch reflog was deleted: {cleared_reflogs:?}"
+    );
+    assert!(
+        cleared_reflogs
+            .iter()
+            .all(|row| !row.ref_name.starts_with("refs/tags/")),
+        "canonical tag reflogs survived successful cleanup: {cleared_reflogs:?}"
+    );
+    conn.close().await.expect("close tag rollback fixture");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r16_clone_partial_config_batch_rolls_back_every_required_key() {
+    use libra::{
+        internal::{config::ConfigKv, db},
+        storage::{ConfigStore, SqliteConfigStore},
+    };
+    use sea_orm::ConnectionTrait;
+
+    let operations = command::clone::clone_partial_clone_config_ops_for_test("origin", "blob:none");
+    for failing in 0..operations.len() {
+        let root = tempdir().expect("partial config rollback fixture");
+        let path = root.path().join("libra.db");
+        let conn = db::create_database(path.to_str().expect("partial database path"))
+            .await
+            .expect("create partial config database");
+        let key = match &operations[failing] {
+            libra::storage::ConfigBatchOp::Set { key, .. } => key.clone(),
+            other => panic!("unexpected partial-clone operation: {other:?}"),
+        };
+        conn.execute_unprepared(&format!(
+            "CREATE TRIGGER r16_fail_partial_config BEFORE INSERT ON config_kv \
+             WHEN NEW.key = '{key}' BEGIN \
+             SELECT RAISE(ABORT, 'injected partial config failure'); END;"
+        ))
+        .await
+        .expect("install partial config fault");
+        let store =
+            SqliteConfigStore::from_connection(conn.clone(), db::DatabaseRole::Repository, false)
+                .expect("construct production SQLite config store");
+        store
+            .apply_batch(&operations)
+            .await
+            .expect_err("each required key failure must abort the batch");
+        for operation in &operations {
+            let libra::storage::ConfigBatchOp::Set { key, .. } = operation else {
+                continue;
+            };
+            assert!(
+                ConfigKv::get_with_conn(&conn, key)
+                    .await
+                    .expect("read rolled-back partial config")
+                    .is_none(),
+                "{key} survived failure at operation {failing}"
+            );
+        }
+        conn.close().await.expect("close partial config fixture");
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+fn r17_run_admission_isolated_test(test_name: &str) {
+    let child = Command::new(std::env::current_exe().expect("command test executable"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env("SQR105_CLONE_ADMISSION_CHILD", "1")
+        .output()
+        .expect("run admission-isolated exact-test child");
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("completed clone admission child"),
+        "admission child failed: {child:?}"
+    );
+    assert!(
+        !libra::storage::capture_origin::admission_guards_active(),
+        "the exact-test child must not install admission state in its parent"
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r16_clone_dissociation_tag_query_retires_failed_reconnect() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r16_clone_dissociation_tag_query_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r16_clone_dissociation_tag_query_retires_failed_reconnect",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r16_clone_dissociation_tag_query_child() {
+    use libra::{
+        internal::db,
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let root = tempdir().expect("dissociation reconnect fixture");
+    let repo = root.path().join("repo");
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["init", "--vault=false"],
+            &repo,
+            &[("LIBRA_STORAGE_BACKEND", "sqlite")],
+        ),
+        "init dissociation reconnect repository",
+    );
+    let repo = fs::canonicalize(&repo).expect("canonicalize dissociation repository");
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    // Poison a retained pool to exercise the SQLite query body independently
+    // of production backend dispatch and fresh cache acquisition. Retain the
+    // borrower token before the fault so post-error accounting needs no query.
+    let conn = db::get_db_conn_instance().await;
+    let accounting = db::clone_test_pool_accounting(&conn)
+        .await
+        .expect("retain failed-reconnect accounting token")
+        .expect("retained borrower accounting");
+    let pool = conn.get_sqlite_connection_pool();
+    pool.acquire()
+        .await
+        .expect("retain one cached SQLite borrower")
+        .close()
+        .await
+        .expect("return retained SQLite borrower");
+    pool.set_connect_options((*pool.connect_options()).clone().vfs("missing-sqr105-vfs"));
+    assert!(matches!(
+        libra::storage::runtime::detect_current_repo_backend()
+            .expect("detect dissociation fixture backend"),
+        libra::storage::StorageBackendKind::Sqlite
+    ));
+    let error = command::clone::clone_list_raw_tag_refs_sqlite_for_test(&conn)
+        .await
+        .expect_err("retained-pool SQLite tag query must return the VFS error");
+    assert!(
+        error.downcast_ref::<sea_orm::DbErr>().is_some(),
+        "the query body must preserve its typed SeaORM error: {error:?}"
+    );
+    assert!(error.to_string().contains("missing-sqr105-vfs"), "{error}");
+    assert_eq!(accounting.snapshot(), (false, 0));
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("subsequent admission succeeds after production-route failure");
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r17_clone_production_dispatch_returns_cache_errors_without_panicking() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r17_clone_production_dispatch_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r17_clone_production_dispatch_returns_cache_errors_without_panicking",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_init_sqlite_repo(label: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempdir().expect(label);
+    let repo = root.path().join("repo");
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["init", "--vault=false"],
+            &repo,
+            &[("LIBRA_STORAGE_BACKEND", "sqlite")],
+        ),
+        label,
+    );
+    let repo = fs::canonicalize(&repo).expect(label);
+    (root, repo)
+}
+
+/// Unix keeps the admitted handle open across `rename`. Other platforms close
+/// it first: SQLite does not share the file for delete, so an open-handle
+/// rename cannot invalidate the cache there.
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_invalidate_admitted_database(root: &std::path::Path, path: &std::path::Path) {
+    use libra::internal::db;
+
+    let replacement = root.join("replacement.db");
+    let replacement_conn =
+        db::create_database(replacement.to_str().expect("replacement database path"))
+            .await
+            .expect("create invalidated-cache replacement");
+    // A bare schema has no HEAD row. Seed the unborn HEAD init writes so
+    // recovery can exercise reflog insert and sparse missing-HEAD reporting
+    // instead of panicking on a corrupt reference table.
+    {
+        use libra::internal::model::reference;
+        use sea_orm::{ActiveModelTrait, Set};
+        reference::ActiveModel {
+            name: Set(Some("main".to_string())),
+            kind: Set(reference::ConfigKind::Head),
+            ..Default::default()
+        }
+        .insert(&replacement_conn)
+        .await
+        .expect("seed replacement HEAD");
+    }
+    replacement_conn
+        .close()
+        .await
+        .expect("close invalidated-cache replacement");
+    db::close_cached_db_conn_instance_for_path(&replacement)
+        .await
+        .expect("release the replacement database cache");
+    #[cfg(unix)]
+    {
+        let _retained = db::get_db_conn_instance().await;
+        fs::rename(&replacement, path).expect("replace the admitted database pathname");
+        // The process cache retains the open pool after this binding drops.
+        drop(_retained);
+    }
+    #[cfg(not(unix))]
+    {
+        let retained = db::get_db_conn_instance().await;
+        retained
+            .close()
+            .await
+            .expect("close the initial SQLite handle before replacement");
+        db::close_cached_db_conn_instance_for_path(path)
+            .await
+            .expect("release the cached SQLite handle before replacement");
+        fs::rename(&replacement, path).expect("replace the admitted database pathname");
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_recover_admitted_database(path: &std::path::Path) {
+    use libra::{
+        internal::db,
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    capture_origin::clear_admission_guards();
+    db::reset_db_conn_instance_for_path(path).await;
+    capture_origin::install_admission_guard(path, OpenLane::Ordinary, false, false, true)
+        .expect("subsequent admission succeeds after production-dispatch failure");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r17_clone_production_dispatch_child() {
+    use libra::{
+        internal::db,
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let (root, repo) = r18_init_sqlite_repo("init production dispatch repository").await;
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("admit original production-dispatch database");
+    r18_invalidate_admitted_database(root.path(), &path).await;
+
+    let error = command::clone::clone_list_raw_tag_refs_for_test()
+        .await
+        .expect_err("invalidated production cache acquisition must return an ordinary error");
+    let final_error = command::clone::clone_context_setup_error_for_test(
+        "failed to list tags during --dissociate",
+        &error,
+    );
+    let rendered = final_error.to_string();
+    assert!(
+        rendered.contains("failed to list tags during --dissociate")
+            && rendered.contains("enumerate raw clone tag refs"),
+        "final dissociation conversion dropped the operation context: {rendered}"
+    );
+    assert!(
+        rendered.contains("replaced"),
+        "final dissociation conversion dropped the replacement cause: {rendered}"
+    );
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    capture_origin::clear_admission_guards();
+    db::reset_db_conn_instance_for_path(&path).await;
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("subsequent admission succeeds after production-dispatch failure");
+    let recovered = command::clone::clone_list_raw_tag_refs_for_test()
+        .await
+        .expect("production dispatch recovers with a valid database");
+    assert!(recovered.is_empty(), "fresh repository has no raw tags");
+    for operation in [
+        "set up the bare clone database",
+        "set up the clone database",
+    ] {
+        r18_invalidate_admitted_database(root.path(), &path).await;
+        let setup_error = command::clone::clone_acquire_sqlite_for_test(operation)
+            .await
+            .expect_err("invalidated setup acquisition must return SetupFailed");
+        r18_expect_cache_replacement(&setup_error, operation);
+        r18_recover_admitted_database(&path).await;
+    }
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+fn r18_expect_cache_replacement(error: &impl std::fmt::Display, context: &str) {
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains(context),
+        "acquisition context missing from the final clone error: {rendered}"
+    );
+    assert!(
+        rendered.contains("replaced"),
+        "final clone error dropped the replacement cause: {rendered}"
+    );
+    assert!(
+        !rendered.contains("no HEAD"),
+        "storage failure was reported as a missing HEAD: {rendered}"
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r18_clone_partial_config_production_dispatch_returns_cache_errors_without_panicking() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r18_clone_partial_config_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r18_clone_partial_config_production_dispatch_returns_cache_errors_without_panicking",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_clone_partial_config_child() {
+    use libra::{
+        command::clone::CloneError,
+        internal::{config::ConfigKv, db},
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let (root, repo) = r18_init_sqlite_repo("init partial-config dispatch repository").await;
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("admit partial-config database");
+    r18_invalidate_admitted_database(root.path(), &path).await;
+    let error = command::clone::clone_set_partial_clone_config_for_test("origin", "blob:none")
+        .await
+        .expect_err("invalidated partial-config acquisition must return SetupFailed");
+    assert!(matches!(error, CloneError::SetupFailed { .. }), "{error:?}");
+    r18_expect_cache_replacement(&error, "persist partial-clone configuration");
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    r18_recover_admitted_database(&path).await;
+    command::clone::clone_set_partial_clone_config_for_test("origin", "blob:none")
+        .await
+        .expect("partial-config production route recovers and persists");
+    let db = db::get_db_conn_instance_for_path(&path)
+        .await
+        .expect("reopen recovered partial-config database");
+    for (key, value) in [
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("extensions.partialClone", "origin"),
+    ] {
+        assert_eq!(
+            ConfigKv::get_with_conn(&db, key)
+                .await
+                .expect("read recovered partial-config key")
+                .expect("persisted partial-config key")
+                .value,
+            value
+        );
+    }
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r18_clone_bare_reflog_setup_returns_cache_errors_without_panicking() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r18_clone_reflog_child(
+            "init bare reflog repository",
+            "configure the bare clone repository",
+            command::clone::clone_bare_setup_reflog_for_test(),
+        )
+        .await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r18_clone_bare_reflog_setup_returns_cache_errors_without_panicking",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r18_clone_ordinary_reflog_setup_returns_cache_errors_without_panicking() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r18_clone_reflog_child(
+            "init ordinary reflog repository",
+            "configure the ordinary clone repository",
+            command::clone::clone_ordinary_setup_reflog_for_test(),
+        )
+        .await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r18_clone_ordinary_reflog_setup_returns_cache_errors_without_panicking",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_clone_reflog_child(
+    label: &str,
+    context: &str,
+    failed: impl std::future::Future<Output = Result<(), command::clone::CloneError>>,
+) {
+    use libra::{
+        command::clone::CloneError,
+        internal::db,
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let (root, repo) = r18_init_sqlite_repo(label).await;
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("admit reflog setup database");
+    r18_invalidate_admitted_database(root.path(), &path).await;
+    let error = failed
+        .await
+        .expect_err("invalidated reflog acquisition must return SetupFailed");
+    assert!(matches!(error, CloneError::SetupFailed { .. }), "{error:?}");
+    r18_expect_cache_replacement(&error, context);
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    r18_recover_admitted_database(&path).await;
+    let recovered = if context.contains("bare") {
+        command::clone::clone_bare_setup_reflog_for_test().await
+    } else {
+        command::clone::clone_ordinary_setup_reflog_for_test().await
+    };
+    recovered.expect("reflog setup acquisition recovers");
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r18_sparse_missing_head_reports_no_head() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        let (_root, repo) = r18_init_sqlite_repo("init missing-HEAD sparse repository").await;
+        let _cwd = test::ChangeDirGuard::new(&repo);
+        let error = command::clone::apply_sparse_cone_clone_for_test()
+            .await
+            .expect_err("an unborn HEAD cannot build a sparse index");
+        assert!(
+            error
+                .to_string()
+                .contains("the sparse clone has no HEAD to build the index from"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("failed to resolve HEAD"),
+            "missing HEAD was reported as a storage failure: {error}"
+        );
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test("command::clone_test::r18_sparse_missing_head_reports_no_head");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r18_sparse_invalidated_cache_does_not_report_missing_head() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r18_sparse_invalidated_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r18_sparse_invalidated_cache_does_not_report_missing_head",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r18_sparse_invalidated_child() {
+    use libra::{
+        command::clone::CloneError,
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let (root, repo) = r18_init_sqlite_repo("init invalidated sparse repository").await;
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("admit sparse database");
+    r18_invalidate_admitted_database(root.path(), &path).await;
+    let error = command::clone::apply_sparse_cone_clone_for_test()
+        .await
+        .expect_err("invalidated sparse HEAD lookup must return SetupFailed");
+    assert!(matches!(error, CloneError::SetupFailed { .. }), "{error:?}");
+    r18_expect_cache_replacement(&error, "failed to resolve HEAD for --sparse");
+    assert!(
+        !error.to_string().contains("no HEAD"),
+        "invalidated sparse lookup reported a missing HEAD: {error}"
+    );
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    r18_recover_admitted_database(&path).await;
+    let recovered = command::clone::apply_sparse_cone_clone_for_test()
+        .await
+        .expect_err("recovered unborn HEAD is not a storage failure");
+    assert!(
+        recovered
+            .to_string()
+            .contains("the sparse clone has no HEAD to build the index from"),
+        "{recovered}"
+    );
+    assert!(!recovered.to_string().contains("replaced"), "{recovered}");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r19_clone_reflog_insert_failure_rolls_back_without_panicking() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r19_clone_reflog_insert_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r19_clone_reflog_insert_failure_rolls_back_without_panicking",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r19_reflog_state(path: &std::path::Path) -> (Vec<(i64, String, String, String)>, bool) {
+    use libra::internal::{config::ConfigKv, db};
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let conn = db::get_db_conn_instance_for_path(path)
+        .await
+        .expect("open reflog rollback snapshot");
+    let marker = ConfigKv::get_with_conn(&conn, "r19.business")
+        .await
+        .expect("read business marker")
+        .is_some();
+    let table = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reflog' LIMIT 1".to_string(),
+        ))
+        .await
+        .expect("inspect sqlite_master before reading reflogs")
+        .is_some();
+    if !table {
+        return (Vec::new(), marker);
+    }
+    let info = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA table_info('reflog')".to_string(),
+        ))
+        .await
+        .expect("inspect reflog columns before reading rows");
+    let columns: Vec<String> = info
+        .into_iter()
+        .map(|row| {
+            row.try_get_by_index::<String>(1)
+                .expect("reflog column name")
+        })
+        .collect();
+    assert!(
+        columns.iter().any(|column| column == "id"),
+        "reflog table is missing its id column: {columns:?}"
+    );
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT id, ref_name, old_oid, new_oid FROM reflog ORDER BY id".to_string(),
+        ))
+        .await
+        .expect("read reflogs");
+    let rendered = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get_by_index::<i64>(0).expect("reflog id"),
+                row.try_get_by_index::<String>(1).expect("reflog ref"),
+                row.try_get_by_index::<String>(2).expect("reflog old oid"),
+                row.try_get_by_index::<String>(3).expect("reflog new oid"),
+            )
+        })
+        .collect();
+    (rendered, marker)
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r19_commit_sql(path: &std::path::Path, sql: &str) {
+    use libra::internal::db;
+    use sea_orm::ConnectionTrait;
+
+    let conn = db::get_db_conn_instance_for_path(path)
+        .await
+        .expect("open reflog fixture");
+    let txn = db::begin_write_transaction(&conn)
+        .await
+        .expect("begin reflog fixture write");
+    txn.execute_unprepared(sql)
+        .await
+        .expect("apply reflog fixture sql");
+    txn.commit().await.expect("commit reflog fixture sql");
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r19_clone_reflog_insert_child() {
+    use libra::internal::db;
+
+    const DELETE_HEAD: &str =
+        "DELETE FROM reference WHERE kind = 'Head' AND remote IS NULL AND worktree_id IS NULL";
+    const CORRUPT_HEAD: &str = "UPDATE reference SET name = NULL, `commit` = NULL WHERE kind = 'Head' AND remote IS NULL AND worktree_id IS NULL";
+
+    struct Case {
+        label: &'static str,
+        insert_ref: bool,
+        prepare: Option<&'static str>,
+        mutate_head: Option<&'static str>,
+        fail_operation: bool,
+        failpoint: bool,
+        expect_ok: bool,
+        error_fragment: &'static str,
+    }
+
+    async fn run_case(case: Case) {
+        use libra::command::clone::{CloneError, CloneReflogFixture};
+
+        let Case {
+            label,
+            insert_ref,
+            prepare,
+            mutate_head,
+            fail_operation,
+            failpoint,
+            expect_ok,
+            error_fragment,
+        } = case;
+        let (_root, repo) = r18_init_sqlite_repo(label).await;
+        let path = repo.join(".libra/libra.db");
+        let _cwd = test::ChangeDirGuard::new(&repo);
+        if let Some(sql) = prepare {
+            r19_commit_sql(&path, sql).await;
+        }
+        let before = r19_reflog_state(&path).await;
+        let fixture = if fail_operation {
+            CloneReflogFixture::MarkerThenFail
+        } else if let Some(sql) = mutate_head {
+            CloneReflogFixture::MarkerThenSql(sql)
+        } else {
+            CloneReflogFixture::Marker
+        };
+        let future = command::clone::clone_with_reflog_sqlite_for_test(
+            insert_ref,
+            "configure the ordinary clone repository",
+            fixture,
+        );
+        let result = if failpoint {
+            command::clone::with_clone_failpoint_for_test("reflog-insert", future).await
+        } else {
+            future.await
+        };
+        if expect_ok {
+            result.expect("insert_ref false must not panic or read HEAD");
+            let (reflogs, marker) = r19_reflog_state(&path).await;
+            assert!(
+                marker,
+                "successful reflog transaction dropped the business row"
+            );
+            assert!(
+                reflogs.len() == before.0.len() + 1,
+                "HEAD reflog was not recorded without reading HEAD: before {:?} after {reflogs:?}",
+                before.0
+            );
+            assert!(
+                reflogs.iter().any(|row| row.1 == "HEAD"),
+                "missing HEAD reflog after insert_ref false: {reflogs:?}"
+            );
+        } else {
+            let error = result.expect_err("reflog insertion failure must return SetupFailed");
+            assert!(
+                matches!(error, CloneError::SetupFailed { .. }),
+                "unexpected reflog error: {error:?}"
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(error_fragment),
+                "reflog failure dropped its cause: {rendered}"
+            );
+            assert!(
+                rendered.contains("configure the ordinary clone repository"),
+                "reflog failure dropped the operation context: {rendered}"
+            );
+            let after = r19_reflog_state(&path).await;
+            assert_eq!(
+                after, before,
+                "business row or partial reflog survived rollback"
+            );
+        }
+        db::reset_db_conn_instance_for_path(&path).await;
+    }
+
+    for case in [
+        Case {
+            label: "init missing-head reflog rollback",
+            insert_ref: true,
+            prepare: None,
+            mutate_head: Some(DELETE_HEAD),
+            fail_operation: false,
+            failpoint: false,
+            expect_ok: false,
+            error_fragment: "HEAD reference is missing from storage",
+        },
+        Case {
+            label: "init corrupt-head reflog rollback",
+            insert_ref: true,
+            prepare: None,
+            mutate_head: Some(CORRUPT_HEAD),
+            fail_operation: false,
+            failpoint: false,
+            expect_ok: false,
+            error_fragment: "detached HEAD is missing commit hash",
+        },
+        Case {
+            label: "init reflog-insert rollback",
+            insert_ref: true,
+            prepare: None,
+            mutate_head: None,
+            fail_operation: false,
+            failpoint: true,
+            expect_ok: false,
+            error_fragment: "reflog-insert",
+        },
+        Case {
+            label: "init absent-head insert-ref-false",
+            insert_ref: false,
+            prepare: Some(DELETE_HEAD),
+            mutate_head: None,
+            fail_operation: false,
+            failpoint: false,
+            expect_ok: true,
+            error_fragment: "",
+        },
+        Case {
+            label: "init corrupt-head insert-ref-false",
+            insert_ref: false,
+            prepare: Some(CORRUPT_HEAD),
+            mutate_head: None,
+            fail_operation: false,
+            failpoint: false,
+            expect_ok: true,
+            error_fragment: "",
+        },
+        Case {
+            label: "init corrupt-head insert-ref-false failure",
+            insert_ref: false,
+            prepare: Some(CORRUPT_HEAD),
+            mutate_head: None,
+            fail_operation: true,
+            failpoint: false,
+            expect_ok: false,
+            error_fragment: "r19 operation failed before reflog insert",
+        },
+    ] {
+        run_case(case).await;
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[derive(Debug)]
+struct R20ReflogLayout {
+    columns: Vec<String>,
+    index_sql: Vec<(String, String)>,
+    index_columns: Vec<(String, Vec<String>)>,
+    rows: Vec<(String, Option<String>)>,
+    marker: bool,
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+impl R20ReflogLayout {
+    fn has_index(&self, name: &str) -> bool {
+        self.index_sql.iter().any(|(index, _)| index == name)
+    }
+
+    fn index_columns(&self, name: &str) -> &[String] {
+        self.index_columns
+            .iter()
+            .find(|(index, _)| index == name)
+            .map(|(_, columns)| columns.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r20_reflog_layout(path: &std::path::Path) -> R20ReflogLayout {
+    use libra::internal::{config::ConfigKv, db};
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let conn = db::get_db_conn_instance_for_path(path)
+        .await
+        .expect("open reflog schema snapshot");
+    let marker = ConfigKv::get_with_conn(&conn, "r19.business")
+        .await
+        .expect("read schema business marker")
+        .is_some();
+    let table = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reflog' LIMIT 1".to_string(),
+        ))
+        .await
+        .expect("inspect sqlite_master for reflog")
+        .is_some();
+    let columns = if table {
+        conn.query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA table_info('reflog')".to_string(),
+        ))
+        .await
+        .expect("inspect reflog columns")
+        .into_iter()
+        .map(|row| row.try_get_by_index::<String>(1).expect("reflog column"))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let index_sql = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='reflog' ORDER BY name"
+                .to_string(),
+        ))
+        .await
+        .expect("inspect reflog indexes")
+        .into_iter()
+        .filter_map(|row| {
+            let name = row.try_get_by_index::<String>(0).expect("index name");
+            row.try_get_by_index::<Option<String>>(1)
+                .expect("index sql")
+                .map(|sql| (name, sql))
+        })
+        .collect::<Vec<_>>();
+    let mut index_columns = Vec::with_capacity(index_sql.len());
+    for (name, _) in &index_sql {
+        let mut ordered = conn
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!("PRAGMA index_info('{}')", name.replace('\'', "''")),
+            ))
+            .await
+            .expect("inspect reflog index columns")
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get_by_index::<i64>(0).expect("index seqno"),
+                    row.try_get_by_index::<String>(2).expect("index column"),
+                )
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(seqno, _)| *seqno);
+        index_columns.push((
+            name.clone(),
+            ordered.into_iter().map(|(_, column)| column).collect(),
+        ));
+    }
+    let rows = if table && columns.iter().any(|column| column == "worktree_id") {
+        conn.query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT ref_name, worktree_id FROM reflog ORDER BY id".to_string(),
+        ))
+        .await
+        .expect("read reflog rows")
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get_by_index::<String>(0).expect("reflog ref"),
+                row.try_get_by_index::<Option<String>>(1)
+                    .expect("reflog worktree"),
+            )
+        })
+        .collect()
+    } else if table {
+        conn.query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT ref_name FROM reflog ORDER BY id".to_string(),
+        ))
+        .await
+        .expect("read reflog rows without worktree_id")
+        .into_iter()
+        .map(|row| (row.try_get_by_index::<String>(0).expect("reflog ref"), None))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    R20ReflogLayout {
+        columns,
+        index_sql,
+        index_columns,
+        rows,
+        marker,
+    }
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+fn r20_assert_canonical_reflog(layout: &R20ReflogLayout) {
+    assert_eq!(
+        layout.columns,
+        [
+            "id",
+            "ref_name",
+            "old_oid",
+            "new_oid",
+            "committer_name",
+            "committer_email",
+            "timestamp",
+            "action",
+            "message",
+            "worktree_id",
+        ]
+    );
+    assert_eq!(
+        layout.index_columns("idx_ref_name_timestamp"),
+        ["ref_name".to_string(), "timestamp".to_string()],
+        "idx_ref_name_timestamp columns: {:?}",
+        layout.index_columns
+    );
+    assert_eq!(
+        layout.index_columns("idx_reflog_worktree"),
+        [
+            "ref_name".to_string(),
+            "worktree_id".to_string(),
+            "timestamp".to_string(),
+        ],
+        "idx_reflog_worktree columns: {:?}",
+        layout.index_columns
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+fn r20_assert_nullable_reflog_rows(layout: &R20ReflogLayout) {
+    assert!(
+        layout
+            .rows
+            .iter()
+            .any(|(name, worktree)| name == "HEAD" && worktree.is_none()),
+        "HEAD reflog missing or not nullable: {:?}",
+        layout.rows
+    );
+    assert!(
+        layout
+            .rows
+            .iter()
+            .any(|(name, worktree)| name.starts_with("refs/heads/") && worktree.is_none()),
+        "branch reflog missing or not nullable: {:?}",
+        layout.rows
+    );
+    assert!(
+        layout.rows.iter().all(|(_, worktree)| worktree.is_none()),
+        "reflog worktree_id was not nullable: {:?}",
+        layout.rows
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r20_clone_reflog_schema_recovery_restores_indexes_and_rolls_back() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r20_clone_reflog_schema_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r20_clone_reflog_schema_recovery_restores_indexes_and_rolls_back",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r20_clone_reflog_schema_child() {
+    use libra::{
+        command::clone::{CloneDdlScript, CloneDdlStep, CloneError, CloneReflogFixture},
+        internal::db,
+    };
+
+    const INCOMPATIBLE_TABLE: &str = "CREATE TABLE reflog (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ref_name TEXT NOT NULL,
+        old_oid TEXT NOT NULL,
+        new_oid TEXT NOT NULL,
+        committer_name TEXT NOT NULL,
+        committer_email TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        message TEXT NOT NULL
+    )";
+
+    async fn exercise(
+        label: &str,
+        setup: &[&str],
+        failpoint: bool,
+        steps: Option<Vec<CloneDdlStep>>,
+    ) -> (
+        Result<(), CloneError>,
+        usize,
+        R20ReflogLayout,
+        R20ReflogLayout,
+    ) {
+        let (_root, repo) = r18_init_sqlite_repo(label).await;
+        let path = repo.join(".libra/libra.db");
+        let _cwd = test::ChangeDirGuard::new(&repo);
+        for sql in setup {
+            r19_commit_sql(&path, sql).await;
+        }
+        let before = r20_reflog_layout(&path).await;
+        let script = steps.map(CloneDdlScript::new);
+        let future = command::clone::clone_with_reflog_sqlite_for_test(
+            true,
+            "configure the ordinary clone repository",
+            CloneReflogFixture::Marker,
+        );
+        let result = match script.clone() {
+            Some(script) => {
+                let scripted = command::clone::with_clone_ddl_script_for_test(script, future);
+                if failpoint {
+                    command::clone::with_clone_failpoint_for_test("reflog-insert", scripted).await
+                } else {
+                    scripted.await
+                }
+            }
+            None if failpoint => {
+                command::clone::with_clone_failpoint_for_test("reflog-insert", future).await
+            }
+            None => future.await,
+        };
+        let attempts = script.as_ref().map(|script| script.attempts()).unwrap_or(0);
+        let after = r20_reflog_layout(&path).await;
+        db::reset_db_conn_instance_for_path(&path).await;
+        (result, attempts, before, after)
+    }
+
+    fn require_setup_failed(result: Result<(), CloneError>, fragment: &str) -> String {
+        let error = result.expect_err("schema failure must return SetupFailed");
+        assert!(
+            matches!(error, CloneError::SetupFailed { .. }),
+            "unexpected schema error: {error:?}"
+        );
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("configure the ordinary clone repository"),
+            "schema failure dropped the operation context: {rendered}"
+        );
+        assert!(
+            rendered.contains(fragment),
+            "schema failure dropped its cause: {rendered}"
+        );
+        rendered
+    }
+
+    let (result, attempts, before, after) = exercise(
+        "init missing reflog table",
+        &["DROP TABLE reflog"],
+        false,
+        None,
+    )
+    .await;
+    result.expect("missing reflog table must be recreated and committed");
+    assert_eq!(attempts, 0);
+    assert!(
+        before.columns.is_empty(),
+        "table was still present: {before:?}"
+    );
+    assert!(
+        !before.marker,
+        "business marker existed before the transaction"
+    );
+    assert!(after.marker, "business marker was not committed");
+    r20_assert_canonical_reflog(&after);
+    assert_eq!(
+        after.rows.len(),
+        2,
+        "expected HEAD and branch reflogs: {:?}",
+        after.rows
+    );
+    r20_assert_nullable_reflog_rows(&after);
+
+    let (result, _, before, after) = exercise(
+        "init missing reflog indexes",
+        &[
+            "DROP INDEX idx_ref_name_timestamp",
+            "DROP INDEX idx_reflog_worktree",
+        ],
+        false,
+        None,
+    )
+    .await;
+    result.expect("missing reflog indexes must be restored");
+    assert!(!before.has_index("idx_ref_name_timestamp"));
+    assert!(!before.has_index("idx_reflog_worktree"));
+    assert!(after.marker, "index repair rolled back the business marker");
+    r20_assert_canonical_reflog(&after);
+    assert_eq!(
+        after.rows.len(),
+        before.rows.len() + 2,
+        "{:?} -> {:?}",
+        before.rows,
+        after.rows
+    );
+    r20_assert_nullable_reflog_rows(&after);
+
+    let (result, _, before, after) = exercise(
+        "init missing only timestamp index",
+        &["DELETE FROM reflog", "DROP INDEX idx_ref_name_timestamp"],
+        false,
+        None,
+    )
+    .await;
+    result.expect("a lone missing timestamp index must be restored");
+    assert!(
+        !before.has_index("idx_ref_name_timestamp"),
+        "timestamp index was still present: {:?}",
+        before.index_columns
+    );
+    assert_eq!(
+        before.index_columns("idx_reflog_worktree"),
+        [
+            "ref_name".to_string(),
+            "worktree_id".to_string(),
+            "timestamp".to_string(),
+        ],
+        "dropping the timestamp index changed the worktree index: {:?}",
+        before.index_columns
+    );
+    assert!(
+        after.marker,
+        "timestamp-index repair rolled back the marker"
+    );
+    r20_assert_canonical_reflog(&after);
+    assert_eq!(
+        after.rows.len(),
+        2,
+        "expected exactly the recovered reflog rows: {:?}",
+        after.rows
+    );
+    r20_assert_nullable_reflog_rows(&after);
+
+    let (result, _, before, after) = exercise(
+        "init missing only worktree index",
+        &["DELETE FROM reflog", "DROP INDEX idx_reflog_worktree"],
+        false,
+        None,
+    )
+    .await;
+    result.expect("a lone missing worktree index must be restored");
+    assert!(
+        !before.has_index("idx_reflog_worktree"),
+        "worktree index was still present: {:?}",
+        before.index_columns
+    );
+    assert_eq!(
+        before.index_columns("idx_ref_name_timestamp"),
+        ["ref_name".to_string(), "timestamp".to_string()],
+        "dropping the worktree index changed the timestamp index: {:?}",
+        before.index_columns
+    );
+    assert!(after.marker, "worktree-index repair rolled back the marker");
+    r20_assert_canonical_reflog(&after);
+    assert_eq!(
+        after.rows.len(),
+        2,
+        "expected exactly the recovered reflog rows: {:?}",
+        after.rows
+    );
+    r20_assert_nullable_reflog_rows(&after);
+
+    let (result, _, before, after) = exercise(
+        "init wrong reflog index column order",
+        &[
+            "DROP INDEX idx_reflog_worktree",
+            "CREATE INDEX idx_reflog_worktree ON reflog(timestamp, ref_name)",
+        ],
+        false,
+        None,
+    )
+    .await;
+    require_setup_failed(result, "idx_reflog_worktree");
+    assert_eq!(
+        before.index_columns("idx_reflog_worktree"),
+        ["timestamp".to_string(), "ref_name".to_string()],
+        "fixture did not install the wrong column order: {:?}",
+        before.index_columns
+    );
+    assert_eq!(
+        after.index_columns("idx_reflog_worktree"),
+        before.index_columns("idx_reflog_worktree"),
+        "wrong-column index was accepted or rewritten: {:?} -> {:?}",
+        before.index_columns,
+        after.index_columns
+    );
+    assert!(
+        !before.marker && !after.marker,
+        "wrong-column index committed the business marker"
+    );
+
+    let (result, _, before, after) = exercise(
+        "init case-variant reflog index column order",
+        &[
+            "DROP INDEX idx_reflog_worktree",
+            "CREATE INDEX IDX_REFLOG_WORKTREE ON reflog(timestamp, ref_name)",
+        ],
+        false,
+        None,
+    )
+    .await;
+    require_setup_failed(result, "idx_reflog_worktree");
+    assert_eq!(
+        before.index_columns("IDX_REFLOG_WORKTREE"),
+        ["timestamp".to_string(), "ref_name".to_string()],
+        "fixture did not install the case-variant index: {:?}",
+        before.index_columns
+    );
+    assert_eq!(
+        after.index_columns("IDX_REFLOG_WORKTREE"),
+        before.index_columns("IDX_REFLOG_WORKTREE"),
+        "case-variant index was accepted or rewritten: {:?} -> {:?}",
+        before.index_columns,
+        after.index_columns
+    );
+    assert!(
+        !after.has_index("idx_reflog_worktree"),
+        "case-variant index was duplicated by the canonical name: {:?}",
+        after.index_sql
+    );
+    assert!(
+        !before.marker && !after.marker,
+        "case-variant index committed the business marker"
+    );
+
+    let (result, _, before, after) = exercise(
+        "init incompatible reflog table",
+        &["DROP TABLE reflog", INCOMPATIBLE_TABLE],
+        false,
+        None,
+    )
+    .await;
+    require_setup_failed(result, "worktree_id");
+    assert!(
+        !before.marker && !after.marker,
+        "incompatible schema committed the business row"
+    );
+    assert!(
+        !after.columns.iter().any(|column| column == "worktree_id"),
+        "incompatible table was rewritten instead of rejected: {:?}",
+        after.columns
+    );
+    assert_eq!(after.rows.len(), before.rows.len());
+
+    let (result, _, before, after) = exercise(
+        "init reflog schema rollback after insert",
+        &["DROP TABLE reflog"],
+        true,
+        None,
+    )
+    .await;
+    require_setup_failed(result, "reflog-insert");
+    assert!(before.columns.is_empty() && after.columns.is_empty());
+    assert!(before.index_sql.is_empty() && after.index_sql.is_empty());
+    assert!(
+        !before.marker && !after.marker,
+        "failed schema recovery committed business state"
+    );
+
+    let recovery_steps = vec![
+        CloneDdlStep::Busy,
+        CloneDdlStep::SchemaBusy,
+        CloneDdlStep::Execute,
+        CloneDdlStep::Execute,
+        CloneDdlStep::Execute,
+    ];
+    let (result, attempts, before, after) = exercise(
+        "init reflog ddl busy recovery",
+        &["DROP TABLE reflog"],
+        false,
+        Some(recovery_steps),
+    )
+    .await;
+    result.expect("busy reflog DDL must recover and commit");
+    assert_eq!(
+        attempts, 5,
+        "busy recovery did not retry then execute each DDL statement"
+    );
+    assert!(before.columns.is_empty());
+    assert!(after.marker);
+    r20_assert_canonical_reflog(&after);
+    r20_assert_nullable_reflog_rows(&after);
+
+    let (result, attempts, before, after) = exercise(
+        "init reflog ddl busy exhaustion",
+        &["DROP TABLE reflog"],
+        false,
+        Some(vec![CloneDdlStep::Busy; 16]),
+    )
+    .await;
+    let rendered = require_setup_failed(result, "database is locked");
+    assert!(
+        rendered.contains("failed to create the reflog table"),
+        "busy exhaustion was not attributed to reflog DDL: {rendered}"
+    );
+    assert!(!rendered.contains("script exhausted"), "{rendered}");
+    assert_eq!(
+        attempts, 16,
+        "busy DDL did not stop after 15 retries: {attempts}"
+    );
+    assert!(before.columns.is_empty() && after.columns.is_empty());
+    assert!(
+        !after.marker,
+        "exhausted DDL retry committed the business row"
+    );
+
+    let (result, attempts, before, after) = exercise(
+        "init reflog ddl nonbusy failure",
+        &["DROP TABLE reflog"],
+        false,
+        Some(vec![CloneDdlStep::Error("ddl syntax rejected")]),
+    )
+    .await;
+    let rendered = require_setup_failed(result, "ddl syntax rejected");
+    assert!(
+        rendered.contains("failed to create the reflog table"),
+        "non-busy DDL failure lost its statement context: {rendered}"
+    );
+    assert_eq!(attempts, 1, "non-busy DDL failure was retried: {attempts}");
+    assert!(before.columns.is_empty() && after.columns.is_empty());
+    assert!(before.index_sql.is_empty() && after.index_sql.is_empty());
+    assert!(
+        !after.marker,
+        "non-busy DDL failure committed the business row"
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r20_clone_required_config_and_detached_cleanup_preserve_replacement_cause() {
+    if std::env::var_os("SQR105_CLONE_ADMISSION_CHILD").is_some() {
+        struct AdmissionReset;
+        impl Drop for AdmissionReset {
+            fn drop(&mut self) {
+                libra::storage::capture_origin::clear_admission_guards();
+            }
+        }
+        let _reset = AdmissionReset;
+        r20_clone_config_cleanup_child().await;
+        println!("completed clone admission child");
+        return;
+    }
+    r17_run_admission_isolated_test(
+        "command::clone_test::r20_clone_required_config_and_detached_cleanup_preserve_replacement_cause",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r20_clone_config_cleanup_child() {
+    use libra::{
+        command::clone::CloneError,
+        internal::{config::ConfigKv, db},
+        storage::capture_origin::{self, OpenLane},
+    };
+
+    let (root, repo) = r18_init_sqlite_repo("init required config and detached cleanup").await;
+    let path = repo.join(".libra/libra.db");
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    capture_origin::install_admission_guard(&path, OpenLane::Ordinary, false, false, true)
+        .expect("admit required-config database");
+    r18_invalidate_admitted_database(root.path(), &path).await;
+
+    let config_error =
+        command::clone::clone_write_required_config_for_test("remote.origin.tagOpt", "--no-tags")
+            .await
+            .expect_err("invalidated required config write must return SetupFailed");
+    assert!(
+        matches!(config_error, CloneError::SetupFailed { .. }),
+        "{config_error:?}"
+    );
+    r18_expect_cache_replacement(
+        &config_error,
+        "failed to write config 'remote.origin.tagOpt'",
+    );
+    assert!(
+        config_error
+            .to_string()
+            .contains("write clone configuration"),
+        "required config write dropped the acquisition operation: {config_error}"
+    );
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    r18_recover_admitted_database(&path).await;
+    r18_invalidate_admitted_database(root.path(), &path).await;
+    let cleanup_error = command::clone::clone_clear_detached_tags_for_test()
+        .await
+        .expect_err("invalidated detached tag cleanup must return SetupFailed");
+    assert!(
+        matches!(cleanup_error, CloneError::SetupFailed { .. }),
+        "{cleanup_error:?}"
+    );
+    r18_expect_cache_replacement(&cleanup_error, "failed to clear tags for detached clone");
+    assert!(
+        cleanup_error.to_string().contains("clear clone tags"),
+        "detached cleanup dropped the acquisition operation: {cleanup_error}"
+    );
+    assert_eq!(capture_origin::old_pool_lends(&path), 0);
+
+    r18_recover_admitted_database(&path).await;
+    command::clone::clone_write_required_config_for_test("remote.origin.tagOpt", "--no-tags")
+        .await
+        .expect("required config write recovers");
+    command::clone::clone_clear_detached_tags_for_test()
+        .await
+        .expect("detached tag cleanup recovers");
+    let db = db::get_db_conn_instance_for_path(&path)
+        .await
+        .expect("reopen recovered config database");
+    assert_eq!(
+        ConfigKv::get_with_conn(&db, "remote.origin.tagOpt")
+            .await
+            .expect("read recovered tagOpt")
+            .expect("persisted tagOpt")
+            .value,
+        "--no-tags"
+    );
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r21_clone_setup_mutation_preserves_nested_config_cause() {
+    r21_clone_setup_cause_case(
+        "r21 setup mutation nested cause",
+        true,
+        "branch.main.merge",
+        &[
+            "failed to write tracking config 'branch.main.merge'",
+            "configure the ordinary clone repository",
+        ],
+    )
+    .await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r21_clone_empty_repository_remote_url_preserves_nested_cause() {
+    r21_clone_setup_cause_case(
+        "r21 empty repository remote url",
+        false,
+        "remote.origin.url",
+        &["failed to write remote config 'remote.origin.url'"],
+    )
+    .await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+async fn r21_clone_setup_cause_case(
+    label: &str,
+    seed_tracking_branch: bool,
+    key: &str,
+    contexts: &[&str],
+) {
+    use libra::{
+        command::clone::CloneError,
+        internal::{config::RemoteConfig, db},
+    };
+
+    let (_root, repo) = r18_init_sqlite_repo(label).await;
+    let path = repo.join(".libra/libra.db");
+    if seed_tracking_branch {
+        r19_commit_sql(
+            &path,
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (
+                'refs/remotes/origin/main',
+                'Branch',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'origin'
+            )",
+        )
+        .await;
+    }
+    let escaped = key.replace('\'', "''");
+    r19_commit_sql(
+        &path,
+        &format!(
+            "CREATE TRIGGER r21_fail_config_write BEFORE INSERT ON config_kv \
+             WHEN NEW.key = '{escaped}' BEGIN \
+             SELECT RAISE(ABORT, 'injected nested config failure'); END;"
+        ),
+    )
+    .await;
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    let error = command::clone::setup_repository_default_error_for_test(
+        RemoteConfig {
+            name: "origin".to_string(),
+            url: "https://example.invalid/repo.git".to_string(),
+        },
+        false,
+        false,
+        false,
+    )
+    .await
+    .expect_err("nested configuration failure must return SetupFailed");
+    let rendered = error.to_string();
+    assert!(
+        matches!(error, CloneError::SetupFailed { .. }),
+        "expected SetupFailed, got {rendered}"
+    );
+    assert!(
+        rendered.contains(key),
+        "SetupFailed dropped the config key '{key}': {rendered}"
+    );
+    for context in contexts {
+        assert!(
+            rendered.contains(context),
+            "SetupFailed dropped operation context '{context}': {rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("failed to insert config_kv")
+            || rendered.contains("failed to update config_kv")
+            || rendered.contains("failed to query config_kv for set"),
+        "SetupFailed dropped the configuration operation cause: {rendered}"
+    );
+    assert!(
+        rendered.contains("injected nested config failure"),
+        "SetupFailed dropped the underlying nested cause: {rendered}"
+    );
+    drop(_cwd);
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[tokio::test]
+async fn r22_clone_malformed_tag_target_preserves_oid_parse_cause() {
+    use libra::{
+        command::clone::CloneError,
+        internal::{config::RemoteConfig, db},
+    };
+
+    let (_root, repo) = r18_init_sqlite_repo("r22 malformed tag target").await;
+    let path = repo.join(".libra/libra.db");
+    let target = "not-an-object-id";
+    let tag_name = "bad-target";
+    r19_commit_sql(
+        &path,
+        &format!(
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (
+                'refs/tags/{tag_name}',
+                'Tag',
+                '{target}',
+                NULL
+            )"
+        ),
+    )
+    .await;
+    let _cwd = test::ChangeDirGuard::new(&repo);
+    let error = command::clone::setup_repository_tag_error_for_test(
+        RemoteConfig {
+            name: "origin".to_string(),
+            url: "https://example.invalid/repo.git".to_string(),
+        },
+        tag_name,
+    )
+    .await
+    .expect_err("malformed tag target must return SetupFailed");
+    let rendered = error.to_string();
+    assert!(
+        matches!(error, CloneError::SetupFailed { .. }),
+        "expected SetupFailed, got {rendered}"
+    );
+    let kind = git_internal::hash::get_hash_kind();
+    let kind_name = kind.as_str();
+    assert!(
+        rendered.contains(&format!(
+            "invalid object id '{target}' for tag '{tag_name}'"
+        )),
+        "SetupFailed dropped the tag context: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("invalid object id for {kind_name}")),
+        "SetupFailed dropped the repository hash-kind diagnostic: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "from_hex_for_kind: invalid {kind_name} hash length: expected {}, got {}",
+            kind.hex_len(),
+            target.len()
+        )),
+        "SetupFailed dropped the underlying object-id parser failure: {rendered}"
+    );
+    drop(_cwd);
+    db::reset_db_conn_instance_for_path(&path).await;
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[test]
+fn r16_clone_required_failures_propagate_and_clean_up() {
+    use crate::command::{assert_cli_success, run_libra_command_with_env};
+
+    let root = tempdir().expect("required failure fixture");
+    let source = root.path().join("source");
+    let backend = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    fs::create_dir_all(&source).expect("create source");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], &source, &backend),
+        "init required-failure source",
+    );
+    for (key, value) in [
+        ("user.name", "R16"),
+        ("user.email", "r16@example.invalid"),
+        ("commit.gpgSign", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", key, value], &source, &backend),
+            "configure required-failure source",
+        );
+    }
+    fs::write(source.join("tracked.txt"), "tracked\n").expect("write tracked file");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "tracked.txt"], &source, &backend),
+        "add tracked file",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-m", "fixture"],
+            &source,
+            &backend,
+        ),
+        "commit required-failure source",
+    );
+    for tag in ["one", "two", "three"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["tag", tag], &source, &backend),
+            "create detached-clone tag fixture",
+        );
+    }
+    let branch = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "--abbrev-ref", "HEAD"], &source, &backend)
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let url = format!("file://{}", source.display());
+    let fail_clone = |name: &str, extra: &[&str], failpoint: &str| {
+        let destination = root.path().join(name);
+        let mut args = vec!["clone"];
+        if name != "tracking-config-failure" {
+            args.push("--bare");
+        }
+        args.extend_from_slice(extra);
+        args.push(&url);
+        args.push(destination.to_str().expect("destination path"));
+        let mut env = backend.to_vec();
+        env.push(("LIBRA_TEST", "1"));
+        env.push(("LIBRA_TEST_CLONE_FAILPOINT", failpoint));
+        let output = run_libra_command_with_env(&args, root.path(), &env);
+        assert!(
+            !output.status.success(),
+            "{failpoint} unexpectedly published a clone: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(failpoint) || stderr.contains("injected clone failpoint"),
+            "{failpoint} did not propagate its diagnostic: {stderr}"
+        );
+        assert!(
+            !destination.exists(),
+            "{failpoint} left a partial destination"
+        );
+    };
+    for key in [
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
+        "extensions.partialClone",
+    ] {
+        fail_clone(
+            &format!("partial-{}", key.replace('.', "-")),
+            &["--filter=blob:none"],
+            &format!("config:{key}"),
+        );
+    }
+    fail_clone(
+        "no-tags-failure",
+        &["--no-tags"],
+        "config:remote.origin.tagOpt",
+    );
+    fail_clone("mirror-config-failure", &["--mirror"], "mirror-config");
+    fail_clone(
+        "tracking-config-failure",
+        &["--no-checkout"],
+        "tracking-config",
+    );
+    fail_clone(
+        "revision-head-failure",
+        &[&format!("--revision=refs/heads/{branch}")],
+        "head-update",
+    );
+    let source_oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &source, &backend).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "--detach", &source_oid], &source, &backend),
+        "detach source HEAD",
+    );
+    assert!(
+        !run_libra_command_with_env(&["symbolic-ref", "-q", "HEAD"], &source, &backend)
+            .status
+            .success(),
+        "source fixture must be detached before exercising detached-source clone"
+    );
+    // Keep the detached tip distinct from every branch tip; clone's remote
+    // discovery deliberately treats a HEAD that still aliases a branch as attached.
+    fs::write(source.join("detached.txt"), "detached\n").expect("write detached-only file");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "detached.txt"], &source, &backend),
+        "add detached-only file",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-m", "detached only"],
+            &source,
+            &backend,
+        ),
+        "commit detached-only tip",
+    );
+    fail_clone(
+        "revision-tag-cleanup-failure",
+        &[&format!("--revision=refs/heads/{branch}")],
+        "clear-tags",
+    );
+    fail_clone(
+        "detached-source-head-failure",
+        &["--single-branch"],
+        "head-update",
+    );
+}
+
+#[cfg(all(feature = "storage-sqlite", feature = "test-bridge-hooks"))]
+#[test]
+fn r17_revision_no_tags_persists_named_remote_and_gates_failpoints() {
+    use crate::command::{assert_cli_success, run_libra_command_with_env};
+
+    let root = tempdir().expect("revision no-tags fixture");
+    let source = root.path().join("source");
+    let backend = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    fs::create_dir_all(&source).expect("create revision no-tags source");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], &source, &backend),
+        "init revision no-tags source",
+    );
+    for (key, value) in [
+        ("user.name", "R17"),
+        ("user.email", "r17@example.invalid"),
+        ("commit.gpgSign", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", key, value], &source, &backend),
+            "configure revision no-tags source",
+        );
+    }
+    fs::write(source.join("tracked.txt"), "tracked\n").expect("write revision no-tags file");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "tracked.txt"], &source, &backend),
+        "add revision no-tags file",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-m", "fixture"],
+            &source,
+            &backend,
+        ),
+        "commit revision no-tags source",
+    );
+    let branch = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "--abbrev-ref", "HEAD"], &source, &backend)
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let revision = format!("--revision=refs/heads/{branch}");
+    let url = format!("file://{}", source.display());
+    let destination = root.path().join("published");
+    let output = run_libra_command_with_env(
+        &[
+            "clone",
+            &revision,
+            "--no-tags",
+            "--origin",
+            "upstream",
+            &url,
+            destination.to_str().expect("published destination path"),
+        ],
+        root.path(),
+        &backend,
+    );
+    assert_cli_success(&output, "clone --revision --no-tags --origin upstream");
+    let tag_opt = run_libra_command_with_env(
+        &["config", "get", "remote.upstream.tagOpt"],
+        &destination,
+        &backend,
+    );
+    assert_cli_success(&tag_opt, "read persistent named-remote tagOpt");
+    assert_eq!(String::from_utf8_lossy(&tag_opt.stdout).trim(), "--no-tags");
+
+    for (name, libra_test, should_succeed) in [
+        ("failed-required-write", "1", false),
+        ("disabled-failpoint", "0", true),
+    ] {
+        let destination = root.path().join(name);
+        let output = run_libra_command_with_env(
+            &[
+                "clone",
+                &revision,
+                "--no-tags",
+                "--origin",
+                "upstream",
+                &url,
+                destination.to_str().expect("controlled destination path"),
+            ],
+            root.path(),
+            &[
+                ("LIBRA_STORAGE_BACKEND", "sqlite"),
+                ("LIBRA_TEST", libra_test),
+                (
+                    "LIBRA_TEST_CLONE_FAILPOINT",
+                    "config:remote.upstream.tagOpt",
+                ),
+            ],
+        );
+        assert_eq!(
+            output.status.success(),
+            should_succeed,
+            "LIBRA_TEST={libra_test} failpoint control: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if should_succeed {
+            let tag_opt = run_libra_command_with_env(
+                &["config", "get", "remote.upstream.tagOpt"],
+                &destination,
+                &backend,
+            );
+            assert_cli_success(&tag_opt, "LIBRA_TEST=0 leaves clone operational");
+            assert_eq!(String::from_utf8_lossy(&tag_opt.stdout).trim(), "--no-tags");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("config:remote.upstream.tagOpt"),
+                "required-write failure lost its context"
+            );
+            assert!(
+                !destination.exists(),
+                "failed revision no-tags write left a partial destination"
+            );
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+#[path = "../helpers/sqr_capture_witness.rs"]
+#[allow(clippy::duplicate_mod)]
+mod sqr_capture_witness;
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+fn write_sqr104_child_env(cwd: &std::path::Path, file: &std::path::Path) {
+    std::fs::create_dir_all(cwd).expect("identity dir");
+    let identity = super::gc14::repo_identity(cwd).expect("prepare private CLI identity");
+    let probe = identity.command(cwd, &["version"]);
+    sqr_capture_witness::write_child_env(cwd, file, &probe);
+}
+
+#[cfg(all(unix, feature = "test-bridge-hooks"))]
+#[test]
+fn sqr104_controlled_local_clone_seals_the_final_tree() {
+    use super::{assert_cli_success, run_libra_command_with_env};
+
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    // Pin SQLite. Dual `storage-redb` builds default new repositories to redb,
+    // and this card witnesses the SQLite capture database (`libra.db`).
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--vault", "false"],
+            &source,
+            &[("LIBRA_STORAGE_BACKEND", "sqlite")],
+        ),
+        "source init",
+    );
+    let custodian = temp.path().join("custodian");
+    let child_env_file = temp.path().join("child-env.txt");
+    write_sqr104_child_env(&temp.path().join("clone-identity"), &child_env_file);
+    let child_env = sqr_capture_witness::read_child_env(&child_env_file);
+    let dest = temp.path().join("cloned");
+    let mut request = sqr_capture_witness::witness_request(temp.path(), "cloned", &["clone"]);
+    let argv = vec![
+        libra_bin.to_string(),
+        "clone".to_string(),
+        source.display().to_string(),
+        dest.display().to_string(),
+    ];
+    request.commands.insert("clone".into(), argv.clone());
+    let begun = sqr_capture_witness::begin(&custodian, &request).expect("begin");
+    sqr_capture_witness::repository_watermark(&custodian);
+    fs::create_dir_all(&dest).unwrap();
+    let settled = sqr_capture_witness::serve_run(
+        &custodian,
+        &begun.registration_id,
+        "clone",
+        &argv,
+        &child_env,
+        Some(temp.path()),
+    )
+    .expect("serve");
+    assert!(
+        sqr_capture_witness::freeze(&custodian, &begun.registration_id)
+            .unwrap()
+            .key_diff_empty
+    );
+    assert_eq!(
+        sqr_capture_witness::end(&custodian, &begun.registration_id)
+            .unwrap()
+            .state,
+        "ended"
+    );
+    let independent = sqr_capture_witness::oracle(&dest);
+    assert_eq!(settled.digest, independent);
+    assert_eq!(settled.state, "completed");
+    assert!(
+        settled
+            .handover_events
+            .iter()
+            .any(|event| event == "clone-finalized"),
+        "handover events: {:?}",
+        settled.handover_events
+    );
+    assert!(dest.join(".libra").join("libra.db").is_file());
+}

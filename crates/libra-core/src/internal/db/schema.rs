@@ -13,8 +13,7 @@ use std::{
 };
 
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbErr,
-    Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, Statement, TransactionTrait,
 };
 
 use super::{SchemaCompatibility, SchemaUpgradeReport, migration::Migration};
@@ -333,38 +332,67 @@ pub fn latest_schema_version_for_role(role: DatabaseRole) -> io::Result<Option<i
         .map_err(|error| io::Error::other(error.clone()))
 }
 
+#[derive(Debug)]
+pub(crate) struct SchemaInspectionDbError {
+    context: String,
+    source: DbErr,
+}
+impl std::fmt::Display for SchemaInspectionDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.context)
+    }
+}
+impl std::error::Error for SchemaInspectionDbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Metadata lookup and indexed MAX, with no DDL or configuration-value reads.
 pub async fn current_schema_version_for_role<C: ConnectionTrait>(
     conn: &C,
     role: DatabaseRole,
 ) -> io::Result<Option<i64>> {
     let table = ledger_for_role(role)?.table_name();
-    let exists = conn
-        .query_one_raw(Statement::from_sql_and_values(
+    let exists = crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_sql_and_values(
             conn.get_database_backend(),
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
             [table.into()],
-        ))
-        .await
-        .map_err(|error| io::Error::other(format!("failed to inspect {role} ledger: {error}")))?;
+        ),
+    ))
+    .await
+    .map_err(|error| {
+        io::Error::other(SchemaInspectionDbError {
+            context: format!("failed to inspect {role} ledger: {error}"),
+            source: error,
+        })
+    })?;
     if exists.is_none() {
         return Ok(None);
     }
     // `table` is selected from a closed enum, never a path or user input.
-    let row = conn
-        .query_one_raw(Statement::from_string(
+    let row =
+        crate::internal::db::worker_gate::managed(conn.query_one_raw(Statement::from_string(
             conn.get_database_backend(),
             format!("SELECT MAX(version) FROM {table}"),
-        ))
+        )))
         .await
         .map_err(|error| {
-            io::Error::other(format!("failed to read {role} schema version: {error}"))
+            io::Error::other(SchemaInspectionDbError {
+                context: format!("failed to read {role} schema version: {error}"),
+                source: error,
+            })
         })?;
     let row = row.ok_or_else(|| {
         io::Error::other(format!("{role} schema version query returned no result"))
     })?;
-    row.try_get_by_index(0)
-        .map_err(|error| io::Error::other(format!("invalid {role} schema version: {error}")))
+    row.try_get_by_index(0).map_err(|error| {
+        io::Error::other(SchemaInspectionDbError {
+            context: format!("invalid {role} schema version: {error}"),
+            source: error,
+        })
+    })
 }
 
 pub async fn inspect_schema_for_connection<C: ConnectionTrait>(
@@ -451,18 +479,19 @@ async fn configuration_receipts<C: ConnectionTrait>(
     ledger: SchemaLedger,
 ) -> io::Result<Vec<(i64, String)>> {
     let table = ledger.table_name();
-    let exists = conn
-        .query_one_raw(Statement::from_sql_and_values(
+    let exists = crate::internal::db::worker_gate::managed(conn.query_one_raw(
+        Statement::from_sql_and_values(
             conn.get_database_backend(),
             "SELECT type FROM sqlite_master WHERE name = ? LIMIT 1",
             [table.into()],
+        ),
+    ))
+    .await
+    .map_err(|error| {
+        io::Error::other(format!(
+            "failed to inspect configuration ledger {table}: {error}"
         ))
-        .await
-        .map_err(|error| {
-            io::Error::other(format!(
-                "failed to inspect configuration ledger {table}: {error}"
-            ))
-        })?;
+    })?;
     let Some(metadata) = exists else {
         return Ok(Vec::new());
     };
@@ -478,13 +507,12 @@ async fn configuration_receipts<C: ConnectionTrait>(
     // The identifier and limit come only from the closed manifest. Truncating
     // names also bounds hostile metadata allocation; no registered name is
     // this long, so a truncated name can never be accepted accidentally.
-    conn.query_all_raw(Statement::from_string(
+    crate::internal::db::worker_gate::managed(conn.query_all_raw(Statement::from_string(
         conn.get_database_backend(),
         format!(
             "SELECT version, CASE WHEN typeof(name) = 'text' THEN substr(name, 1, 256) ELSE '' END FROM {table} ORDER BY version DESC LIMIT {limit}"
         ),
-    ))
-    .await
+    ))).await
     .map_err(|error| {
         io::Error::other(format!(
             "failed to read configuration ledger {table}: {error}"
@@ -753,18 +781,11 @@ async fn open_literal_connection(
     }
     // The URL is fixed: SQLite URI metacharacters in the caller's path must
     // not become query options or redirect the connection to another file.
-    let mut options = ConnectOptions::new("sqlite://role-owned-database");
-    options.max_connections(1);
-    options.sqlx_logging(false);
-    options.map_sqlx_sqlite_pool_opts(super::sqlite_pool_options);
-    options.map_sqlx_sqlite_opts(move |opts| {
-        opts.filename(&filename)
-            .read_only(read_only)
-            .create_if_missing(false)
-            .busy_timeout(busy_timeout)
-            .synchronous(sea_orm::sqlx::sqlite::SqliteSynchronous::Full)
-    });
-    Database::connect(options).await.map_err(|error| {
+    let options = super::PoolSettings::existing(filename.clone(), read_only, busy_timeout);
+    let ticket =
+        super::configure_sqlite_pool(options, &filename, role, read_only, role_lane(role), None)?;
+
+    ticket.connect().await.map_err(|error| {
         io::Error::other(format!(
             "failed to open {role} database '{}': {error}; check the file and its permissions",
             db_path.display()
@@ -859,6 +880,13 @@ pub async fn establish_connection_with_lock_timeout_for_role(
     establish_connection_within_for_role(db_path, lock_timeout, open_timeout, role).await
 }
 
+fn role_lane(role: DatabaseRole) -> super::origin::OpenLane {
+    if matches!(role, DatabaseRole::Repository | DatabaseRole::Capture) {
+        super::origin::OpenLane::Ordinary
+    } else {
+        super::origin::OpenLane::Unrelated
+    }
+}
 async fn establish_connection_within_for_role(
     db_path: &str,
     busy_timeout: Duration,
@@ -867,10 +895,13 @@ async fn establish_connection_within_for_role(
 ) -> io::Result<DatabaseConnection> {
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
-    let conn = super::open_connection_without_schema_management_within(
+    let conn = super::open_with_authorization(
         db_path,
         busy_timeout,
         open_timeout,
+        role_lane(role),
+        None,
+        role,
     )
     .await?;
     let compatibility = inspect_schema_for_connection(&conn, role).await?;
@@ -887,7 +918,17 @@ pub async fn inspect_database_schema_for_role(
 ) -> io::Result<SchemaCompatibility> {
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
-    let conn = super::open_database_without_migrations(db_path).await?;
+    let conn = super::open_with_authorization(
+        db_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid database path"))?,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        role_lane(role),
+        None,
+        role,
+    )
+    .await?;
     let result = inspect_schema_for_connection(&conn, role).await;
     conn.close().await.map_err(|error| {
         io::Error::other(format!("failed to close {role} schema inspection: {error}"))
@@ -901,7 +942,17 @@ pub async fn upgrade_database_schema_for_role(
 ) -> io::Result<SchemaUpgradeReport> {
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
-    let conn = super::open_database_without_migrations(db_path).await?;
+    let conn = super::open_with_authorization(
+        db_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid database path"))?,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        role_lane(role),
+        None,
+        role,
+    )
+    .await?;
     let result = upgrade_connection_for_role(&conn, role).await;
     conn.close().await.map_err(|error| {
         io::Error::other(format!("failed to close {role} schema upgrade: {error}"))
@@ -913,8 +964,71 @@ pub async fn upgrade_connection_for_role(
     conn: &DatabaseConnection,
     role: DatabaseRole,
 ) -> io::Result<SchemaUpgradeReport> {
+    if let Some(b) = super::bound_borrower(conn).await?
+        && b.expected_role != role
+    {
+        // Legacy configuration files can have repository receipts. Reopen
+        // the resolved configuration file under its own role and strict policy.
+        if b.expected_role == DatabaseRole::Repository
+            && b.generation() == 0
+            && !b.read_only
+            && b.lane == super::origin::OpenLane::Ordinary
+            && super::origin::guard_lane(&b.path).is_none()
+        {
+            let configured = match role {
+                DatabaseRole::GlobalConfig => {
+                    crate::internal::config::global_config_path_without_creation()
+                        .map_err(io::Error::other)?
+                }
+                DatabaseRole::SystemConfig => Some(
+                    std::env::var_os("LIBRA_CONFIG_SYSTEM_DB")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(
+                            crate::storage::config_store::default_system_config_db_path,
+                        ),
+                ),
+                _ => None,
+            };
+            if let Some(path) = configured
+                && std::path::absolute(&path)? == b.path
+            {
+                return Box::pin(reopen_configuration(&b, &path, role)).await;
+            }
+        }
+        return Err(io::Error::other(
+            "schema role conflicts with physical borrower",
+        ));
+    }
     upgrade_connection_with_policy(conn, role, SchemaPolicy::RoleOnly).await
 }
+
+pub(crate) async fn reopen_configuration(
+    b: &super::origin::Borrower,
+    path: &Path,
+    role: DatabaseRole,
+) -> io::Result<SchemaUpgradeReport> {
+    let original = b.recorded_identity()?;
+    let replaced =
+        || io::Error::other("configuration database replaced; obtain a fresh connection");
+    if super::origin::read_opened_identity(path).ok() != Some(original) {
+        return Err(replaced());
+    }
+    let config = open_literal_connection(path, Duration::from_secs(30), role, false).await?;
+    let result = async {
+        let reopened = super::bound_borrower(&config).await?.ok_or_else(replaced)?;
+        if reopened.expected_role != role || reopened.recorded_identity()? != original {
+            return Err(replaced());
+        }
+        upgrade_connection_with_policy(&config, role, SchemaPolicy::Configuration).await
+    }
+    .await;
+    config.close().await.map_err(io::Error::other)?;
+    result
+}
+
+#[cfg(test)]
+pub(crate) static FAIL_UPGRADE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
 
 async fn upgrade_connection_with_policy(
     conn: &DatabaseConnection,
@@ -933,11 +1047,28 @@ async fn upgrade_connection_with_policy(
     // Ledger creation, the write lock, the under-lock version recheck, DDL and
     // receipts share one transaction. Failure cannot leave an empty new ledger
     // or advance a receipt without its corresponding schema.
-    conn.transaction::<_, _, DbErr>(|txn| {
+    #[cfg(test)]
+    if let Some(path) = { FAIL_UPGRADE.lock().ok().and_then(|slot| slot.clone()) }
+        && conn
+            .get_sqlite_connection_pool()
+            .connect_options()
+            .get_filename()
+            == path
+    {
+        let pool = conn.get_sqlite_connection_pool();
+        pool.acquire()
+            .await
+            .map_err(io::Error::other)?
+            .close()
+            .await
+            .map_err(io::Error::other)?;
+        pool.set_connect_options((*pool.connect_options()).clone().vfs("missing-sqr105-vfs"));
+    }
+    super::worker_gate::managed(conn.transaction::<_, _, DbErr>(|txn| {
         Box::pin(upgrade_configuration_transaction(
             txn, role, migrations, latest, policy,
         ))
-    })
+    }))
     .await
     .map_err(|error| {
         io::Error::other(format!(
@@ -1022,7 +1153,8 @@ pub async fn create_database_for_role(
     reject_direct_capture_open(role)?;
     ledger_for_role(role)?;
     crate::utils::util::check_protected_repository_path(Path::new(db_path))?;
-    std::fs::OpenOptions::new()
+    super::origin::open_with_lane(Path::new(db_path), role_lane(role))?;
+    let created = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(db_path)
@@ -1032,7 +1164,11 @@ pub async fn create_database_for_role(
                 format!("cannot create {role} database '{db_path}': {error}"),
             )
         })?;
-    let conn = super::connect_database(db_path).await?;
+    if let Some(token) = super::origin::confirm_created(Path::new(db_path), &created, role)? {
+        token.commit();
+    }
+    drop(created);
+    let conn = super::connect_role(Path::new(db_path), role, role_lane(role), None).await?;
     if role == DatabaseRole::Repository {
         super::setup_database_sql(&conn).await.map_err(|error| {
             io::Error::other(format!("failed to bootstrap {role} database: {error}"))
@@ -1044,6 +1180,8 @@ pub async fn create_database_for_role(
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::Database;
+
     use super::*;
     use crate::internal::db::migration::{MigrationRunner, WORKTREE_LAYOUT_CAPABILITY_VERSION};
 
